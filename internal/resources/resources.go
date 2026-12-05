@@ -126,8 +126,11 @@ ON CONFLICT(id) DO UPDATE SET label=excluded.label, location=excluded.location, 
 	return err
 }
 
-// CanonicalDir validates a host directory for registration: absolute,
-// existing, no symbolic-link components, not overlapping protected paths.
+// CanonicalDir validates a host directory: absolute, existing, a directory,
+// not the root or home directory and not overlapping protected paths. It
+// returns the fully resolved real path, which is what ATL stores and mounts;
+// execution re-resolves it and refuses if the location now resolves
+// elsewhere (a swapped symbolic link), so bind sources never follow links.
 func (r *Registry) CanonicalDir(p string) (string, error) {
 	if !filepath.IsAbs(p) {
 		return "", fmt.Errorf("%w: use an absolute path", ErrPath)
@@ -137,9 +140,6 @@ func (r *Registry) CanonicalDir(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if real != clean {
-		return "", fmt.Errorf("%w: the path contains a symbolic link", ErrPath)
-	}
 	fi, err := os.Stat(real)
 	if err != nil || !fi.IsDir() {
 		return "", fmt.Errorf("%w: not a directory", ErrPath)
@@ -147,11 +147,11 @@ func (r *Registry) CanonicalDir(p string) (string, error) {
 	if real == "/" {
 		return "", fmt.Errorf("%w: the filesystem root cannot be shared", ErrPath)
 	}
-	if home, _ := os.UserHomeDir(); home != "" && real == filepath.Clean(home) {
+	if home, _ := os.UserHomeDir(); home != "" && (real == filepath.Clean(home) || real == evalOr(home)) {
 		return "", fmt.Errorf("%w: the whole home directory cannot be shared", ErrPath)
 	}
 	for _, pr := range r.Protected {
-		if Overlaps(real, pr) {
+		if Overlaps(real, pr) || Overlaps(real, evalOr(pr)) {
 			return "", fmt.Errorf("%w: overlaps ATL's protected state", ErrPath)
 		}
 	}
@@ -464,4 +464,11 @@ func (r *Registry) CheckPrivacy(gs []contract.Grant, private bool) error {
 		}
 	}
 	return nil
+}
+
+func evalOr(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
 }

@@ -392,8 +392,12 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 				}
 			}
 			if res.Kind == "folder" {
-				if _, err := m.Reg.CanonicalDir(res.Location); err != nil {
+				real, err := m.Reg.CanonicalDir(res.Location)
+				if err != nil {
 					return nil, fmt.Errorf("folder %s rejected at execution: %v", res.Label, err)
+				}
+				if real != res.Location {
+					return nil, fmt.Errorf("folder %s now resolves to a different location; re-register it", res.Label)
 				}
 			}
 			rt.Binds = append(rt.Binds, engine.Bind{Source: res.Location, Target: mt.Target, ReadOnly: ro || res.Kind == "model"})
