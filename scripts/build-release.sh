@@ -75,7 +75,9 @@ archive() { # dir name
   local base; base="$(basename "$1")"
   rm -f "$DIST/$2.zip"
   # Deterministic: fixed mtimes, sorted entries, no extra attributes.
-  find "$1" -exec touch -h -d "@$EPOCH" {} +
+  # Portable fixed timestamp: GNU touch accepts -d @epoch; BSD (macOS) needs -t.
+  local stamp; stamp="$(TZ=UTC date -u -d "@$EPOCH" +%Y%m%d%H%M.%S 2>/dev/null || TZ=UTC date -u -r "$EPOCH" +%Y%m%d%H%M.%S)"
+  find "$1" -exec env TZ=UTC touch -h -t "$stamp" {} +
   (cd "$DIST" && find "$base" | LC_ALL=C sort | TZ=UTC zip -q -X -D "$2.zip" -@)
   echo "built $DIST/$2.zip ($(du -h "$DIST/$2.zip" | cut -f1))"
 }
