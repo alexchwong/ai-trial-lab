@@ -13,5 +13,7 @@
 - Private workloads run through ATL's own text view with no internet or cloud credentials.
 - Copy files with Preview, Confirm and Copy, bound to exact contents and recipients.
 - Register existing apps and HTTPS shortcuts at their real management level.
-- Run qualification produces one redacted JSON report for the owner's hardware test.
+- Private views offer only actions the app's verification demonstrated.
+- Model files in any format can be registered read-only; GGUF metadata is read when present.
+- Candidate builds collect tester evidence for a named app, bound to its runtime and route.
 - New data location; 1.x state is left untouched.

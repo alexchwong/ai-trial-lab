@@ -52,11 +52,32 @@ the public docs but were not executed against a pinned image.
 | Report copied expected egress/route | Fixed: egress read from the running proxy's arguments; credential compared in memory against the granted secret; mismatch = deviation, unobservable = unresolved (blocks ready). |
 | Qualification report could issue unsupported passes | Fixed: hard-coded pass removed (now a manual check); billing check exercises a real route or is `untested`; manifest and archive digests read from the install; manual observations bound to candidate and workload. |
 
+## General-purpose audit of 0685d1c — dispositions
+
+| # | Finding | Disposition |
+| --- | --- | --- |
+| 1 | Spec makes one computer the reference architecture | **Owner decision** (normative spec §§1, 2, 4, 6, 9, 11, 12). Implementation no longer depends on it. |
+| 2 | Release authority requires the developer's machine | **Owner decision** (spec §9 Gate E). `docs/releases.md` now describes per-configuration tester evidence and flags the conflict. |
+| 3 | Machine-named build flag | Fixed: flag and plumbing removed; source artifacts and build steps are rejected before approval. |
+| 4 | Qualification target guessed from a name | Fixed: the tester names the app; checks use its runtime, operation and route. |
+| 5 | Report encodes one inference run | Fixed: generic checks (`atl.qualification/2`); private-use evidence stored per app and runtime; isolation tested on the named app. |
+| 6 | GPU success conflates backend logs with acceleration | Fixed: accelerator checks only for apps with device grants; device mapping observed; backend log parsing only through an explicitly selected adapter; otherwise "unverified". |
+| 7 | Hardware fingerprint in tests; unused `fake-llm` | Fixed: anonymous adapter fixtures with several outcomes; `fake-llm` removed; device fixtures varied. |
+| 8 | Every private app opens a chat dialog | Fixed: private actions derived from passed verification checks; chat only when demonstrated. |
+| 9 | Developer acceptance shipped as user guidance | Fixed: evidence collection only in candidate builds; user guide no longer asks to send a report. |
+| 10 | Mandatory attribution to one person | **Owner decision** (spec §10, `DEVEL.md`). |
+| — | GGUF-only model inventory | Fixed: other formats register as opaque read-only model files. |
+| — | Isolation test depended on 1.1.1.1 | Fixed: controlled target with positive control (inconclusive → blocked), exercised on real Docker. |
+| — | Limits fixed by the UI | Partly fixed: CPU ceiling exposed; proposals must keep requested ceilings and allowance. Writable ceiling stays refused and disclosed. |
+| — | Local route example and protocol | Fixed in UI wording (OpenAI-compatible, ATL-managed). Host-run servers remain an open decision. |
+| — | Personal instance always created; launch inferred from port names; billing determinacy by route kind | **Owner decisions** (spec §§3, 4, 7 behaviour). |
+
 ## Outstanding owner decisions
 
 1. Create the archival tag for `ba78ced` (name to be chosen by the owner).
 2. After Gate A: confirm or correct the OpenClaw argv and config keys, pin digests, set `qualified: true`.
-3. Whether the Strix needs the bounded source-build path (§4); it is implemented as validation only and
-   disabled (`ATL_ENABLE_STRIX_BUILD_PATH`), with execution returning "not qualified".
+3. Spec revision for the general-purpose audit: remove the reference machine and conditional build
+   exception (§§1, 4, 9, 11, 12), per-configuration qualification (§9), contributor attribution (§10),
+   opt-in personal instance (§3), declared launch target (§4).
 4. Local routes accept only ATL-managed endpoints; decide whether host-run servers should be supported.
 5. Configure the `release` environment (owner as required reviewer) before `publish.yml` is used.

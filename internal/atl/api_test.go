@@ -203,45 +203,98 @@ func TestStripMarkup(t *testing.T) {
 	}
 }
 
-func TestParseLlamaLogs(t *testing.T) {
-	logs := "build: 6000 (abc1234)\nggml_vulkan: 0 = AMD Radeon 8060S Graphics (RADV GFX1151) | uma: 1\nload_tensors: offloaded 33/33 layers to GPU\n"
-	dev, n, total, build := parseLlamaLogs(logs)
-	if !strings.Contains(dev, "8060S") || n != 33 || total != 33 || build != "6000 (abc1234)" {
-		t.Fatalf("%q %d %d %q", dev, n, total, build)
+// The llama.cpp evidence adapter reads that backend's own log grammar; the
+// device label is anonymous and several outcomes are covered.
+func TestLlamaCppAdapter(t *testing.T) {
+	cases := []struct {
+		logs     string
+		dev      string
+		n, total int
+	}{
+		{"ggml_vulkan: 0 = Example GPU 1234 (EXAMPLE DRIVER) | uma: 1\nload_tensors: offloaded 12/40 layers to GPU\n", "Example GPU 1234 (EXAMPLE DRIVER)", 12, 40},
+		{"ggml_vulkan: 0 = Example GPU\nload_tensors: offloaded 0/40 layers to GPU\n", "Example GPU", 0, 40},
+		{"load_tensors: CPU model buffer size = 100 MiB\n", "", 0, 0},
+		{"", "", 0, 0},
+	}
+	for _, c := range cases {
+		dev, n, total := parseLlamaLogs(c.logs)
+		if dev != c.dev || n != c.n || total != c.total {
+			t.Errorf("%q: got %q %d/%d", c.logs, dev, n, total)
+		}
 	}
 }
 
-// Audit regression: a fresh lab's qualification report issues no pass for
-// checks that were not exercised, and manual observations are bound to the
-// candidate and workload they were made on.
-func TestQualificationOnFreshLabHasNoUnsupportedPass(t *testing.T) {
+// Audit regressions: a fresh lab issues no unexercised pass; app checks
+// need an explicitly named app; observations bind to their exact subject and
+// candidate, so another route, app or candidate cannot reuse them.
+func TestCandidateEvidenceIsBoundToItsSubject(t *testing.T) {
 	c := newClient(t)
 	var rep QualReport
-	if code := c.do("POST", "/api/v1/qualification/run", nil, nil, &rep); code != 200 {
+	if code := c.do("POST", "/api/v1/qualification/run", map[string]string{}, nil, &rep); code != 200 {
 		t.Fatalf("run: %d", code)
 	}
 	for _, k := range rep.Checks {
 		if k.Outcome == "pass" && k.ID != "engine_ready" {
 			t.Errorf("unexercised check passed: %s (%s)", k.ID, k.Observed)
 		}
+		if strings.Contains(strings.ToLower(k.ID+k.Title), "llama") || strings.Contains(strings.ToLower(k.ID+k.Title), "gpu") {
+			t.Errorf("backend-specific check in the general report: %s", k.ID)
+		}
 	}
-	cand, _ := rep.Software["candidate"].(map[string]any)
-	if cand == nil || cand["archive_note"] == nil && cand["archive_sha256"] == nil {
-		t.Fatalf("candidate identity missing: %v", rep.Software)
+	if outcome(rep, "app_install_verified") != "untested" {
+		t.Fatal("app check ran without a named app")
 	}
-	if code := c.do("POST", "/api/v1/qualification/observe", map[string]string{"check_id": "persistent_login", "outcome": "pass", "note": "ok"}, nil, nil); code != 200 {
+	var e apiError
+	if code := c.do("POST", "/api/v1/qualification/run", map[string]string{"app_id": "app_missing"}, nil, &rep); code != 200 || outcome(rep, "app_install_verified") != "fail" {
+		t.Fatalf("missing app: %d %s", code, outcome(rep, "app_install_verified"))
+	}
+	if code := c.do("POST", "/api/v1/qualification/run", map[string]string{"accelerator_adapter": "unknown"}, nil, &e); code != 400 {
+		t.Fatalf("unknown adapter accepted: %d", code)
+	}
+	var r1, r2 map[string]any
+	c.do("POST", "/api/v1/routes", map[string]string{"kind": "chatgpt_subscription", "label": "A", "model": "m"}, nil, &r1)
+	c.do("POST", "/api/v1/routes", map[string]string{"kind": "chatgpt_subscription", "label": "B", "model": "m"}, nil, &r2)
+	if code := c.do("POST", "/api/v1/qualification/observe", map[string]string{"check_id": "persistent_login", "outcome": "pass", "note": "ok"}, nil, &e); code != 400 {
+		t.Fatalf("observation without its subject accepted: %d", code)
+	}
+	if code := c.do("POST", "/api/v1/qualification/observe", map[string]string{"check_id": "persistent_login", "outcome": "pass", "route_id": r1["id"].(string)}, nil, nil); code != 200 {
 		t.Fatalf("observe: %d", code)
 	}
-	c.do("POST", "/api/v1/qualification/run", nil, nil, &rep)
-	if outcome(rep, "persistent_login") != "pass" {
-		t.Fatal("bound observation not reported")
+	if code := c.do("POST", "/api/v1/qualification/observe", map[string]string{"check_id": "private_repair_release_controls", "outcome": "pass"}, nil, nil); code != 200 {
+		t.Fatalf("observe candidate-level: %d", code)
+	}
+	c.do("POST", "/api/v1/qualification/run", map[string]string{}, nil, &rep)
+	if outcome(rep, "private_repair_release_controls") != "pass" {
+		t.Fatal("candidate-level observation not reported")
+	}
+	if outcome(rep, "persistent_login") == "pass" {
+		t.Fatal("route-bound observation reported without the tested route")
 	}
 	old := SourceSHA
 	SourceSHA = "different-candidate"
 	defer func() { SourceSHA = old }()
-	c.do("POST", "/api/v1/qualification/run", nil, nil, &rep)
-	if outcome(rep, "persistent_login") != "untested" {
+	c.do("POST", "/api/v1/qualification/run", map[string]string{}, nil, &rep)
+	if outcome(rep, "private_repair_release_controls") != "untested" {
 		t.Fatal("observation reused on a different candidate")
+	}
+}
+
+// Candidate evidence is not part of final builds.
+func TestCandidateEvidenceHiddenInFinalBuilds(t *testing.T) {
+	c := newClient(t)
+	if !c.l.CandidateMode() {
+		t.Fatal("a source build should collect candidate evidence")
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "MANIFEST.json"), []byte(`{"kind":"final","source_commit":"x"}`), 0o644)
+	c.l.ManifestDir = dir
+	var sess map[string]any
+	c.do("GET", "/api/v1/session", nil, nil, &sess)
+	if sess["candidate_mode"] != false {
+		t.Fatal("final build reports candidate mode")
+	}
+	if code := c.do("POST", "/api/v1/qualification/run", map[string]string{}, nil, nil); code != 404 {
+		t.Fatalf("candidate evidence available in a final build: %d", code)
 	}
 }
 
@@ -252,4 +305,20 @@ func outcome(r QualReport, id string) string {
 		}
 	}
 	return ""
+}
+
+// Audit regression: model files other than GGUF register as opaque,
+// read-only model resources.
+func TestOpaqueModelRegistration(t *testing.T) {
+	c := newClient(t)
+	p := filepath.Join(t.TempDir(), "weights.safetensors")
+	os.WriteFile(p, []byte("not gguf"), 0o644)
+	var out map[string]any
+	if code := c.do("POST", "/api/v1/models/import", map[string]any{"path": p}, nil, &out); code != 200 || out["format"] != "opaque" {
+		t.Fatalf("%d %v", code, out)
+	}
+	res := out["resource"].(map[string]any)
+	if res["kind"] != "model" {
+		t.Fatalf("%v", res)
+	}
 }

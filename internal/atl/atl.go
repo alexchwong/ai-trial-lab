@@ -76,6 +76,8 @@ type Lab struct {
 
 	Port        int
 	HelperImage string
+	// ManifestDir holds the packaged MANIFEST.json (default: the executable's directory).
+	ManifestDir string
 	helperPath  string
 	noHelper    bool
 	startedAt   time.Time
@@ -150,8 +152,7 @@ func New(opt Options) (*Lab, error) {
 	}
 	envID := "env_" + runtime.GOOS + "_" + arch
 	l.Ops = &ops.Manager{S: s, Paths: p, Reg: l.Reg, Routes: l.Routes, Secrets: l.Secrets, E: l.Eng, SB: l.SB, OC: l.OC, Fetch: f,
-		Registry: registry.Client{HTTP: opt.HTTP}, Cat: l.Cat, EnvironmentID: envID, Arch: arch,
-		BuildPathEnabled: os.Getenv("ATL_ENABLE_STRIX_BUILD_PATH") == "1"}
+		Registry: registry.Client{HTTP: opt.HTTP}, Cat: l.Cat, EnvironmentID: envID, Arch: arch}
 	l.Transfers = &transfer.Manager{S: s, Reg: l.Reg, Staging: p.Staging, CloudCapable: l.cloudCapable}
 	l.Models = &models.Inventory{S: s, ManagedDir: p.Models}
 	if v, _, _ := s.GetSetting("port"); v != "" && opt.Port == 0 {

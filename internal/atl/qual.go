@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
@@ -26,21 +26,42 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
-// QualCheck is one qualification check (spec v1.3 §9 owner report).
+// Candidate evidence (spec §9). Collected only in candidate and development
+// builds, for the tester qualifying a configuration. It describes the app
+// the tester names, its requested features and observed results; nothing is
+// inferred from app names, and accelerator evidence applies only to an app
+// holding device grants, through an explicitly selected adapter.
+
+// QualSchema is the report schema; stored observations from older schemas
+// are treated as stale.
+const QualSchema = "atl.qualification/2"
+
+// QualCheck is one check. Outcomes: pass, fail, blocked, untested,
+// not_applicable.
 type QualCheck struct {
 	ID       string `json:"id"`
 	Title    string `json:"title"`
-	Outcome  string `json:"outcome"` // pass, fail, blocked, untested
+	Outcome  string `json:"outcome"`
 	Observed string `json:"observed"`
 	Manual   bool   `json:"manual"`
+	Subject  string `json:"subject,omitempty"`
 	At       string `json:"at"`
 }
 
-// QualObservation is an owner's manual observation.
+// QualRequest selects what is being qualified.
+type QualRequest struct {
+	AppID              string `json:"app_id"`              // the tested app (required for app checks)
+	AcceleratorAdapter string `json:"accelerator_adapter"` // "", or a supported evidence adapter
+	ArchivePath        string `json:"archive_path"`        // optional: downloaded archive to record its digest
+}
+
+// QualObservation is a tester's manual observation of one subject.
 type QualObservation struct {
 	CheckID string `json:"check_id"`
 	Outcome string `json:"outcome"`
 	Note    string `json:"note"`
+	AppID   string `json:"app_id"`
+	RouteID string `json:"route_id"`
 }
 
 // QualReport is the single downloadable redacted JSON report. Tokens,
@@ -50,139 +71,181 @@ type QualReport struct {
 	GeneratedAt string         `json:"generated_at"`
 	Software    map[string]any `json:"software"`
 	Host        map[string]any `json:"host"`
-	Workload    map[string]any `json:"workload"`
+	Target      map[string]any `json:"target"`
 	Checks      []QualCheck    `json:"checks"`
 	Summary     map[string]int `json:"summary"`
 	Note        string         `json:"note"`
 }
 
-var manualChecks = map[string]string{
-	"private_repair_release_controls": "Cloud repair of a private failure sends nothing until the exact payload and recipient are approved (owner observation)",
-	"persistent_login":                "Subscription sign-in persists after closing and reopening ATL (owner observation)",
-	"private_view_local_render":       "The private fixture renders locally in ATL's view; no app page, script or remote asset loads (owner observation)",
-	"exact_copy_disclosure":           "A cloud-capable consumer received only the approved exact copy of the private fixture (owner observation)",
-	"gpu_inference_owner":             "The owner ran inference on a local GGUF through ATL's own UI on the Strix and saw output (owner observation)",
+type manualDef struct {
+	Title   string
+	Subject string // candidate, route, runtime
 }
 
-// QualBinding ties an observation to the exact candidate and workload it
-// was made on. An observation whose binding no longer matches is stale.
-type QualBinding struct {
+var manualChecks = map[string]manualDef{
+	"persistent_login":                {"Subscription sign-in on the tested route persists after closing and reopening ATL", "route"},
+	"app_feature_used":                {"The tester used the tested app's requested feature and saw the expected result", "runtime"},
+	"private_view_local_render":       {"The tested private app's output rendered in ATL's own view; no app page, script or remote asset loaded", "runtime"},
+	"exact_copy_disclosure":           {"A cloud-capable consumer of the tested app received only the approved exact copy of a private fixture", "runtime"},
+	"private_repair_release_controls": {"Cloud repair of a private failure sent nothing until the exact payload and recipient were approved", "candidate"},
+	"accelerated_use_observed":        {"The tested app visibly used the granted accelerator during the requested feature", "runtime"},
+}
+
+// Accelerator evidence adapters, each understanding one backend's own log
+// grammar. Unknown evidence is reported as unverified, never as a failure of
+// the CPU baseline.
+var adapters = map[string]func(logs string) (device string, offloaded, total int){
+	"llama.cpp": parseLlamaLogs,
+}
+
+// CandidateMode reports whether candidate evidence collection is available:
+// development and candidate builds, or explicitly enabled.
+func (l *Lab) CandidateMode() bool {
+	if os.Getenv("ATL_CANDIDATE_MODE") == "1" {
+		return true
+	}
+	kind, _ := l.candidateIdentity("")["manifest_kind"].(string)
+	return kind != "final"
+}
+
+type binding struct {
+	Schema         string `json:"schema"`
 	Version        string `json:"version"`
 	SourceSHA      string `json:"source_sha"`
 	ManifestSHA256 string `json:"manifest_sha256"`
-	Workload       string `json:"workload"` // runtime container ID of the qualified workload
+	SubjectKind    string `json:"subject_kind"`
+	Subject        string `json:"subject"` // route ID, or app ID / runtime container ID
 }
 
 type storedObservation struct {
-	Check   QualCheck   `json:"check"`
-	Binding QualBinding `json:"binding"`
+	Check   QualCheck `json:"check"`
+	Binding binding   `json:"binding"`
 }
 
-func (l *Lab) binding() QualBinding {
-	id := l.candidateIdentity()
-	b := QualBinding{Version: Version, SourceSHA: SourceSHA}
-	if v, ok := id["manifest_sha256"].(string); ok {
+func (l *Lab) candidateBinding() binding {
+	b := binding{Schema: QualSchema, Version: Version, SourceSHA: SourceSHA}
+	if v, ok := l.candidateIdentity("")["manifest_sha256"].(string); ok {
 		b.ManifestSHA256 = v
-	}
-	if rt, _ := l.qualWorkload(); rt != nil {
-		b.Workload = rt.ContainerID
 	}
 	return b
 }
 
-// ObserveQualification records a manual observation bound to the current
-// candidate and workload.
+func (l *Lab) appRuntime(appID string) (*ops.Runtime, string, error) {
+	a, err := l.S.DB.QueryRow("SELECT management_kind, runtime_json, manifest_operation FROM app WHERE id=?", appID)
+	if err != nil {
+		return nil, "", fmt.Errorf("app %s not found", appID)
+	}
+	var rt ops.Runtime
+	if a.Str("management_kind") != "managed" || json.Unmarshal([]byte(a.Str("runtime_json")), &rt) != nil || rt.ContainerID == "" {
+		return nil, "", fmt.Errorf("app %s has no managed runtime", appID)
+	}
+	return &rt, a.Str("manifest_operation"), nil
+}
+
+// ObserveQualification records a manual observation bound to the candidate
+// and to the exact route or app runtime it concerns.
 func (l *Lab) ObserveQualification(b QualObservation) (any, error) {
-	if _, ok := manualChecks[b.CheckID]; !ok {
+	def, ok := manualChecks[b.CheckID]
+	if !ok {
 		return nil, &apiError{Code: "not_found", Reason: "unknown manual check", HTTP: 404}
 	}
 	if b.Outcome != "pass" && b.Outcome != "fail" {
 		return nil, &apiError{Code: "malformed", Reason: "outcome must be pass or fail", HTTP: 400}
 	}
-	c := QualCheck{ID: b.CheckID, Title: manualChecks[b.CheckID], Outcome: b.Outcome, Observed: "owner: " + redact.String(clip(b.Note, 500)), Manual: true, At: store.Now()}
-	j, _ := json.Marshal(storedObservation{Check: c, Binding: l.binding()})
-	return c, l.S.SetSetting("qual.manual."+b.CheckID, string(j), -1)
+	bind := l.candidateBinding()
+	bind.SubjectKind = def.Subject
+	switch def.Subject {
+	case "route":
+		if _, err := l.Routes.Get(b.RouteID); err != nil {
+			return nil, &apiError{Code: "malformed", Reason: "choose the route this observation concerns", HTTP: 400}
+		}
+		bind.Subject = b.RouteID
+	case "runtime":
+		rt, _, err := l.appRuntime(b.AppID)
+		if err != nil {
+			return nil, &apiError{Code: "malformed", Reason: "choose the tested app: " + err.Error(), HTTP: 400}
+		}
+		bind.Subject = b.AppID + "/" + rt.ContainerID
+	}
+	c := QualCheck{ID: b.CheckID, Title: def.Title, Outcome: b.Outcome, Observed: "tester: " + redact.String(clip(b.Note, 500)), Manual: true, Subject: bind.Subject, At: store.Now()}
+	j, _ := json.Marshal(storedObservation{Check: c, Binding: bind})
+	return c, l.S.SetSetting("qual.manual."+b.CheckID+"."+bind.Subject, string(j), -1)
 }
 
 // candidateIdentity reads the shipped MANIFEST.json next to the executable
-// (its digest binds every file hash) and, if the downloaded archive is
-// still beside the install folder, that archive's SHA-256.
-func (l *Lab) candidateIdentity() map[string]any {
-	out := map[string]any{"manifest_sha256": nil, "archive_sha256": nil, "archive_note": "archive not found beside the install folder"}
-	exe, err := os.Executable()
-	if err != nil {
+// (its digest binds every packaged file) and, when the tester supplies the
+// downloaded archive, that archive's SHA-256.
+func (l *Lab) candidateIdentity(archivePath string) map[string]any {
+	out := map[string]any{"manifest_sha256": nil, "archive_sha256": nil}
+	dir := l.ManifestDir
+	if dir == "" {
+		if exe, err := os.Executable(); err == nil {
+			dir = filepath.Dir(exe)
+		}
+	}
+	if dir != "" {
+		if b, err := os.ReadFile(filepath.Join(dir, "MANIFEST.json")); err == nil {
+			sum := sha256.Sum256(b)
+			out["manifest_sha256"] = hex.EncodeToString(sum[:])
+			var man map[string]any
+			if json.Unmarshal(b, &man) == nil {
+				out["manifest_commit"], out["manifest_kind"] = man["source_commit"], man["kind"]
+			}
+		} else {
+			out["manifest_note"] = "no MANIFEST.json next to the supervisor (built from source)"
+		}
+	}
+	if archivePath == "" {
+		out["archive_note"] = "no archive supplied; installed files are identified by the manifest digest"
 		return out
 	}
-	dir := filepath.Dir(exe)
-	if b, err := os.ReadFile(filepath.Join(dir, "MANIFEST.json")); err == nil {
-		sum := sha256.Sum256(b)
-		out["manifest_sha256"] = hex.EncodeToString(sum[:])
-		var man map[string]any
-		if json.Unmarshal(b, &man) == nil {
-			out["manifest_commit"] = man["source_commit"]
-			out["manifest_kind"] = man["kind"]
-		}
-	} else {
-		out["manifest_note"] = "MANIFEST.json not found next to the supervisor (development build)"
+	f, err := os.Open(archivePath)
+	if err != nil {
+		out["archive_note"] = "supplied archive could not be read: " + err.Error()
+		return out
 	}
-	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(dir), filepath.Base(dir)+"*.zip"))
-	if len(matches) == 1 {
-		if f, err := os.Open(matches[0]); err == nil {
-			h := sha256.New()
-			if _, err := io.Copy(h, f); err == nil {
-				out["archive_sha256"] = hex.EncodeToString(h.Sum(nil))
-				out["archive_name"] = filepath.Base(matches[0])
-				delete(out, "archive_note")
-			}
-			f.Close()
-		}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		out["archive_note"] = "supplied archive could not be read: " + err.Error()
+		return out
 	}
+	out["archive_sha256"], out["archive_name"] = hex.EncodeToString(h.Sum(nil)), filepath.Base(archivePath)
 	return out
 }
 
-// qualWorkload returns the ready managed llama.cpp runtime, if any.
-func (l *Lab) qualWorkload() (*ops.Runtime, string) {
-	apps, _ := l.S.DB.Query("SELECT id, name, runtime_json FROM app WHERE management_kind='managed' AND state='ready'")
-	for _, a := range apps {
-		if strings.Contains(strings.ToLower(a.Str("name")), "llama") {
-			var rt ops.Runtime
-			if json.Unmarshal([]byte(a.Str("runtime_json")), &rt) == nil {
-				return &rt, a.Str("id")
-			}
-		}
+// RunQualification gathers observations for the named app and stores the report.
+func (l *Lab) RunQualification(ctx context.Context, q QualRequest) (*QualReport, error) {
+	if q.AcceleratorAdapter != "" && adapters[q.AcceleratorAdapter] == nil {
+		return nil, &apiError{Code: "malformed", Reason: "unsupported accelerator evidence adapter " + q.AcceleratorAdapter, HTTP: 400}
 	}
-	return nil, ""
-}
-
-// RunQualification gathers observations and stores the report.
-func (l *Lab) RunQualification(ctx context.Context) (*QualReport, error) {
-	now := func() string { return store.Now() }
-	rep := &QualReport{Schema: "atl.qualification/1", GeneratedAt: now(), Summary: map[string]int{},
-		Note: "Redacted. Contains no tokens, private excerpts or model weights. Manual observations are labelled manual."}
+	now := store.Now
+	rep := &QualReport{Schema: QualSchema, GeneratedAt: now(), Summary: map[string]int{}, Target: map[string]any{},
+		Note: "Redacted. Contains no tokens, private excerpts or model weights. Manual observations are labelled manual and bound to their subject."}
 	pr := l.Eng.Probe(ctx)
 	rec := l.bootRecord()
-	rep.Software = map[string]any{"atl_version": Version, "candidate_sha": SourceSHA, "candidate": l.candidateIdentity(),
+	rep.Software = map[string]any{"atl_version": Version, "candidate_sha": SourceSHA, "candidate": l.candidateIdentity(q.ArchivePath),
 		"openclaw": rec, "openclaw_lock_qualified": l.OC.Lock.Qualified}
-	bind := l.binding()
-	rep.Host = map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "kernel": firstLine(cmdOut("uname", "-r")),
-		"engine": pr.ServerVersion, "engine_os": pr.OS, "engine_local": pr.Local, "driver": gpuDriver(), "devices": deviceList(l.Reg)}
+	rep.Host = map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "engine": pr.ServerVersion, "engine_os": pr.OS, "engine_arch": pr.Arch,
+		"engine_local": pr.Local, "device_resources": deviceList(l.Reg)}
 	add := func(id, title, outcome, observed string) {
 		rep.Checks = append(rep.Checks, QualCheck{ID: id, Title: title, Outcome: outcome, Observed: redact.String(clip(observed, 800)), At: now()})
 	}
+
+	// --- baseline: engine and OpenClaw ---
 	if pr.Reachable && pr.Local {
-		add("engine_ready", "Local Docker Engine reachable and supported", "pass", "engine "+pr.ServerVersion)
+		add("engine_ready", "Local container engine reachable and supported", "pass", "engine "+pr.ServerVersion+" "+pr.OS+"/"+pr.Arch)
 	} else {
-		add("engine_ready", "Local Docker Engine reachable and supported", "fail", strings.Join(pr.Problems, "; "))
+		add("engine_ready", "Local container engine reachable and supported", "fail", strings.Join(pr.Problems, "; "))
 	}
 	switch {
 	case rec == nil:
-		add("openclaw_bootstrap", "OpenClaw bootstrapped by digest", "blocked", "not bootstrapped")
+		add("openclaw_bootstrap", "OpenClaw bootstrapped from a tested lock", "blocked", "not bootstrapped")
 	case !rec.LockQualified:
-		add("openclaw_bootstrap", "OpenClaw bootstrapped by digest", "blocked", "running "+rec.Image+" but the distributed lock is unqualified")
+		add("openclaw_bootstrap", "OpenClaw bootstrapped from a tested lock", "blocked", "running "+rec.Image+" but the distributed lock is unqualified")
 	default:
-		add("openclaw_bootstrap", "OpenClaw bootstrapped by digest", "pass", rec.Image+" "+rec.Version)
+		add("openclaw_bootstrap", "OpenClaw bootstrapped from a tested lock", "pass", rec.Image+" "+rec.Version)
 	}
-	// Installer and personal separation, observed on the engine.
 	inst, pers := installer.InstanceFor(installer.Installer), installer.InstanceFor(installer.Personal)
 	if cs, err := l.Eng.Inspect(ctx, inst.Container, pers.Container); err == nil && len(cs) == 2 {
 		shared := false
@@ -193,133 +256,77 @@ func (l *Lab) RunQualification(ctx context.Context) (*QualReport, error) {
 				}
 			}
 		}
-		netShared := strings.Join(cs[0].Networks, ",") == strings.Join(cs[1].Networks, ",")
-		if !shared && !netShared {
+		if !shared && strings.Join(cs[0].Networks, ",") != strings.Join(cs[1].Networks, ",") {
 			add("installer_personal_separation", "Distinct installer and personal state, identity and network", "pass", fmt.Sprintf("%v vs %v", cs[0].Networks, cs[1].Networks))
 		} else {
 			add("installer_personal_separation", "Distinct installer and personal state, identity and network", "fail", "shared volume or network observed")
 		}
 	} else {
-		add("installer_personal_separation", "Distinct installer and personal state, identity and network", "blocked", "instances not observed")
+		add("installer_personal_separation", "Distinct installer and personal state, identity and network", "untested", "instances not running")
 	}
-	// Routes.
-	rs, _ := l.Routes.List()
-	verified := []string{}
-	for _, r := range rs {
-		if r.Connection == routes.Verified {
-			verified = append(verified, r.Kind+":"+r.Model)
+
+	// --- the tested app ---
+	var rt *ops.Runtime
+	var routeID string
+	if q.AppID == "" {
+		for _, id := range []string{"app_install_verified", "installer_route_functional", "billing_policy", "app_boundary_observed", "egress_isolation",
+			"secrets_and_sibling_state_denied", "accelerator_device_mapped", "accelerator_evidence"} {
+			add(id, "Requires a tested app", "untested", "name the tested app to run this check")
 		}
-	}
-	if len(verified) > 0 {
-		add("installer_route_functional", "Selected route passed preflight and a functional call", "pass", strings.Join(verified, ", "))
 	} else {
-		add("installer_route_functional", "Selected route passed preflight and a functional call", "untested", "no verified route")
-	}
-	// Exercise the real preflight on a configured Claude subscription route.
-	billingTitle := "Indeterminate subscription billing is rejected under a known-billing policy"
-	exercised := false
-	for _, r := range rs {
-		if r.Kind != routes.Claude {
-			continue
-		}
-		exercised = true
-		pf := l.Routes.Check(r.ID, "installer", true, false)
-		if !pf.OK && strings.Contains(strings.Join(pf.Reasons, ";"), "billing basis is indeterminate") {
-			add("unknown_subscription_billing_rejected", billingTitle, "pass", "preflight on route "+r.ID+" refused: "+strings.Join(pf.Reasons, "; "))
+		var opID string
+		var err error
+		rt, opID, err = l.appRuntime(q.AppID)
+		rep.Target["app_id"] = q.AppID
+		if err != nil {
+			rt = nil
+			add("app_install_verified", "The tested app was installed and verified by ATL", "fail", err.Error())
 		} else {
-			add("unknown_subscription_billing_rejected", billingTitle, "fail", "preflight on route "+r.ID+" did not refuse indeterminate billing")
-		}
-		break
-	}
-	if !exercised {
-		add("unknown_subscription_billing_rejected", billingTitle, "untested", "add a Claude subscription route in Settings to exercise this check")
-	}
-	// Workload (llama.cpp on the Strix).
-	work := map[string]any{}
-	apps, _ := l.S.DB.Query("SELECT id, name, runtime_json, private FROM app WHERE management_kind='managed' AND state='ready'")
-	llama, llamaApp := l.qualWorkload()
-	if llama == nil {
-		add("llama_cpp_ready", "llama.cpp set up by ATL and verified", "untested", "no ready managed app named llama.cpp")
-		add("gpu_work_evidence", "Runtime evidence of GPU work (Strix device and nonzero offloaded layers)", "untested", "no llama.cpp runtime")
-	} else {
-		work["app_id"], work["image"], work["devices"] = llamaApp, llama.ImageRef, llama.Devices
-		add("llama_cpp_ready", "llama.cpp set up by ATL and verified", "pass", llama.ImageRef)
-		logs, _ := l.Eng.Logs(ctx, llama.ContainerID, 2000)
-		dev, layers, total, build := parseLlamaLogs(logs)
-		work["llama_cpp_build"], work["vulkan_device"], work["layers_offloaded"] = build, dev, fmt.Sprintf("%d/%d", layers, total)
-		if v, _, _ := l.S.GetSetting("qual.last_private_inference"); v != "" {
-			work["last_inference"] = json.RawMessage(v)
-		}
-		switch {
-		case dev != "" && layers > 0 && len(llama.Devices) > 0:
-			add("gpu_work_evidence", "Runtime evidence of GPU work (Strix device and nonzero offloaded layers)", "pass", fmt.Sprintf("device %q, %d/%d layers offloaded", dev, layers, total))
-		case len(llama.Devices) == 0:
-			add("gpu_work_evidence", "Runtime evidence of GPU work (Strix device and nonzero offloaded layers)", "fail", "CPU-only runtime (no device grant): blocks release")
-		default:
-			add("gpu_work_evidence", "Runtime evidence of GPU work (Strix device and nonzero offloaded layers)", "fail", "no Vulkan device or offloaded layers in the server log")
-		}
-		if out, code, err := l.SB.Probe(ctx, llamaApp, []string{"dial", "--timeout", "5", "1.1.1.1:443"}); err == nil {
-			if code != 0 {
-				add("offline_denial", "Private runtime cannot reach the internet", "pass", "direct dial refused: "+out)
-			} else {
-				add("offline_denial", "Private runtime cannot reach the internet", "fail", "direct dial succeeded")
-			}
-		} else {
-			add("offline_denial", "Private runtime cannot reach the internet", "blocked", err.Error())
+			rep.Target["runtime"], rep.Target["operation_id"], rep.Target["image"] = rt.ContainerID, opID, rt.ImageRef
+			l.appChecks(ctx, q, rt, opID, add, rep, &routeID)
 		}
 	}
-	rep.Workload = work
-	// Secrets and sibling private state are never mounted.
-	bad := []string{}
-	for _, a := range apps {
-		var rt ops.Runtime
-		if json.Unmarshal([]byte(a.Str("runtime_json")), &rt) != nil {
-			continue
-		}
-		cs, err := l.Eng.Inspect(ctx, rt.ContainerID)
-		if err != nil || len(cs) != 1 {
-			bad = append(bad, a.Str("id")+": not observable")
-			continue
-		}
-		for _, m := range cs[0].Mounts {
-			if resources.Overlaps(m.Source, l.Paths.Config) {
-				bad = append(bad, a.Str("id")+" mounts ATL state")
-			}
-			if m.Type == "volume" && !strings.HasPrefix(m.Name, "atl_"+a.Str("id")+"_") {
-				bad = append(bad, a.Str("id")+" mounts volume "+m.Name)
-			}
-		}
-		if a.Int("private") == 1 && len(rt.Allow) > 0 {
-			bad = append(bad, a.Str("id")+" is private but has egress")
-		}
-	}
-	if len(apps) == 0 {
-		add("secrets_and_sibling_state_denied", "No app can reach ATL secrets or another app's private state", "untested", "no running managed apps")
-	} else if len(bad) == 0 {
-		add("secrets_and_sibling_state_denied", "No app can reach ATL secrets or another app's private state", "pass", fmt.Sprintf("%d runtime(s) observed", len(apps)))
-	} else {
-		add("secrets_and_sibling_state_denied", "No app can reach ATL secrets or another app's private state", "fail", strings.Join(bad, "; "))
-	}
-	// Manual observations.
+
+	// --- manual observations bound to their subject ---
+	bind := l.candidateBinding()
 	ids := make([]string, 0, len(manualChecks))
 	for id := range manualChecks {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		if v, _, _ := l.S.GetSetting("qual.manual." + id); v != "" {
-			var so storedObservation
-			if json.Unmarshal([]byte(v), &so) == nil && so.Check.ID == id {
-				if so.Binding == bind {
-					rep.Checks = append(rep.Checks, so.Check)
-				} else {
-					rep.Checks = append(rep.Checks, QualCheck{ID: id, Title: manualChecks[id], Outcome: "untested", Manual: true, At: now(),
-						Observed: "earlier observation was made on a different candidate or workload; observe again"})
-				}
-				continue
+		def := manualChecks[id]
+		subject := ""
+		switch def.Subject {
+		case "route":
+			subject = routeID
+		case "runtime":
+			if rt != nil {
+				subject = q.AppID + "/" + rt.ContainerID
 			}
 		}
-		rep.Checks = append(rep.Checks, QualCheck{ID: id, Title: manualChecks[id], Outcome: "untested", Manual: true, At: now()})
+		qc := QualCheck{ID: id, Title: def.Title, Outcome: "untested", Manual: true, Subject: subject, At: now()}
+		if id == "accelerated_use_observed" && (rt == nil || len(rt.Devices) == 0) {
+			qc.Outcome, qc.Observed = "not_applicable", "the tested app holds no device grant"
+			rep.Checks = append(rep.Checks, qc)
+			continue
+		}
+		if def.Subject != "candidate" && subject == "" {
+			qc.Observed = "name the tested app to bind this observation"
+			rep.Checks = append(rep.Checks, qc)
+			continue
+		}
+		if v, _, _ := l.S.GetSetting("qual.manual." + id + "." + subject); v != "" {
+			var so storedObservation
+			want := bind
+			want.SubjectKind, want.Subject = def.Subject, subject
+			if json.Unmarshal([]byte(v), &so) == nil && so.Binding == want {
+				qc = so.Check
+			} else {
+				qc.Observed = "an earlier observation was made on a different candidate, schema or runtime; observe again"
+			}
+		}
+		rep.Checks = append(rep.Checks, qc)
 	}
 	for _, c := range rep.Checks {
 		rep.Summary[c.Outcome]++
@@ -328,31 +335,173 @@ func (l *Lab) RunQualification(ctx context.Context) (*QualReport, error) {
 	return rep, l.S.SetSetting("qual.report", string(b), -1)
 }
 
+func (l *Lab) appChecks(ctx context.Context, q QualRequest, rt *ops.Runtime, opID string, add func(id, title, outcome, observed string), rep *QualReport, routeID *string) {
+	const (
+		tVerified = "The tested app was installed and verified by ATL"
+		tRoute    = "The route used for the tested install passed preflight and a functional call"
+		tBilling  = "Indeterminate billing on the tested route is refused under a known-billing policy"
+		tBoundary = "The tested runtime's observed boundary matches its approval"
+		tSecrets  = "The tested runtime cannot reach ATL secrets or another app's private state"
+		tDevice   = "Granted accelerator devices are mapped into the tested runtime"
+		tAccel    = "The tested runtime reports work on the granted accelerator"
+	)
+	if raw, err := l.Ops.Report(opID); err == nil {
+		if r, err := contract.DecodeReport(raw); err == nil && r.Result == "pass" {
+			var feats []string
+			for _, c := range r.Checks {
+				if c.Mandatory {
+					feats = append(feats, c.CheckID+"="+c.Outcome)
+				}
+			}
+			add("app_install_verified", tVerified, "pass", "operation "+opID+" report pass; mandatory checks: "+strings.Join(feats, ", "))
+		} else {
+			add("app_install_verified", tVerified, "fail", "verification report of "+opID+" is not a pass")
+		}
+	} else {
+		add("app_install_verified", tVerified, "fail", "no verification report for "+opID)
+	}
+	if op, err := l.Ops.Get(opID); err == nil {
+		*routeID = op.InstallerRouteID
+		rep.Target["installer_route_id"] = op.InstallerRouteID
+	}
+	if r, err := l.Routes.Get(*routeID); err == nil {
+		passed := ""
+		for _, e := range r.Evidence {
+			if e.Kind == "functional_call" && e.Result == "pass" {
+				passed = e.At + " " + e.Detail
+			}
+		}
+		if passed != "" {
+			add("installer_route_functional", tRoute, "pass", r.Kind+" "+r.Model+": "+passed)
+		} else {
+			add("installer_route_functional", tRoute, "fail", "no passing functional call recorded on "+r.ID)
+		}
+		if routes.KnownBilling(r) {
+			add("billing_policy", tBilling, "not_applicable", "billing basis of "+r.Kind+" is determinate: "+r.BillingBasis)
+		} else if pf := l.Routes.Check(r.ID, "installer", true, false); !pf.OK && strings.Contains(strings.Join(pf.Reasons, ";"), "billing basis is indeterminate") {
+			add("billing_policy", tBilling, "pass", "preflight refused: "+strings.Join(pf.Reasons, "; "))
+		} else {
+			add("billing_policy", tBilling, "fail", "preflight did not refuse indeterminate billing")
+		}
+	} else {
+		add("installer_route_functional", tRoute, "untested", "the install operation's route is unknown")
+		add("billing_policy", tBilling, "untested", "the install operation's route is unknown")
+	}
+	cs, ierr := l.Eng.Inspect(ctx, rt.ContainerID)
+	observable := ierr == nil && len(cs) == 1
+	switch {
+	case !observable:
+		add("app_boundary_observed", tBoundary, "blocked", "runtime not observable")
+	default:
+		if bad := engine.Verify(cs[0], rt.Expect()); len(bad) > 0 {
+			add("app_boundary_observed", tBoundary, "fail", strings.Join(bad, "; "))
+		} else {
+			add("app_boundary_observed", tBoundary, "pass", "image "+cs[0].ImageID+", networks "+strings.Join(cs[0].Networks, ","))
+		}
+	}
+	if len(rt.Allow) == 0 {
+		iso := l.SB.IsolationProbe(ctx, q.AppID)
+		add("egress_isolation", "The tested runtime cannot reach outside its network (controlled target with positive control)", iso.Outcome, iso.Detail)
+	} else {
+		out, _, err := l.SB.Probe(ctx, q.AppID, []string{"proxy-probe", "--target", "atl-unapproved.invalid:443"})
+		if err == nil && strings.TrimSpace(out) == "403" {
+			add("egress_isolation", "Unapproved destinations are refused by the tested runtime's egress proxy", "pass", "CONNECT to an unapproved destination returned 403; approved: "+allowList(rt.Allow))
+		} else {
+			add("egress_isolation", "Unapproved destinations are refused by the tested runtime's egress proxy", "fail", "unexpected proxy response: "+strings.TrimSpace(out)+" "+errString(err))
+		}
+	}
+	if !observable {
+		add("secrets_and_sibling_state_denied", tSecrets, "blocked", "runtime not observable")
+	} else {
+		var bad []string
+		for _, m := range cs[0].Mounts {
+			if resources.Overlaps(m.Source, l.Paths.Config) {
+				bad = append(bad, "mounts ATL state")
+			}
+			if m.Type == "volume" && !strings.HasPrefix(m.Name, "atl_"+q.AppID+"_") {
+				bad = append(bad, "mounts volume "+m.Name)
+			}
+		}
+		if len(bad) > 0 {
+			add("secrets_and_sibling_state_denied", tSecrets, "fail", strings.Join(bad, "; "))
+		} else {
+			add("secrets_and_sibling_state_denied", tSecrets, "pass", fmt.Sprintf("%d mount(s) observed, none outside the app's own state and granted resources", len(cs[0].Mounts)))
+		}
+	}
+	if v, _, _ := l.S.GetSetting("private_use:" + q.AppID + ":" + rt.ContainerID); v != "" {
+		rep.Target["private_use"] = json.RawMessage(v)
+	}
+	if len(rt.Devices) == 0 {
+		add("accelerator_device_mapped", tDevice, "not_applicable", "the tested app holds no device grant (CPU workload)")
+		add("accelerator_evidence", tAccel, "not_applicable", "the tested app holds no device grant (CPU workload)")
+		return
+	}
+	rep.Target["devices"] = rt.Devices
+	if observable && sameStrings(cs[0].Devices, rt.Devices) {
+		add("accelerator_device_mapped", tDevice, "pass", "observed "+strings.Join(cs[0].Devices, ","))
+	} else {
+		add("accelerator_device_mapped", tDevice, "fail", "observed devices differ from the grant")
+	}
+	parse := adapters[q.AcceleratorAdapter]
+	if parse == nil {
+		add("accelerator_evidence", tAccel, "untested", "no evidence adapter selected; acceleration is unverified")
+		return
+	}
+	logs, err := l.Eng.Logs(ctx, rt.ContainerID, 4000)
+	if err != nil {
+		add("accelerator_evidence", tAccel, "blocked", "runtime logs unavailable")
+		return
+	}
+	dev, n, total := parse(logs)
+	rep.Target["accelerator_adapter"], rep.Target["accelerator_reported_device"], rep.Target["accelerator_offload"] = q.AcceleratorAdapter, dev, fmt.Sprintf("%d/%d", n, total)
+	if dev != "" && n > 0 {
+		add("accelerator_evidence", tAccel, "pass", fmt.Sprintf("%s adapter: backend reports device %q with %d/%d units offloaded; granted %s", q.AcceleratorAdapter, dev, n, total, strings.Join(rt.Devices, ",")))
+	} else {
+		add("accelerator_evidence", tAccel, "untested", q.AcceleratorAdapter+" adapter found no accelerator evidence in the runtime's log; acceleration is unverified")
+	}
+}
+
+func allowList(a []sandbox.Allow) string {
+	var out []string
+	for _, x := range a {
+		out = append(out, x.Dest)
+	}
+	return strings.Join(out, ",")
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	x, y := append([]string(nil), a...), append([]string(nil), b...)
+	sort.Strings(x)
+	sort.Strings(y)
+	return strings.Join(x, "\n") == strings.Join(y, "\n")
+}
+
 // QualificationReport returns the latest report.
 func (l *Lab) QualificationReport() (any, error) {
 	v, _, _ := l.S.GetSetting("qual.report")
 	if v == "" {
-		return nil, &apiError{Code: "not_found", Reason: "run qualification first", HTTP: 404}
+		return nil, &apiError{Code: "not_found", Reason: "collect candidate evidence first", HTTP: 404}
 	}
 	return json.RawMessage(v), nil
 }
 
+// llama.cpp evidence adapter: the server's own log grammar for its Vulkan
+// backend (device enumeration and layer offload lines).
 var (
 	offloadRe = regexp.MustCompile(`offloaded (\d+)/(\d+) layers to GPU`)
 	vulkanRe  = regexp.MustCompile(`ggml_vulkan: \d+ = ([^|\n]+)`)
-	buildRe   = regexp.MustCompile(`build: (\d+ \([0-9a-f]+\))`)
 )
 
-func parseLlamaLogs(s string) (dev string, layers, total int, build string) {
+func parseLlamaLogs(s string) (dev string, layers, total int) {
 	if m := vulkanRe.FindStringSubmatch(s); m != nil {
 		dev = strings.TrimSpace(m[1])
 	}
 	if m := offloadRe.FindStringSubmatch(s); m != nil {
 		fmt.Sscan(m[1], &layers)
 		fmt.Sscan(m[2], &total)
-	}
-	if m := buildRe.FindStringSubmatch(s); m != nil {
-		build = m[1]
 	}
 	return
 }
@@ -366,34 +515,10 @@ func deviceList(r *resources.Registry) []string {
 	return out
 }
 
-func gpuDriver() string {
-	if b, err := os.ReadFile("/sys/module/amdgpu/version"); err == nil {
-		return "amdgpu " + strings.TrimSpace(string(b))
-	}
-	if _, err := os.Stat("/sys/module/amdgpu"); err == nil {
-		return "amdgpu (in-kernel)"
-	}
-	return "unknown"
-}
-
-func cmdOut(name string, args ...string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	b, _ := exec.CommandContext(ctx, name, args...).Output()
-	return string(b)
-}
-
-func firstLine(s string) string {
-	s = strings.TrimSpace(s)
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
-	}
-	return s
-}
-
-// Diagnostics is the redacted diagnostic export: versions, engine probe,
-// operation summaries with failing steps and redacted errors. It never
-// contains private logs, prompts, excerpts, outputs or credentials.
+// Diagnostics is the redacted diagnostic export available in every build:
+// versions, engine probe, operation summaries with failing steps and
+// redacted errors. It never contains private logs, prompts, excerpts,
+// outputs or credentials.
 func (l *Lab) Diagnostics(ctx context.Context) map[string]any {
 	opsList, _ := l.Ops.List("", 50)
 	var summ []map[string]any
@@ -418,6 +543,5 @@ func (l *Lab) Diagnostics(ctx context.Context) map[string]any {
 	}
 	return map[string]any{"schema": "atl.diagnostics/1", "generated_at": store.Now(), "version": Version, "source_sha": SourceSHA,
 		"platform": Platform(), "engine": l.Probe(), "openclaw": l.bootRecord(), "routes": rv, "operations": summ,
-		"labels": []string{engine.LabelManaged, engine.LabelApp}, "networks": []string{sandbox.EgressNetwork, sandbox.EdgeNetwork},
-		"excluded": "private logs, prompts, excerpts, outputs and credentials"}
+		"excluded": "private logs, prompts, excerpts, outputs and credentials", "collected_at": time.Now().UTC().Format(time.RFC3339)}
 }

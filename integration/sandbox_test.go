@@ -125,12 +125,10 @@ func TestHardenedRuntimeEgressAndPublication(t *testing.T) {
 		t.Fatalf("http-call: %v %+v", err, res)
 	}
 
-	// Internal network: no direct egress and no external DNS.
-	if o, code, err := sb.Probe(ctx, app, []string{"dial", "--timeout", "3", "1.1.1.1:443"}); err != nil || code == 0 {
-		t.Fatalf("direct egress from the app network succeeded: %s %d %v", o, code, err)
-	}
-	if o, code, _ := sb.Probe(ctx, app, []string{"resolve", "example.com"}); code == 0 {
-		t.Fatalf("external DNS resolved on the internal network: %s", o)
+	// Internal network: a controlled target reachable from the edge network
+	// (positive control) is unreachable from the app network.
+	if iso := sb.IsolationProbe(ctx, app); iso.Outcome != "pass" {
+		t.Fatalf("isolation probe: %+v", iso)
 	}
 
 	// Egress proxy: allowlisted destination passes policy, others are refused.

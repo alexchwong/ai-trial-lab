@@ -24,7 +24,7 @@ The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.
 - **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair, update and remove apps; open the installer conversation, review and approve plans, follow progress and cancel. Stop and Remove work even when every model route is disabled. Private apps open in ATL's own view.
 - **Discover:** search suggestions or assess any app by name or URL. Register an existing app or an HTTPS shortcut.
 - **Workspace:** sandbox status, folder-by-app access (desired and observed), sizes, models, named folders and file copies (Preview → Confirm → Copy).
-- **Settings:** model routes, policy, the optional web-search route, diagnostics export and **Run qualification**.
+- **Settings:** model routes, policy, the optional web-search route and diagnostics export. Candidate builds add a tester evidence section.
 
 ## Model routes and billing
 
@@ -47,8 +47,9 @@ No paid route starts enabled. A route is fixed for an operation and never falls 
 ## Limitations in 0.1.0
 
 - Installs one prebuilt, digest-pinned container per app. Multi-service apps, source builds and native desktop installs get an assessment explaining the limitation.
+- Accelerator use is only claimed where it has been qualified; a GPU device can be granted, but acceleration is reported as unverified unless evidence exists.
 - External apps and shortcuts are registered at their real management level: no isolation, uninstall or provider-revocation claims.
-- The OpenClaw CLI contract and digest lock are **unqualified** until the owner's Gate A trial (see `docs/STATUS.md`). Bootstrap discloses this.
+- The OpenClaw CLI contract and digest lock in this build are **unqualified**; bootstrap discloses this and asks you to acknowledge it (see `docs/STATUS.md`).
 - Local model routes must use an ATL-managed endpoint; servers running directly on the host are not reachable from the sandbox.
 - A hard writable-storage ceiling cannot be enforced on engine volumes and is refused rather than treated as an estimate.
 - Only the platforms recorded in `docs/STATUS.md` are qualified; others are unverified.

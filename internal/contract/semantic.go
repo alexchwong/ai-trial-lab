@@ -178,9 +178,10 @@ type Context struct {
 	Resource func(id string) (ResourceInfo, bool)
 	// Sources are the evidence source IDs retrieved in this operation.
 	Sources map[string]bool
-	// BuildPathEnabled enables fetch_source and run_build (Strix path only).
-	BuildPathEnabled bool
 }
+
+// ErrSourceBuild explains why source artifacts and build steps are refused.
+const sourceBuildUnsupported = "source builds are not supported in this release; ATL installs prebuilt, digest-pinned images (return an assessment instead)"
 
 var (
 	digestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -224,6 +225,21 @@ func ValidateProposal(p *Proposal, c Context) error {
 		e.add("/evidence", "no cited source was retrieved through ATL's public fetch path")
 	}
 	limitsOK(p.Limits, "/limits", e)
+	if c.Request != nil {
+		rl, pl := c.Request.Limits, p.Limits
+		for _, x := range []struct {
+			name     string
+			req, got *int64
+		}{{"memory_max_bytes", rl.MemoryMaxBytes, pl.MemoryMaxBytes}, {"cpu_max_millis", rl.CPUMaxMillis, pl.CPUMaxMillis},
+			{"duration_max_seconds", rl.DurationMaxSeconds, pl.DurationMaxSeconds}, {"download_max_bytes", rl.DownloadMaxBytes, pl.DownloadMaxBytes}} {
+			if x.req != nil && (x.got == nil || *x.got > *x.req) {
+				e.add("/limits/"+x.name, "must keep the requested ceiling of %d", *x.req)
+			}
+		}
+		if pl.SpendMaxMicros > rl.SpendMaxMicros {
+			e.add("/limits/spend_max_micros", "exceeds the authorised allowance")
+		}
+	}
 
 	arts := map[string]Artifact{}
 	for i, a := range p.ResolvedArtifacts {
@@ -255,8 +271,8 @@ func ValidateProposal(p *Proposal, c Context) error {
 				e.add(path+"/source", "%v", err)
 			}
 		}
-		if a.Kind != "image" && !c.BuildPathEnabled {
-			e.add(path+"/kind", "source artifacts need the qualified Strix build path, which is not enabled")
+		if a.Kind != "image" {
+			e.add(path+"/kind", "%s", sourceBuildUnsupported)
 		}
 	}
 
@@ -296,8 +312,8 @@ func ValidateProposal(p *Proposal, c Context) error {
 		if kind != "" && !contains(ModeByKind[kind], g.Mode) {
 			e.add(path+"/mode", "mode %q is not valid for a %s resource", g.Mode, kind)
 		}
-		if g.Subject != c.AppID && g.Subject != "build" {
-			e.add(path+"/subject", "grants may name only the target app or the disposable build")
+		if g.Subject != c.AppID {
+			e.add(path+"/subject", "grants may name only the target app")
 		}
 		needDest := kind == "destination" || kind == "port"
 		if needDest && empty(g.Destination) {
@@ -365,8 +381,8 @@ func ValidateProposal(p *Proposal, c Context) error {
 			e.add(path+"/id", "duplicate step id %q", s.ID)
 		}
 		ids[s.ID] = i
-		if (s.Action == "fetch_source" || s.Action == "run_build") && !c.BuildPathEnabled {
-			e.add(path+"/action", "%s needs the qualified Strix build path, which is not enabled", s.Action)
+		if s.Action == "fetch_source" || s.Action == "run_build" {
+			e.add(path+"/action", "%s: %s", s.Action, sourceBuildUnsupported)
 			continue
 		}
 		v := NewParams(s.Action)

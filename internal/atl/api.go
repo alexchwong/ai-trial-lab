@@ -2,6 +2,8 @@ package atl
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,7 +93,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	const p = "/api/v1"
 	h("GET "+p+"/session", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		s, _ := l.sessionFor(r)
-		return map[string]any{"csrf": s.csrf, "version": Version, "source_sha": SourceSHA, "platform": Platform()}, nil
+		return map[string]any{"csrf": s.csrf, "version": Version, "source_sha": SourceSHA, "platform": Platform(), "candidate_mode": l.CandidateMode()}, nil
 	})
 
 	// --- first launch and OpenClaw bootstrap ---
@@ -248,6 +250,9 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		v, err := l.Ops.ConfirmDeleteData(r.Context(), b.PreviewID, b.Digest)
 		return map[string]any{"removed_volumes": v, "note": "Space is reclaimed by the engine; observed free space is shown in Workspace."}, err
 	})
+	h("GET "+p+"/apps/{id}/private/capabilities", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return l.Ops.PrivateCapabilities(r.PathValue("id"))
+	})
 	h("POST "+p+"/apps/{id}/private/chat", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b PrivateChat
 		if err := decode(r, &b); err != nil {
@@ -323,11 +328,20 @@ func (l *Lab) routes(mux *http.ServeMux) {
 			return nil, err
 		}
 		e, err := l.Models.Import(r.Context(), b.Path, models.ImportOptions{Copy: b.Copy, Provenance: "selected by the owner"})
-		if err != nil {
+		if err == nil {
+			res, err := l.Reg.RegisterModel(filepath.Base(e.Path), e.Path, e.Digest, e.SizeBytes)
+			return map[string]any{"model": e, "resource": res, "format": "gguf"}, err
+		}
+		if !strings.Contains(err.Error(), "not a GGUF file") {
 			return nil, err
 		}
-		res, err := l.Reg.RegisterModel(filepath.Base(e.Path), e.Path, e.Digest, e.SizeBytes)
-		return map[string]any{"model": e, "resource": res}, err
+		// Any other format is registered as an opaque, read-only model file.
+		real, digest, size, err := hashRegularFile(b.Path)
+		if err != nil {
+			return nil, &apiError{Code: "malformed", Reason: err.Error(), HTTP: 400}
+		}
+		res, err := l.Reg.RegisterModel(filepath.Base(real), real, digest, size)
+		return map[string]any{"resource": res, "format": "opaque", "note": "format metadata not read; granted read-only like any model file"}, err
 	})
 	h("GET "+p+"/models", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.Models.List() })
 
@@ -464,18 +478,32 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		w.Header().Set("Content-Disposition", `attachment; filename="atl-diagnostics.json"`)
 		return l.Diagnostics(r.Context()), nil
 	})
-	h("POST "+p+"/qualification/run", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.RunQualification(r.Context()) })
-	h("POST "+p+"/qualification/observe", func(w http.ResponseWriter, r *http.Request) (any, error) {
+	candidateOnly := func(fn func(w http.ResponseWriter, r *http.Request) (any, error)) func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return func(w http.ResponseWriter, r *http.Request) (any, error) {
+			if !l.CandidateMode() {
+				return nil, &apiError{Code: "not_found", Reason: "candidate evidence collection is available only in candidate builds", HTTP: 404}
+			}
+			return fn(w, r)
+		}
+	}
+	h("POST "+p+"/qualification/run", candidateOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var q QualRequest
+		if err := decode(r, &q); err != nil {
+			return nil, err
+		}
+		return l.RunQualification(r.Context(), q)
+	}))
+	h("POST "+p+"/qualification/observe", candidateOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b QualObservation
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
 		return l.ObserveQualification(b)
-	})
-	h("GET "+p+"/qualification/report", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		w.Header().Set("Content-Disposition", `attachment; filename="atl-qualification-report.json"`)
+	}))
+	h("GET "+p+"/qualification/report", candidateOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
+		w.Header().Set("Content-Disposition", `attachment; filename="atl-candidate-evidence.json"`)
 		return l.QualificationReport()
-	})
+	}))
 }
 
 func safeName(s string) string {
@@ -749,4 +777,32 @@ func errString(err error) string {
 		return ""
 	}
 	return redact.String(err.Error())
+}
+
+// hashRegularFile resolves a model path to its real location (which is what
+// ATL stores and mounts; execution refuses if it later resolves elsewhere)
+// and hashes it.
+func hashRegularFile(p string) (string, string, int64, error) {
+	if !filepath.IsAbs(p) {
+		return "", "", 0, errors.New("use an absolute path")
+	}
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", "", 0, err
+	}
+	fi, err := os.Lstat(real)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", "", 0, errors.New("model must be a regular file")
+	}
+	f, err := os.Open(real)
+	if err != nil {
+		return "", "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return real, "sha256:" + hex.EncodeToString(h.Sum(nil)), n, nil
 }

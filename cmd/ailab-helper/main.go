@@ -8,7 +8,7 @@
 //	http-call  one typed HTTP request from inside an app network (JSON result)
 //	dial, resolve  network probes used by qualification
 //	write-file engine bind-mount probe
-//	fake-llm, fake-app  test doubles for the integration suite only
+//	fake-app   tiny echo service: the controlled target of isolation probes
 //
 // It is built with CGO_ENABLED=0 and runs as an unprivileged user.
 package main
@@ -32,7 +32,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: atl-helper egress|forward|http-call|dial|resolve|write-file|fake-llm|fake-app ...")
+		fmt.Fprintln(os.Stderr, "usage: atl-helper egress|forward|http-call|proxy-probe|dial|resolve|write-file|fake-app ...")
 		os.Exit(2)
 	}
 	var err error
@@ -56,8 +56,6 @@ func main() {
 		}
 	case "proxy-probe":
 		err = proxyProbe(args)
-	case "fake-llm":
-		err = fakeLLM(args)
 	case "fake-app":
 		err = fakeApp(args)
 	default:
@@ -392,23 +390,7 @@ func proxyProbe(args []string) error {
 
 // ---------------- test doubles ----------------
 
-// fakeLLM answers OpenAI-compatible chat completions with a fixed reply and
-// logs a llama.cpp-style offload line. Integration tests only.
-func fakeLLM(args []string) error {
-	fs := flag.NewFlagSet("fake-llm", flag.ExitOnError)
-	listen := fs.String("listen", ":8080", "")
-	_ = fs.Parse(args)
-	fmt.Println("build: 0 (test-double)")
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"status":"ok"}`) })
-	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"model": "test-double", "choices": []map[string]any{{"message": map[string]string{"role": "assistant",
-			"content": "fixture reply <script>alert(1)</script><img src=https://example.com/x.png>"}}}, "usage": map[string]int{"completion_tokens": 4}})
-	})
-	return http.ListenAndServe(*listen, mux)
-}
-
-// fakeApp is a tiny echo service (integration tests only).
+// fakeApp is a tiny echo service (controlled isolation target and tests).
 func fakeApp(args []string) error {
 	fs := flag.NewFlagSet("fake-app", flag.ExitOnError)
 	listen := fs.String("listen", ":8080", "")

@@ -1,4 +1,4 @@
-# AI Trial Lab 0.1.0 — Owner guide
+# AI Trial Lab 0.1.0 — User guide
 
 This guide walks through one complete trial: set up, connect a model, install an app you name,
 use it, share a file and remove it. Each step shows what the screen looks like.
@@ -65,8 +65,9 @@ and runs your check. The app is marked **ready** only if that check passes.
 
 ## 4. Use it
 
-Press **Open**. Web apps open on `127.0.0.1` only. Private apps (for example a local model) open in
-ATL's own view: type a prompt and the reply appears as plain text.
+Press **Open**. Web apps open on `127.0.0.1` only. Private apps open in ATL's own view, which offers
+only the actions the app's verification demonstrated (for example a chat endpoint); the reply appears
+as plain text. If none was demonstrated, the view says so.
 
 ## 5. Share a file
 
@@ -78,12 +79,6 @@ renamed file (existing files are never overwritten). Confirm to copy exactly tho
 
 **Stop** and **Remove (keep data)** work even if every model route is disabled. Removal keeps the
 app's data and outputs; **Delete retained data** shows the exact volumes first.
-
-## 7. Qualification (owner hardware test)
-
-In **Settings → Run qualification**: set up llama.cpp with a GPU device grant, import a GGUF in
-Workspace, run a prompt in its private view, record the manual observations, run the check and
-**Download report**. Send that one file back for interpretation.
 
 ## If something goes wrong
 
