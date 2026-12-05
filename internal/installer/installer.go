@@ -1,0 +1,404 @@
+// Package installer bootstraps and drives OpenClaw (spec v1.3 §2.2, §3, §8).
+// ATL runs two separate OpenClaw instances from the official image pinned by
+// digest: the installer, which researches and proposes plans, and the
+// owner's personal instance. Each has its own network, state volume,
+// credentials and egress allowlist. The installer is driven turn by turn
+// through the documented agent CLI with JSON output; it never receives
+// engine access, host tools or personal data.
+package installer
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/redact"
+	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
+)
+
+//go:embed openclaw.lock.json
+var lockJSON []byte
+
+// ConfigEntry is one `config set --batch-json` entry.
+type ConfigEntry struct {
+	Path  string `json:"path"`
+	Value any    `json:"value"`
+}
+
+// Lock is the distributed version/digest lock and CLI contract.
+type Lock struct {
+	Schema    string `json:"schema"`
+	Qualified bool   `json:"qualified"`
+	Note      string `json:"note"`
+	Image     struct {
+		Repository string             `json:"repository"`
+		Tag        string             `json:"tag"`
+		Version    *string            `json:"version"`
+		Digests    map[string]*string `json:"digests"`
+	} `json:"image"`
+	CLIArgv             []string            `json:"cli_argv"`
+	GatewayArgv         []string            `json:"gateway_argv"`
+	Env                 map[string]string   `json:"env"`
+	StateTarget         string              `json:"state_target"`
+	GatewayPort         int                 `json:"gateway_port"`
+	HealthArgv          []string            `json:"health_argv"`
+	VersionArgv         []string            `json:"version_argv"`
+	ConfigArgv          []string            `json:"config_argv"`
+	InstallerConfig     []ConfigEntry       `json:"installer_config"`
+	PersonalConfig      []ConfigEntry       `json:"personal_config"`
+	AgentArgv           []string            `json:"agent_argv"`
+	ModelPrefix         map[string]string   `json:"model_prefix"`
+	LocalProviderConfig []ConfigEntry       `json:"local_provider_config"`
+	LoginArgv           map[string][]string `json:"login_argv"`
+	LogoutArgv          map[string][]string `json:"logout_argv"`
+	Egress              map[string][]string `json:"egress"`
+	CredentialEnv       map[string]string   `json:"credential_env"`
+	TestTurn            string              `json:"test_turn"`
+	TestExpect          string              `json:"test_expect"`
+}
+
+// LoadLock parses the embedded lock.
+func LoadLock() (*Lock, error) {
+	var l Lock
+	dec := json.NewDecoder(bytes.NewReader(lockJSON))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&l); err != nil {
+		return nil, fmt.Errorf("openclaw lock: %w", err)
+	}
+	if l.Schema != "atl.openclaw-lock/1" || len(l.CLIArgv) == 0 || len(l.AgentArgv) == 0 {
+		return nil, errors.New("openclaw lock: unsupported or incomplete")
+	}
+	return &l, nil
+}
+
+// Instance names.
+const (
+	Installer = "installer"
+	Personal  = "personal"
+)
+
+// Instance is one running OpenClaw.
+type Instance struct {
+	Name      string `json:"name"`
+	Container string `json:"container"`
+	Volume    string `json:"volume"`
+	Network   string `json:"network"`
+}
+
+// InstanceFor returns the canonical engine names of an instance.
+func InstanceFor(name string) Instance {
+	return Instance{Name: name, Container: sandbox.ContainerName(name, "openclaw"), Volume: "atl_" + name + "_state", Network: sandbox.AppNetwork(name)}
+}
+
+// RouteConfig is what an instance needs to use a route. Only the authorised
+// credential is injected.
+type RouteConfig struct {
+	RouteID    string
+	Kind       string
+	Model      string
+	Endpoint   string          // local route
+	Credential string          // secret value, injected as env only
+	Allow      []sandbox.Allow // egress allowlist for this route
+}
+
+// Adapter drives OpenClaw instances through the engine.
+type Adapter struct {
+	E    engine.Engine
+	SB   *sandbox.Sandbox
+	Lock *Lock
+	// Image is the pinned reference repo@sha256:… recorded at bootstrap.
+	Image string
+	// EnvDir holds transient owner-only env files.
+	EnvDir string
+}
+
+// ModelID returns the provider/model identifier for a route.
+func (a *Adapter) ModelID(kind, model string) string {
+	if strings.Contains(model, "/") && kind != "openrouter" {
+		return model
+	}
+	return a.Lock.ModelPrefix[kind] + model
+}
+
+// Ensure (re)creates an instance with exactly the given route's credential
+// and egress. A nil route creates it with no model access at all.
+func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op string) error {
+	if a.Image == "" {
+		return errors.New("OpenClaw is not bootstrapped")
+	}
+	if err := a.SB.EnsureAppNetwork(ctx, inst.Name); err != nil {
+		return err
+	}
+	lbl := map[string]string{engine.LabelManaged: "true", engine.LabelApp: inst.Name, engine.LabelRole: "openclaw"}
+	if err := a.E.EnsureVolume(ctx, inst.Volume, lbl); err != nil {
+		return err
+	}
+	_ = a.E.Remove(ctx, inst.Container)
+	env := map[string]string{}
+	for k, v := range a.Lock.Env {
+		env[k] = v
+	}
+	var allow []sandbox.Allow
+	if rc != nil {
+		if k := a.Lock.CredentialEnv[rc.Kind]; k != "" && rc.Credential != "" {
+			env[k] = rc.Credential
+		}
+		allow = rc.Allow
+		if len(allow) > 0 {
+			for k, v := range sandbox.ProxyEnv() {
+				env[k] = v
+			}
+		}
+	}
+	if err := a.SB.EnsureEgress(ctx, inst.Name, op, allow); err != nil {
+		return err
+	}
+	spec := &engine.Spec{Name: inst.Container, Image: a.Image, Argv: a.Lock.GatewayArgv, Env: env, Network: inst.Network,
+		Aliases: []string{"openclaw"}, Volumes: []engine.VolumeMount{{Name: inst.Volume, Target: a.Lock.StateTarget}},
+		MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: 512 << 20, Labels: lbl}
+	id, err := a.E.Create(ctx, spec, a.EnvDir+"/"+inst.Name+".env")
+	if err != nil {
+		return err
+	}
+	if err := a.E.Start(ctx, id); err != nil {
+		return err
+	}
+	cfg := a.Lock.InstallerConfig
+	if inst.Name == Personal {
+		cfg = a.Lock.PersonalConfig
+	}
+	if rc != nil && rc.Kind == "local" {
+		for _, c := range a.Lock.LocalProviderConfig {
+			v := c.Value
+			if s, ok := v.(string); ok {
+				v = strings.ReplaceAll(s, "{endpoint}", rc.Endpoint)
+			}
+			cfg = append(cfg, ConfigEntry{Path: c.Path, Value: v})
+		}
+	}
+	if err := a.waitHealthy(ctx, inst); err != nil {
+		return err
+	}
+	if len(cfg) > 0 {
+		b, _ := json.Marshal(cfg)
+		out, code, err := a.E.Exec(ctx, inst.Container, append(append(append([]string{}, a.Lock.CLIArgv...), a.Lock.ConfigArgv...), string(b)), nil)
+		if err != nil || code != 0 {
+			return fmt.Errorf("could not apply the %s configuration (exit %d): %s", inst.Name, code, clip(redact.String(string(out)), 400))
+		}
+	}
+	return nil
+}
+
+func (a *Adapter) waitHealthy(ctx context.Context, inst Instance) error {
+	deadline := time.Now().Add(90 * time.Second)
+	var last string
+	for {
+		out, code, err := a.E.Exec(ctx, inst.Container, append(append([]string{}, a.Lock.CLIArgv...), a.Lock.HealthArgv...), nil)
+		if err == nil && code == 0 {
+			return nil
+		}
+		last = fmt.Sprintf("exit %d: %s", code, clip(redact.String(string(out)), 300))
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return fmt.Errorf("OpenClaw %s did not become healthy (%s)", inst.Name, last)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// Version reports the running instance's self-reported version.
+func (a *Adapter) Version(ctx context.Context, inst Instance) string {
+	out, code, err := a.E.Exec(ctx, inst.Container, append(append([]string{}, a.Lock.CLIArgv...), a.Lock.VersionArgv...), nil)
+	if err != nil || code != 0 {
+		return "unknown"
+	}
+	return clip(strings.TrimSpace(string(out)), 80)
+}
+
+// TurnResult is one agent turn's outcome.
+type TurnResult struct {
+	Text     string          `json:"text"`
+	Meta     json.RawMessage `json:"meta,omitempty"`
+	Duration time.Duration   `json:"duration"`
+}
+
+// ErrProtocol marks output that does not match the pinned CLI contract.
+var ErrProtocol = errors.New("OpenClaw protocol drift")
+
+// Turn runs one agent turn in the instance's operation-scoped session.
+func (a *Adapter) Turn(ctx context.Context, inst Instance, session, model string, timeout time.Duration, message string) (*TurnResult, error) {
+	if strings.TrimSpace(session) == "" {
+		return nil, errors.New("empty session")
+	}
+	argv := append([]string{}, a.Lock.CLIArgv...)
+	for _, x := range a.Lock.AgentArgv {
+		x = strings.ReplaceAll(x, "{session}", session)
+		x = strings.ReplaceAll(x, "{model}", model)
+		x = strings.ReplaceAll(x, "{timeout}", strconv.Itoa(int(timeout.Seconds())))
+		argv = append(argv, x)
+	}
+	start := time.Now()
+	cctx, cancel := context.WithTimeout(ctx, timeout+30*time.Second)
+	defer cancel()
+	out, code, err := a.E.Exec(cctx, inst.Container, argv, []byte(message))
+	if err != nil {
+		return nil, err
+	}
+	res, perr := ParseAgentOutput(out)
+	if perr != nil {
+		return nil, fmt.Errorf("%w (exit %d): %v: %s", ErrProtocol, code, perr, clip(redact.String(string(out)), 400))
+	}
+	if code != 0 && res.Text == "" {
+		return nil, fmt.Errorf("agent turn failed (exit %d)", code)
+	}
+	res.Duration = time.Since(start)
+	return res, nil
+}
+
+// ParseAgentOutput reads the `--json` envelope: reply text at
+// result.payloads[].text (gateway) or payloads[].text (--local); failures
+// carry ok:false with error.
+func ParseAgentOutput(out []byte) (*TurnResult, error) {
+	s := strings.TrimSpace(string(out))
+	if i := strings.Index(s, "{"); i > 0 {
+		s = s[i:] // tolerate leading log lines
+	}
+	var env struct {
+		OK    *bool `json:"ok"`
+		Error *struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Payloads []struct {
+			Text string `json:"text"`
+		} `json:"payloads"`
+		Meta   json.RawMessage `json:"meta"`
+		Result *struct {
+			Payloads []struct {
+				Text string `json:"text"`
+			} `json:"payloads"`
+			Meta json.RawMessage `json:"meta"`
+		} `json:"result"`
+	}
+	dec := json.NewDecoder(strings.NewReader(s))
+	if err := dec.Decode(&env); err != nil {
+		return nil, fmt.Errorf("no JSON envelope: %v", err)
+	}
+	if env.OK != nil && !*env.OK {
+		msg := "unknown error"
+		if env.Error != nil {
+			msg = env.Error.Type + ": " + env.Error.Message
+		}
+		return nil, fmt.Errorf("agent reported failure: %s", redact.String(msg))
+	}
+	res := &TurnResult{Meta: env.Meta}
+	payloads := env.Payloads
+	if env.Result != nil {
+		payloads = env.Result.Payloads
+		res.Meta = env.Result.Meta
+	}
+	if len(payloads) == 0 {
+		return nil, errors.New("envelope has no payloads")
+	}
+	var parts []string
+	for _, p := range payloads {
+		parts = append(parts, p.Text)
+	}
+	res.Text = strings.Join(parts, "\n")
+	return res, nil
+}
+
+// Interactive runs a sign-in or sign-out argv for a route kind and returns
+// its redacted output (device code or URL for the owner to open).
+func (a *Adapter) Interactive(ctx context.Context, inst Instance, argv []string) (string, int, error) {
+	if len(argv) == 0 {
+		return "", -1, errors.New("this route has no supported sign-in command in the pinned OpenClaw lock")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	out, code, err := a.E.Exec(cctx, inst.Container, append(append([]string{}, a.Lock.CLIArgv...), argv...), nil)
+	return redact.String(string(out)), code, err
+}
+
+// Reply is the installer's structured answer.
+type Reply struct {
+	Type       string          `json:"type"` // proposal, clarification, assessment, candidates
+	Proposal   json.RawMessage `json:"proposal,omitempty"`
+	Question   string          `json:"question,omitempty"`
+	Assessment *Assessment     `json:"assessment,omitempty"`
+	Candidates []Candidate     `json:"candidates,omitempty"`
+}
+
+// Assessment explains why the app cannot be installed by the 0.1.0 methods.
+type Assessment struct {
+	Compatible        string   `json:"compatible"` // yes, partial, no, unknown
+	Method            string   `json:"method"`     // e.g. prebuilt_oci, multi_service, source_build, native_desktop, cloud_service
+	Supported         bool     `json:"supported"`
+	Reason            string   `json:"reason"`
+	MissingPrereqs    []string `json:"missing_prerequisites"`
+	EvidenceSourceIDs []string `json:"evidence_source_ids"`
+}
+
+// Candidate is a plausible official identity found by search.
+type Candidate struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+	Why  string `json:"why"`
+}
+
+var fenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*\\})\\s*```")
+
+// ParseReply extracts exactly one structured reply from the turn text.
+func ParseReply(text string) (*Reply, error) {
+	body := strings.TrimSpace(text)
+	if m := fenceRe.FindStringSubmatch(body); m != nil {
+		body = m[1]
+	} else if i, j := strings.Index(body, "{"), strings.LastIndex(body, "}"); i >= 0 && j > i {
+		body = body[i : j+1]
+	}
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.DisallowUnknownFields()
+	var r Reply
+	if err := dec.Decode(&r); err != nil {
+		return nil, fmt.Errorf("reply is not one structured JSON object: %v", err)
+	}
+	switch r.Type {
+	case "proposal":
+		if len(r.Proposal) == 0 {
+			return nil, errors.New("proposal reply without a proposal")
+		}
+	case "clarification":
+		if strings.TrimSpace(r.Question) == "" {
+			return nil, errors.New("clarification reply without a question")
+		}
+	case "assessment":
+		if r.Assessment == nil {
+			return nil, errors.New("assessment reply without an assessment")
+		}
+	case "candidates":
+		if len(r.Candidates) == 0 {
+			return nil, errors.New("candidates reply without candidates")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported reply type %q", r.Type)
+	}
+	return &r, nil
+}
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}

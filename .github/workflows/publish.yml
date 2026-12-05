@@ -1,0 +1,80 @@
+name: publish
+
+# Manual, owner-approved publication of a verified main-package run. The release environment must
+# require the owner's approval. It checks the named run (successful, main, exact SHA, version,
+# manifests, digests), promotes exactly those bytes, re-downloads them and checks the public hashes.
+# A published version is never replaced.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "main-package workflow run ID to publish"
+        required: true
+      sha:
+        description: "Expected commit SHA of that run"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.run_id }}
+      SHA: ${{ inputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Check the named run
+        run: |
+          set -euo pipefail
+          gh run view "$RUN_ID" --json workflowName,conclusion,headBranch,headSha,event > run.json
+          cat run.json
+          test "$(jq -r .workflowName run.json)" = main-package
+          test "$(jq -r .conclusion run.json)" = success
+          test "$(jq -r .headBranch run.json)" = main
+          test "$(jq -r .event run.json)" = push
+          test "$(jq -r .headSha run.json)" = "$SHA"
+          git fetch -q origin main
+          git merge-base --is-ancestor "$SHA" origin/main
+      - name: Refuse to replace a published version
+        run: |
+          set -euo pipefail
+          V="$(scripts/version.sh)"; echo "VERSION=$V" >> "$GITHUB_ENV"
+          if gh release view "v$V" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "v$V" >/dev/null 2>&1; then
+            echo "v$V is already published; bump VERSION for a new release" >&2; exit 1
+          fi
+          grep -q "^## $V\$" NEWS.md
+      - name: Download and verify the run's artifacts
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --pattern "AI-Trial-Lab-final-$SHA-*" --dir artifacts
+          mkdir release
+          find artifacts -name '*.zip' -exec cp {} release/ \;
+          cat artifacts/*/SHA256SUMS-*.txt | sed 's#\./##' | sort -u > expected.txt
+          (cd release && sha256sum *.zip | sort) > actual.txt
+          diff expected.txt actual.txt
+          python3 scripts/check_artifact.py release/*.zip --expect-commit "$SHA"
+          for z in release/*.zip; do case "$z" in *"-$VERSION-"*) ;; *) echo "version mismatch: $z" >&2; exit 1;; esac; done
+          (cd release && sha256sum *.zip > SHA256SUMS)
+      - name: Publish the verified bytes
+        run: |
+          set -euo pipefail
+          gh release create "v$VERSION" release/*.zip release/SHA256SUMS --target "$SHA" --title "AI Trial Lab $VERSION" \
+            --notes "Built by main-package run $RUN_ID from $SHA. Verify downloads with SHA256SUMS."
+      - name: Re-download and check public hashes
+        run: |
+          set -euo pipefail
+          mkdir public && gh release download "v$VERSION" --dir public
+          (cd public && sha256sum -c SHA256SUMS)

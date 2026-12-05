@@ -1,0 +1,95 @@
+name: main-package
+
+# Push to main (the owner's merge of a qualified release PR): rerun the tests, build the final
+# installers from the exact event SHA, verify them and upload them as workflow artifacts with
+# version, manifest, provenance and SHA-256. This workflow never publishes and has no release-write
+# privilege; publication is the separate, owner-approved publish.yml.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-package-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev
+      - run: scripts/check.sh
+      - name: Real-Docker sandbox suite
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -tags integration -count=1 ./integration -v
+
+  installers:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, targets: "linux-amd64 windows-amd64"}
+          - {runner: ubuntu-24.04-arm, targets: "linux-arm64 windows-arm64"}
+          - {runner: macos-latest, targets: "darwin-arm64"}
+          - {runner: macos-15-intel, targets: "darwin-amd64"}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Require NEWS section for this version
+        run: grep -q "^## $(scripts/version.sh)\$" NEWS.md
+      - name: Build final installers from the event SHA
+        env:
+          AILAB_KIND: final
+          AILAB_SOURCE_SHA: ${{ github.sha }}
+          WINDOWS_SIGN_CMD: ${{ secrets.WINDOWS_SIGN_CMD }}
+          MACOS_SIGN_ID: ${{ secrets.MACOS_SIGN_ID }}
+          MACOS_NOTARY_PROFILE: ${{ secrets.MACOS_NOTARY_PROFILE }}
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          scripts/build-release.sh "$(scripts/version.sh)" ${{ matrix.targets }}
+      - name: Verify (layout, manifest commit, checksums, no credentials)
+        run: python3 scripts/check_artifact.py dist/*.zip --expect-commit "${{ github.sha }}"
+      - name: Rebuild and require byte-identical zips
+        if: runner.os == 'Linux'
+        env:
+          AILAB_KIND: final
+          AILAB_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mv dist first
+          scripts/build-release.sh "$(scripts/version.sh)" ${{ matrix.targets }}
+          for f in first/*.zip; do cmp "$f" "dist/$(basename "$f")"; done
+          rm -rf dist && mv first dist
+      - name: Record digests
+        run: (cd dist && { sha256sum ./*.zip 2>/dev/null || shasum -a 256 ./*.zip; } > SHA256SUMS-${{ matrix.runner }}.txt && cat SHA256SUMS-*.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AI-Trial-Lab-final-${{ github.sha }}-${{ matrix.runner }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS-*.txt
+            dist/SIGNING.txt
+            dist/SIZES.txt
+          if-no-files-found: error

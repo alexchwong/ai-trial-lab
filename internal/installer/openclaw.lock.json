@@ -1,0 +1,59 @@
+{
+  "schema": "atl.openclaw-lock/1",
+  "qualified": false,
+  "note": "Unqualified lock. Values follow docs.openclaw.ai (install/docker, cli/agent) as read on 2026-12-06, but were not executed against a pinned image. Gate A must replace the null digests with tested ones, confirm every argv below against the pinned version, and set qualified=true. Until then bootstrap resolves the tag to a digest, shows it to the owner and records the lock as unqualified.",
+  "image": {
+    "repository": "ghcr.io/openclaw/openclaw",
+    "tag": "latest",
+    "version": null,
+    "digests": {"linux/amd64": null, "linux/arm64": null}
+  },
+  "cli_argv": ["node", "dist/index.js"],
+  "gateway_argv": null,
+  "env": {"HOME": "/state", "OPENCLAW_STATE_DIR": "/state", "XDG_CACHE_HOME": "/state/.cache"},
+  "state_target": "/state",
+  "gateway_port": 18789,
+  "health_argv": ["gateway", "health", "--json"],
+  "version_argv": ["--version"],
+  "config_argv": ["config", "set", "--batch-json"],
+  "installer_config": [
+    {"path": "gateway.mode", "value": "local"},
+    {"path": "tools.exec.enabled", "value": false},
+    {"path": "plugins.enabled", "value": false},
+    {"path": "channels.enabled", "value": false},
+    {"path": "cron.enabled", "value": false},
+    {"path": "agents.defaults.model.fallbacks", "value": []}
+  ],
+  "personal_config": [
+    {"path": "gateway.mode", "value": "local"},
+    {"path": "agents.defaults.model.fallbacks", "value": []}
+  ],
+  "agent_argv": ["agent", "--session-id", "{session}", "--message-file", "-", "--json", "--model", "{model}", "--timeout", "{timeout}"],
+  "model_prefix": {
+    "chatgpt_subscription": "openai-codex/",
+    "claude_subscription": "anthropic/",
+    "openrouter": "openrouter/",
+    "local": "atl-local/"
+  },
+  "local_provider_config": [
+    {"path": "models.providers.atl-local.baseUrl", "value": "{endpoint}"},
+    {"path": "models.providers.atl-local.api", "value": "openai-completions"}
+  ],
+  "login_argv": {
+    "chatgpt_subscription": ["models", "auth", "login", "--provider", "openai-codex"],
+    "claude_subscription": ["models", "auth", "login", "--provider", "anthropic"]
+  },
+  "logout_argv": {
+    "chatgpt_subscription": ["models", "auth", "logout", "--provider", "openai-codex"],
+    "claude_subscription": ["models", "auth", "logout", "--provider", "anthropic"]
+  },
+  "egress": {
+    "chatgpt_subscription": ["chatgpt.com:443", "auth.openai.com:443", "api.openai.com:443"],
+    "claude_subscription": ["api.anthropic.com:443", "claude.ai:443", "console.anthropic.com:443"],
+    "openrouter": ["openrouter.ai:443"],
+    "local": []
+  },
+  "credential_env": {"openrouter": "OPENROUTER_API_KEY"},
+  "test_turn": "This is a connection check from AI Trial Lab. Reply with exactly: ATL-READY",
+  "test_expect": "ATL-READY"
+}

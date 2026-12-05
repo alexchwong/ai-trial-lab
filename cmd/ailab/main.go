@@ -1,0 +1,183 @@
+// Command ailab is the AI Trial Lab (ATL) launcher and supervisor for macOS
+// and Linux, and the supervisor inside the lab's WSL distro on Windows.
+//
+// Double-clicking runs "start": it opens the management page, starting the
+// supervisor first if needed. A second launch never starts duplicate
+// services; it asks the running supervisor for a fresh sign-in link.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/atl"
+	"github.com/alexchwong/ai-trial-lab/internal/config"
+	"github.com/alexchwong/ai-trial-lab/internal/hostact"
+)
+
+func main() {
+	cmd := "start"
+	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-psn_") { // macOS passes -psn_ when opened from Finder
+		cmd = os.Args[1]
+	}
+	var err error
+	switch cmd {
+	case "start":
+		err = start()
+	case "supervise":
+		err = supervise()
+	case "url":
+		var u string
+		u, err = controlURL()
+		if err == nil {
+			fmt.Println(u)
+		}
+	case "install-desktop-entry":
+		err = installDesktopEntry()
+	case "version":
+		fmt.Println(atl.Version, runtime.GOOS+"/"+runtime.GOARCH, atl.SourceSHA)
+	default:
+		err = fmt.Errorf("unknown command %q (start, supervise, url, version, install-desktop-entry)", cmd)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "AI Trial Lab:", err)
+		notify(err.Error())
+		os.Exit(1)
+	}
+}
+
+func controlClient() (*http.Client, error) {
+	p, err := config.Resolve()
+	if err != nil {
+		return nil, err
+	}
+	sock, err := p.SocketPath("control.sock")
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		}}}, nil
+}
+
+func controlURL() (string, error) {
+	c, err := controlClient()
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.Get("http://control/url")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	return strings.TrimSpace(string(b)), err
+}
+
+func start() error {
+	if u, err := controlURL(); err == nil {
+		return hostact.New().OpenURL(u)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	p, err := config.Resolve()
+	if err != nil {
+		return err
+	}
+	if err := p.Ensure(); err != nil {
+		return err
+	}
+	logf, err := os.OpenFile(filepath.Join(p.Logs, "supervisor.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(exe, "supervise")
+	cmd.Stdout, cmd.Stderr = logf, logf
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_ = cmd.Process.Release()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if u, err := controlURL(); err == nil {
+			return hostact.New().OpenURL(u)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return errors.New("the supervisor did not start; see " + filepath.Join(p.Logs, "supervisor.log"))
+}
+
+func supervise() error {
+	l, err := atl.New(atl.Options{})
+	if errors.Is(err, atl.ErrAlreadyRunning) {
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ln, err := l.Listen()
+	if err != nil {
+		return err
+	}
+	for _, n := range l.Startup(ctx) {
+		fmt.Fprintln(os.Stderr, "startup:", n)
+	}
+	fmt.Fprintf(os.Stderr, "AI Trial Lab %s supervising at %s\n", atl.Version, l.Origin())
+	return l.Serve(ctx, ln)
+}
+
+// installDesktopEntry writes a per-user Linux launcher entry. GNOME Files
+// will not run a bare binary on double-click, so the release folder ships
+// "Start AI Lab.desktop" and this command adds it to the app menu too.
+func installDesktopEntry() error {
+	if runtime.GOOS != "linux" {
+		return errors.New("desktop entries are for Linux")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, ".local", "share", "applications")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	entry := fmt.Sprintf("[Desktop Entry]\nType=Application\nName=AI Trial Lab\nComment=Try AI applications safely\nExec=%q start\nTerminal=false\nCategories=Utility;\n", exe)
+	return os.WriteFile(filepath.Join(dir, "ai-trial-lab-0.1.desktop"), []byte(entry), 0o755)
+}
+
+func notify(msg string) {
+	switch runtime.GOOS {
+	case "darwin":
+		_ = exec.Command("/usr/bin/osascript", "-e", "display dialog "+appleQuote("AI Trial Lab: "+msg)+" buttons {\"OK\"} with icon caution").Run()
+	case "linux":
+		if config.IsWSL() {
+			return // the Windows launcher shows errors
+		}
+		_ = exec.Command("notify-send", "AI Trial Lab", msg).Run()
+	}
+}
+
+func appleQuote(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
