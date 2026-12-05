@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexchwong/ai-trial-lab/internal/ops"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
@@ -52,15 +51,9 @@ func (l *Lab) PrivateChat(ctx context.Context, appID string, b PrivateChat) (*Pr
 	if strings.TrimSpace(b.Prompt) == "" || len(b.Prompt) > 32000 {
 		return nil, &apiError{Code: "malformed", Reason: "prompt must be 1–32000 characters", HTTP: 400}
 	}
-	a, err := l.S.DB.QueryRow("SELECT state, management_kind, runtime_json FROM app WHERE id=?", appID)
+	// Observe private eligibility before anything is sent.
+	rt, err := l.Ops.PrivateEligible(ctx, appID)
 	if err != nil {
-		return nil, &apiError{Code: "not_found", Reason: "app not found", HTTP: 404}
-	}
-	if a.Str("management_kind") != "managed" || a.Str("state") != "ready" {
-		return nil, &apiError{Code: "state_conflict", Reason: "the app must be a ready managed app (external apps are unverified for private use)", HTTP: 409}
-	}
-	var rt ops.Runtime
-	if err := json.Unmarshal([]byte(a.Str("runtime_json")), &rt); err != nil {
 		return nil, err
 	}
 	port := 0

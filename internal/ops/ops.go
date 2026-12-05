@@ -322,6 +322,9 @@ func (m *Manager) Create(idemKey string, raw []byte) (*Op, bool, error) {
 	if p := m.Routes.Check(parsed.InstallerRouteID, "installer", m.subscriptionOnly(), false); !p.OK {
 		return nil, false, errf(403, "installer_route_blocked", false, "installer route cannot be used: %s", strings.Join(p.Reasons, "; "))
 	}
+	if err := m.spendBound(context.Background(), parsed, false); err != nil {
+		return nil, false, err
+	}
 	now := store.Now()
 	err = m.S.DB.Tx(func(tx *sqlite.Tx) error {
 		if b.Action == "install" {
@@ -535,7 +538,7 @@ func (m *Manager) Approve(opID string, b ApproveBody) (*Op, error) {
 	if unk := Unknowns(p); len(unk) > 0 && !b.AcknowledgeUnknowns {
 		return nil, errf(409, "unknowns_not_acknowledged", false, "approve the disclosed unknowns: %s", strings.Join(unk, "; "))
 	}
-	if err := m.enforceable(p); err != nil {
+	if err := m.enforceable(context.Background(), p); err != nil {
 		return nil, err
 	}
 	if need := requiredBytes(p); need > 0 {
@@ -622,9 +625,28 @@ func (m *Manager) Cancel(opID string) (*Op, error) {
 	m.wgWaitFor(opID)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	note := m.cleanupOperation(ctx, op, true)
+	note, complete := m.cleanupOperation(ctx, op)
+	if !complete {
+		m.pendingReconciliation(opID, "cancel_pending_reconciliation", "Cancellation requested and authority revoked, but "+note+". Cancel again or clean up once the engine is available.")
+		return m.Get(opID)
+	}
 	m.fail(opID, Cancelled, "cancelled", "cancelled by the owner; "+note)
 	return m.Get(opID)
+}
+
+// pendingReconciliation leaves an operation interrupted (not terminal) with
+// its authority revoked when effects could not be reconciled.
+func (m *Manager) pendingReconciliation(opID, code, reason string) {
+	e := &Error{Code: code, Reason: redact.String(reason), Retryable: true}
+	ej, _ := json.Marshal(e)
+	rj, _ := json.Marshal(map[string]any{"previous_state": "cancelling", "actions": []string{"cancel", "cleanup"}, "detail": reason})
+	_ = m.S.DB.Tx(func(tx *sqlite.Tx) error {
+		if err := m.Reg.RevokeOperation(tx, opID); err != nil {
+			return err
+		}
+		return setStateTx(tx, opID, Interrupted, map[string]any{"error_json": string(ej), "recovery_json": string(rj), "current_step": nil, "approved_digest": nil})
+	})
+	m.S.Audit("supervisor", "operation.reconciliation_pending", opID, nil)
 }
 
 func (m *Manager) wgWaitFor(opID string) {
@@ -663,19 +685,49 @@ func Unknowns(p *contract.Proposal) []string {
 	return u
 }
 
-// enforceable rejects requested hard ceilings ATL cannot enforce.
-func (m *Manager) enforceable(p *contract.Proposal) error {
+// enforceable rejects requested hard ceilings ATL cannot enforce. A
+// download ceiling is enforceable only for digest-pinned images whose
+// layer sizes ATL resolves itself from the registry; sizes supplied in the
+// proposal are estimates and never used for enforcement.
+func (m *Manager) enforceable(ctx context.Context, p *contract.Proposal) error {
 	if p.Limits.WritableMaxBytes != nil {
 		return errf(422, "ceiling_unenforceable", false, "a hard writable-storage ceiling cannot be enforced for named volumes; it is never run as an estimate")
 	}
-	if p.Limits.DownloadMaxBytes != nil {
-		for _, a := range p.ResolvedArtifacts {
-			if a.Kind != "image" || a.SizeBytes == nil {
-				return errf(422, "ceiling_unenforceable", false, "the download ceiling cannot be enforced: %s has no registry-reported size", a.ID)
-			}
-		}
+	if p.Limits.DownloadMaxBytes == nil {
+		return nil
+	}
+	total, err := m.resolvedDownload(ctx, p)
+	if err != nil {
+		return errf(422, "ceiling_unenforceable", false, "the download ceiling cannot be enforced: %v", err)
+	}
+	if total > *p.Limits.DownloadMaxBytes {
+		return errf(422, "ceiling_exceeded", false, "the registry reports %d bytes to download, above the %d-byte ceiling", total, *p.Limits.DownloadMaxBytes)
 	}
 	return nil
+}
+
+// resolvedDownload sums registry-reported compressed layer sizes for every
+// image artifact at its pinned digest for this engine's platform.
+func (m *Manager) resolvedDownload(ctx context.Context, p *contract.Proposal) (int64, error) {
+	var total int64
+	for _, a := range p.ResolvedArtifacts {
+		if a.Kind != "image" || a.Digest == nil {
+			return 0, fmt.Errorf("%s is not a digest-pinned image", a.ID)
+		}
+		ref, err := registry.Parse(a.Source)
+		if err != nil {
+			return 0, err
+		}
+		ref.Digest = *a.Digest
+		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		res, err := m.Registry.Resolve(rctx, ref, "linux", m.Arch)
+		cancel()
+		if err != nil {
+			return 0, fmt.Errorf("could not resolve %s from the registry: %v", a.ID, err)
+		}
+		total += res.CompressedBytes
+	}
+	return total, nil
 }
 
 func in(s string, l []string) bool {

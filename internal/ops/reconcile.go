@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
@@ -187,7 +188,11 @@ func (m *Manager) Cleanup(ctx context.Context, opID string) (*Op, error) {
 	if op.State != Interrupted || !m.allowed(op, "cleanup") {
 		return nil, errf(409, "not_eligible", false, "cleanup is not available for this operation")
 	}
-	note := m.cleanupOperation(ctx, op, false)
+	note, complete := m.cleanupOperation(ctx, op)
+	if !complete {
+		m.pendingReconciliation(opID, "cleanup_incomplete", "Cleanup could not be completed: "+note+". Try again once the engine is available.")
+		return m.Get(opID)
+	}
 	m.fail(opID, Failed, "cleaned_up", "interrupted operation cleaned up: "+note)
 	return m.Get(opID)
 }
@@ -206,9 +211,12 @@ func (m *Manager) Retry(opID, idemKey string) (*Op, error) {
 		if !m.allowed(op, "retry") && !m.allowed(op, "cleanup") {
 			return nil, errf(409, "not_eligible", false, "retry is not available")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*1e9*60)
-		note := m.cleanupOperation(ctx, op, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		note, complete := m.cleanupOperation(ctx, op)
 		cancel()
+		if !complete {
+			return nil, errf(409, "cleanup_incomplete", true, "the interrupted attempt is not reconciled yet: %s", note)
+		}
 		m.fail(opID, Failed, "superseded_by_retry", note)
 	} else if Active(op.State) {
 		return nil, errf(409, "state_conflict", false, "operation is still %s", op.State)

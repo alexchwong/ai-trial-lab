@@ -280,14 +280,17 @@ type Report struct {
 	Unresolved    []string      `json:"unresolved"`
 }
 
-// Overall computes the report result: pass requires every mandatory check to
-// pass; a blocked or untested mandatory check blocks; any failure fails.
+// Overall computes the report result: pass requires at least one mandatory
+// check and every mandatory check to pass; a blocked or untested mandatory
+// check, or no mandatory check at all, blocks; any failure fails.
 func (r *Report) Overall() string {
 	res := "pass"
+	mandatory := 0
 	for _, c := range r.Checks {
 		if !c.Mandatory {
 			continue
 		}
+		mandatory++
 		switch c.Outcome {
 		case "fail":
 			return "fail"
@@ -295,7 +298,7 @@ func (r *Report) Overall() string {
 			res = "blocked"
 		}
 	}
-	if res == "pass" && len(r.Unresolved) > 0 {
+	if res == "pass" && (len(r.Unresolved) > 0 || mandatory == 0) {
 		res = "blocked"
 	}
 	return res

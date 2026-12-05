@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -408,7 +409,9 @@ type Container struct {
 	Networks       []string          `json:"networks"`
 	Mounts         []Mount           `json:"mounts"`
 	Devices        []string          `json:"devices"`
-	Ports          []string          `json:"ports"` // hostIP:hostPort->containerPort
+	Ports          []string          `json:"ports"`     // hostIP:hostPort->containerPort
+	Args           []string          `json:"args"`      // command arguments after the entrypoint
+	EnvNames       []string          `json:"env_names"` // names only; values are never returned
 }
 
 // Mount is an observed container mount.
@@ -427,12 +430,14 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 		return nil, err
 	}
 	var raw []struct {
-		ID     string `json:"Id"`
-		Name   string `json:"Name"`
-		Image  string `json:"Image"`
+		ID     string   `json:"Id"`
+		Name   string   `json:"Name"`
+		Image  string   `json:"Image"`
+		Args   []string `json:"Args"`
 		Config struct {
 			Image  string            `json:"Image"`
 			Labels map[string]string `json:"Labels"`
+			Env    []string          `json:"Env"`
 		} `json:"Config"`
 		State struct {
 			Status   string `json:"Status"`
@@ -482,6 +487,12 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 		for _, m := range r.Mounts {
 			c.Mounts = append(c.Mounts, Mount{m.Type, m.Source, m.Destination, m.RW, m.Name})
 		}
+		c.Args = r.Args
+		for _, kv := range r.Config.Env {
+			name, _, _ := strings.Cut(kv, "=")
+			c.EnvNames = append(c.EnvNames, name)
+		}
+		sort.Strings(c.EnvNames)
 		for n := range r.NetworkSettings.Networks {
 			c.Networks = append(c.Networks, n)
 		}
@@ -693,4 +704,23 @@ func (e Engine) NetworkDisconnect(ctx context.Context, network, id string) error
 func (e Engine) Logs(ctx context.Context, id string, tail int) (string, error) {
 	out, errb, err := e.R.Run(ctx, nil, "logs", "--tail", strconv.Itoa(tail), id)
 	return string(out) + string(errb), err
+}
+
+// EnvMatches reports whether a container's environment variable equals
+// want, comparing in memory only; the value is never returned or logged.
+func (e Engine) EnvMatches(ctx context.Context, id, name, want string) (bool, error) {
+	out, _, err := e.R.Run(ctx, nil, "container", "inspect", "--format", "{{json .Config.Env}}", id)
+	if err != nil {
+		return false, err
+	}
+	var env []string
+	if err := json.Unmarshal(out, &env); err != nil {
+		return false, err
+	}
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == name {
+			return subtle.ConstantTimeCompare([]byte(v), []byte(want)) == 1, nil
+		}
+	}
+	return false, nil
 }

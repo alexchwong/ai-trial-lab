@@ -46,6 +46,9 @@ type Runtime struct {
 	Allow         []sandbox.Allow      `json:"allow"`
 	Private       bool                 `json:"private"`
 	EnvNames      []string             `json:"env_names"`
+	// CredentialEnv maps an environment name to the credential resource
+	// injected there (names and resource IDs only, never values).
+	CredentialEnv map[string]string `json:"credential_env,omitempty"`
 }
 
 // Expect returns what verification compares against.
@@ -242,14 +245,13 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 			return nil, nil, nil, errors.New("artifact not declared")
 		}
 		if lim := st.p.Limits.DownloadMaxBytes; lim != nil {
-			var total int64
-			for _, aa := range st.p.ResolvedArtifacts {
-				if aa.SizeBytes != nil {
-					total += *aa.SizeBytes
-				}
+			// Re-resolve independently right before the pull.
+			total, err := m.resolvedDownload(ctx, st.p)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("download ceiling cannot be enforced: %v", err)
 			}
 			if total > *lim {
-				return nil, nil, nil, fmt.Errorf("download of %d bytes exceeds the approved ceiling of %d bytes", total, *lim)
+				return nil, nil, nil, fmt.Errorf("the registry reports %d bytes to download, above the approved ceiling of %d bytes", total, *lim)
 			}
 		}
 		ref := a.Source + "@" + *a.Digest
@@ -361,7 +363,7 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 		engine.LabelStep: "create_service"}
 	grantFor := func(res, mode string) bool {
 		for _, g := range st.p.Grants {
-			if g.ResourceID == res && g.Subject == app && (g.Mode == mode || (g.Mode == "read_write" && mode == "read")) {
+			if g.ResourceID == res && g.Subject == app && g.Scope == "runtime" && (g.Mode == mode || (g.Mode == "read_write" && mode == "read")) {
 				return true
 			}
 		}
@@ -410,8 +412,17 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 			return nil, fmt.Errorf("a %s resource cannot be mounted", res.Kind)
 		}
 	}
+	runtimeGrant := func(gid string) error {
+		if g, ok := st.grants[gid]; !ok || g.Scope != "runtime" || g.Subject != app {
+			return fmt.Errorf("grant %s is not a runtime-scoped grant to the app", gid)
+		}
+		return nil
+	}
 	var devices []engine.Device
 	for _, gid := range x.DeviceGrantIDs {
+		if err := runtimeGrant(gid); err != nil {
+			return nil, err
+		}
 		res, err := m.Reg.Get(st.grants[gid].ResourceID)
 		if err != nil || res.Kind != "device" {
 			return nil, errors.New("device grant does not resolve to a device")
@@ -420,6 +431,9 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 		rt.Devices = append(rt.Devices, res.Location)
 	}
 	for _, gid := range x.NetworkGrantIDs {
+		if err := runtimeGrant(gid); err != nil {
+			return nil, err
+		}
 		g := st.grants[gid]
 		res, err := m.Reg.Get(g.ResourceID)
 		if err != nil {
@@ -438,6 +452,9 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 		if ev.Value != nil {
 			env[ev.Name] = *ev.Value
 		} else {
+			if err := runtimeGrant(*ev.CredentialRef); err != nil {
+				return nil, err
+			}
 			g := st.grants[*ev.CredentialRef]
 			res, err := m.Reg.Get(g.ResourceID)
 			if err != nil || res.Kind != "credential" {
@@ -448,6 +465,10 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 				return nil, errors.New("the granted credential is not stored")
 			}
 			env[ev.Name] = val
+			if rt.CredentialEnv == nil {
+				rt.CredentialEnv = map[string]string{}
+			}
+			rt.CredentialEnv[ev.Name] = res.ID
 		}
 		rt.EnvNames = append(rt.EnvNames, ev.Name)
 	}
@@ -459,7 +480,7 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 	for _, pt := range x.Ports {
 		pm := PortMap{Name: pt.Name, ContainerPort: pt.ContainerPort}
 		for _, g := range st.p.Grants {
-			if g.ResourceID == resources.Loopback && g.Subject == app && g.Destination != nil && *g.Destination == pt.Name {
+			if g.ResourceID == resources.Loopback && g.Subject == app && g.Scope == "runtime" && g.Destination != nil && *g.Destination == pt.Name {
 				hp, err := m.hostPort(app, pt.Name)
 				if err != nil {
 					return nil, err
@@ -703,10 +724,31 @@ func (m *Manager) stopNew(ctx context.Context, st *execState) string {
 	return "The new runtime was stopped and kept for inspection; its provisional access was removed."
 }
 
-// rollback restores the prior runtime of an update.
+// rollback restores the prior runtime of an update only when data
+// compatibility is known: the new runtime never started, or it shares no
+// persistent volume with the prior runtime. Otherwise the app is left
+// stopped for inspection and a fresh recovery plan (spec §5).
 func (m *Manager) rollback(ctx context.Context, st *execState) string {
 	if st.prior == nil || st.op.Action == "install" {
 		return ""
+	}
+	started := m.journalState(st.op.ID, st.rev, startStepID(st)) == "done" || m.journalState(st.op.ID, st.rev, startStepID(st)) == "intent"
+	shared := false
+	if st.rt != nil {
+		for _, a := range st.rt.Volumes {
+			for _, b := range st.prior.Volumes {
+				if a.Name == b.Name && !a.ReadOnly {
+					shared = true
+				}
+			}
+		}
+	}
+	if started && shared {
+		if st.rt != nil && st.rt.ContainerID != "" {
+			_ = m.E.Stop(ctx, st.rt.ContainerID)
+		}
+		_, _, _ = m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), st.op.AppID)
+		return " The new version ran against the app's persistent data, so compatibility with the prior version is unknown; the prior version was NOT restarted. The app is stopped: inspect it and prepare a fresh recovery plan."
 	}
 	if st.rt != nil && st.rt.ContainerID != "" {
 		_ = m.E.Remove(ctx, st.rt.ContainerID)
@@ -717,7 +759,17 @@ func (m *Manager) rollback(ctx context.Context, st *execState) string {
 		_, _, _ = m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), st.op.AppID)
 		return " Rollback failed (" + err.Error() + "); the app is stopped. Inspect it and prepare a fresh recovery plan."
 	}
-	return " The prior image and configuration were restored."
+	return " The prior image and configuration were restored (the new version never wrote to the shared persistent data)."
+}
+
+// startStepID returns the ID of the plan's start_service step, if any.
+func startStepID(st *execState) string {
+	for _, s := range st.p.Steps {
+		if s.Action == "start_service" {
+			return s.ID
+		}
+	}
+	return ""
 }
 
 func shortID(id string) string {

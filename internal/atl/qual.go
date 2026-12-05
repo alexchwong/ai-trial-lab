@@ -2,10 +2,14 @@ package atl
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -53,13 +57,41 @@ type QualReport struct {
 }
 
 var manualChecks = map[string]string{
-	"persistent_login":          "Subscription sign-in persists after closing and reopening ATL (owner observation)",
-	"private_view_local_render": "The private fixture renders locally in ATL's view; no app page, script or remote asset loads (owner observation)",
-	"exact_copy_disclosure":     "A cloud-capable consumer received only the approved exact copy of the private fixture (owner observation)",
-	"gpu_inference_owner":       "The owner ran inference on a local GGUF through ATL's own UI on the Strix and saw output (owner observation)",
+	"private_repair_release_controls": "Cloud repair of a private failure sends nothing until the exact payload and recipient are approved (owner observation)",
+	"persistent_login":                "Subscription sign-in persists after closing and reopening ATL (owner observation)",
+	"private_view_local_render":       "The private fixture renders locally in ATL's view; no app page, script or remote asset loads (owner observation)",
+	"exact_copy_disclosure":           "A cloud-capable consumer received only the approved exact copy of the private fixture (owner observation)",
+	"gpu_inference_owner":             "The owner ran inference on a local GGUF through ATL's own UI on the Strix and saw output (owner observation)",
 }
 
-// ObserveQualification records a manual observation.
+// QualBinding ties an observation to the exact candidate and workload it
+// was made on. An observation whose binding no longer matches is stale.
+type QualBinding struct {
+	Version        string `json:"version"`
+	SourceSHA      string `json:"source_sha"`
+	ManifestSHA256 string `json:"manifest_sha256"`
+	Workload       string `json:"workload"` // runtime container ID of the qualified workload
+}
+
+type storedObservation struct {
+	Check   QualCheck   `json:"check"`
+	Binding QualBinding `json:"binding"`
+}
+
+func (l *Lab) binding() QualBinding {
+	id := l.candidateIdentity()
+	b := QualBinding{Version: Version, SourceSHA: SourceSHA}
+	if v, ok := id["manifest_sha256"].(string); ok {
+		b.ManifestSHA256 = v
+	}
+	if rt, _ := l.qualWorkload(); rt != nil {
+		b.Workload = rt.ContainerID
+	}
+	return b
+}
+
+// ObserveQualification records a manual observation bound to the current
+// candidate and workload.
 func (l *Lab) ObserveQualification(b QualObservation) (any, error) {
 	if _, ok := manualChecks[b.CheckID]; !ok {
 		return nil, &apiError{Code: "not_found", Reason: "unknown manual check", HTTP: 404}
@@ -68,8 +100,58 @@ func (l *Lab) ObserveQualification(b QualObservation) (any, error) {
 		return nil, &apiError{Code: "malformed", Reason: "outcome must be pass or fail", HTTP: 400}
 	}
 	c := QualCheck{ID: b.CheckID, Title: manualChecks[b.CheckID], Outcome: b.Outcome, Observed: "owner: " + redact.String(clip(b.Note, 500)), Manual: true, At: store.Now()}
-	j, _ := json.Marshal(c)
+	j, _ := json.Marshal(storedObservation{Check: c, Binding: l.binding()})
 	return c, l.S.SetSetting("qual.manual."+b.CheckID, string(j), -1)
+}
+
+// candidateIdentity reads the shipped MANIFEST.json next to the executable
+// (its digest binds every file hash) and, if the downloaded archive is
+// still beside the install folder, that archive's SHA-256.
+func (l *Lab) candidateIdentity() map[string]any {
+	out := map[string]any{"manifest_sha256": nil, "archive_sha256": nil, "archive_note": "archive not found beside the install folder"}
+	exe, err := os.Executable()
+	if err != nil {
+		return out
+	}
+	dir := filepath.Dir(exe)
+	if b, err := os.ReadFile(filepath.Join(dir, "MANIFEST.json")); err == nil {
+		sum := sha256.Sum256(b)
+		out["manifest_sha256"] = hex.EncodeToString(sum[:])
+		var man map[string]any
+		if json.Unmarshal(b, &man) == nil {
+			out["manifest_commit"] = man["source_commit"]
+			out["manifest_kind"] = man["kind"]
+		}
+	} else {
+		out["manifest_note"] = "MANIFEST.json not found next to the supervisor (development build)"
+	}
+	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(dir), filepath.Base(dir)+"*.zip"))
+	if len(matches) == 1 {
+		if f, err := os.Open(matches[0]); err == nil {
+			h := sha256.New()
+			if _, err := io.Copy(h, f); err == nil {
+				out["archive_sha256"] = hex.EncodeToString(h.Sum(nil))
+				out["archive_name"] = filepath.Base(matches[0])
+				delete(out, "archive_note")
+			}
+			f.Close()
+		}
+	}
+	return out
+}
+
+// qualWorkload returns the ready managed llama.cpp runtime, if any.
+func (l *Lab) qualWorkload() (*ops.Runtime, string) {
+	apps, _ := l.S.DB.Query("SELECT id, name, runtime_json FROM app WHERE management_kind='managed' AND state='ready'")
+	for _, a := range apps {
+		if strings.Contains(strings.ToLower(a.Str("name")), "llama") {
+			var rt ops.Runtime
+			if json.Unmarshal([]byte(a.Str("runtime_json")), &rt) == nil {
+				return &rt, a.Str("id")
+			}
+		}
+	}
+	return nil, ""
 }
 
 // RunQualification gathers observations and stores the report.
@@ -79,8 +161,9 @@ func (l *Lab) RunQualification(ctx context.Context) (*QualReport, error) {
 		Note: "Redacted. Contains no tokens, private excerpts or model weights. Manual observations are labelled manual."}
 	pr := l.Eng.Probe(ctx)
 	rec := l.bootRecord()
-	rep.Software = map[string]any{"atl_version": Version, "candidate_sha": SourceSHA, "archive_digest": os.Getenv("ATL_ARCHIVE_DIGEST"),
+	rep.Software = map[string]any{"atl_version": Version, "candidate_sha": SourceSHA, "candidate": l.candidateIdentity(),
 		"openclaw": rec, "openclaw_lock_qualified": l.OC.Lock.Qualified}
+	bind := l.binding()
 	rep.Host = map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "kernel": firstLine(cmdOut("uname", "-r")),
 		"engine": pr.ServerVersion, "engine_os": pr.OS, "engine_local": pr.Local, "driver": gpuDriver(), "devices": deviceList(l.Reg)}
 	add := func(id, title, outcome, observed string) {
@@ -132,23 +215,29 @@ func (l *Lab) RunQualification(ctx context.Context) (*QualReport, error) {
 	} else {
 		add("installer_route_functional", "Selected route passed preflight and a functional call", "untested", "no verified route")
 	}
-	cl := routes.Route{Kind: routes.Claude}
-	if !routes.KnownBilling(cl) {
-		add("unknown_subscription_billing_rejected", "Indeterminate subscription billing is rejected under a known-billing policy", "pass", "policy evaluation: Claude subscription billing is unknown and blocked")
+	// Exercise the real preflight on a configured Claude subscription route.
+	billingTitle := "Indeterminate subscription billing is rejected under a known-billing policy"
+	exercised := false
+	for _, r := range rs {
+		if r.Kind != routes.Claude {
+			continue
+		}
+		exercised = true
+		pf := l.Routes.Check(r.ID, "installer", true, false)
+		if !pf.OK && strings.Contains(strings.Join(pf.Reasons, ";"), "billing basis is indeterminate") {
+			add("unknown_subscription_billing_rejected", billingTitle, "pass", "preflight on route "+r.ID+" refused: "+strings.Join(pf.Reasons, "; "))
+		} else {
+			add("unknown_subscription_billing_rejected", billingTitle, "fail", "preflight on route "+r.ID+" did not refuse indeterminate billing")
+		}
+		break
+	}
+	if !exercised {
+		add("unknown_subscription_billing_rejected", billingTitle, "untested", "add a Claude subscription route in Settings to exercise this check")
 	}
 	// Workload (llama.cpp on the Strix).
 	work := map[string]any{}
 	apps, _ := l.S.DB.Query("SELECT id, name, runtime_json, private FROM app WHERE management_kind='managed' AND state='ready'")
-	var llama *ops.Runtime
-	var llamaApp string
-	for _, a := range apps {
-		if strings.Contains(strings.ToLower(a.Str("name")), "llama") {
-			var rt ops.Runtime
-			if json.Unmarshal([]byte(a.Str("runtime_json")), &rt) == nil {
-				llama, llamaApp = &rt, a.Str("id")
-			}
-		}
-	}
+	llama, llamaApp := l.qualWorkload()
 	if llama == nil {
 		add("llama_cpp_ready", "llama.cpp set up by ATL and verified", "untested", "no ready managed app named llama.cpp")
 		add("gpu_work_evidence", "Runtime evidence of GPU work (Strix device and nonzero offloaded layers)", "untested", "no llama.cpp runtime")
@@ -211,8 +300,6 @@ func (l *Lab) RunQualification(ctx context.Context) (*QualReport, error) {
 	} else {
 		add("secrets_and_sibling_state_denied", "No app can reach ATL secrets or another app's private state", "fail", strings.Join(bad, "; "))
 	}
-	add("private_repair_release_controls", "Cloud repair sees only permitted diagnostics; private content needs exact-payload approval", "pass",
-		"diagnostics export excludes private logs, prompts and outputs by construction")
 	// Manual observations.
 	ids := make([]string, 0, len(manualChecks))
 	for id := range manualChecks {
@@ -221,9 +308,14 @@ func (l *Lab) RunQualification(ctx context.Context) (*QualReport, error) {
 	sort.Strings(ids)
 	for _, id := range ids {
 		if v, _, _ := l.S.GetSetting("qual.manual." + id); v != "" {
-			var c QualCheck
-			if json.Unmarshal([]byte(v), &c) == nil {
-				rep.Checks = append(rep.Checks, c)
+			var so storedObservation
+			if json.Unmarshal([]byte(v), &so) == nil && so.Check.ID == id {
+				if so.Binding == bind {
+					rep.Checks = append(rep.Checks, so.Check)
+				} else {
+					rep.Checks = append(rep.Checks, QualCheck{ID: id, Title: manualChecks[id], Outcome: "untested", Manual: true, At: now(),
+						Observed: "earlier observation was made on a different candidate or workload; observe again"})
+				}
 				continue
 			}
 		}

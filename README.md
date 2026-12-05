@@ -33,7 +33,7 @@ The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.
 | ChatGPT subscription | Sign in on the provider's page from inside OpenClaw. A successful reply does not by itself prove subscription billing. |
 | Claude subscription | Experimental: billing basis unknown. Blocked when the policy requires known billing (the default). |
 | Local model | Must point at an endpoint served by an ATL-managed app (for example llama.cpp). |
-| OpenRouter | Needs a key with a provider-enforced spending cap, read back with the key itself. |
+| OpenRouter | Needs a key with a provider-enforced spending cap, read back with the key itself, and a request spend allowance at least as large as the key's remaining cap (a shared key balance is never treated as a per-operation limit). |
 
 No paid route starts enabled. A route is fixed for an operation and never falls back to another. Installer charges are shown separately from the app's billing; when the provider does not attribute a charge it is shown as unknown.
 

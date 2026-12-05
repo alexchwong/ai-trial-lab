@@ -379,3 +379,54 @@ func (m *Manager) ConfirmDeleteData(ctx context.Context, previewID, digest strin
 	m.S.Audit("owner", "app.delete_data", p.AppID, map[string]any{"volumes": removed})
 	return removed, nil
 }
+
+// PrivateEligible observes, immediately before private content is sent,
+// that an app is a ready managed private runtime that is not cloud-capable:
+// the private flag is set, no committed grant gives egress or credentials,
+// no egress proxy exists for it, and its observed boundary matches the
+// approval. Any unknown makes it ineligible.
+func (m *Manager) PrivateEligible(ctx context.Context, appID string) (*Runtime, error) {
+	a, err := m.S.DB.QueryRow("SELECT state, management_kind, private FROM app WHERE id=?", appID)
+	if err != nil {
+		return nil, errf(404, "not_found", false, "app not found")
+	}
+	if a.Str("management_kind") != "managed" || a.Str("state") != "ready" {
+		return nil, errf(409, "not_private", false, "only ready managed apps can receive private work; external apps are unverified for private use")
+	}
+	if a.Int("private") != 1 {
+		return nil, errf(403, "not_private", false, "this app was not installed as a private workload")
+	}
+	rt := m.runtimeOf(appID)
+	if rt == nil || !rt.Private || len(rt.Allow) > 0 {
+		return nil, errf(403, "not_private", false, "the app's runtime record is not private or has egress")
+	}
+	gs, err := m.Reg.Grants(appID, "", "committed", "provisional")
+	if err != nil {
+		return nil, errf(503, "unknown_boundary", true, "grants could not be read")
+	}
+	for _, g := range gs {
+		if res, err := m.Reg.Get(g.ResourceID); err == nil && (res.Kind == "destination" || res.Kind == "credential") {
+			return nil, errf(403, "cloud_capable", false, "the app holds a %s grant and is cloud-capable", res.Kind)
+		}
+	}
+	proxies, err := m.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "egress"})
+	if err != nil {
+		return nil, errf(503, "unknown_boundary", true, "the engine could not be inspected")
+	}
+	if len(proxies) > 0 {
+		return nil, errf(403, "cloud_capable", false, "an egress proxy is attached to the app")
+	}
+	if bad := m.revalidate(ctx, appID, rt); len(bad) > 0 {
+		return nil, errf(403, "unknown_boundary", false, "the observed boundary differs from the approval: %s", strings.Join(bad, "; "))
+	}
+	cs, err := m.E.Inspect(ctx, rt.ContainerID)
+	if err != nil || len(cs) != 1 || !cs[0].Running {
+		return nil, errf(409, "not_running", true, "the app is not running")
+	}
+	for _, n := range cs[0].Networks {
+		if n != rt.Network {
+			return nil, errf(403, "cloud_capable", false, "the app is attached to network %s", n)
+		}
+	}
+	return rt, nil
+}

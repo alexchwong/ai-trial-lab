@@ -117,12 +117,16 @@ func (l *Lab) PlanBootstrap(ctx context.Context) (*BootPlan, error) {
 // ApproveBootstrap pulls the approved digest and starts both instances.
 // It runs in the background; failures keep diagnostics and allow retry of
 // incomplete work (completed effects are detected and skipped).
-func (l *Lab) ApproveBootstrap(digest string) error {
+func (l *Lab) ApproveBootstrap(digest string, acknowledgeUnqualified bool) error {
 	l.mu.Lock()
 	plan := l.boot.Plan
 	if plan == nil || plan.Digest != digest || !strings.HasPrefix(digest, "sha256:") {
 		l.mu.Unlock()
 		return &apiError{Code: "digest_mismatch", Reason: "approve the digest shown in the current bootstrap plan", HTTP: 409}
+	}
+	if (!plan.LockQualified || plan.DigestSource != "lock") && !acknowledgeUnqualified {
+		l.mu.Unlock()
+		return &apiError{Code: "unqualified_lock", Reason: "this candidate does not ship a tested OpenClaw lock; the digest was resolved now. Acknowledge that explicitly to continue (qualification stays blocked)", HTTP: 409}
 	}
 	if l.boot.State == "running" {
 		l.mu.Unlock()
