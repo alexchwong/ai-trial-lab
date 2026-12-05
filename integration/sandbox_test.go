@@ -137,6 +137,12 @@ func TestHardenedRuntimeEgressAndPublication(t *testing.T) {
 	if err := sb.EnsureEgress(ctx, app, "op_it", []sandbox.Allow{{Dest: "example.com:443"}}); err != nil {
 		t.Fatal(err)
 	}
+	// The verifier reads the allowlist from the running proxy's arguments.
+	px, _ := e.ListContainers(ctx, map[string]string{engine.LabelApp: app, engine.LabelRole: "egress"})
+	pcs, err := e.Inspect(ctx, px...)
+	if err != nil || len(pcs) != 1 || !strings.Contains(strings.Join(pcs[0].Args, " "), "--allow example.com:443") {
+		t.Fatalf("proxy args not observable: %v %+v", err, pcs)
+	}
 	var o string
 	for i := 0; i < 20; i++ {
 		o, _, _ = sb.Probe(ctx, app, []string{"proxy-probe", "--target", "evil.example.org:443"})

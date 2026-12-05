@@ -117,10 +117,22 @@ func (r *Request) Validate() error {
 		}
 	}
 	checkIDs(r.Checks, "/checks", e)
+	if !hasMandatory(r.Checks) {
+		e.add("/checks", "at least one mandatory functional check with a concrete fixture and expected result is required")
+	}
 	if len(e.Problems) > 0 {
 		return e
 	}
 	return nil
+}
+
+func hasMandatory(cs []Check) bool {
+	for _, c := range cs {
+		if c.Mandatory {
+			return true
+		}
+	}
+	return false
 }
 
 func empty(s *string) bool { return s == nil || strings.TrimSpace(*s) == "" }
@@ -300,6 +312,9 @@ func ValidateProposal(p *Proposal, c Context) error {
 
 	checks := map[string]Check{}
 	checkIDs(p.Checks, "/checks", e)
+	if !hasMandatory(p.Checks) {
+		e.add("/checks", "at least one mandatory functional check is required; a listening port establishes readiness only")
+	}
 	for i, ch := range p.Checks {
 		checks[ch.ID] = ch
 		path := fmt.Sprintf("/checks/%d", i)
@@ -444,8 +459,13 @@ func ValidateProposal(p *Proposal, c Context) error {
 			e.add("/grants", "build grant %q must have operation scope", id)
 		}
 	}
-	if p.Recovery.IrreversibleMigration && empty(p.Recovery.BackupResourceID) {
-		e.add("/recovery", "an irreversible data migration needs an approved restorable backup")
+	if p.Recovery.IrreversibleMigration {
+		// 0.1.0 has no mechanism that verifies a restorable backup, so a backup
+		// identifier alone cannot authorise an irreversible migration.
+		e.add("/recovery", "irreversible data migrations are blocked: this release cannot verify a restorable backup")
+	}
+	if !empty(p.Recovery.BackupResourceID) {
+		e.add("/recovery/backup_resource_id", "backup resources are not supported in this release; set null")
 	}
 	if len(e.Problems) > 0 {
 		sort.Strings(e.Problems)
@@ -457,7 +477,7 @@ func ValidateProposal(p *Proposal, c Context) error {
 func validateService(x *CreateService, path string, grants map[string]Grant, kind map[string]string, app string, e *ValidationError) {
 	granted := func(res, mode string) bool {
 		for gid, g := range grants {
-			if g.ResourceID == res && g.Subject == app && (g.Mode == mode || (g.Mode == "read_write" && mode == "read")) && kind[gid] != "" {
+			if g.ResourceID == res && g.Subject == app && g.Scope == "runtime" && (g.Mode == mode || (g.Mode == "read_write" && mode == "read")) && kind[gid] != "" {
 				return true
 			}
 		}
@@ -467,7 +487,7 @@ func validateService(x *CreateService, path string, grants map[string]Grant, kin
 	for i, m := range x.Mounts {
 		mp := fmt.Sprintf("%s/mounts/%d", path, i)
 		if !granted(m.ResourceID, m.Mode) {
-			e.add(mp, "no %s grant to the app for resource %q", m.Mode, m.ResourceID)
+			e.add(mp, "no runtime-scoped %s grant to the app for resource %q (operation grants end with the operation and cannot back a persistent mount)", m.Mode, m.ResourceID)
 		}
 		if targets[m.Target] {
 			e.add(mp+"/target", "duplicate mount target")
@@ -478,13 +498,13 @@ func validateService(x *CreateService, path string, grants map[string]Grant, kin
 		}
 	}
 	for _, gid := range x.NetworkGrantIDs {
-		if k := kind[gid]; k != "destination" && k != "endpoint" || grants[gid].Subject != app {
-			e.add(path+"/network_grant_ids", "%q is not a network grant to the app", gid)
+		if k := kind[gid]; k != "destination" && k != "endpoint" || grants[gid].Subject != app || grants[gid].Scope != "runtime" {
+			e.add(path+"/network_grant_ids", "%q is not a runtime-scoped network grant to the app", gid)
 		}
 	}
 	for _, gid := range x.DeviceGrantIDs {
-		if kind[gid] != "device" || grants[gid].Subject != app {
-			e.add(path+"/device_grant_ids", "%q is not a device grant to the app", gid)
+		if kind[gid] != "device" || grants[gid].Subject != app || grants[gid].Scope != "runtime" {
+			e.add(path+"/device_grant_ids", "%q is not a runtime-scoped device grant to the app", gid)
 		}
 	}
 	names := map[string]bool{}
@@ -497,8 +517,8 @@ func validateService(x *CreateService, path string, grants map[string]Grant, kin
 		if (ev.Value == nil) == (ev.CredentialRef == nil) {
 			e.add(ep, "set exactly one of value or credential_ref")
 		}
-		if ev.CredentialRef != nil && (kind[*ev.CredentialRef] != "credential" || grants[*ev.CredentialRef].Subject != app) {
-			e.add(ep+"/credential_ref", "must match a credential grant to the app")
+		if ev.CredentialRef != nil && (kind[*ev.CredentialRef] != "credential" || grants[*ev.CredentialRef].Subject != app || grants[*ev.CredentialRef].Scope != "runtime") {
+			e.add(ep+"/credential_ref", "must match a runtime-scoped credential grant to the app")
 		}
 		if ev.Value != nil && looksSecret(ev.Name) {
 			e.add(ep, "secret-looking variable %q must use a credential reference", ev.Name)

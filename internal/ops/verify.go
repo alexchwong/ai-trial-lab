@@ -46,20 +46,34 @@ func (m *Manager) verify(ctx context.Context, st *execState) {
 			}
 			sort.Strings(mounts)
 			add("mounts", fmt.Sprintf("%d binds, %d volumes", len(st.rt.Binds), len(st.rt.Volumes)), strings.Join(mounts, ","))
-			add("egress", allowString(st.rt.Allow), allowString(st.rt.Allow)+" (via the app's proxy only)")
+			// Egress: observed from the running proxy's own arguments.
+			obsEgress, eerr := m.observeEgress(ctx, st.op.AppID)
+			if eerr != nil {
+				rep.Unresolved = append(rep.Unresolved, "egress could not be observed: "+eerr.Error())
+				add("egress", allowString(st.rt.Allow), "unknown")
+			} else {
+				add("egress", allowString(st.rt.Allow), obsEgress)
+				if obsEgress != allowString(st.rt.Allow) {
+					rep.Deviations = append(rep.Deviations, "observed egress "+obsEgress+" differs from approved "+allowString(st.rt.Allow))
+				}
+			}
 			for _, d := range engine.Verify(c, st.rt.Expect()) {
 				rep.Deviations = append(rep.Deviations, d)
 			}
 			if !c.Running {
 				rep.Deviations = append(rep.Deviations, "runtime is not running")
 			}
-			route := "none"
-			for _, g := range st.p.Grants {
-				if res, err := m.Reg.Get(g.ResourceID); err == nil && res.Kind == "credential" {
-					route = "credential injected: " + res.ID
-				}
+			// Route: which credential is actually injected, compared in memory.
+			obsRoute, rerr := m.observeRoute(ctx, st.rt)
+			if rerr != nil {
+				rep.Unresolved = append(rep.Unresolved, "provider route could not be observed: "+rerr.Error())
+				obsRoute = "unknown"
 			}
-			add("provider_route", routeExpect(st.op), route)
+			want := routeExpect(st.op)
+			add("provider_route", "at most "+want, obsRoute)
+			if obsRoute != "none" && obsRoute != "unknown" && obsRoute != want {
+				rep.Deviations = append(rep.Deviations, "observed credential "+obsRoute+" is not the authorised app route ("+want+")")
+			}
 		}
 	}
 	for _, ch := range st.p.Checks {
@@ -80,6 +94,64 @@ func routeExpect(op *Op) string {
 		return "credential injected: res_cred_" + *op.Request.AppRoutePolicy.RouteID
 	}
 	return "none"
+}
+
+// observeEgress reads the allowlist from the app's running egress proxy.
+func (m *Manager) observeEgress(ctx context.Context, app string) (string, error) {
+	ids, err := m.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelRole: "egress"})
+	if err != nil {
+		return "", err
+	}
+	if len(ids) == 0 {
+		return "no egress", nil
+	}
+	cs, err := m.E.Inspect(ctx, ids...)
+	if err != nil {
+		return "", err
+	}
+	var dests []sandbox.Allow
+	for _, c := range cs {
+		if !c.Running {
+			continue
+		}
+		for i := 0; i+1 < len(c.Args); i++ {
+			if c.Args[i] == "--allow" || c.Args[i] == "--allow-internal" {
+				dests = append(dests, sandbox.Allow{Dest: c.Args[i+1]})
+			}
+		}
+	}
+	return allowString(dests), nil
+}
+
+// observeRoute reports which credential resource is actually present in the
+// runtime's environment ("none" if no credential is injected).
+func (m *Manager) observeRoute(ctx context.Context, rt *Runtime) (string, error) {
+	if len(rt.CredentialEnv) == 0 {
+		return "none", nil
+	}
+	found := ""
+	for name, resID := range rt.CredentialEnv {
+		res, err := m.Reg.Get(resID)
+		if err != nil {
+			return "", err
+		}
+		val, ok, err := m.Secrets.Get(res.Location)
+		if err != nil || !ok {
+			return "", fmt.Errorf("credential %s is not stored", resID)
+		}
+		match, err := m.E.EnvMatches(ctx, rt.ContainerID, name, val)
+		if err != nil {
+			return "", err
+		}
+		if !match {
+			return "", fmt.Errorf("variable %s does not hold the granted credential", name)
+		}
+		if found != "" && found != "credential injected: "+resID {
+			return "", fmt.Errorf("more than one credential injected")
+		}
+		found = "credential injected: " + resID
+	}
+	return found, nil
 }
 
 func allowString(a []sandbox.Allow) string {
@@ -111,7 +183,7 @@ func (m *Manager) finishVerification(ctx context.Context, st *execState, rep *co
 	b, _ := contract.Encode(rep)
 	_, _, _ = m.S.DB.Exec(`INSERT INTO verification_report(operation_id,revision,body,result,at) VALUES(?,?,?,?,?)
 ON CONFLICT(operation_id,revision) DO UPDATE SET body=excluded.body, result=excluded.result, at=excluded.at`, st.op.ID, st.rev, b, rep.Result, store.Now())
-	if awaitingOwner && rep.Result == "blocked" && len(rep.Deviations) == 0 {
+	if awaitingOwner && rep.Result == "blocked" && len(rep.Deviations) == 0 && len(rep.Unresolved) == 0 {
 		m.step(st.op.ID, "awaiting_owner_observation")
 		return
 	}
@@ -389,6 +461,9 @@ func (m *Manager) policyRecheck(op *Op, p *contract.Proposal) error {
 	if err := m.privacyFor(op.AppID, p); err != nil {
 		return errf(403, "privacy", false, "%v", err)
 	}
+	if err := m.spendBound(context.Background(), op.Request, false); err != nil {
+		return err
+	}
 	if p.Estimates.AppCostMicros != nil && *p.Estimates.AppCostMicros > op.Request.Limits.SpendMaxMicros {
 		return errf(403, "spend", false, "estimated app spend exceeds the authorised allowance (%d µ%s)", op.Request.Limits.SpendMaxMicros, op.Request.Limits.Currency)
 	}
@@ -398,26 +473,62 @@ func (m *Manager) policyRecheck(op *Op, p *contract.Proposal) error {
 
 // cleanupOperation reconciles an operation's engine effects after
 // cancellation or for bounded cleanup: it removes containers labelled with
-// the operation (never volumes) and restores a prior runtime for updates.
-func (m *Manager) cleanupOperation(ctx context.Context, op *Op, cancelled bool) string {
-	ids, err := m.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelOperation: op.ID})
+// the operation (never volumes), then observes that none remain. complete is
+// false when the engine cannot be inspected or any removal is not observed;
+// callers must then keep the operation retryable rather than terminal. A
+// replaced runtime is restarted only when data compatibility is known.
+func (m *Manager) cleanupOperation(ctx context.Context, op *Op) (note string, complete bool) {
+	sel := map[string]string{engine.LabelManaged: "true", engine.LabelOperation: op.ID}
+	ids, err := m.E.ListContainers(ctx, sel)
 	if err != nil {
-		return "engine unavailable; effects could not be reconciled (" + err.Error() + ")"
+		return "the engine could not be inspected, so the operation's effects are not yet reconciled (" + err.Error() + ")", false
 	}
-	removed := 0
+	var failed []string
 	for _, id := range ids {
-		if err := m.E.Remove(ctx, id); err == nil {
-			removed++
+		if err := m.E.Remove(ctx, id); err != nil {
+			failed = append(failed, id+": "+err.Error())
 		}
 	}
-	note := fmt.Sprintf("%d operation-owned container(s) removed; data volumes kept.", removed)
+	left, err := m.E.ListContainers(ctx, sel)
+	if err != nil {
+		return "removal could not be observed (" + err.Error() + ")", false
+	}
+	if len(left) > 0 || len(failed) > 0 {
+		return fmt.Sprintf("%d operation-owned container(s) could not be removed: %s", len(left), strings.Join(failed, "; ")), false
+	}
+	note = fmt.Sprintf("%d operation-owned container(s) removed and none observed remaining; data volumes kept.", len(ids))
 	a, _ := m.S.DB.QueryRow("SELECT state FROM app WHERE id=?", op.AppID)
-	if prior := m.runtimeOf(op.AppID); prior != nil && op.Action != "install" && prior.OperationID != op.ID && a.Str("state") == "ready" {
-		if err := m.startRuntime(ctx, prior, prior.OperationID); err != nil {
-			note += " The prior runtime could not be restarted: " + err.Error()
-		} else {
-			note += " The prior runtime was restored."
+	prior := m.runtimeOf(op.AppID)
+	if prior == nil || op.Action == "install" || lifecycleActions[op.Action] || prior.OperationID == op.ID || a.Str("state") != "ready" {
+		return note, true
+	}
+	if m.newRuntimeTouchedData(op, prior) {
+		_, _, _ = m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), op.AppID)
+		return note + " The new version ran against the app's persistent data; the prior version was not restarted because compatibility is unknown. The app is stopped.", true
+	}
+	if err := m.startRuntime(ctx, prior, prior.OperationID); err != nil {
+		return note + " The prior runtime could not be restarted: " + err.Error(), true
+	}
+	return note + " The prior runtime was restored.", true
+}
+
+// newRuntimeTouchedData reports whether an operation's new runtime was
+// started (or may have been) with a writable volume shared with the prior.
+func (m *Manager) newRuntimeTouchedData(op *Op, prior *Runtime) bool {
+	rows, err := m.S.DB.Query("SELECT state FROM operation_step WHERE operation_id=? AND action='start_service'", op.ID)
+	if err != nil || len(rows) == 0 {
+		return err != nil
+	}
+	rt := m.opRuntime(op.ID, op.ApprovedRevision)
+	if rt == nil {
+		return true
+	}
+	for _, a := range rt.Volumes {
+		for _, b := range prior.Volumes {
+			if a.Name == b.Name && !a.ReadOnly {
+				return true
+			}
 		}
 	}
-	return note
+	return false
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/fetch"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
+	"github.com/alexchwong/ai-trial-lab/internal/registry"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
@@ -274,6 +275,18 @@ func TestInstallLifecycleEndToEnd(t *testing.T) {
 	if err != nil || r.Result != "pass" || len(man.RuntimeIDs) != 1 {
 		t.Fatalf("report %v %v", r, err)
 	}
+	// Audit: egress and route are observed, not copied from the plan.
+	obs := map[string]string{}
+	for _, o := range r.Observations {
+		obs[o.Property] = o.Observed
+	}
+	if obs["egress"] != "no egress" || obs["provider_route"] != "none" {
+		t.Fatalf("observations %v", obs)
+	}
+	// Audit: a non-private app never receives private work.
+	if _, err := h.m.PrivateEligible(context.Background(), app); err == nil || !strings.Contains(err.Error(), "not_private") {
+		t.Fatalf("non-private app eligible: %v", err)
+	}
 	gs, _ := h.m.Reg.Grants(app, "", "committed")
 	if len(gs) != 3 || gs[0].RuntimeIdentity != man.RuntimeIDs[0] {
 		t.Fatalf("committed grants %+v", gs)
@@ -315,7 +328,8 @@ func TestInstallLifecycleEndToEnd(t *testing.T) {
 	}
 	// Model-assisted work is blocked on the disabled route, with the reason.
 	if _, _, err := h.m.Create("k2", mustBody(map[string]any{"action": "update", "app_id": app, "goal": "update", "installer_route_id": h.route.ID,
-		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{}, "checks": []any{}})); err == nil ||
+		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{},
+		"checks": []map[string]any{{"id": "c1", "feature": "echo", "mandatory": true, "kind": "http", "fixture": "GET /", "expected": "HTTP 200 containing Hostname", "http": nil, "cli": nil}}})); err == nil ||
 		!strings.Contains(err.Error(), "route is disabled") {
 		t.Fatalf("disabled route used: %v", err)
 	}
@@ -585,9 +599,151 @@ func TestOneActiveMutationAndUnenforceableCeiling(t *testing.T) {
 	}
 	w := int64(10)
 	b, _ := json.Marshal(map[string]any{"action": "install", "name": "x", "official_url": h.base, "goal": "g", "installer_route_id": h.route.ID,
-		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{}, "checks": []any{},
+		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{},
+		"checks": []map[string]any{{"id": "c1", "feature": "f", "mandatory": true, "kind": "http", "fixture": "GET /", "expected": "200", "http": nil, "cli": nil}},
 		"limits": map[string]any{"memory_max_bytes": nil, "cpu_max_millis": nil, "duration_max_seconds": nil, "download_max_bytes": nil, "writable_max_bytes": w, "spend_max_micros": 0, "currency": "USD"}})
 	if _, _, err := h.m.Create("k9", b); err == nil || !strings.Contains(err.Error(), "ceiling_unenforceable") {
 		t.Fatalf("unenforceable ceiling accepted: %v", err)
+	}
+}
+
+// Audit regression: an install request with no functional check is refused
+// before any research, so it can never reach ready.
+func TestZeroFunctionalChecksRefused(t *testing.T) {
+	h := newHarness(t)
+	b := mustBody(map[string]any{"action": "install", "name": "x", "official_url": h.base, "goal": "g", "installer_route_id": h.route.ID,
+		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{}, "checks": []any{}})
+	if _, _, err := h.m.Create("k", b); err == nil || !strings.Contains(err.Error(), "mandatory functional check") {
+		t.Fatalf("zero-check install accepted: %v", err)
+	}
+}
+
+// Audit regression: cancellation with the engine unavailable is not
+// terminal; it stays interrupted and retryable until cleanup is observed.
+func TestCancelWithEngineDownStaysPending(t *testing.T) {
+	h := newHarness(t)
+	op := h.create("k", nil)
+	op = h.waitState(op.ID, AwaitingApproval)
+	h.fe.Down = true
+	c, err := h.m.Cancel(op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.State != Interrupted || c.Error == nil || c.Error.Code != "cancel_pending_reconciliation" || !c.Error.Retryable {
+		t.Fatalf("cancel with engine down: %s %+v", c.State, c.Error)
+	}
+	if gs, _ := h.m.Reg.Grants("", op.ID, "proposed", "provisional"); len(gs) != 0 {
+		t.Fatal("authority not revoked while reconciliation is pending")
+	}
+	h.fe.Down = false
+	c, err = h.m.Cancel(op.ID)
+	if err != nil || c.State != Cancelled {
+		t.Fatalf("cancel after engine recovery: %v %+v", err, c)
+	}
+}
+
+// Audit regression: a pay-per-use route is blocked when the request
+// authorises no spend, or when the provider cap exceeds the allowance.
+func TestPaidRouteNeedsEnforceableAllowance(t *testing.T) {
+	h := newHarness(t)
+	r, _ := h.m.Routes.Create(routes.OpenRouter, "OR", "x/y", "")
+	h.m.Routes.Record(r.ID, "functional_call", "pass", "", routes.Verified)
+	rem := int64(5_000_000)
+	h.m.Routes.SetCap(r.ID, &routes.Cap{Verified: true, LimitMicros: 10_000_000, RemainingMicros: &rem, CheckedAt: store.Now(), Currency: "USD"})
+	h.m.Routes.Enable(r.ID, true)
+	h.m.Routes.Approve(r.ID, "installer", true)
+	body := func(spend int64) []byte {
+		return mustBody(map[string]any{"action": "install", "name": "x", "official_url": h.base, "goal": "g", "installer_route_id": r.ID,
+			"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{},
+			"checks": []map[string]any{{"id": "c1", "feature": "f", "mandatory": true, "kind": "http", "fixture": "GET /", "expected": "200", "http": nil, "cli": nil}},
+			"limits": map[string]any{"memory_max_bytes": nil, "cpu_max_millis": nil, "duration_max_seconds": 600, "download_max_bytes": nil, "writable_max_bytes": nil, "spend_max_micros": spend, "currency": "USD"}})
+	}
+	if _, _, err := h.m.Create("k0", body(0)); err == nil || !strings.Contains(err.Error(), "spend_not_authorised") {
+		t.Fatalf("zero allowance accepted: %v", err)
+	}
+	if _, _, err := h.m.Create("k1", body(1_000_000)); err == nil || !strings.Contains(err.Error(), "spend_unenforceable") {
+		t.Fatalf("allowance below the provider cap accepted: %v", err)
+	}
+	if _, _, err := h.m.Create("k2", body(5_000_000)); err != nil {
+		t.Fatalf("enforceable allowance refused: %v", err)
+	}
+}
+
+// Audit regression: the download ceiling is enforced from registry-resolved
+// sizes; when the registry cannot be read the ceiling is refused, whatever
+// size the proposal claims.
+func TestDownloadCeilingNeedsRegistrySizes(t *testing.T) {
+	h := newHarness(t)
+	h.m.Registry = registry.Client{HTTP: &http.Client{Transport: failTransport{}}}
+	ceiling := int64(10 << 20)
+	h.reply = func(p string) string {
+		return h.proposalJSON(p, func(pp map[string]any) { pp["limits"].(map[string]any)["download_max_bytes"] = ceiling })
+	}
+	op := h.create("k", nil)
+	op = h.waitState(op.ID, AwaitingApproval)
+	_, d, _, _ := h.m.Proposal(op.ID, op.Revision)
+	if _, err := h.m.Approve(op.ID, ApproveBody{Revision: op.Revision, Digest: d}); err == nil || !strings.Contains(err.Error(), "ceiling_unenforceable") {
+		t.Fatalf("ceiling enforced from proposal sizes: %v", err)
+	}
+}
+
+type failTransport struct{}
+
+func (failTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("registry unreachable")
+}
+
+// Audit regression: a failed update whose new version ran against the
+// app's persistent data does not restart the prior version blindly; the
+// app is left stopped for a recovery plan.
+func TestFailedUpdateWithSharedDataLeavesAppStopped(t *testing.T) {
+	h := newHarness(t)
+	op := h.create("k", nil)
+	op = h.waitState(op.ID, AwaitingApproval)
+	h.approve(op)
+	op = h.waitState(op.ID, Succeeded, Failed)
+	if op.State != Succeeded {
+		t.Fatalf("%+v", op.Error)
+	}
+	app := op.AppID
+	prior := h.m.runtimeOf(app)
+	h.httpRes = func([]string) (string, int) { return `{"status":500,"body":"broken"}`, 0 }
+	up, _, err := h.m.Create("u1", mustBody(map[string]any{"action": "update", "app_id": app, "goal": "update", "installer_route_id": h.route.ID,
+		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{h.inbox.ID},
+		"checks": []map[string]any{{"id": "c1", "feature": "echo", "mandatory": true, "kind": "http", "fixture": "GET /", "expected": "HTTP 200 containing Hostname", "http": nil, "cli": nil}}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	up = h.waitState(up.ID, AwaitingApproval)
+	h.approve(up)
+	up = h.waitState(up.ID, Failed)
+	if !strings.Contains(up.Error.Reason, "NOT restarted") {
+		t.Fatalf("%+v", up.Error)
+	}
+	a, _ := h.m.S.DB.QueryRow("SELECT state FROM app WHERE id=?", app)
+	if a.Str("state") != "stopped" || h.fe.Containers[prior.ContainerID] == nil || h.fe.Containers[prior.ContainerID].Running {
+		t.Fatalf("app %s; prior restarted despite unknown data compatibility", a.Str("state"))
+	}
+}
+
+// Audit regression: private eligibility is observed. A private install with
+// no egress is eligible; once an egress proxy appears it is not.
+func TestPrivateEligibilityObserved(t *testing.T) {
+	h := newHarness(t)
+	op := h.create("k", map[string]any{"private": true})
+	op = h.waitState(op.ID, AwaitingApproval)
+	h.approve(op)
+	op = h.waitState(op.ID, Succeeded, Failed)
+	if op.State != Succeeded {
+		t.Fatalf("%+v", op.Error)
+	}
+	if _, err := h.m.PrivateEligible(context.Background(), op.AppID); err != nil {
+		t.Fatalf("private app not eligible: %v", err)
+	}
+	if err := h.m.SB.EnsureEgress(context.Background(), op.AppID, "x", []sandbox.Allow{{Dest: "example.com:443"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.m.PrivateEligible(context.Background(), op.AppID); err == nil || !strings.Contains(err.Error(), "cloud_capable") {
+		t.Fatalf("egress-attached app still eligible: %v", err)
 	}
 }

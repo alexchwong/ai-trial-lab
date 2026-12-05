@@ -99,12 +99,13 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	h("POST "+p+"/bootstrap/plan", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PlanBootstrap(r.Context()) })
 	h("POST "+p+"/bootstrap/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
-			Digest string `json:"digest"`
+			Digest                 string `json:"digest"`
+			AcknowledgeUnqualified bool   `json:"acknowledge_unqualified"`
 		}
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
-		return l.BootStatus(), l.ApproveBootstrap(b.Digest)
+		return l.BootStatus(), l.ApproveBootstrap(b.Digest, b.AcknowledgeUnqualified)
 	})
 
 	// --- operations (spec §4 API) ---

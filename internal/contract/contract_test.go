@@ -111,7 +111,7 @@ func TestProposalValidation(t *testing.T) {
 	check(t, func(p map[string]any) {
 		p["resolved_artifacts"].([]any)[0].(map[string]any)["source"] = "ghcr.io/example/whoami:latest"
 	}, "without tag")
-	check(t, func(p map[string]any) { params(p, 1)["mounts"].([]any)[1].(map[string]any)["mode"] = "read_write" }, "no read_write grant")
+	check(t, func(p map[string]any) { params(p, 1)["mounts"].([]any)[1].(map[string]any)["mode"] = "read_write" }, "no runtime-scoped read_write grant")
 	check(t, func(p map[string]any) { params(p, 1)["mounts"].([]any)[1].(map[string]any)["target"] = "/etc/x" }, "reserved")
 	check(t, func(p map[string]any) { params(p, 1)["privileged"] = true }, "unknown field")
 	check(t, func(p map[string]any) {
@@ -148,8 +148,36 @@ func TestProposalValidation(t *testing.T) {
 	}, "not valid for a device")
 	check(t, func(p map[string]any) {
 		p["recovery"].(map[string]any)["irreversible_migration"] = true
-	}, "restorable backup")
+	}, "irreversible data migrations are blocked")
+	check(t, func(p map[string]any) {
+		p["recovery"].(map[string]any)["backup_resource_id"] = "res_in"
+	}, "backup resources are not supported")
+	// Audit: an operation-scoped grant cannot back a persistent mount.
+	check(t, func(p map[string]any) {
+		p["grants"].([]any)[1].(map[string]any)["scope"] = "operation"
+	}, "runtime-scoped read grant")
+	// Audit: a plan with no mandatory functional check never validates.
+	check(t, func(p map[string]any) {
+		p["checks"].([]any)[0].(map[string]any)["mandatory"] = false
+	}, "made optional")
 	check(t, func(p map[string]any) { params(p, 3)["check_id"] = "zz" }, "unknown check")
+}
+
+// Audit regression: a request with no mandatory functional check is refused,
+// and a report with no mandatory check can never be "pass".
+func TestFunctionalCheckRequired(t *testing.T) {
+	r := strings.Replace(validRequest(), `"mandatory":true`, `"mandatory":false`, 1)
+	if _, err := DecodeRequest([]byte(r)); err == nil || !strings.Contains(err.Error(), "at least one mandatory functional check") {
+		t.Fatalf("request without a mandatory check accepted: %v", err)
+	}
+	empty := Report{Checks: []CheckResult{}}
+	if empty.Overall() != "blocked" {
+		t.Fatal("a report with no mandatory check passed")
+	}
+	opt := Report{Checks: []CheckResult{{CheckID: "c", Mandatory: false, Outcome: "pass"}}}
+	if opt.Overall() != "blocked" {
+		t.Fatal("an optional-only report passed")
+	}
 }
 
 func TestStrictSyntax(t *testing.T) {

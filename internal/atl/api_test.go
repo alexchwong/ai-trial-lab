@@ -134,7 +134,8 @@ func TestAPIErrorsAndInventory(t *testing.T) {
 	}
 	// Unknown route → 403 policy denial (installer route blocked), never a fallback.
 	body := map[string]any{"action": "install", "name": "x", "official_url": "https://example.com", "goal": "g", "installer_route_id": "route_none",
-		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{}, "checks": []any{}}
+		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{},
+		"checks": []map[string]any{{"id": "c1", "feature": "f", "mandatory": true, "kind": "http", "fixture": "GET /", "expected": "200", "http": nil, "cli": nil}}}
 	if code := c.do("POST", "/api/v1/operations", body, map[string]string{"Idempotency-Key": "b"}, &e); code != 403 || e.Code != "installer_route_blocked" {
 		t.Fatalf("%d %+v", code, e)
 	}
@@ -208,4 +209,47 @@ func TestParseLlamaLogs(t *testing.T) {
 	if !strings.Contains(dev, "8060S") || n != 33 || total != 33 || build != "6000 (abc1234)" {
 		t.Fatalf("%q %d %d %q", dev, n, total, build)
 	}
+}
+
+// Audit regression: a fresh lab's qualification report issues no pass for
+// checks that were not exercised, and manual observations are bound to the
+// candidate and workload they were made on.
+func TestQualificationOnFreshLabHasNoUnsupportedPass(t *testing.T) {
+	c := newClient(t)
+	var rep QualReport
+	if code := c.do("POST", "/api/v1/qualification/run", nil, nil, &rep); code != 200 {
+		t.Fatalf("run: %d", code)
+	}
+	for _, k := range rep.Checks {
+		if k.Outcome == "pass" && k.ID != "engine_ready" {
+			t.Errorf("unexercised check passed: %s (%s)", k.ID, k.Observed)
+		}
+	}
+	cand, _ := rep.Software["candidate"].(map[string]any)
+	if cand == nil || cand["archive_note"] == nil && cand["archive_sha256"] == nil {
+		t.Fatalf("candidate identity missing: %v", rep.Software)
+	}
+	if code := c.do("POST", "/api/v1/qualification/observe", map[string]string{"check_id": "persistent_login", "outcome": "pass", "note": "ok"}, nil, nil); code != 200 {
+		t.Fatalf("observe: %d", code)
+	}
+	c.do("POST", "/api/v1/qualification/run", nil, nil, &rep)
+	if outcome(rep, "persistent_login") != "pass" {
+		t.Fatal("bound observation not reported")
+	}
+	old := SourceSHA
+	SourceSHA = "different-candidate"
+	defer func() { SourceSHA = old }()
+	c.do("POST", "/api/v1/qualification/run", nil, nil, &rep)
+	if outcome(rep, "persistent_login") != "untested" {
+		t.Fatal("observation reused on a different candidate")
+	}
+}
+
+func outcome(r QualReport, id string) string {
+	for _, k := range r.Checks {
+		if k.ID == id {
+			return k.Outcome
+		}
+	}
+	return ""
 }

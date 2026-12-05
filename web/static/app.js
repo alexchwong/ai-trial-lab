@@ -143,9 +143,11 @@ function pageSetup(bs) {
       el("dt", {}, "State locations"), el("dd", {}, p.state_locations.join("; "))),
       p.lock_qualified ? null : status(p.lock_note, "warn"),
       el("p", { class: "muted" }, "No model is contacted during setup. Choose the installer's model route in Settings afterwards; no paid route is enabled."));
+    const ack = p.lock_qualified ? null : el("input", { type: "checkbox" });
+    if (ack) planBox.append(el("label", { class: "check" }, ack, "I understand this OpenClaw version is not the tested lock and qualification cannot pass until it is"));
     const ap = el("button", { class: "primary", type: "button" }, "Approve download and start OpenClaw");
     ap.addEventListener("click", async () => {
-      const r = await act(planBox, () => api("POST", "/bootstrap/approve", { digest: p.digest }), "Setup started.");
+      const r = await act(planBox, () => api("POST", "/bootstrap/approve", { digest: p.digest, acknowledge_unqualified: ack ? ack.checked : false }), "Setup started.");
       if (r) pageSetup(await api("GET", "/bootstrap"));
     });
     planBox.append(ap);
@@ -376,6 +378,7 @@ async function requestForm(container, opts) {
   const mem = el("input", { type: "number", min: "0", placeholder: "MiB (optional)" });
   const dur = el("input", { type: "number", min: "60", value: "1800" });
   const dl = el("input", { type: "number", min: "0", placeholder: "MB (optional, enforced or refused)" });
+  const spend = el("input", { type: "number", min: "0", step: "0.01", value: "0" });
   const install = !opts.action || opts.action === "install";
   form.append(el("h3", {}, install ? "Assess and install" : opts.action + " " + opts.app.name));
   if (install) form.append(field("Name", name), field("Official URL", url, "Without a URL ATL uses an exact catalogue match or, if enabled, the web-search route; otherwise it asks you for the official URL."));
@@ -384,7 +387,8 @@ async function requestForm(container, opts) {
     el("fieldset", {}, el("legend", {}, "Resources you offer the app"), resBoxes.length ? resBoxes : el("p", { class: "muted" }, "No named folders or models yet (Workspace).")),
     el("label", { class: "check" }, priv, "Private workload (no internet, no cloud credentials, results in ATL's own view)"),
     el("fieldset", {}, el("legend", {}, "Functional check (required evidence)"), field("Feature", feature), field("Check kind", kind), field("Input fixture", fixture), field("Expected observable result", expected)),
-    el("details", {}, el("summary", {}, "Limits"), field("Memory ceiling (MiB)", mem), field("Operation duration (seconds)", dur), field("Download ceiling (MB)", dl)));
+    el("details", {}, el("summary", {}, "Limits"), field("Memory ceiling (MiB)", mem), field("Operation duration (seconds)", dur), field("Download ceiling (MB)", dl),
+      field("Spend allowance (USD)", spend, "Zero blocks pay-per-use routes. A pay-per-use key is usable only if its provider-enforced remaining cap is no larger than this allowance.")));
   const submit = el("button", { type: "submit", class: "primary" }, install ? "Start assessment" : "Ask the installer");
   form.append(submit);
   form.addEventListener("submit", async ev => {
@@ -395,7 +399,7 @@ async function requestForm(container, opts) {
       resource_ids: resBoxes.map(l => l.querySelector("input")).filter(c => c.checked).map(c => c.value),
       checks: [{ id: "c1", feature: feature.value, mandatory: true, kind: kind.value, fixture: fixture.value, expected: expected.value, http: null, cli: null }],
       limits: { memory_max_bytes: mem.value ? Number(mem.value) * 1048576 : null, cpu_max_millis: null, duration_max_seconds: Number(dur.value) || 1800,
-        download_max_bytes: dl.value ? Number(dl.value) * 1e6 : null, writable_max_bytes: null, spend_max_micros: 0, currency: "USD" },
+        download_max_bytes: dl.value ? Number(dl.value) * 1e6 : null, writable_max_bytes: null, spend_max_micros: Math.round((Number(spend.value) || 0) * 1e6), currency: "USD" },
       private: priv.checked };
     if (install) { body.name = name.value; body.official_url = url.value; } else { body.app_id = opts.app.id; }
     const r = await act(form, () => api("POST", "/operations", body, { "Idempotency-Key": form.dataset.key || (form.dataset.key = idem()) }), "Request accepted.");
@@ -569,7 +573,7 @@ function qualCard() {
     out.replaceChildren(el("table", {}, el("tr", {}, el("th", {}, "Check"), el("th", {}, "Outcome"), el("th", {}, "Observed")),
       r.checks.map(k => el("tr", {}, el("td", {}, k.title + (k.manual ? " (manual)" : "")), el("td", {}, badge(k.outcome, { pass: "ok", fail: "bad", blocked: "warn" }[k.outcome] || "")), el("td", {}, k.observed || "")))));
   });
-  const ids = ["persistent_login", "private_view_local_render", "exact_copy_disclosure", "gpu_inference_owner"];
+  const ids = ["persistent_login", "private_view_local_render", "exact_copy_disclosure", "gpu_inference_owner", "private_repair_release_controls"];
   const sel = el("select", {}, ids.map(i => el("option", { value: i }, i)));
   const note = el("input", { type: "text", "aria-label": "Observation note" });
   c.append(run, el("button", { type: "button", onclick: () => window.open("/api/v1/qualification/report", "_blank", "noopener") }, "Download report"),

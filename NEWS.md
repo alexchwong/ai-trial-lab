@@ -9,6 +9,7 @@
 - Separate installer and personal OpenClaw instances with their own state, credentials and network.
 - Model routes: ChatGPT subscription, experimental Claude subscription, local model and capped OpenRouter; no fallback.
 - Start, Stop and Remove keeping data work without any model route.
+- Pay-per-use routes need a spend allowance covering the key's provider-enforced remaining cap.
 - Private workloads run through ATL's own text view with no internet or cloud credentials.
 - Copy files with Preview, Confirm and Copy, bound to exact contents and recipients.
 - Register existing apps and HTTPS shortcuts at their real management level.

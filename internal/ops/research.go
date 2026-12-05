@@ -157,6 +157,11 @@ func (m *Manager) turnFailed(opID string, err error) {
 		m.fail(opID, Failed, "duration_exceeded", "the operation exceeded its approved duration")
 		return
 	}
+	var oe *Error
+	if errors.As(err, &oe) && strings.HasPrefix(oe.Code, "spend_") {
+		m.fail(opID, Blocked, oe.Code, oe.Reason)
+		return
+	}
 	m.fail(opID, Failed, "installer_turn_failed", err.Error())
 }
 
@@ -171,8 +176,12 @@ func (m *Manager) turn(ctx context.Context, opID string, route routes.Route, mod
 	if !pf.OK || pf.Route.ID != route.ID {
 		return nil, fmt.Errorf("installer route no longer allowed: %s", strings.Join(pf.Reasons, "; "))
 	}
-	if op, _ := m.Get(opID); op == nil || !Active(op.State) {
+	op, _ := m.Get(opID)
+	if op == nil || !Active(op.State) {
 		return nil, context.Canceled
+	}
+	if err := m.spendBound(ctx, op.Request, true); err != nil {
+		return nil, err
 	}
 	res, err := m.OC.Turn(ctx, installer.InstanceFor(installer.Installer), opID, model, 300*time.Second, msg)
 	basis := map[string]string{routes.ChatGPT: "subscription", routes.Claude: "unknown", routes.Local: "none", routes.OpenRouter: "unknown"}[route.Kind]
@@ -510,4 +519,54 @@ func (m *Manager) ownerURL(opID string) string {
 		}
 	}
 	return ""
+}
+
+// spendBound enforces the operation's spend allowance before any paid call.
+// A shared provider-key balance is not a per-operation ceiling, so a paid
+// route is usable only when its provider-enforced remaining cap (re-read
+// from the provider when refresh is true) cannot exceed the allowance; with
+// several paid routes their remaining caps together must fit. Otherwise the
+// route is blocked for this request.
+func (m *Manager) spendBound(ctx context.Context, req *contract.Request, refresh bool) error {
+	ids := []string{req.InstallerRouteID}
+	if req.AppRoutePolicy.RouteID != nil && *req.AppRoutePolicy.RouteID != req.InstallerRouteID {
+		ids = append(ids, *req.AppRoutePolicy.RouteID)
+	}
+	var total int64
+	paid := false
+	for _, id := range ids {
+		r, err := m.Routes.Get(id)
+		if err != nil || r.Kind != routes.OpenRouter {
+			continue
+		}
+		paid = true
+		if refresh {
+			key, ok, err := m.Secrets.Get(r.SecretName)
+			if err != nil || !ok {
+				return errf(403, "spend_unenforceable", false, "the OpenRouter key for %s is not stored", r.Label)
+			}
+			c, err := m.Routes.CheckOpenRouterKey(ctx, key)
+			if err != nil {
+				return errf(403, "spend_unenforceable", true, "the provider cap for %s could not be read: %v", r.Label, err)
+			}
+			if r, err = m.Routes.SetCap(id, c); err != nil {
+				return err
+			}
+		}
+		if r.Cap == nil || !r.Cap.Verified || r.Cap.RemainingMicros == nil || routes.QuotaStateOf(r.Cap, m.now()) != routes.QuotaKnown {
+			return errf(403, "spend_unenforceable", false, "%s has no current provider-reported remaining cap, so spend cannot be bounded", r.Label)
+		}
+		total += *r.Cap.RemainingMicros
+	}
+	if !paid {
+		return nil
+	}
+	if req.Limits.SpendMaxMicros <= 0 {
+		return errf(403, "spend_not_authorised", false, "a pay-per-use route is selected but this request authorises no spend; authorise an allowance at least as large as the key's remaining cap, or choose a subscription or local route")
+	}
+	if total > req.Limits.SpendMaxMicros {
+		return errf(403, "spend_unenforceable", false, "the provider-enforced remaining cap (%d µ%s) exceeds the authorised allowance (%d µ%s); lower the key's limit at the provider or raise the allowance",
+			total, req.Limits.Currency, req.Limits.SpendMaxMicros, req.Limits.Currency)
+	}
+	return nil
 }

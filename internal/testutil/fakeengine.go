@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 )
@@ -33,6 +34,8 @@ type FakeContainer struct {
 	Mounts          []map[string]any
 	Devices         []string
 	Ports           []string
+	Cmd             []string // argv after the image
+	Env             []string // NAME=value from --env-file
 }
 
 // FakeEngine emulates the docker CLI subset ATL uses.
@@ -252,6 +255,14 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		}
 		return []byte(strings.Join(ids, "\n")), nil, nil
 	case "container":
+		if len(args) > 4 && args[2] == "--format" {
+			c := f.find(args[4])
+			if c == nil {
+				return nil, nil, errors.New("No such container")
+			}
+			b, _ := json.Marshal(c.Env)
+			return b, nil, nil
+		}
 		var out []map[string]any
 		for _, id := range args[2:] {
 			c := f.find(id)
@@ -326,12 +337,21 @@ func (f *FakeEngine) parseCreate(args []string) (*FakeContainer, string, []strin
 			c.Ports = append(c.Ports, p[0]+":"+p[1]+"->"+p[2]+"/tcp")
 		case "--cap-add":
 			c.CapAdd = append(c.CapAdd, v)
+		case "--env-file":
+			if b, err := os.ReadFile(v); err == nil {
+				for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+					if l != "" {
+						c.Env = append(c.Env, l)
+					}
+				}
+			}
 		}
 	}
 	if i >= len(args) {
 		return nil, "", nil, errors.New("no image")
 	}
 	c.Image = args[i]
+	c.Cmd = append([]string{}, args[i+1:]...)
 	return c, args[i], args[i+1:], nil
 }
 
@@ -358,8 +378,8 @@ func (f *FakeEngine) inspect(c *FakeContainer) map[string]any {
 	if imageID == "" {
 		imageID = "sha256:local"
 	}
-	return map[string]any{"Id": c.ID, "Name": "/" + c.Name, "Image": imageID,
-		"Config": map[string]any{"Image": c.Image, "Labels": c.Labels},
+	return map[string]any{"Id": c.ID, "Name": "/" + c.Name, "Image": imageID, "Args": c.Cmd,
+		"Config": map[string]any{"Image": c.Image, "Labels": c.Labels, "Env": c.Env},
 		"State":  map[string]any{"Status": status, "Running": c.Running},
 		"HostConfig": map[string]any{"Privileged": c.Privileged, "CapAdd": c.CapAdd, "CapDrop": []string{"ALL"},
 			"SecurityOpt": []string{"no-new-privileges:true"}, "ReadonlyRootfs": c.ReadOnly, "NetworkMode": c.Networks[0],
