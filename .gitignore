@@ -1,0 +1,15 @@
+/dist/
+*.test
+*.out
+coverage.*
+.DS_Store
+.idea/
+.vscode/
+/ailab
+/ailab-helper
+/ailab-win
+/ailab-win.exe
+.env
+*.db
+*.db-wal
+*.db-shm

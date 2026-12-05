@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Start AI Lab
+Comment=Open the AI Trial Lab
+# %k is this file's own path, so the launcher works from the extracted release folder.
+Exec=sh -c 'cd "$(dirname "%k")" && exec ./ailab start'
+Terminal=false
+Categories=Utility;

@@ -1,0 +1,368 @@
+// Package testutil provides a fake docker CLI for orchestration tests. It
+// parses the argv ATL generates so verification sees real output, but it is
+// not evidence of engine behaviour (DEVEL.md T3).
+package testutil
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+)
+
+// ExitError carries a process exit status.
+type ExitError struct{ Code int }
+
+func (e ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code) }
+
+// ExitCode implements the engine's exit-code interface.
+func (e ExitError) ExitCode() int { return e.Code }
+
+// FakeContainer is one container's configuration as created.
+type FakeContainer struct {
+	ID, Name, Image string
+	Args            []string
+	Labels          map[string]string
+	Running         bool
+	ReadOnly        bool
+	Privileged      bool
+	CapAdd          []string
+	Networks        []string
+	Mounts          []map[string]any
+	Devices         []string
+	Ports           []string
+}
+
+// FakeEngine emulates the docker CLI subset ATL uses.
+type FakeEngine struct {
+	mu         sync.Mutex
+	Calls      [][]string
+	Images     map[string]string // ref → image ID
+	Containers map[string]*FakeContainer
+	Networks   map[string]bool
+	Volumes    map[string]map[string]string
+	Version    string
+	n          int
+	// Exec handles `docker exec`: return output and exit code.
+	Exec func(c *FakeContainer, argv []string, stdin []byte) (string, int)
+	// RunOnce handles `docker run --rm` (helper calls).
+	RunOnce func(network string, argv []string) (string, int)
+	// FailPull makes pulls fail; Tamper mutates a container after create.
+	FailPull bool
+	Tamper   func(c *FakeContainer)
+	Down     bool
+}
+
+// NewFakeEngine returns an empty fake engine.
+func NewFakeEngine() *FakeEngine {
+	return &FakeEngine{Images: map[string]string{}, Containers: map[string]*FakeContainer{}, Networks: map[string]bool{},
+		Volumes: map[string]map[string]string{}, Version: "29.1.0"}
+}
+
+func (f *FakeEngine) find(ref string) *FakeContainer {
+	if c, ok := f.Containers[ref]; ok {
+		return c
+	}
+	for _, c := range f.Containers {
+		if c.Name == ref {
+			return c
+		}
+	}
+	return nil
+}
+
+// CallsWith counts calls whose argv starts with prefix.
+func (f *FakeEngine) CallsWith(prefix ...string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.Calls {
+		if len(c) >= len(prefix) && strings.Join(c[:len(prefix)], " ") == strings.Join(prefix, " ") {
+			n++
+		}
+	}
+	return n
+}
+
+// Run implements engine.Runner.
+func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byte, []byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Calls = append(f.Calls, append([]string(nil), args...))
+	if f.Down {
+		return nil, nil, errors.New("engine not reachable")
+	}
+	switch args[0] {
+	case "version":
+		return []byte(fmt.Sprintf(`{"Server":{"Version":%q,"Os":"linux","Arch":"amd64"}}`, f.Version)), nil, nil
+	case "context":
+		return []byte("default|unix:///var/run/docker.sock\n"), nil, nil
+	case "pull":
+		if f.FailPull {
+			return nil, nil, errors.New("pull failed")
+		}
+		ref := args[len(args)-1]
+		f.Images[ref] = "sha256:img" + strings.Split(ref, "@sha256:")[1][:12]
+		return nil, nil, nil
+	case "import":
+		f.Images[args[len(args)-1]] = "sha256:imported"
+		return nil, nil, nil
+	case "image":
+		ref := args[len(args)-1]
+		if id, ok := f.Images[ref]; ok {
+			return []byte(id + "|1000\n"), nil, nil
+		}
+		return nil, nil, errors.New("No such image: " + ref)
+	case "network":
+		switch args[1] {
+		case "inspect":
+			if f.Networks[args[len(args)-1]] {
+				return []byte(args[len(args)-1]), nil, nil
+			}
+			return nil, nil, errors.New("no such network")
+		case "create":
+			f.Networks[args[len(args)-1]] = true
+		case "rm":
+			delete(f.Networks, args[len(args)-1])
+		case "connect":
+			if c := f.find(args[len(args)-1]); c != nil {
+				c.Networks = append(c.Networks, args[len(args)-2])
+			}
+		case "disconnect":
+			if c := f.find(args[len(args)-1]); c != nil {
+				var keep []string
+				for _, n := range c.Networks {
+					if n != args[len(args)-2] {
+						keep = append(keep, n)
+					}
+				}
+				c.Networks = keep
+			}
+		}
+		return nil, nil, nil
+	case "volume":
+		name := args[len(args)-1]
+		switch args[1] {
+		case "inspect":
+			l, ok := f.Volumes[name]
+			if !ok {
+				return nil, nil, errors.New("no such volume")
+			}
+			if strings.Contains(strings.Join(args, " "), "json .Labels") {
+				b, _ := json.Marshal(l)
+				return b, nil, nil
+			}
+			return []byte(name), nil, nil
+		case "create":
+			l := map[string]string{}
+			for i := 2; i < len(args)-1; i++ {
+				if args[i] == "--label" {
+					k, v, _ := strings.Cut(args[i+1], "=")
+					l[k] = v
+				}
+			}
+			f.Volumes[name] = l
+		case "rm":
+			delete(f.Volumes, name)
+		}
+		return nil, nil, nil
+	case "create", "run":
+		c, image, argv, err := f.parseCreate(args)
+		if err != nil {
+			return nil, nil, err
+		}
+		if args[0] == "run" {
+			if f.RunOnce == nil {
+				return nil, nil, errors.New("no run handler")
+			}
+			out, code := f.RunOnce(c.Networks[0], argv)
+			if code != 0 {
+				return []byte(out), nil, ExitError{code}
+			}
+			return []byte(out), nil, nil
+		}
+		if _, ok := f.Images[image]; !ok && !strings.HasPrefix(image, "atl/") {
+			return nil, nil, errors.New("No such image: " + image)
+		}
+		if f.find(c.Name) != nil {
+			return nil, nil, errors.New("Conflict. The container name is already in use")
+		}
+		f.n++
+		c.ID = fmt.Sprintf("c%04d", f.n)
+		f.Containers[c.ID] = c
+		if f.Tamper != nil {
+			f.Tamper(c)
+		}
+		return []byte(c.ID + "\n"), nil, nil
+	case "start", "stop", "rm":
+		c := f.find(args[len(args)-1])
+		if c == nil {
+			if args[0] == "rm" {
+				return nil, nil, nil
+			}
+			return nil, nil, errors.New("No such container")
+		}
+		switch args[0] {
+		case "start":
+			c.Running = true
+		case "stop":
+			c.Running = false
+		case "rm":
+			delete(f.Containers, c.ID)
+		}
+		return nil, nil, nil
+	case "exec":
+		i := 1
+		if args[1] == "-i" {
+			i = 2
+		}
+		c := f.find(args[i])
+		if c == nil || !c.Running {
+			return nil, nil, errors.New("container not running")
+		}
+		if f.Exec == nil {
+			return nil, nil, ExitError{127}
+		}
+		out, code := f.Exec(c, args[i+1:], stdin)
+		if code != 0 {
+			return []byte(out), nil, ExitError{code}
+		}
+		return []byte(out), nil, nil
+	case "ps":
+		var ids []string
+		var filters []string
+		for i := 0; i < len(args); i++ {
+			if args[i] == "--filter" {
+				filters = append(filters, strings.TrimPrefix(args[i+1], "label="))
+			}
+		}
+		for id, c := range f.Containers {
+			ok := true
+			for _, fl := range filters {
+				k, v, _ := strings.Cut(fl, "=")
+				if c.Labels[k] != v {
+					ok = false
+				}
+			}
+			if ok {
+				ids = append(ids, id)
+			}
+		}
+		return []byte(strings.Join(ids, "\n")), nil, nil
+	case "container":
+		var out []map[string]any
+		for _, id := range args[2:] {
+			c := f.find(id)
+			if c == nil {
+				return nil, nil, errors.New("No such container: " + id)
+			}
+			out = append(out, f.inspect(c))
+		}
+		b, _ := json.Marshal(out)
+		return b, nil, nil
+	}
+	return nil, nil, fmt.Errorf("fake engine: unsupported %v", args)
+}
+
+func (f *FakeEngine) parseCreate(args []string) (*FakeContainer, string, []string, error) {
+	c := &FakeContainer{Args: args, Labels: map[string]string{}}
+	i := 1
+	if args[0] == "run" {
+		i = 2
+	}
+	for ; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "--") {
+			break
+		}
+		switch a {
+		case "--read-only":
+			c.ReadOnly = true
+			continue
+		case "--init":
+			continue
+		case "--privileged":
+			c.Privileged = true
+			continue
+		}
+		v := args[i+1]
+		i++
+		switch a {
+		case "--name":
+			c.Name = v
+		case "--network":
+			c.Networks = append(c.Networks, v)
+		case "--label":
+			k, val, _ := strings.Cut(v, "=")
+			c.Labels[k] = val
+		case "--mount":
+			m := map[string]any{"RW": true}
+			for _, kv := range strings.Split(v, ",") {
+				k, val, _ := strings.Cut(kv, "=")
+				switch k {
+				case "type":
+					m["Type"] = val
+				case "source":
+					m["Source"] = val
+					m["Name"] = val
+				case "target":
+					m["Destination"] = val
+				case "readonly":
+					m["RW"] = false
+				}
+			}
+			if m["Type"] == "bind" {
+				delete(m, "Name")
+			} else {
+				m["Source"] = "/var/lib/docker/volumes/" + m["Name"].(string)
+			}
+			c.Mounts = append(c.Mounts, m)
+		case "--device":
+			c.Devices = append(c.Devices, strings.Split(v, ":")[0])
+		case "--publish":
+			p := strings.Split(strings.TrimSuffix(v, "/tcp"), ":")
+			c.Ports = append(c.Ports, p[0]+":"+p[1]+"->"+p[2]+"/tcp")
+		case "--cap-add":
+			c.CapAdd = append(c.CapAdd, v)
+		}
+	}
+	if i >= len(args) {
+		return nil, "", nil, errors.New("no image")
+	}
+	c.Image = args[i]
+	return c, args[i], args[i+1:], nil
+}
+
+func (f *FakeEngine) inspect(c *FakeContainer) map[string]any {
+	nets := map[string]any{}
+	for _, n := range c.Networks {
+		nets[n] = map[string]any{}
+	}
+	var devs []map[string]any
+	for _, d := range c.Devices {
+		devs = append(devs, map[string]any{"PathOnHost": d})
+	}
+	pb := map[string]any{}
+	for _, p := range c.Ports {
+		hp, cp, _ := strings.Cut(p, "->")
+		ip, port, _ := strings.Cut(hp, ":")
+		pb[cp] = []map[string]any{{"HostIp": ip, "HostPort": port}}
+	}
+	status := "created"
+	if c.Running {
+		status = "running"
+	}
+	imageID := f.Images[c.Image]
+	if imageID == "" {
+		imageID = "sha256:local"
+	}
+	return map[string]any{"Id": c.ID, "Name": "/" + c.Name, "Image": imageID,
+		"Config": map[string]any{"Image": c.Image, "Labels": c.Labels},
+		"State":  map[string]any{"Status": status, "Running": c.Running},
+		"HostConfig": map[string]any{"Privileged": c.Privileged, "CapAdd": c.CapAdd, "CapDrop": []string{"ALL"},
+			"SecurityOpt": []string{"no-new-privileges:true"}, "ReadonlyRootfs": c.ReadOnly, "NetworkMode": c.Networks[0],
+			"Devices": devs, "PortBindings": pb},
+		"Mounts": c.Mounts, "NetworkSettings": map[string]any{"Networks": nets}}
+}

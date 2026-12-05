@@ -1,0 +1,88 @@
+# Development rules for AI Trial Lab (ATL) 0.1.x
+
+Read this file before changing the repository. It owns development rules, safety invariants and the
+one-command checks. The specification is `docs/ATL_Redo_Technical_Specification_v1.3.md.txt`; change
+it only on owner instruction. `AGENTS.md`, `CLAUDE.md` and `.clinerules` point here.
+
+## Documents
+
+| Document | Owns |
+| --- | --- |
+| `README.md` | User installation, operation and limitations. |
+| `docs/Owner_Guide.md.txt` | The illustrated owner walkthrough. |
+| `docs/architecture.md` | Component map and behaviour contracts. |
+| `docs/releases.md` | Release procedure (build, qualify, merge, publish). |
+| `docs/STATUS.md` | Archive SHA, reuse provenance, trial configuration, qualification evidence, outstanding owner decisions. |
+| `NEWS.md` | Newest version first; one user-visible change per bullet, at most 20 words. Published sections are immutable. |
+
+Update the owning document in the same change as the behaviour it describes.
+
+## Workflow
+
+- One writer on `devel`; otherwise use task branches. No history rewrite, force-push or destructive
+  cleanup. Identify work performed on behalf of alexchwong in commit messages.
+- Commit, push and open pull requests only as the owner authorises. Changes to `main`, tags,
+  publication and version bumps need owner approval. `VERSION` is the single version source.
+- Make the smallest change that satisfies the specification. Report new dependencies, scope changes
+  and specification departures to the owner. **No third-party Go modules** without owner approval.
+- Never weaken a check to obtain a pass; report checks as passed, failed, blocked or not run.
+
+## Checks
+
+Go 1.24, gcc and the system SQLite development library (`libsqlite3-dev` on Debian/Ubuntu).
+
+```bash
+scripts/check.sh                 # offline gate: gofmt, vet (incl. Windows launcher), tests, contract schemas, race
+scripts/check.sh --integration   # adds the real-Docker sandbox suite (local Docker Engine; no registry, no model)
+AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" linux-amd64 windows-amd64
+python3 scripts/check_artifact.py dist/*.zip          # layout, manifest, checksums, no credentials (clean tree)
+```
+
+UI changes must be checked in a real browser (headless Chrome is sufficient) at desktop and 375 px
+width for console errors, CSP violations and horizontal overflow; report if that was not possible.
+
+## Platform rules
+
+- `cmd/ailab` runs on Linux, macOS and inside the lab's WSL distro. `cmd/ailab-win` stays on Windows,
+  builds with `CGO_ENABLED=0` and uses no cgo or third-party modules. `cmd/ailab-helper` builds with
+  `CGO_ENABLED=0` (it runs in a `docker import`ed image with no libc).
+- A Linux pass is not evidence for macOS or Windows. Never interpolate paths or user input into
+  shell or PowerShell strings.
+
+## Safety invariants (spec §2, §4–§6)
+
+- Only the supervisor has engine access. The installer OpenClaw proposes; it never executes,
+  approves, reads secrets, changes grants or transfers files. No host tools are exposed through
+  model output.
+- Every effect runs from an approved proposal revision whose exact stored bytes and SHA-256 digest
+  the approval binds (`internal/ops`). Approval is consumed atomically; superseded revisions,
+  changed artifacts, stale grants and consumed approvals are refused. One active mutation per app
+  (also enforced by a unique index).
+- Contracts are decoded strictly (`internal/contract`): unknown fields, duplicate keys, missing
+  required fields, unsupported versions, bad enums, negative limits, invalid references and cyclic
+  dependencies are rejected. Unknown permissions never authorise execution.
+- Containers come only from `engine.Spec` → `engine.CreateArgs`: cap-drop ALL, no-new-privileges,
+  read-only root, tmpfs `/tmp`, per-app internal network, digest-pinned or local `atl/` images,
+  labelled ownership, loopback-only publication, GPU device allowlist. Never add privileged mode,
+  host namespaces, engine sockets, arbitrary host mounts or host command strings.
+- Mounts, devices and destinations derive from the resource registry (`internal/resources`).
+  Private resources are never reachable by a cloud-capable runtime; private runtimes have no egress
+  and no cloud credentials.
+- Egress only through the per-app helper proxy with an explicit allowlist; every connection's
+  resolved address is revalidated. Public fetches (`internal/fetch`) refuse non-HTTPS, credentials
+  in URLs, and local, private and metadata addresses on every redirect.
+- Journal intent before each side effect; reconcile against labelled engine objects on restart;
+  never replay uncertain effects. Never delete volumes, models or folders except through the
+  deterministic delete-data preview and confirmation.
+- No route falls back to another. Paid routes start disabled; OpenRouter needs a verified
+  provider-reported cap; Claude subscription billing is experimental and unknown.
+- Secrets live only in `secrets.env` and are injected as engine env files, never in argv, the
+  database, logs, reports or the approval UI. Redact with `internal/redact`.
+
+## Tests
+
+- Add a regression test for each fixed defect at the lowest layer that reproduces it.
+- Security and lifecycle behaviour needs behavioural tests. `internal/testutil.FakeEngine` is for
+  orchestration logic only and is not evidence of engine behaviour; use `integration/` when the
+  property depends on Docker.
+- Do not add tests that only check documentation content.

@@ -1,0 +1,136 @@
+{
+ "$id": "https://github.com/alexchwong/ai-trial-lab/schema/v1/verification_report.json",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "additionalProperties": false,
+ "properties": {
+  "checks": {
+   "items": {
+    "additionalProperties": false,
+    "properties": {
+     "at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "check_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+      "type": "string"
+     },
+     "evidence_ref": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "expected": {
+      "type": "string"
+     },
+     "mandatory": {
+      "type": "boolean"
+     },
+     "observed": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "outcome": {
+      "enum": [
+       "pass",
+       "fail",
+       "blocked",
+       "untested"
+      ]
+     }
+    },
+    "required": [
+     "at",
+     "check_id",
+     "evidence_ref",
+     "expected",
+     "mandatory",
+     "observed",
+     "outcome"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "deviations": {
+   "items": {
+    "type": "string"
+   },
+   "type": "array"
+  },
+  "observations": {
+   "items": {
+    "additionalProperties": false,
+    "properties": {
+     "at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "expected": {
+      "type": "string"
+     },
+     "observed": {
+      "type": "string"
+     },
+     "property": {
+      "type": "string"
+     },
+     "subject": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "at",
+     "expected",
+     "observed",
+     "property",
+     "subject"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "operation_id": {
+   "maxLength": 128,
+   "minLength": 1,
+   "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+   "type": "string"
+  },
+  "result": {
+   "enum": [
+    "pass",
+    "fail",
+    "blocked"
+   ]
+  },
+  "revision": {
+   "minimum": 1,
+   "type": "integer"
+  },
+  "schema_version": {
+   "const": "atl.verification/1"
+  },
+  "unresolved": {
+   "items": {
+    "type": "string"
+   },
+   "type": "array"
+  }
+ },
+ "required": [
+  "checks",
+  "deviations",
+  "observations",
+  "operation_id",
+  "result",
+  "revision",
+  "schema_version",
+  "unresolved"
+ ],
+ "type": "object"
+}

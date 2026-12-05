@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Trial Lab</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <h1>AI Trial Lab</h1>
+  <nav aria-label="Pages">
+    <button type="button" data-page="apps">My apps</button>
+    <button type="button" data-page="discover">Discover</button>
+    <button type="button" data-page="workspace">Workspace</button>
+    <button type="button" data-page="settings">Settings</button>
+  </nav>
+  <span id="version" class="muted"></span>
+</header>
+<div id="live" class="visually-hidden" role="status" aria-live="polite"></div>
+<main id="main" tabindex="-1"></main>
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <form method="dialog" class="dialog-body">
+    <h2 id="dialog-title"></h2>
+    <div id="dialog-content"></div>
+    <div class="row end" id="dialog-actions"></div>
+  </form>
+</dialog>
+</body>
+</html>

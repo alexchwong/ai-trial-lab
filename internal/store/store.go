@@ -1,0 +1,273 @@
+// Package store owns ATL's SQLite metadata (spec v1.3 §5): requests,
+// immutable proposals, approvals, operations, per-step intent and results,
+// manifests, verification reports, resources and grants, route references and
+// transfer receipts. Credentials and OAuth state stay outside the database.
+package store
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
+)
+
+// SchemaVersion is the current schema version stored in PRAGMA user_version.
+var SchemaVersion = 1
+
+var migrations = map[int]string{
+	1: `
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE app (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, target_json TEXT NOT NULL,
+  management_kind TEXT NOT NULL CHECK(management_kind IN ('managed','external','shortcut','pending')),
+  interface_kind TEXT, state TEXT NOT NULL, private INTEGER NOT NULL DEFAULT 0,
+  manifest_json TEXT, manifest_operation TEXT, observed_version TEXT, prior_manifest_json TEXT,
+  runtime_json TEXT, prior_runtime_json TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE operation (
+  id TEXT PRIMARY KEY, app_id TEXT NOT NULL REFERENCES app(id), action TEXT NOT NULL,
+  state TEXT NOT NULL, attempt_of TEXT, idempotency_key TEXT UNIQUE, request_sha256 TEXT NOT NULL,
+  request_json TEXT NOT NULL, installer_route_id TEXT, current_revision INTEGER NOT NULL DEFAULT 0,
+  current_digest TEXT, approved_revision INTEGER, approved_digest TEXT, approval_consumed INTEGER NOT NULL DEFAULT 0,
+  current_step TEXT, error_json TEXT, recovery_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1);
+CREATE UNIQUE INDEX one_active_mutation ON operation(app_id)
+  WHERE state IN ('researching','awaiting_approval','applying','verifying','interrupted');
+CREATE TABLE proposal (
+  operation_id TEXT NOT NULL REFERENCES operation(id), revision INTEGER NOT NULL, body BLOB NOT NULL,
+  sha256 TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('current','superseded','approved','rejected')),
+  created_at TEXT NOT NULL, PRIMARY KEY(operation_id, revision));
+CREATE TABLE operation_message (
+  id INTEGER PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES operation(id), role TEXT NOT NULL,
+  body TEXT NOT NULL, at TEXT NOT NULL);
+CREATE TABLE operation_step (
+  operation_id TEXT NOT NULL REFERENCES operation(id), revision INTEGER NOT NULL, step_id TEXT NOT NULL,
+  seq INTEGER NOT NULL, action TEXT NOT NULL, ownership_label TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('intent','done','failed','skipped')),
+  observation_json TEXT, output TEXT, output_truncated INTEGER NOT NULL DEFAULT 0, exit_status INTEGER,
+  error TEXT, started_at TEXT NOT NULL, finished_at TEXT, PRIMARY KEY(operation_id, revision, step_id));
+CREATE TABLE verification_report (
+  operation_id TEXT NOT NULL REFERENCES operation(id), revision INTEGER NOT NULL, body BLOB NOT NULL,
+  result TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(operation_id, revision));
+CREATE TABLE evidence_source (
+  id TEXT PRIMARY KEY, operation_id TEXT, requested_url TEXT NOT NULL, canonical_url TEXT NOT NULL,
+  status INTEGER NOT NULL, content_type TEXT, retrieved_at TEXT NOT NULL, bytes INTEGER NOT NULL,
+  text_sha256 TEXT NOT NULL, text TEXT NOT NULL);
+CREATE TABLE resource (
+  id TEXT PRIMARY KEY, owner TEXT NOT NULL, kind TEXT NOT NULL
+    CHECK(kind IN ('folder','model','volume','device','endpoint','destination','credential','port')),
+  label TEXT NOT NULL, location TEXT NOT NULL,
+  sensitivity TEXT NOT NULL CHECK(sensitivity IN ('public','normal','private','secret')),
+  detail_json TEXT, created_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, UNIQUE(kind, location, owner));
+CREATE TABLE grant_ (
+  id TEXT PRIMARY KEY, resource_id TEXT NOT NULL, subject TEXT NOT NULL,
+  mode TEXT NOT NULL, destination TEXT, scope TEXT NOT NULL CHECK(scope IN ('operation','runtime')),
+  operation_id TEXT, state TEXT NOT NULL CHECK(state IN ('proposed','provisional','committed','revoked')),
+  runtime_identity TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1);
+CREATE INDEX grant_subject ON grant_(subject, state);
+CREATE TABLE route (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('chatgpt_subscription','claude_subscription','local','openrouter')),
+  label TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT, billing_basis TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 0, experimental INTEGER NOT NULL DEFAULT 0,
+  connection TEXT NOT NULL DEFAULT 'not_checked', cap_json TEXT, evidence_json TEXT, consumers_json TEXT NOT NULL DEFAULT '[]',
+  secret_name TEXT, checked_at TEXT, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE route_charge (
+  id INTEGER PRIMARY KEY, route_id TEXT NOT NULL, consumer TEXT NOT NULL, operation_id TEXT,
+  amount_micros INTEGER, currency TEXT, basis TEXT NOT NULL, at TEXT NOT NULL);
+CREATE TABLE artifact (
+  digest TEXT PRIMARY KEY, kind TEXT NOT NULL, path TEXT, size_bytes INTEGER, format TEXT,
+  architecture TEXT, quantisation TEXT, provenance TEXT, external INTEGER NOT NULL DEFAULT 0,
+  verification TEXT, created_at TEXT NOT NULL);
+CREATE TABLE artifact_reference (
+  digest TEXT NOT NULL REFERENCES artifact(digest), app_id TEXT NOT NULL, role TEXT NOT NULL,
+  PRIMARY KEY(digest, app_id, role));
+CREATE TABLE transfer_preview (
+  id TEXT PRIMARY KEY, source_resource TEXT NOT NULL, dest_resource TEXT NOT NULL, body BLOB NOT NULL,
+  sha256 TEXT NOT NULL, expires_at TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE transfer (
+  id TEXT PRIMARY KEY, preview_id TEXT NOT NULL UNIQUE REFERENCES transfer_preview(id), state TEXT NOT NULL,
+  receipt_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE transfer_item (
+  transfer_id TEXT NOT NULL REFERENCES transfer(id), seq INTEGER NOT NULL, dest TEXT NOT NULL,
+  sha256 TEXT NOT NULL, staging TEXT, state TEXT NOT NULL CHECK(state IN ('pending','staged','complete','failed','unresolved')),
+  error TEXT, PRIMARY KEY(transfer_id, seq));
+CREATE TABLE audit_event (
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+  subject TEXT, detail TEXT);
+CREATE INDEX op_app ON operation(app_id, created_at);
+`,
+}
+
+// Store wraps the database.
+type Store struct {
+	DB   *sqlite.DB
+	path string
+}
+
+// ErrStale is returned when an optimistic version check fails.
+var ErrStale = errors.New("stale version: the resource changed since it was read")
+
+// Open opens the store and applies migrations. Before a schema upgrade it
+// checkpoints and keeps one previous snapshot next to the database.
+func Open(path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	db, err := sqlite.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{DB: db, path: path}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close closes the database.
+func (s *Store) Close() error { return s.DB.Close() }
+
+func (s *Store) migrate() error {
+	r, err := s.DB.QueryRow("PRAGMA user_version")
+	if err != nil {
+		return err
+	}
+	cur := int(r.Int("user_version"))
+	if cur > SchemaVersion {
+		return fmt.Errorf("database schema %d is newer than this lab (%d); restore the matching release", cur, SchemaVersion)
+	}
+	if cur == SchemaVersion {
+		return nil
+	}
+	if cur > 0 {
+		snap := s.path + fmt.Sprintf(".v%d.snapshot", cur)
+		_ = os.Remove(snap)
+		if _, err := s.DB.Query("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			return err
+		}
+		if _, _, err := s.DB.Exec("VACUUM INTO ?", snap); err != nil {
+			return fmt.Errorf("snapshot before migration: %w", err)
+		}
+	}
+	for v := cur + 1; v <= SchemaVersion; v++ {
+		sql := migrations[v]
+		if err := s.DB.Tx(func(tx *sqlite.Tx) error {
+			if err := runScript(tx, sql); err != nil {
+				return err
+			}
+			_, _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", v))
+			return err
+		}); err != nil {
+			return fmt.Errorf("migration %d: %w", v, err)
+		}
+	}
+	return nil
+}
+
+func runScript(tx *sqlite.Tx, script string) error {
+	for _, stmt := range splitStatements(script) {
+		if _, _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// splitStatements splits on semicolons outside quotes. Migration SQL is
+// trusted, so this does not need to handle triggers.
+func splitStatements(s string) []string {
+	var out []string
+	start, inQ := 0, false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'':
+			inQ = !inQ
+		case ';':
+			if !inQ {
+				if t := trim(s[start:i]); t != "" {
+					out = append(out, t)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if t := trim(s[start:]); t != "" {
+		out = append(out, t)
+	}
+	return out
+}
+
+func trim(s string) string {
+	i, j := 0, len(s)
+	for i < j && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r') {
+		i++
+	}
+	for j > i && (s[j-1] == ' ' || s[j-1] == '\n' || s[j-1] == '\t' || s[j-1] == '\r') {
+		j--
+	}
+	return s[i:j]
+}
+
+// Now returns an RFC 3339 UTC timestamp.
+func Now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+
+// NewID returns a random identifier with a prefix.
+func NewID(prefix string) string {
+	b := make([]byte, 10)
+	_, _ = rand.Read(b)
+	return prefix + "_" + hex.EncodeToString(b)
+}
+
+// Audit records an admin-level event. Detail must already be redacted.
+func (s *Store) Audit(actor, action, subject string, detail any) {
+	var d string
+	if detail != nil {
+		if b, err := json.Marshal(detail); err == nil {
+			d = string(b)
+		}
+	}
+	_, _, _ = s.DB.Exec("INSERT INTO audit_event(at,actor,action,subject,detail) VALUES(?,?,?,?,?)", Now(), actor, action, subject, d)
+}
+
+// GetSetting returns a setting value and its version.
+func (s *Store) GetSetting(key string) (string, int64, error) {
+	r, err := s.DB.QueryRow("SELECT value, version FROM settings WHERE key=?", key)
+	if errors.Is(err, sqlite.ErrNoRows) {
+		return "", 0, nil
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	return r.Str("value"), r.Int("version"), nil
+}
+
+// SetSetting writes a setting if expectVersion matches (0 = must not exist,
+// -1 = unconditional).
+func (s *Store) SetSetting(key, value string, expectVersion int64) error {
+	return s.DB.Tx(func(tx *sqlite.Tx) error {
+		r, err := tx.QueryRow("SELECT version FROM settings WHERE key=?", key)
+		switch {
+		case errors.Is(err, sqlite.ErrNoRows):
+			if expectVersion > 0 {
+				return ErrStale
+			}
+			_, _, err = tx.Exec("INSERT INTO settings(key,value,version) VALUES(?,?,1)", key, value)
+			return err
+		case err != nil:
+			return err
+		}
+		if expectVersion >= 0 && r.Int("version") != expectVersion {
+			return ErrStale
+		}
+		_, _, err = tx.Exec("UPDATE settings SET value=?, version=version+1 WHERE key=?", value, key)
+		return err
+	})
+}

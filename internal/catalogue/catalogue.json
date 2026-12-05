@@ -1,0 +1,501 @@
+{
+ "schema": "atl.catalogue/1",
+ "note": "Suggestions only: no executable steps. link_verified is set by release engineering after checking each official link before packaging.",
+ "entries": [
+  {
+   "name": "OpenClaw",
+   "category": "General-purpose agents",
+   "official_url": "https://openclaw.ai",
+   "description": "Personal AI agent that runs on your own machine and talks to your chat apps.",
+   "use_cases": [
+    "personal assistant",
+    "task automation"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Hermes Agent",
+   "category": "General-purpose agents",
+   "official_url": "https://github.com/NousResearch/hermes-agent",
+   "description": "Open agent framework from Nous Research with tools and memory.",
+   "use_cases": [
+    "research tasks",
+    "tool use"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "OpenHands",
+   "category": "General-purpose agents",
+   "official_url": "https://github.com/All-Hands-AI/OpenHands",
+   "description": "Software-development agent that edits code and runs commands in a sandbox.",
+   "use_cases": [
+    "coding tasks",
+    "repository changes"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Agent Zero",
+   "category": "General-purpose agents",
+   "official_url": "https://github.com/agent0ai/agent-zero",
+   "description": "General agent framework that uses the computer as a tool.",
+   "use_cases": [
+    "multi-step tasks",
+    "automation"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "AutoGPT",
+   "category": "General-purpose agents",
+   "official_url": "https://github.com/Significant-Gravitas/AutoGPT",
+   "description": "Platform for building and running autonomous agents.",
+   "use_cases": [
+    "agent workflows",
+    "automation"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Cline",
+   "category": "Coding assistants",
+   "official_url": "https://github.com/cline/cline",
+   "description": "Coding agent for VS Code.",
+   "use_cases": [
+    "code edits",
+    "refactoring"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Roo Code",
+   "category": "Coding assistants",
+   "official_url": "https://github.com/RooCodeInc/Roo-Code",
+   "description": "Coding agent for VS Code with custom modes.",
+   "use_cases": [
+    "code edits",
+    "reviews"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Aider",
+   "category": "Coding assistants",
+   "official_url": "https://aider.chat",
+   "description": "Command-line pair programmer working on a Git repository.",
+   "use_cases": [
+    "code edits",
+    "commit drafting"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Claude Code",
+   "category": "Coding assistants",
+   "official_url": "https://www.anthropic.com/claude-code",
+   "description": "Anthropic's agentic coding tool for the terminal.",
+   "use_cases": [
+    "coding tasks",
+    "repository work"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Codex",
+   "category": "Coding assistants",
+   "official_url": "https://github.com/openai/codex",
+   "description": "OpenAI's coding agent for the terminal.",
+   "use_cases": [
+    "coding tasks",
+    "repository work"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Continue",
+   "category": "Coding assistants",
+   "official_url": "https://github.com/continuedev/continue",
+   "description": "Open-source coding assistant for IDEs.",
+   "use_cases": [
+    "code completion",
+    "chat about code"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "llama.cpp",
+   "category": "Local inference",
+   "official_url": "https://github.com/ggml-org/llama.cpp",
+   "description": "Inference of GGUF models on CPU and GPU, with an OpenAI-compatible server.",
+   "use_cases": [
+    "local chat",
+    "local API"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "LM Studio",
+   "category": "Local inference",
+   "official_url": "https://lmstudio.ai",
+   "description": "Desktop app to download and run local models.",
+   "use_cases": [
+    "local chat",
+    "model browsing"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Ollama",
+   "category": "Local inference",
+   "official_url": "https://ollama.com",
+   "description": "Runs local models behind a simple API.",
+   "use_cases": [
+    "local API",
+    "model management"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "vLLM",
+   "category": "Local inference",
+   "official_url": "https://github.com/vllm-project/vllm",
+   "description": "High-throughput inference server.",
+   "use_cases": [
+    "serving models",
+    "batch inference"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "KoboldCpp",
+   "category": "Local inference",
+   "official_url": "https://github.com/LostRuins/koboldcpp",
+   "description": "Single-file GGUF runner with a web UI.",
+   "use_cases": [
+    "local chat",
+    "story writing"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "LocalAI",
+   "category": "Local inference",
+   "official_url": "https://localai.io",
+   "description": "OpenAI-compatible local inference server.",
+   "use_cases": [
+    "local API",
+    "multimodal"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Open WebUI",
+   "category": "AI interfaces",
+   "official_url": "https://github.com/open-webui/open-webui",
+   "description": "Web chat interface for local and remote models.",
+   "use_cases": [
+    "chat",
+    "document Q&A"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "LibreChat",
+   "category": "AI interfaces",
+   "official_url": "https://github.com/danny-avila/LibreChat",
+   "description": "Multi-provider chat interface.",
+   "use_cases": [
+    "chat",
+    "agents"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "AnythingLLM",
+   "category": "AI interfaces",
+   "official_url": "https://anythingllm.com",
+   "description": "Chat with documents using local or remote models.",
+   "use_cases": [
+    "document Q&A",
+    "workspaces"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Jan",
+   "category": "AI interfaces",
+   "official_url": "https://jan.ai",
+   "description": "Desktop chat app for local models.",
+   "use_cases": [
+    "local chat",
+    "offline use"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "SillyTavern",
+   "category": "AI interfaces",
+   "official_url": "https://github.com/SillyTavern/SillyTavern",
+   "description": "Chat interface for character-based conversations.",
+   "use_cases": [
+    "role play",
+    "chat"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "n8n",
+   "category": "Automation",
+   "official_url": "https://n8n.io",
+   "description": "Workflow automation with AI nodes.",
+   "use_cases": [
+    "workflows",
+    "integrations"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Windmill",
+   "category": "Automation",
+   "official_url": "https://www.windmill.dev",
+   "description": "Developer platform for scripts, flows and apps.",
+   "use_cases": [
+    "scripts",
+    "internal tools"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Node-RED",
+   "category": "Automation",
+   "official_url": "https://nodered.org",
+   "description": "Flow-based programming for event-driven applications.",
+   "use_cases": [
+    "flows",
+    "IoT"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Dify",
+   "category": "Automation",
+   "official_url": "https://dify.ai",
+   "description": "Platform for building LLM applications.",
+   "use_cases": [
+    "LLM apps",
+    "RAG"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Flowise",
+   "category": "Automation",
+   "official_url": "https://flowiseai.com",
+   "description": "Visual builder for LLM flows.",
+   "use_cases": [
+    "chatbots",
+    "RAG flows"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Langflow",
+   "category": "Automation",
+   "official_url": "https://www.langflow.org",
+   "description": "Visual framework for multi-agent and RAG apps.",
+   "use_cases": [
+    "agent flows",
+    "prototyping"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "GPT Researcher",
+   "category": "Research and knowledge",
+   "official_url": "https://github.com/assafelovic/gpt-researcher",
+   "description": "Agent that researches a topic and writes a report.",
+   "use_cases": [
+    "research reports",
+    "literature scans"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Khoj",
+   "category": "Research and knowledge",
+   "official_url": "https://khoj.dev",
+   "description": "Personal AI for your notes and documents.",
+   "use_cases": [
+    "search notes",
+    "chat with documents"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Obsidian",
+   "category": "Research and knowledge",
+   "official_url": "https://obsidian.md",
+   "description": "Markdown knowledge base desktop app.",
+   "use_cases": [
+    "notes",
+    "knowledge graph"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Zotero",
+   "category": "Research and knowledge",
+   "official_url": "https://www.zotero.org",
+   "description": "Reference manager.",
+   "use_cases": [
+    "citations",
+    "PDF library"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "NotebookLM",
+   "category": "Research and knowledge",
+   "official_url": "https://notebooklm.google.com",
+   "description": "Google's cloud research notebook (cloud service).",
+   "use_cases": [
+    "source summaries",
+    "audio overviews"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Paperless-ngx",
+   "category": "Research and knowledge",
+   "official_url": "https://docs.paperless-ngx.com",
+   "description": "Document management with OCR.",
+   "use_cases": [
+    "scanning",
+    "document archive"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Unsloth Studio",
+   "category": "Model development",
+   "official_url": "https://unsloth.ai",
+   "description": "Fine-tuning tooling for open models.",
+   "use_cases": [
+    "fine-tuning",
+    "LoRA"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "LLaMA-Factory",
+   "category": "Model development",
+   "official_url": "https://github.com/hiyouga/LLaMA-Factory",
+   "description": "Unified fine-tuning framework.",
+   "use_cases": [
+    "fine-tuning",
+    "evaluation"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Axolotl",
+   "category": "Model development",
+   "official_url": "https://github.com/axolotl-ai-cloud/axolotl",
+   "description": "Configurable fine-tuning tool.",
+   "use_cases": [
+    "fine-tuning",
+    "training"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "ComfyUI",
+   "category": "Multimedia",
+   "official_url": "https://github.com/comfyanonymous/ComfyUI",
+   "description": "Node-based image and video generation.",
+   "use_cases": [
+    "image generation",
+    "workflows"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "InvokeAI",
+   "category": "Multimedia",
+   "official_url": "https://github.com/invoke-ai/InvokeAI",
+   "description": "Image generation studio.",
+   "use_cases": [
+    "image generation",
+    "editing"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Whisper",
+   "category": "Multimedia",
+   "official_url": "https://github.com/openai/whisper",
+   "description": "Speech recognition model.",
+   "use_cases": [
+    "transcription",
+    "translation"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Piper",
+   "category": "Multimedia",
+   "official_url": "https://github.com/OHF-Voice/piper1-gpl",
+   "description": "Fast local text-to-speech.",
+   "use_cases": [
+    "speech synthesis",
+    "voice output"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "SearXNG",
+   "category": "Infrastructure",
+   "official_url": "https://github.com/searxng/searxng",
+   "description": "Privacy-respecting metasearch engine.",
+   "use_cases": [
+    "web search",
+    "agent search backend"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Qdrant",
+   "category": "Infrastructure",
+   "official_url": "https://qdrant.tech",
+   "description": "Vector database.",
+   "use_cases": [
+    "embeddings",
+    "semantic search"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "Chroma",
+   "category": "Infrastructure",
+   "official_url": "https://www.trychroma.com",
+   "description": "Embedding database.",
+   "use_cases": [
+    "embeddings",
+    "RAG"
+   ],
+   "link_verified": false
+  },
+  {
+   "name": "MCP Inspector",
+   "category": "Infrastructure",
+   "official_url": "https://github.com/modelcontextprotocol/inspector",
+   "description": "Developer tool for testing MCP servers.",
+   "use_cases": [
+    "MCP debugging",
+    "tool testing"
+   ],
+   "link_verified": false
+  }
+ ]
+}
