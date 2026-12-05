@@ -231,7 +231,8 @@ func TestControlSocketMintsURL(t *testing.T) {
 	defer func() { cancel(); <-done }()
 	hc := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
-		return d.DialContext(ctx, "unix", filepath.Join(l.Paths.Run, "control.sock"))
+		sock, _ := l.Paths.SocketPath("control.sock")
+		return d.DialContext(ctx, "unix", sock)
 	}}}
 	var resp *http.Response
 	for i := 0; i < 50; i++ {

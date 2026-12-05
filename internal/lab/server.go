@@ -208,7 +208,10 @@ func (l *Lab) Serve(ctx context.Context, ln net.Listener) error {
 }
 
 func (l *Lab) listenUnix(name string) (net.Listener, error) {
-	p := filepath.Join(l.Paths.Run, name)
+	p, err := l.Paths.SocketPath(name)
+	if err != nil {
+		return nil, err
+	}
 	_ = os.Remove(p)
 	old := syscall.Umask(0o077)
 	ln, err := net.Listen("unix", p)

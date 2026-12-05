@@ -451,6 +451,8 @@ func tarRestore(args []string) error {
 			if err := os.MkdirAll(target, os.FileMode(h.Mode)&0o7777); err != nil {
 				return err
 			}
+			_ = os.Lchown(target, h.Uid, h.Gid)
+			_ = os.Chmod(target, os.FileMode(h.Mode)&0o7777)
 		case tar.TypeReg:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
@@ -464,11 +466,14 @@ func tarRestore(args []string) error {
 			if err != nil {
 				return err
 			}
+			_ = os.Lchown(target, h.Uid, h.Gid) // original owners (needs CAP_CHOWN)
+			_ = os.Chmod(target, os.FileMode(h.Mode)&0o7777)
 		case tar.TypeSymlink:
 			if filepath.IsAbs(h.Linkname) || strings.Contains(h.Linkname, "..") {
 				continue // do not recreate links that point outside the volume
 			}
 			_ = os.Symlink(h.Linkname, target)
+			_ = os.Lchown(target, h.Uid, h.Gid)
 		}
 	}
 }

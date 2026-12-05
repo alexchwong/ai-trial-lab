@@ -386,7 +386,7 @@ func (x *Executor) createStart(ctx context.Context, oc *opCtx) (map[string]int, 
 		in.FolderPaths[m.Role] = m.Path
 	}
 	if x.AgentBinary != "" {
-		in.AdapterSocket = filepath.Join(x.Paths.Run, "adapter.sock")
+		in.AdapterSocket, _ = x.Paths.SocketPath("adapter.sock")
 		in.AdapterToken = filepath.Join(x.Paths.Run, "adapter-token")
 		in.AgentBinary = x.AgentBinary
 	}
@@ -884,7 +884,10 @@ func (x *Executor) runUpdate(ctx context.Context, oc *opCtx) error {
 		}
 		vols := strings.Fields(string(out))
 		for _, v := range vols {
-			if _, _, err := x.Eng.R.Run(ctx, nil, "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+			// The lab's own helper needs to read any app-owned file and write the
+			// snapshot into the owner-only directory; it gets only those capabilities.
+			if _, _, err := x.Eng.R.Run(ctx, nil, "run", "--rm", "--network", "none", "--cap-drop", "ALL",
+				"--cap-add", "DAC_READ_SEARCH", "--cap-add", "DAC_OVERRIDE", "--security-opt", "no-new-privileges:true",
 				"-v", v+":/src:ro", "-v", snapDir+":/dst", x.HelperImage, "tar-create", "/src", "/dst/"+v+".tar"); err != nil {
 				return "", fmt.Errorf("snapshot %s: %w", v, err)
 			}
@@ -931,7 +934,9 @@ func (x *Executor) rollback(ctx context.Context, appID, snapDir string) error {
 	ents, _ := os.ReadDir(snapDir)
 	for _, e := range ents {
 		v := strings.TrimSuffix(e.Name(), ".tar")
-		if _, _, err := x.Eng.R.Run(ctx, nil, "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+		// Restoring must recreate original owners and modes inside the volume.
+		if _, _, err := x.Eng.R.Run(ctx, nil, "run", "--rm", "--network", "none", "--cap-drop", "ALL",
+			"--cap-add", "DAC_OVERRIDE", "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--security-opt", "no-new-privileges:true",
 			"-v", v+":/dst", "-v", snapDir+":/src:ro", x.HelperImage, "tar-restore", "/src/"+e.Name(), "/dst"); err != nil {
 			return fmt.Errorf("restore %s: %w", v, err)
 		}

@@ -63,7 +63,10 @@ func controlClient() (*http.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	sock := filepath.Join(p.Run, "control.sock")
+	sock, err := p.SocketPath("control.sock")
+	if err != nil {
+		return nil, err
+	}
 	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer

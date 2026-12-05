@@ -4,7 +4,11 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"syscall"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -113,6 +117,36 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+// maxSocketPath is the portable limit for a Unix socket path (macOS sun_path
+// is 104 bytes including the terminator; Linux is 108).
+const maxSocketPath = 100
+
+// SocketPath returns where the named socket lives. Normally that is the
+// owner-only run directory; when that path is too long for a Unix socket
+// (deep home or temp directories on macOS), it uses a short per-user
+// directory under /tmp, keyed by the run directory, which must be a real
+// directory owned by this user with mode 0700.
+func (p Paths) SocketPath(name string) (string, error) {
+	full := filepath.Join(p.Run, name)
+	if len(full) <= maxSocketPath {
+		return full, nil
+	}
+	sum := sha256.Sum256([]byte(p.Run))
+	dir := filepath.Join("/tmp", fmt.Sprintf("ailab-%d-%s", os.Getuid(), hex.EncodeToString(sum[:4])))
+	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
+		return "", err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !fi.IsDir() || !ok || int(st.Uid) != os.Getuid() || fi.Mode().Perm() != 0o700 {
+		return "", fmt.Errorf("refusing socket directory %s: not an owner-only directory of this user", dir)
+	}
+	return filepath.Join(dir, name), nil
 }
 
 // ErrUnsupported marks an operation unavailable on this platform.
