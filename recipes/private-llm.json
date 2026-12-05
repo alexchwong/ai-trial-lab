@@ -1,0 +1,38 @@
+{
+  "schema": "ailab.recipe/1",
+  "id": "private-llm",
+  "name": "Private local model (llama.cpp)",
+  "summary": "CPU llama.cpp server on an internal network with no internet access. Provides private chat and the fixed private extraction workflow.",
+  "publisher": {"name": "ggml-org", "url": "https://github.com/ggml-org/llama.cpp", "domain": "github.com"},
+  "sources": [
+    {"url": "https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md", "kind": "docs", "retrieved": "2026-12-05"},
+    {"url": "https://docs.openclaw.ai/gateway/local-models", "kind": "docs", "retrieved": "2026-12-05"}
+  ],
+  "version": "server (pinned to a digest at plan time)",
+  "install_kind": "container",
+  "profiles": ["private"],
+  "platforms": [{"os": "windows", "arch": "amd64"}, {"os": "windows", "arch": "arm64"}, {"os": "darwin", "arch": "arm64"}, {"os": "darwin", "arch": "amd64"}, {"os": "linux", "arch": "amd64"}, {"os": "linux", "arch": "arm64"}],
+  "features": [
+    {"id": "cpu_inference", "label": "CPU inference and private chat", "requires": {"gpu": false, "min_ram_mib": 4096}, "routes": ["local"]},
+    {"id": "extraction", "label": "Fixed private extraction workflow (no agent loop, no tools)", "requires": {}, "routes": ["local"]}
+  ],
+  "routes": [{"id": "local", "provider": "local", "billing": "local", "mechanism": "llama.cpp server on the private internal network"}],
+  "ui": {"type": "browser", "service": "llm", "port": 8080, "path": "/"},
+  "artifacts": [{"kind": "oci", "ref": "ghcr.io/ggml-org/llama.cpp:server", "verification": "oci_digest"}],
+  "services": [{
+    "name": "llm", "artifact": 0,
+    "command": ["--model", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8080", "--ctx-size", "8192", "--threads", "0"],
+    "ports": [{"container": 8080, "name": "ui"}],
+    "model_target": "/models/model.gguf"
+  }],
+  "mounts": [
+    {"folder": "private_inbox", "target": "/private/inbox", "access": "read"},
+    {"folder": "private_outbox", "target": "/private/outbox", "access": "read_write"}
+  ],
+  "health": {"kind": "http", "service": "llm", "path": "/health", "expect_status": 200, "timeout_s": 600},
+  "functional_test": {"kind": "inference", "service": "llm", "method": "POST", "path": "/completion", "body": "{\"prompt\":\"Reply with the word ready.\",\"n_predict\":8,\"temperature\":0}", "expect_status": 200, "expect_body": "content", "timeout_s": 600},
+  "teardown": {},
+  "retention": {"outputs": "keep", "app_data": "keep"},
+  "provenance": {"generated_by": "curated", "reviewed": false},
+  "notes": "Fails closed: if the model is stopped, chat and extraction show an error and nothing is sent to a cloud provider. --threads 0 lets llama.cpp choose; measure tokens/s on the reference laptop during qualification."
+}

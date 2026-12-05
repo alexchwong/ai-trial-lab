@@ -1,0 +1,20 @@
+{
+  "comment": "Pinned dependency manifest. Release engineering fills the pins after qualifying a combination on real hardware (spec §2, §10). Entries marked 'unpinned' are resolved at plan time to immutable digests and recorded in each approved plan.",
+  "build": {"go": "1.24", "sqlite": "system library (3.45.1 on the Ubuntu 24.04 build host), statically linked into Linux supervisors"},
+  "windows_bootstrap": {
+    "wsl_minimum": "2.4.4 (wsl --install <distro> --name)",
+    "distro": "Ubuntu-24.04 via wsl --install (Microsoft-distributed image)",
+    "docker_apt_key_fingerprint": "9DC858229FC7DD38854AE2D88D81803C0EBFCD88",
+    "docker_ce_version": "unpinned: set AILAB_DOCKER_VERSION after qualification",
+    "compose_plugin": "unpinned: docker-compose-plugin from the same repository"
+  },
+  "engine_minimum_for_private": "25.0.5",
+  "images": {
+    "openclaw": "ghcr.io/openclaw/openclaw:latest → digest pinned per plan",
+    "hermes-agent": "ghcr.io/nousresearch/hermes-agent:latest → digest pinned per plan (reference unverified)",
+    "private-llm": "ghcr.io/ggml-org/llama.cpp:server → digest pinned per plan",
+    "node-red": "nodered/node-red:latest → digest pinned per plan",
+    "unsloth-studio": "unsloth/unsloth:latest → digest pinned per plan",
+    "helper": "ailab/helper:<version>, built locally from the shipped static binary with docker import"
+  }
+}

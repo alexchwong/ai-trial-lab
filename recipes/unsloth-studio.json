@@ -1,0 +1,32 @@
+{
+  "schema": "ailab.recipe/1",
+  "id": "unsloth-studio",
+  "name": "Unsloth Studio",
+  "summary": "Visual fine-tuning app. Training needs an NVIDIA GPU; on CPU-only machines, import Unsloth GGUF model files into a local runtime instead (Settings → Private models).",
+  "publisher": {"name": "Unsloth AI", "url": "https://unsloth.ai", "domain": "unsloth.ai"},
+  "sources": [
+    {"url": "https://unsloth.ai/docs", "kind": "docs", "retrieved": "2026-12-05"},
+    {"url": "https://unsloth.ai/docs/basics/inference-and-deployment/lm-studio", "kind": "docs", "retrieved": "2026-12-05"}
+  ],
+  "version": "latest (pinned to a digest at plan time)",
+  "install_kind": "container",
+  "profiles": ["cloud"],
+  "platforms": [{"os": "windows", "arch": "amd64"}, {"os": "linux", "arch": "amd64"}],
+  "features": [
+    {"id": "training", "label": "GPU fine-tuning", "requires": {"gpu": true, "min_ram_mib": 16384}, "routes": ["none"]},
+    {"id": "studio_ui", "label": "Studio interface", "requires": {}, "routes": ["none"]}
+  ],
+  "routes": [{"id": "none", "provider": "none", "billing": "none", "mechanism": "no cloud model"}],
+  "ui": {"type": "browser", "service": "studio", "port": 8888, "path": "/"},
+  "artifacts": [{"kind": "oci", "ref": "unsloth/unsloth:latest", "verification": "oci_digest"}],
+  "services": [{"name": "studio", "artifact": 0, "ports": [{"container": 8888, "name": "ui"}], "hardening_exceptions": ["writable_root"], "read_only_root": false}],
+  "mounts": [
+    {"folder": "app_outbox", "target": "/workspace/outbox", "access": "read_write"},
+    {"folder": "models", "target": "/workspace/models", "access": "read"}
+  ],
+  "health": {"kind": "http", "service": "studio", "path": "/", "expect_status": 200, "timeout_s": 300},
+  "teardown": {},
+  "retention": {"outputs": "keep", "app_data": "keep"},
+  "provenance": {"generated_by": "curated", "reviewed": false},
+  "notes": "GPU training is reported unavailable on CPU-only hosts; this does not disqualify GGUF use in a local runtime."
+}

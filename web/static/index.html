@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Trial Lab</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">AI Trial Lab</div>
+  <nav id="nav">
+    <a href="#home" data-page="home">Home</a>
+    <a href="#apps" data-page="apps">Apps</a>
+    <a href="#folders" data-page="folders">Folders &amp; storage</a>
+    <a href="#activity" data-page="activity">Activity</a>
+    <a href="#settings" data-page="settings">Settings</a>
+  </nav>
+  <div id="widget" class="widget" aria-live="polite"></div>
+</header>
+<main id="main" tabindex="-1"></main>
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <div id="modal-body"></div>
+    <div class="modal-actions"><button id="modal-close" class="secondary">Close</button></div>
+  </div>
+</div>
+<div id="toast" class="toast hidden" role="status"></div>
+</body>
+</html>

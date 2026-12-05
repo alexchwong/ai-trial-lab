@@ -1,0 +1,113 @@
+name: pr-release-checks
+
+# devel -> main release PR: full tests, then unpublished candidate installer zips for every
+# platform, checked and rebuilt byte-identically, uploaded as workflow artifacts (never a Release).
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-release-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev
+      - run: scripts/check.sh
+      - name: Real-Docker integration suite
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -tags integration -count=1 ./integration -v
+
+  installers:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, targets: "linux-amd64 windows-amd64"}
+          - {runner: ubuntu-24.04-arm, targets: "linux-arm64 windows-arm64"}
+          - {runner: macos-latest, targets: "darwin-arm64"}
+          - {runner: macos-15-intel, targets: "darwin-amd64"}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Record tested ref
+        run: |
+          echo "tested commit: $(git rev-parse HEAD)  tree: $(git rev-parse 'HEAD^{tree}')"
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+      - name: Build candidate installers
+        env:
+          AILAB_KIND: candidate
+          AILAB_SOURCE_SHA: ${{ github.sha }}
+          AILAB_PR_NUMBER: ${{ github.event.pull_request.number }}
+          AILAB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WINDOWS_SIGN_CMD: ${{ secrets.WINDOWS_SIGN_CMD }}
+          MACOS_SIGN_ID: ${{ secrets.MACOS_SIGN_ID }}
+          MACOS_NOTARY_PROFILE: ${{ secrets.MACOS_NOTARY_PROFILE }}
+        run: scripts/build-release.sh "$(scripts/version.sh)" ${{ matrix.targets }}
+      - name: Check artifacts (layout, manifest commit, checksums, no credentials)
+        run: python3 scripts/check_artifact.py dist/*.zip --expect-commit "${{ github.sha }}"
+      - name: Smoke-test the supervisor on this runner
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          d="$(ls -d dist/AI-Trial-Lab-*-linux-*/ | head -1)"
+          AILAB_HOME="$(mktemp -d)" "$d/ailab" version
+          file "$d/ailab" | grep -q 'statically linked'
+      - name: Rebuild and require byte-identical zips
+        if: runner.os == 'Linux'
+        env:
+          AILAB_KIND: candidate
+          AILAB_SOURCE_SHA: ${{ github.sha }}
+          AILAB_PR_NUMBER: ${{ github.event.pull_request.number }}
+          AILAB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mv dist first
+          scripts/build-release.sh "$(scripts/version.sh)" ${{ matrix.targets }}
+          for f in first/*.zip; do cmp "$f" "dist/$(basename "$f")" && echo "identical $(basename "$f")"; done
+          rm -rf dist && mv first dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AI-Trial-Lab-candidate-pr${{ github.event.pull_request.number }}-${{ matrix.runner }}
+          path: |
+            dist/*.zip
+            dist/SIGNING.txt
+            dist/SIZES.txt
+          if-no-files-found: error
+
+  release-gate:
+    name: Release gate
+    if: ${{ always() }}
+    needs: [test, installers]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TESTS: ${{ needs.test.result }}
+          BUILD: ${{ needs.installers.result }}
+        run: test "$TESTS" = success && test "$BUILD" = success

@@ -1,0 +1,290 @@
+// Package providers tracks model/billing routes, their connection states
+// and quota readings (spec §3). It never infers a cap from local token
+// estimates and never falls back from one route to another.
+package providers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
+	"github.com/alexchwong/ai-trial-lab/internal/store"
+)
+
+// Connection states shown distinctly in the UI.
+const (
+	Eligible  = "eligible"
+	Connected = "connected"
+	Expired   = "expired"
+	Blocked   = "blocked_by_policy"
+	Unknown   = "unknown"
+)
+
+// Route kinds.
+const (
+	ChatGPTPlan = "chatgpt_plan"
+	ClaudePlan  = "claude_plan" // experimental, billing unknown (spec v1.1 §3)
+	OpenRouter  = "openrouter"
+	Local       = "local"
+)
+
+// Route is one configured route.
+type Route struct {
+	ID           string          `json:"id"`
+	AppID        string          `json:"app_id"`
+	Provider     string          `json:"provider"`
+	Kind         string          `json:"kind"`
+	State        string          `json:"state"`
+	Experimental bool            `json:"experimental"`
+	Enabled      bool            `json:"enabled"`
+	SecretRef    string          `json:"secret_ref,omitempty"`
+	Cap          *Cap            `json:"cap,omitempty"`
+	BillingNote  string          `json:"billing_note"`
+	Version      int64           `json:"version"`
+}
+
+// Cap is a provider-enforced spending limit read back from the provider.
+type Cap struct {
+	Verified       bool    `json:"verified"`
+	LimitUSD       float64 `json:"limit_usd"`
+	RemainingUSD   float64 `json:"remaining_usd"`
+	UsageUSD       float64 `json:"usage_usd"`
+	Reset          string  `json:"reset"`
+	CheckedAt      string  `json:"checked_at"`
+}
+
+// Manager stores routes.
+type Manager struct {
+	S    *store.Store
+	HTTP *http.Client
+	// OpenRouterBase defaults to https://openrouter.ai; tests override it.
+	OpenRouterBase string
+}
+
+// BillingNote returns plain-language billing text for a route kind.
+func BillingNote(kind string) string {
+	switch kind {
+	case ChatGPTPlan:
+		return "Uses your ChatGPT plan allowance through the app's own sign-in. No automatic paid fallback."
+	case ClaudePlan:
+		return "EXPERIMENTAL. Billing is unverified: Anthropic's treatment of plan usage through third-party agents has changed during 2026 and may be billed as extra usage. Not covered by release testing."
+	case OpenRouter:
+		return "Pay-as-you-go through a dedicated OpenRouter key with a provider-enforced cap. Disabled until you enable it for this app."
+	case Local:
+		return "Runs on this computer. No cloud entitlement or provider requests."
+	}
+	return "Unknown billing."
+}
+
+// Upsert creates or updates a route; experimental routes start disabled.
+func (m *Manager) Upsert(r Route, expectVersion int64) error {
+	if r.Kind == ClaudePlan {
+		r.Experimental = true
+	}
+	capJSON := ""
+	if r.Cap != nil {
+		b, _ := json.Marshal(r.Cap)
+		capJSON = string(b)
+	}
+	return m.S.DB.Tx(func(tx *sqlite.Tx) error {
+		row, err := tx.QueryRow("SELECT version FROM provider_route WHERE id=?", r.ID)
+		if errors.Is(err, sqlite.ErrNoRows) {
+			_, _, err = tx.Exec(`INSERT INTO provider_route(id,app_id,provider,kind,state,experimental,enabled,secret_ref,cap_json,updated_at)
+				VALUES(?,?,?,?,?,?,?,?,?,?)`, r.ID, nullable(r.AppID), r.Provider, r.Kind, r.State, r.Experimental, r.Enabled,
+				nullable(r.SecretRef), nullable(capJSON), store.Now())
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		if expectVersion >= 0 && row.Int("version") != expectVersion {
+			return store.ErrStale
+		}
+		_, _, err = tx.Exec(`UPDATE provider_route SET state=?, enabled=?, secret_ref=?, cap_json=?, updated_at=?, version=version+1 WHERE id=?`,
+			r.State, r.Enabled, nullable(r.SecretRef), nullable(capJSON), store.Now(), r.ID)
+		return err
+	})
+}
+
+// List returns all routes.
+func (m *Manager) List() ([]Route, error) {
+	rows, err := m.S.DB.Query("SELECT * FROM provider_route ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	var out []Route
+	for _, r := range rows {
+		rt := Route{ID: r.Str("id"), AppID: r.Str("app_id"), Provider: r.Str("provider"), Kind: r.Str("kind"), State: r.Str("state"),
+			Experimental: r.Int("experimental") == 1, Enabled: r.Int("enabled") == 1, SecretRef: r.Str("secret_ref"), Version: r.Int("version")}
+		if c := r.Str("cap_json"); c != "" {
+			rt.Cap = &Cap{}
+			_ = json.Unmarshal([]byte(c), rt.Cap)
+		}
+		rt.BillingNote = BillingNote(rt.Kind)
+		out = append(out, rt)
+	}
+	return out, nil
+}
+
+// Get returns one route.
+func (m *Manager) Get(id string) (Route, error) {
+	rs, err := m.List()
+	if err != nil {
+		return Route{}, err
+	}
+	for _, r := range rs {
+		if r.ID == id {
+			return r, nil
+		}
+	}
+	return Route{}, fmt.Errorf("route %s not found", id)
+}
+
+// CheckOpenRouterKey reads the key's own limit with the key itself
+// (GET /api/v1/key). A management key is never requested. A route is
+// labelled capped only when the provider reports a positive limit.
+func (m *Manager) CheckOpenRouterKey(ctx context.Context, key string) (*Cap, error) {
+	base := m.OpenRouterBase
+	if base == "" {
+		base = "https://openrouter.ai"
+	}
+	hc := m.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 20 * time.Second}
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/key", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("could not reach OpenRouter: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, errors.New("OpenRouter rejected the key")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("OpenRouter returned %s", resp.Status)
+	}
+	var body struct {
+		Data struct {
+			Limit          *float64 `json:"limit"`
+			LimitRemaining *float64 `json:"limit_remaining"`
+			LimitReset     *string  `json:"limit_reset"`
+			Usage          float64  `json:"usage"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil, err
+	}
+	c := &Cap{UsageUSD: body.Data.Usage, CheckedAt: store.Now()}
+	if body.Data.Limit != nil && *body.Data.Limit > 0 {
+		c.Verified = true
+		c.LimitUSD = *body.Data.Limit
+		if body.Data.LimitRemaining != nil {
+			c.RemainingUSD = *body.Data.LimitRemaining
+		}
+		if body.Data.LimitReset != nil {
+			c.Reset = *body.Data.LimitReset
+		} else {
+			c.Reset = "none"
+		}
+	}
+	return c, nil
+}
+
+// ErrUncapped means the key has no provider-enforced limit.
+var ErrUncapped = errors.New("this key has no spending limit set at OpenRouter; set a limit on the key's settings page, then check again")
+
+// Poller limits quota polling to active, authorised cloud routes, at most
+// once per minute per route, with exponential backoff on failure. Private
+// sessions make no provider requests.
+type Poller struct {
+	mu      sync.Mutex
+	next    map[string]time.Time
+	backoff map[string]time.Duration
+	Now     func() time.Time
+}
+
+// Allow reports whether a poll for route may run now. manual bypasses the
+// interval but not backoff after errors.
+func (p *Poller) Allow(routeID string, private, manual bool) bool {
+	if private {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	if p.next == nil {
+		p.next, p.backoff = map[string]time.Time{}, map[string]time.Duration{}
+	}
+	if n, ok := p.next[routeID]; ok && now.Before(n) {
+		if !(manual && p.backoff[routeID] == 0) {
+			return false
+		}
+	}
+	p.next[routeID] = now.Add(time.Minute)
+	return true
+}
+
+// Result records success or failure for backoff.
+func (p *Poller) Result(routeID string, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.next == nil {
+		p.next, p.backoff = map[string]time.Time{}, map[string]time.Duration{}
+	}
+	if err == nil {
+		p.backoff[routeID] = 0
+		return
+	}
+	b := p.backoff[routeID]
+	if b == 0 {
+		b = 2 * time.Minute
+	} else if b < time.Hour {
+		b *= 2
+	}
+	p.backoff[routeID] = b
+	p.next[routeID] = p.now().Add(b)
+}
+
+func (p *Poller) now() time.Time {
+	if p.Now != nil {
+		return p.Now()
+	}
+	return time.Now()
+}
+
+// RecordSample stores a quota reading with its timestamp.
+func (m *Manager) RecordSample(routeID string, body any) error {
+	b, _ := json.Marshal(body)
+	_, _, err := m.S.DB.Exec("INSERT INTO quota_sample(route_id,sampled_at,body_json) VALUES(?,?,?)", routeID, store.Now(), string(b))
+	return err
+}
+
+// LatestSample returns the newest reading or nil ("unavailable").
+func (m *Manager) LatestSample(routeID string) (map[string]any, error) {
+	r, err := m.S.DB.QueryRow("SELECT sampled_at, body_json FROM quota_sample WHERE route_id=? ORDER BY id DESC LIMIT 1", routeID)
+	if errors.Is(err, sqlite.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"last_updated": r.Str("sampled_at")}
+	var body any
+	_ = json.Unmarshal([]byte(r.Str("body_json")), &body)
+	out["reading"] = body
+	return out, nil
+}
+
+func nullable(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}

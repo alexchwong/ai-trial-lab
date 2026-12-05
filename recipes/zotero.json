@@ -1,0 +1,23 @@
+{
+  "schema": "ailab.recipe/1",
+  "id": "zotero",
+  "name": "Zotero",
+  "summary": "Native reference manager. Installed through your platform's package manager.",
+  "publisher": {"name": "Corporation for Digital Scholarship", "url": "https://www.zotero.org", "domain": "zotero.org"},
+  "sources": [{"url": "https://www.zotero.org/download/", "kind": "release", "retrieved": "2026-12-05"}],
+  "version": "current (managed by the package manager)",
+  "install_kind": "user_package",
+  "profiles": ["cloud"],
+  "platforms": [{"os": "windows", "arch": "amd64"}, {"os": "darwin", "arch": "arm64"}, {"os": "darwin", "arch": "amd64"}, {"os": "linux", "arch": "amd64"}],
+  "features": [{"id": "library", "label": "Add a library item", "requires": {}, "routes": ["none"]}],
+  "routes": [{"id": "none", "provider": "none", "billing": "none", "mechanism": "no model"}],
+  "ui": {"type": "native"},
+  "native": {
+    "windows": {"package_manager": {"kind": "winget", "id": "DigitalScholar.Zotero"}, "uninstall": "package_manager", "launch": "/mnt/c/Program Files/Zotero/zotero.exe", "detect_paths": ["/mnt/c/Program Files/Zotero/zotero.exe"]},
+    "darwin": {"package_manager": {"kind": "homebrew_cask", "id": "zotero"}, "uninstall": "package_manager", "launch": "/Applications/Zotero.app", "detect_paths": ["/Applications/Zotero.app"]},
+    "linux": {"package_manager": {"kind": "flathub", "id": "org.zotero.Zotero"}, "uninstall": "package_manager", "launch": "org.zotero.Zotero"}
+  },
+  "teardown": {},
+  "retention": {"outputs": "keep", "app_data": "keep"},
+  "provenance": {"generated_by": "curated", "reviewed": false}
+}

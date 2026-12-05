@@ -1,0 +1,18 @@
+{
+  "schema": "ailab.recipe/1",
+  "id": "notebooklm",
+  "name": "Google NotebookLM",
+  "summary": "Opens in your browser. Files reach it only when you upload them; Google's account, billing and data rules apply.",
+  "publisher": {"name": "Google", "url": "https://notebooklm.google.com", "domain": "google.com"},
+  "sources": [{"url": "https://notebooklm.google.com", "kind": "docs", "retrieved": "2026-12-05"}],
+  "version": "web",
+  "install_kind": "web_link",
+  "profiles": ["cloud"],
+  "platforms": [{"os": "windows", "arch": "amd64"}, {"os": "windows", "arch": "arm64"}, {"os": "darwin", "arch": "arm64"}, {"os": "darwin", "arch": "amd64"}, {"os": "linux", "arch": "amd64"}, {"os": "linux", "arch": "arm64"}],
+  "features": [{"id": "notebook", "label": "Notebook with uploaded sources", "requires": {"accounts": ["google"], "data_destinations": ["google"]}, "routes": ["google_account"]}],
+  "routes": [{"id": "google_account", "provider": "google", "billing": "none", "mechanism": "your existing Google sign-in in your browser; the lab grants nothing"}],
+  "ui": {"type": "external_web", "url": "https://notebooklm.google.com"},
+  "teardown": {},
+  "retention": {"outputs": "keep", "app_data": "keep"},
+  "provenance": {"generated_by": "curated", "reviewed": true}
+}

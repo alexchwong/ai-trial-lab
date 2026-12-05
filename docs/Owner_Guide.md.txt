@@ -1,0 +1,77 @@
+# AI Trial Lab — Owner guide
+
+Try AI applications on your own computer without using a terminal. Each step below happens in the lab's browser page.
+
+## 1. Download and open
+
+1. Download the release for your computer:
+   - Windows 11 (most laptops): `AI-Trial-Lab-<version>-windows-amd64.zip`
+   - Windows on ARM (e.g. Snapdragon laptops): `...-windows-arm64.zip`
+   - Mac with Apple silicon: `...-darwin-arm64.zip`; Intel Mac: `...-darwin-amd64.zip`
+   - Linux: `...-linux-amd64.zip`
+2. Extract the archive into a folder you will keep (for example, Documents).
+3. Double-click **Start AI Lab**.
+   - Windows: the first time, the lab checks your computer and may ask to install Windows Subsystem for Linux (WSL). Windows asks for administrator permission once and needs a restart. After restarting, double-click **Start AI Lab** again; setup continues where it stopped. If Docker Desktop is already installed, the lab offers to use it instead of installing a second engine.
+   - Mac: if Docker Desktop is not installed, the Home page explains how to install it and shows its size and terms first.
+   - Linux: the first time, your file manager may ask you to "Allow launching". The lab uses your existing Docker Engine.
+4. Your browser opens the lab's page at `lab.localhost`. That page is the lab. It works without the internet and before you connect any provider.
+
+Double-clicking **Start AI Lab** again later simply reopens the page.
+
+## 2. Connect one provider
+
+Open **Settings → Providers**.
+
+- **ChatGPT plan** is on by default. Each app signs in on OpenAI's own page when you first use it. The lab never sees your password.
+- **OpenRouter** (pay as you go) stays off until you add a key. Create a dedicated key **with a spending limit** on OpenRouter's key settings page, paste it under "Add a capped OpenRouter key", and choose the app it is for. The lab reads the limit back and refuses keys without one.
+- **Claude plan** is marked *experimental*. Anthropic's billing for plans used through third-party agents changed several times in 2026, and it may be charged as extra usage. It stays off unless you tick the acknowledgement and enable it.
+
+No route ever falls back to another one. If a limit is reached, the app stops and tells you.
+
+## 3. Install one app
+
+Open **Apps**, find an app in the catalogue and choose **Install…**.
+
+1. Pick where it runs (*Cloud*, or *Private* for apps that support it) and which provider route it uses.
+2. Choose **Prepare plan**. Read the plan: where it runs, how it is billed, which folders it can read or write, what it downloads and how much disk it needs.
+3. Choose **Approve**. Progress appears step by step. If a step fails, you see which one, what was already done, and a **Retry** or **Clean up** button.
+4. When it is ready, choose **Open**.
+
+To try an app that is not in the catalogue, paste its official website, GitHub page or image name into **Assess an app by URL**. The lab shows what it found, what is still unknown, and a recipe you can add to your catalogue. Installing it still needs a plan you approve.
+
+Apps installed natively (outside a container) run as your user account and can read everything the lab stores, including keys and the private workspace. Their plans say this before you approve.
+
+## 4. Send one file
+
+Open **Folders & storage**.
+
+1. Put a file in **Public Inbox** (use **Open folder** to see it in Explorer, Finder or your file manager).
+2. Choose **Send to app…** on that folder, select the file and the destination app's Inbox, then **Preview** and **Copy**.
+3. The receipt shows exactly what was copied, with its size and checksum. The original stays where it was.
+
+Copying from a private folder to a cloud folder always needs you to tick an approval for that exact selection.
+
+The table **Who can access what** shows each app's live access to each folder.
+
+## 5. Private, offline use (optional)
+
+1. In **Settings → Private models**, import a GGUF model file you already have. Files on a Windows drive are copied into the lab, and the lab tells you before it copies. Other files are used in place, read-only, and never deleted.
+2. Install **Private local model (llama.cpp)** with the *Private* profile and choose that model.
+3. Private apps run on a network with no internet access and get no cloud keys. Opening one from **Apps** signs you in through a local relay.
+4. If the model is stopped, private requests fail with a clear message. Nothing is sent to a cloud provider instead.
+
+## 6. Undo the trial
+
+On **Apps**, each app has separate buttons:
+
+- **Stop**: keeps everything.
+- **Remove**: removes the app's services and shortcuts, and keeps its outputs and data.
+- **Delete data…**: shows exactly what will be deleted first.
+- **Disconnect account**: removes that app's saved sign-in.
+
+The lab never removes your other Docker images, other Linux environments, models you already had, or apps you installed yourself.
+
+## If something goes wrong
+
+- **Settings → Run checks** produces one report you can download.
+- **Settings → Download diagnostics** saves a report without prompts, file contents, keys, sign-in links or private paths. Share that file when asking for help.

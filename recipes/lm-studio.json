@@ -1,0 +1,30 @@
+{
+  "schema": "ailab.recipe/1",
+  "id": "lm-studio",
+  "name": "LM Studio",
+  "summary": "Detect and launch an existing LM Studio. Its local server can act as a Local backend; it is not a verified private route.",
+  "publisher": {"name": "Element Labs", "url": "https://lmstudio.ai", "domain": "lmstudio.ai"},
+  "sources": [
+    {"url": "https://lmstudio.ai/docs/app/system-requirements", "kind": "docs", "retrieved": "2026-12-05"},
+    {"url": "https://lmstudio.ai/docs/app/offline", "kind": "docs", "retrieved": "2026-12-05"}
+  ],
+  "version": "installed version",
+  "install_kind": "external_runtime",
+  "profiles": ["cloud"],
+  "platforms": [{"os": "windows", "arch": "amd64"}, {"os": "windows", "arch": "arm64"}, {"os": "darwin", "arch": "arm64"}, {"os": "linux", "arch": "amd64"}],
+  "features": [
+    {"id": "gui", "label": "Native app (host-account access)", "requires": {}, "routes": ["local"]},
+    {"id": "local_backend", "label": "Local backend server (not verified private)", "requires": {}, "routes": ["local"]}
+  ],
+  "routes": [{"id": "local", "provider": "local", "billing": "local", "mechanism": "LM Studio on this computer"}],
+  "ui": {"type": "native"},
+  "native": {
+    "windows": {"uninstall": "vendor", "launch": "/mnt/c/Users/*/AppData/Local/Programs/LM Studio/LM Studio.exe", "detect_paths": ["/mnt/c/Users/*/AppData/Local/Programs/LM Studio/LM Studio.exe"]},
+    "darwin": {"uninstall": "vendor", "launch": "/Applications/LM Studio.app", "detect_paths": ["/Applications/LM Studio.app"]},
+    "linux": {"uninstall": "vendor", "launch": "lm-studio", "detect_paths": ["~/Applications/LM-Studio*.AppImage", "~/.lmstudio"]}
+  },
+  "teardown": {"vendor_managed": true},
+  "retention": {"outputs": "keep", "app_data": "keep"},
+  "provenance": {"generated_by": "curated", "reviewed": false},
+  "notes": "Labelled 'Local backend' until the whole route (native process, helpers, browser) passes offline checks with enforceable restrictions. On Windows, containers reach it only through WSL mirrored networking; the lab never enables LM Studio's network listening for you."
+}

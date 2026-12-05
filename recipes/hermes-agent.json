@@ -1,0 +1,43 @@
+{
+  "schema": "ailab.recipe/1",
+  "id": "hermes-agent",
+  "name": "Hermes Agent",
+  "summary": "Nous Research's agent with a browser workspace and persistent state.",
+  "publisher": {"name": "Nous Research", "url": "https://hermes-agent.nousresearch.com", "domain": "nousresearch.com"},
+  "sources": [
+    {"url": "https://hermes-agent.nousresearch.com/docs/user-guide/desktop", "kind": "docs", "retrieved": "2026-12-05"},
+    {"url": "https://hermes-agent.nousresearch.com/docs/user-guide/features/codex-app-server-runtime", "kind": "docs", "retrieved": "2026-12-05"},
+    {"url": "https://hermes-agent.nousresearch.com/docs/user-guide/configuration", "kind": "docs", "retrieved": "2026-12-05"}
+  ],
+  "version": "latest (pinned to a digest at plan time)",
+  "install_kind": "container",
+  "profiles": ["cloud"],
+  "platforms": [{"os": "windows", "arch": "amd64"}, {"os": "darwin", "arch": "arm64"}, {"os": "darwin", "arch": "amd64"}, {"os": "linux", "arch": "amd64"}],
+  "features": [
+    {"id": "workspace", "label": "Browser workspace with a model call", "requires": {"min_ram_mib": 2048}, "routes": ["chatgpt_plan", "openrouter"]},
+    {"id": "file_task", "label": "Useful file task in its Inbox/Outbox", "requires": {}, "routes": ["chatgpt_plan", "openrouter"]}
+  ],
+  "routes": [
+    {"id": "chatgpt_plan", "provider": "openai", "billing": "subscription", "mechanism": "Codex app-server runtime with ChatGPT sign-in", "doc": "https://hermes-agent.nousresearch.com/docs/user-guide/features/codex-app-server-runtime"},
+    {"id": "openrouter", "provider": "openrouter", "billing": "capped_api", "mechanism": "dedicated per-app key with provider-enforced cap"}
+  ],
+  "ui": {"type": "browser", "service": "hermes", "port": 9119, "path": "/"},
+  "artifacts": [{"kind": "oci", "ref": "ghcr.io/nousresearch/hermes-agent:latest", "verification": "oci_digest"}],
+  "services": [{
+    "name": "hermes", "artifact": 0,
+    "ports": [{"container": 9119, "name": "ui"}],
+    "hardening_exceptions": ["writable_root"], "read_only_root": false
+  }],
+  "mounts": [
+    {"folder": "app_inbox", "target": "/workspace/inbox", "access": "read"},
+    {"folder": "app_outbox", "target": "/workspace/outbox", "access": "read_write"}
+  ],
+  "managed_paths": [{"name": "state", "target": "/home/hermes/.hermes", "kind": "auth"}],
+  "secrets": [{"ref": "openrouter", "env": "OPENROUTER_API_KEY", "service": "hermes"}],
+  "health": {"kind": "http", "service": "hermes", "path": "/", "expect_status": 200, "timeout_s": 180},
+  "functional_test": {"kind": "http", "service": "hermes", "path": "/", "expect_status": 200},
+  "teardown": {},
+  "retention": {"outputs": "keep", "app_data": "keep"},
+  "provenance": {"generated_by": "curated", "reviewed": false},
+  "notes": "Pending release qualification: the official image reference, UI port and state path are unverified in this build. If the reference cannot be pinned, planning stops with a clear error instead of guessing. Auxiliary providers must be checked before any Private profile is offered."
+}

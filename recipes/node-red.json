@@ -1,0 +1,27 @@
+{
+  "schema": "ailab.recipe/1",
+  "id": "node-red",
+  "name": "Node-RED",
+  "summary": "Visual flow editor. Example container recipe; test with a simple flow.",
+  "publisher": {"name": "OpenJS Foundation", "url": "https://nodered.org", "domain": "nodered.org"},
+  "sources": [{"url": "https://nodered.org/docs/getting-started/docker", "kind": "docs", "retrieved": "2026-12-05"}],
+  "version": "latest (pinned to a digest at plan time)",
+  "install_kind": "container",
+  "profiles": ["cloud"],
+  "platforms": [{"os": "windows", "arch": "amd64"}, {"os": "windows", "arch": "arm64"}, {"os": "darwin", "arch": "arm64"}, {"os": "darwin", "arch": "amd64"}, {"os": "linux", "arch": "amd64"}, {"os": "linux", "arch": "arm64"}],
+  "features": [{"id": "flows", "label": "Build and run a simple flow", "requires": {"min_ram_mib": 512}, "routes": ["none"]}],
+  "routes": [{"id": "none", "provider": "none", "billing": "none", "mechanism": "no model"}],
+  "ui": {"type": "browser", "service": "nodered", "port": 1880, "path": "/"},
+  "artifacts": [{"kind": "oci", "ref": "nodered/node-red:latest", "verification": "oci_digest"}],
+  "services": [{"name": "nodered", "artifact": 0, "user": "1000:1000", "ports": [{"container": 1880, "name": "ui"}], "hardening_exceptions": ["writable_root"], "read_only_root": false}],
+  "mounts": [
+    {"folder": "app_inbox", "target": "/data/inbox", "access": "read"},
+    {"folder": "app_outbox", "target": "/data/outbox", "access": "read_write"}
+  ],
+  "managed_paths": [{"name": "data", "target": "/data", "kind": "app_data"}],
+  "health": {"kind": "http", "service": "nodered", "path": "/", "expect_status": 200, "timeout_s": 120},
+  "functional_test": {"kind": "http", "service": "nodered", "path": "/flows", "expect_status": 200},
+  "teardown": {},
+  "retention": {"outputs": "keep", "app_data": "keep"},
+  "provenance": {"generated_by": "curated", "reviewed": false}
+}

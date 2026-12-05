@@ -1,0 +1,23 @@
+{
+  "schema": "ailab.recipe/1",
+  "id": "obsidian",
+  "name": "Obsidian",
+  "summary": "Native notes app. Installed through your platform's package manager.",
+  "publisher": {"name": "Obsidian", "url": "https://obsidian.md", "domain": "obsidian.md"},
+  "sources": [{"url": "https://obsidian.md/download", "kind": "release", "retrieved": "2026-12-05"}],
+  "version": "current (managed by the package manager)",
+  "install_kind": "user_package",
+  "profiles": ["cloud"],
+  "platforms": [{"os": "windows", "arch": "amd64"}, {"os": "windows", "arch": "arm64"}, {"os": "darwin", "arch": "arm64"}, {"os": "darwin", "arch": "amd64"}, {"os": "linux", "arch": "amd64"}],
+  "features": [{"id": "notes", "label": "Create a local note", "requires": {}, "routes": ["none"]}],
+  "routes": [{"id": "none", "provider": "none", "billing": "none", "mechanism": "no model"}],
+  "ui": {"type": "native"},
+  "native": {
+    "windows": {"package_manager": {"kind": "winget", "id": "Obsidian.Obsidian"}, "uninstall": "package_manager", "launch": "/mnt/c/Users/*/AppData/Local/Programs/obsidian/Obsidian.exe", "detect_paths": ["/mnt/c/Users/*/AppData/Local/Programs/obsidian/Obsidian.exe"]},
+    "darwin": {"package_manager": {"kind": "homebrew_cask", "id": "obsidian"}, "uninstall": "package_manager", "launch": "/Applications/Obsidian.app", "detect_paths": ["/Applications/Obsidian.app"]},
+    "linux": {"package_manager": {"kind": "flathub", "id": "md.obsidian.Obsidian"}, "uninstall": "package_manager", "launch": "md.obsidian.Obsidian"}
+  },
+  "teardown": {},
+  "retention": {"outputs": "keep", "app_data": "keep"},
+  "provenance": {"generated_by": "curated", "reviewed": false}
+}

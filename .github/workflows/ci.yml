@@ -1,0 +1,60 @@
+name: ci
+
+on:
+  push:
+    branches: [devel]
+  pull_request:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev
+      - name: Offline gate (vet incl. Windows launcher, tests, race)
+        run: scripts/check.sh
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev
+      - run: docker version && docker compose version
+      - name: Real-Docker integration suite
+        run: go test -tags integration -count=1 ./integration -v
+
+  package-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Build dev installers
+        env:
+          AILAB_KIND: dev
+          AILAB_SOURCE_SHA: ${{ github.sha }}
+        run: scripts/build-release.sh "$(scripts/version.sh)" linux-amd64 windows-amd64
+      - name: Check artifacts
+        run: python3 scripts/check_artifact.py dist/*.zip --expect-commit "$GITHUB_SHA"

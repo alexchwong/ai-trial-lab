@@ -1,0 +1,183 @@
+name: main-package
+
+# Every push to main (the owner's merge of the qualified release PR) reruns the tests, rebuilds
+# the final installer zips from the exact event SHA, verifies them, and publishes GitHub Release
+# v<VERSION>. A published version is never replaced: if v<VERSION> exists, the run only checks
+# that no shipped file changed since that tag and otherwise fails, asking for a version bump.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: main-package
+  cancel-in-progress: false
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev
+      - run: scripts/check.sh
+      - name: Real-Docker integration suite
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -tags integration -count=1 ./integration -v
+
+  plan:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          V="$(scripts/version.sh)"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "v$V" >/dev/null 2>&1; then
+            git fetch -q --tags --force
+            if ! scripts/changed-since.sh "v$V"; then
+              echo "Shipped files changed after v$V was published. Bump VERSION and add a NEWS.md section." >&2
+              exit 1
+            fi
+            echo "v$V already published and unchanged; nothing to release."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            grep -q "^## $V\$" NEWS.md || { echo "NEWS.md has no '## $V' section" >&2; exit 1; }
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  installers:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, targets: "linux-amd64 windows-amd64"}
+          - {runner: ubuntu-24.04-arm, targets: "linux-arm64 windows-arm64"}
+          - {runner: macos-latest, targets: "darwin-arm64"}
+          - {runner: macos-15-intel, targets: "darwin-amd64"}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Record tested ref
+        run: |
+          echo "tested commit: $(git rev-parse HEAD)  tree: $(git rev-parse 'HEAD^{tree}')"
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+      - name: Build final installers
+        env:
+          AILAB_KIND: final
+          AILAB_SOURCE_SHA: ${{ github.sha }}
+          AILAB_PR_NUMBER: ${{ github.event.pull_request.number }}
+          AILAB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WINDOWS_SIGN_CMD: ${{ secrets.WINDOWS_SIGN_CMD }}
+          MACOS_SIGN_ID: ${{ secrets.MACOS_SIGN_ID }}
+          MACOS_NOTARY_PROFILE: ${{ secrets.MACOS_NOTARY_PROFILE }}
+        run: scripts/build-release.sh "$(scripts/version.sh)" ${{ matrix.targets }}
+      - name: Check artifacts (layout, manifest commit, checksums, no credentials)
+        run: python3 scripts/check_artifact.py dist/*.zip --expect-commit "${{ github.sha }}"
+      - name: Smoke-test the supervisor on this runner
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          d="$(ls -d dist/AI-Trial-Lab-*-linux-*/ | head -1)"
+          AILAB_HOME="$(mktemp -d)" "$d/ailab" version
+          file "$d/ailab" | grep -q 'statically linked'
+      - name: Rebuild and require byte-identical zips
+        if: runner.os == 'Linux'
+        env:
+          AILAB_KIND: final
+          AILAB_SOURCE_SHA: ${{ github.sha }}
+          AILAB_PR_NUMBER: ${{ github.event.pull_request.number }}
+          AILAB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mv dist first
+          scripts/build-release.sh "$(scripts/version.sh)" ${{ matrix.targets }}
+          for f in first/*.zip; do cmp "$f" "dist/$(basename "$f")" && echo "identical $(basename "$f")"; done
+          rm -rf dist && mv first dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AI-Trial-Lab-main-${{ github.sha }}-${{ matrix.runner }}
+          path: |
+            dist/*.zip
+            dist/SIGNING.txt
+            dist/SIZES.txt
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, installers]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: AI-Trial-Lab-main-${{ github.sha }}-*
+          path: artifacts
+      - name: Verify the built files without rebuilding
+        run: |
+          set -euo pipefail
+          mkdir out
+          find artifacts -name '*.zip' -exec cp {} out/ \;
+          python3 scripts/check_artifact.py out/*.zip --expect-commit "$GITHUB_SHA"
+          test "$(ls out/*.zip | wc -l)" -eq 6
+          (cd out && sha256sum *.zip > SHA256SUMS)
+      - name: Release notes from NEWS.md
+        run: |
+          set -euo pipefail
+          {
+            echo "## Changes"; echo
+            awk -v v="## $VERSION" '$0==v{f=1;next} /^## /{f=0} f' NEWS.md
+            echo; echo "## Install"; echo
+            echo "Download the zip for your computer, extract it and double-click **Start AI Lab**. The owner guide is inside the zip."
+            echo; echo '```'; cat out/SHA256SUMS; echo '```'
+            echo; echo "## Signing"; echo; echo '```'; cat artifacts/*/SIGNING.txt; echo '```'
+            echo; echo "Built from \`$GITHUB_SHA\` by main-package run $GITHUB_RUN_ID."
+          } > notes.md
+          cat notes.md
+      - name: Create the release from the verified files
+        run: |
+          set -euo pipefail
+          PRE=""; case "$VERSION" in *-*) PRE="--prerelease" ;; esac
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "AI Trial Lab $VERSION" \
+            --notes-file notes.md $PRE out/*.zip out/SHA256SUMS
+      - name: Verify the public downloads
+        run: |
+          set -euo pipefail
+          mkdir pub && cd pub
+          gh release download "v$VERSION"
+          sha256sum -c SHA256SUMS

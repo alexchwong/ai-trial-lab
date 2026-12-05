@@ -1,0 +1,49 @@
+{
+  "schema": "ailab.recipe/1",
+  "id": "openclaw",
+  "name": "OpenClaw",
+  "summary": "Master agent and visual chat. Cloud profile is installed first; it can assess apps and propose plans, but only you can approve them.",
+  "publisher": {"name": "OpenClaw", "url": "https://openclaw.ai", "domain": "openclaw.ai"},
+  "sources": [
+    {"url": "https://docs.openclaw.ai/install/docker", "kind": "docs", "retrieved": "2026-12-05"},
+    {"url": "https://docs.openclaw.ai/providers/openai", "kind": "docs", "retrieved": "2026-12-05"},
+    {"url": "https://docs.openclaw.ai/providers/anthropic", "kind": "docs", "retrieved": "2026-12-05"}
+  ],
+  "version": "latest (pinned to a digest at plan time)",
+  "install_kind": "container",
+  "profiles": ["cloud"],
+  "platforms": [
+    {"os": "windows", "arch": "amd64"}, {"os": "windows", "arch": "arm64"},
+    {"os": "darwin", "arch": "amd64"}, {"os": "darwin", "arch": "arm64"},
+    {"os": "linux", "arch": "amd64"}, {"os": "linux", "arch": "arm64"}
+  ],
+  "features": [
+    {"id": "chat", "label": "Visual chat and lab coordination", "requires": {"min_ram_mib": 2048}, "routes": ["chatgpt_plan", "openrouter", "claude_plan"]}
+  ],
+  "routes": [
+    {"id": "chatgpt_plan", "provider": "openai", "billing": "subscription", "mechanism": "openai-codex OAuth owned by OpenClaw", "doc": "https://docs.openclaw.ai/providers/openai"},
+    {"id": "openrouter", "provider": "openrouter", "billing": "capped_api", "mechanism": "dedicated per-app key with provider-enforced cap"},
+    {"id": "claude_plan", "provider": "anthropic", "billing": "unknown", "mechanism": "Claude CLI runtime owning its own login", "doc": "https://docs.openclaw.ai/providers/anthropic", "experimental": true}
+  ],
+  "ui": {"type": "browser", "service": "gateway", "port": 18789, "path": "/"},
+  "artifacts": [{"kind": "oci", "ref": "ghcr.io/openclaw/openclaw:latest", "verification": "oci_digest"}],
+  "services": [{
+    "name": "gateway", "artifact": 0, "user": "1000:1000",
+    "ports": [{"container": 18789, "name": "ui"}],
+    "env": {"HOME": "/home/node", "AILAB_ADAPTER_SOCKET": "/run/ailab/adapter.sock", "AILAB_ADAPTER_TOKEN_FILE": "/run/ailab/adapter-token"},
+    "hardening_exceptions": ["writable_root"], "read_only_root": false,
+    "adapter": true
+  }],
+  "mounts": [
+    {"folder": "app_inbox", "target": "/home/node/inbox", "access": "read"},
+    {"folder": "app_outbox", "target": "/home/node/outbox", "access": "read_write"}
+  ],
+  "managed_paths": [{"name": "state", "target": "/home/node/.openclaw", "kind": "auth"}],
+  "secrets": [{"ref": "openrouter", "env": "OPENROUTER_API_KEY", "service": "gateway"}],
+  "health": {"kind": "http", "service": "gateway", "path": "/", "expect_status": 200, "timeout_s": 180},
+  "functional_test": {"kind": "http", "service": "gateway", "path": "/", "expect_status": 200, "description": "Control UI responds. A real inference request on the chosen route is verified from Settings → Providers so you see its cost first."},
+  "teardown": {},
+  "retention": {"outputs": "keep", "app_data": "keep"},
+  "provenance": {"generated_by": "curated", "reviewed": false},
+  "notes": "Pending release qualification: confirm the smallest image variant that passes each provider test, the gateway bind setting for containers, and the Control UI pairing flow. Sign-in uses OpenClaw's own provider flows; prefer device-code or paste-back flows in containers. The master agent reaches the lab only through /run/ailab/ailab-agent (inventory, assess, propose plans, job status)."
+}
