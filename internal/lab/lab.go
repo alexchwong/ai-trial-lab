@@ -85,7 +85,8 @@ type Lab struct {
 	HelperImage string
 	helperPath  string
 
-	mu         sync.RWMutex
+	mu            sync.RWMutex
+	reconcileOnce sync.Once
 	recipes    map[string]*recipe.Recipe
 	caps       host.Capabilities
 	capsAt     time.Time
@@ -135,6 +136,7 @@ func New(opt Options) (*Lab, error) {
 	}
 	l.Secrets = &secrets.Store{Path: p.Secrets}
 	l.Folders = &folders.Manager{S: s, Paths: p}
+	l.Folders.Recipients = l.recipientsFor
 	if err := l.Folders.EnsureDefaults(); err != nil {
 		return nil, err
 	}
@@ -306,9 +308,16 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		l.probe = pr
 		l.mu.Unlock()
 	}
-	if ids, err := l.X.Reconcile(ctx); err == nil && len(ids) > 0 {
-		notes = append(notes, fmt.Sprintf("%d interrupted operation(s) need attention", len(ids)))
-	}
+	// Reconcile once per supervisor start: a later engine recheck must not
+	// mark operations that are running now as interrupted.
+	l.reconcileOnce.Do(func() {
+		if ids, err := l.X.Reconcile(ctx); err == nil && len(ids) > 0 {
+			notes = append(notes, fmt.Sprintf("%d interrupted operation(s) need attention", len(ids)))
+		}
+		if ids, err := l.Folders.ReconcileTransfers(); err == nil && len(ids) > 0 {
+			notes = append(notes, fmt.Sprintf("%d interrupted transfer(s) settled; check their receipts in Activity", len(ids)))
+		}
+	})
 	l.loadAdvisories()
 	return notes
 }

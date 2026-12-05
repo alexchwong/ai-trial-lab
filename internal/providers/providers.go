@@ -50,12 +50,80 @@ type Route struct {
 
 // Cap is a provider-enforced spending limit read back from the provider.
 type Cap struct {
-	Verified       bool    `json:"verified"`
-	LimitUSD       float64 `json:"limit_usd"`
-	RemainingUSD   float64 `json:"remaining_usd"`
-	UsageUSD       float64 `json:"usage_usd"`
-	Reset          string  `json:"reset"`
-	CheckedAt      string  `json:"checked_at"`
+	Verified bool    `json:"verified"`
+	LimitUSD float64 `json:"limit_usd"`
+	// RemainingUSD is nil when the provider did not report a balance. A
+	// reported zero is a known zero.
+	RemainingUSD *float64 `json:"remaining_usd"`
+	// BalanceReported marks readings taken since the balance became
+	// nullable. Older stored readings lack it, and their zero is ambiguous.
+	BalanceReported bool    `json:"balance_reported"`
+	UsageUSD        float64 `json:"usage_usd"`
+	Reset           string  `json:"reset"`
+	CheckedAt       string  `json:"checked_at"`
+}
+
+// Normalize treats a legacy reading without the balance marker as
+// unavailable until it is refreshed.
+func (c *Cap) Normalize() {
+	if c != nil && !c.BalanceReported {
+		c.RemainingUSD = nil
+	}
+}
+
+// Quota reading states shown to the owner. A known zero is distinct from
+// stale and unavailable readings.
+const (
+	QuotaKnown       = "known"
+	QuotaStale       = "stale"
+	QuotaUnavailable = "unavailable"
+)
+
+// StaleAfter is how old a reading can be before it is shown as stale.
+const StaleAfter = 30 * time.Minute
+
+// QuotaState classifies a reading taken at checkedAt.
+func QuotaState(c *Cap, checkedAt string, now time.Time) string {
+	if c == nil || c.RemainingUSD == nil {
+		return QuotaUnavailable
+	}
+	t, err := time.Parse(time.RFC3339Nano, checkedAt)
+	if err != nil || now.Sub(t) > StaleAfter {
+		return QuotaStale
+	}
+	return QuotaKnown
+}
+
+// Scope returns whether a route kind is lab-wide or configured per app.
+func Scope(kind string) string {
+	if kind == OpenRouter {
+		return "app"
+	}
+	return "lab"
+}
+
+// SignInNotObserved is the label for app-managed subscription sign-in.
+const SignInNotObserved = "Sign-in not observed by ATL"
+
+// ChangeEffect explains what enabling or disabling a route changes, based
+// on how the lab enforces it: route enablement is checked when an install
+// or update plan is prepared; an installed app keeps the route, sign-in or
+// key copy it was deployed with until it is updated or removed.
+func ChangeEffect(r Route, enable bool) string {
+	switch {
+	case r.Kind == OpenRouter && enable:
+		return "Applies to " + r.AppID + " only: its new install or update plans can use this capped key. An installed copy picks it up only after an update."
+	case r.Kind == OpenRouter:
+		return "Stops new plans for " + r.AppID + " using OpenRouter. If " + r.AppID + " already runs with this key, it keeps its copy until its containers are recreated by an update or removal. Revoke the key at OpenRouter to stop it immediately."
+	case r.Kind == Local:
+		if enable {
+			return "Lab-wide: apps that offer a local model route can use it in new plans. No provider requests."
+		}
+		return "Lab-wide: new plans can no longer choose the local route. Installed apps keep their approved route until updated."
+	case enable:
+		return "Lab-wide: makes this route available to every app that offers it, in new install and update plans. Sign-in happens inside each app; ATL does not observe it."
+	}
+	return "Lab-wide: new install and update plans can no longer choose this route. Apps already installed with it keep their own sign-in and keep working until they are updated or removed; sign out in the app or at the provider to stop them now."
 }
 
 // Manager stores routes.
@@ -124,6 +192,7 @@ func (m *Manager) List() ([]Route, error) {
 		if c := r.Str("cap_json"); c != "" {
 			rt.Cap = &Cap{}
 			_ = json.Unmarshal([]byte(c), rt.Cap)
+			rt.Cap.Normalize()
 		}
 		rt.BillingNote = BillingNote(rt.Kind)
 		out = append(out, rt)
@@ -181,12 +250,13 @@ func (m *Manager) CheckOpenRouterKey(ctx context.Context, key string) (*Cap, err
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return nil, err
 	}
-	c := &Cap{UsageUSD: body.Data.Usage, CheckedAt: store.Now()}
+	c := &Cap{UsageUSD: body.Data.Usage, CheckedAt: store.Now(), BalanceReported: true}
 	if body.Data.Limit != nil && *body.Data.Limit > 0 {
 		c.Verified = true
 		c.LimitUSD = *body.Data.Limit
 		if body.Data.LimitRemaining != nil {
-			c.RemainingUSD = *body.Data.LimitRemaining
+			v := *body.Data.LimitRemaining
+			c.RemainingUSD = &v
 		}
 		if body.Data.LimitReset != nil {
 			c.Reset = *body.Data.LimitReset
@@ -276,9 +346,12 @@ func (m *Manager) LatestSample(routeID string) (map[string]any, error) {
 		return nil, err
 	}
 	out := map[string]any{"last_updated": r.Str("sampled_at")}
-	var body any
-	_ = json.Unmarshal([]byte(r.Str("body_json")), &body)
-	out["reading"] = body
+	var c Cap
+	if err := json.Unmarshal([]byte(r.Str("body_json")), &c); err != nil {
+		return out, nil
+	}
+	c.Normalize()
+	out["reading"] = &c
 	return out, nil
 }
 

@@ -321,6 +321,16 @@ func TestEndToEnd(t *testing.T) {
 		if running == "" {
 			t.Fatal("previous version not running after rollback")
 		}
+		// The rolled-back attempt cannot be resumed or cleaned up, even by a
+		// direct request; the restored containers keep running.
+		for _, action := range []string{"resume", "cleanup"} {
+			if code, body := s.req("POST", "/api/v1/operations/"+op.Operation+"/"+action, map[string]any{}, nil); code < 400 {
+				t.Fatalf("%s of a rolled-back update accepted: %d %s", action, code, body)
+			}
+		}
+		if again, _ := docker(t, "ps", "-q", "--filter", "label=com.docker.compose.project=ailab-it-web"); again != running {
+			t.Fatal("restored containers changed after rejected recovery requests")
+		}
 		// Restore the good recipe for later steps.
 		s.post("/api/v1/recipes/accept", testRecipe("it-web", "cloud", helper, nil), nil)
 	})

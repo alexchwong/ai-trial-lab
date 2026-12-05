@@ -107,6 +107,16 @@ func (x *Executor) Run(ctx context.Context, opID string) error {
 		return ErrConflict
 	}
 	defer mu.Unlock()
+	if o.Str("kind") == "update" {
+		// A rolled-back (or unresolved) update attempt never runs again: its
+		// journal says the candidate was deployed, but the restored version
+		// is what is running now. Retry goes through a fresh plan. The
+		// recorded failure is left as it is.
+		js, _ := x.S.DB.Query("SELECT name, state FROM operation_step WHERE operation_id=?", opID)
+		if rollbackOutcome(o.Str("recovery"), js) != "" {
+			return ErrNotEligible
+		}
+	}
 	oc := &opCtx{id: opID, done: map[string]bool{}}
 	steps, _ := x.S.DB.Query("SELECT seq, name, state FROM operation_step WHERE operation_id=? ORDER BY seq", opID)
 	for _, s := range steps {
@@ -310,7 +320,7 @@ func (x *Executor) installContainer(ctx context.Context, oc *opCtx) error {
 			if err != nil {
 				res = "fail"
 			}
-			x.recordVerification(p, r, "functional_test", res, d)
+			x.recordVerification(oc.id, p, r, "functional_test", res, d)
 			return d, err
 		}); err != nil {
 			return err
@@ -642,10 +652,10 @@ func (x *Executor) checkOnce(ctx context.Context, p plan.Plan, r *recipe.Recipe,
 	return "", fmt.Errorf("unknown check kind %q", c.Kind)
 }
 
-func (x *Executor) recordVerification(p plan.Plan, r *recipe.Recipe, feature, result, detail string) {
+func (x *Executor) recordVerification(opID string, p plan.Plan, r *recipe.Recipe, feature, result, detail string) {
 	caps := x.HostCaps()
-	_, _, _ = x.S.DB.Exec("INSERT INTO verification(app_id,app_version,platform,route,feature,result,detail,verified_at) VALUES(?,?,?,?,?,?,?,?)",
-		p.AppID, p.Version, caps.OS+"/"+caps.Arch, p.Route, feature, result, x.Redactor.String(detail), store.Now())
+	_, _, _ = x.S.DB.Exec("INSERT INTO verification(app_id,app_version,platform,route,feature,result,detail,verified_at,operation_id) VALUES(?,?,?,?,?,?,?,?,?)",
+		p.AppID, p.Version, caps.OS+"/"+caps.Arch, p.Route, feature, result, x.Redactor.String(detail), store.Now(), opID)
 }
 
 // ---------- native ----------
@@ -911,10 +921,14 @@ func (x *Executor) runUpdate(ctx context.Context, oc *opCtx) error {
 		oc.effects = append(oc.effects, "restored previous configuration and data")
 		return "previous version and data restored", nil
 	})
+	// The candidate's check results never count as current after a rollback.
+	_, _, _ = x.S.DB.Exec("UPDATE verification SET result='rolled_back' WHERE operation_id=?", oc.id)
 	if rbErr != nil {
+		x.setRecovery(oc.id, map[string]string{"rollback": "failed"})
 		x.setOp(oc.id, "failed", x.Redactor.String(fmt.Sprintf("%v; rollback also failed: %v", err, rbErr)))
 		return rbErr
 	}
+	x.setRecovery(oc.id, map[string]string{"rollback": "succeeded"})
 	x.setOp(oc.id, "failed", x.Redactor.String(err.Error())+" (rolled back to the previous version and data)")
 	_, _, _ = x.S.DB.Exec("UPDATE app SET state='ready', version=version+1 WHERE id=?", p.AppID)
 	return err
@@ -958,13 +972,17 @@ func (x *Executor) PlanUpdate(ctx context.Context, appID string) (plan.Plan, err
 	}
 	var prev plan.Plan
 	_ = json.Unmarshal([]byte(last.Str("body_json")), &prev)
-	p, err := x.PlanInstall(ctx, PlanRequest{RecipeID: a.Str("recipe_id"), Profile: a.Str("profile"), Route: prev.Route, MaxDownload: prev.MaxDownload, RequestedBy: "owner"})
+	return x.planUpdateFrom(ctx, a.Str("recipe_id"), a.Str("profile"), prev, prev.MaxDownload)
+}
+
+// planUpdateFrom prepares an update plan from the previously approved plan,
+// carrying forward its route and approved model.
+func (x *Executor) planUpdateFrom(ctx context.Context, recipeID, profile string, prev plan.Plan, budget int64) (plan.Plan, error) {
+	p, err := x.PlanInstall(ctx, PlanRequest{RecipeID: recipeID, Profile: profile, Route: prev.Route, MaxDownload: budget, Model: prev.Model, RequestedBy: "owner", kind: "update"})
 	if err != nil {
 		return p, err
 	}
-	p.Kind = "update"
 	p.Warnings = append(p.Warnings, RevisionReasons(prev, p)...)
-	p.Effects = append(p.Effects, "Saves the current configuration and a data snapshot first (temporary extra disk), and restores both if the update fails.")
 	p.Seal()
 	b, _ := json.Marshal(p)
 	_, _, err = x.S.DB.Exec("UPDATE install_plan SET kind='update', body_json=?, binding_digest=? WHERE id=?", string(b), p.Digest, p.ID)
@@ -977,9 +995,11 @@ func RevisionReasons(a, b plan.Plan) []string { return plan.RevisionReasons(a, b
 // ---------- reconcile / cleanup ----------
 
 // Reconcile runs at startup: operations interrupted by a crash are marked
-// interrupted with the observed state so the owner can resume or clean up.
+// interrupted with the observed state. An update interrupted after it
+// started replacing containers records its rollback outcome as unknown, so
+// it is never resumed under the old journal.
 func (x *Executor) Reconcile(ctx context.Context) ([]string, error) {
-	rows, err := x.S.DB.Query("SELECT id, app_id FROM operation WHERE state IN ('queued','running')")
+	rows, err := x.S.DB.Query("SELECT id, app_id, kind FROM operation WHERE state IN ('queued','running')")
 	if err != nil {
 		return nil, err
 	}
@@ -991,47 +1011,279 @@ func (x *Executor) Reconcile(ctx context.Context) ([]string, error) {
 		}
 		_, _, _ = x.S.DB.Exec("UPDATE operation_step SET state='failed', detail=?, finished_at=? WHERE operation_id=? AND state='intent'",
 			"interrupted before completion; observed: "+obs, store.Now(), r.Str("id"))
-		x.setOp(r.Str("id"), "interrupted", "the lab stopped during this operation; observed: "+obs+". Resume or clean up.")
+		if r.Str("kind") == "update" {
+			if st, _ := x.S.DB.Query("SELECT 1 FROM operation_step WHERE operation_id=? AND name IN ('create_start','rollback')", r.Str("id")); len(st) > 0 {
+				x.setRecovery(r.Str("id"), map[string]string{"rollback": "unknown"})
+			}
+		}
+		x.setOp(r.Str("id"), "interrupted", "the lab stopped during this operation; observed: "+obs+".")
 		ids = append(ids, r.Str("id"))
 	}
 	return ids, nil
 }
 
-// Resume re-runs an interrupted or failed operation from its first
-// incomplete step under the original approval (identical steps only).
-func (x *Executor) Resume(opID string) error {
-	_, n, err := x.S.DB.Exec("UPDATE operation SET state='queued', error=NULL, version=version+1 WHERE id=? AND state IN ('interrupted','failed')", opID)
+// ErrNotEligible means the server does not allow that recovery action for
+// the operation as it stands now.
+var ErrNotEligible = errors.New("this recovery action is not available for this operation")
+
+// Recovery is the set of recovery actions the server allows for an
+// operation, with the facts the owner needs to choose.
+type Recovery struct {
+	Actions []string `json:"actions"` // retry, cleanup
+	// Retry: resume (same journal, same approval) or fresh_plan (prepare a
+	// new plan; approval starts a new operation with a new journal).
+	Retry       string `json:"retry,omitempty"`
+	Rollback    string `json:"rollback,omitempty"` // succeeded, failed, unknown, not_needed
+	AppState    string `json:"app_state,omitempty"`
+	Explanation string `json:"explanation"`
+	Keeps       string `json:"cleanup_keeps,omitempty"`
+}
+
+func (x *Executor) setRecovery(opID string, v map[string]string) {
+	b, _ := json.Marshal(v)
+	_, _, _ = x.S.DB.Exec("UPDATE operation SET recovery=? WHERE id=?", string(b), opID)
+}
+
+// rollbackOutcome reads the recorded rollback outcome of an update. With
+// steps, legacy records (no metadata) are inferred from their journal.
+func rollbackOutcome(meta string, steps []sqlite.Row) string {
+	var m map[string]string
+	if meta != "" && json.Unmarshal([]byte(meta), &m) == nil && m["rollback"] != "" {
+		return m["rollback"]
+	}
+	for _, s := range steps {
+		if s.Str("name") == "rollback" {
+			if s.Str("state") == "done" {
+				return "succeeded"
+			}
+			return "failed"
+		}
+	}
+	return ""
+}
+
+// RecoveryFor decides which recovery actions are allowed. It is advisory
+// for display; Resume, Cleanup and PrepareRetry recheck it under the app's
+// lifecycle lock.
+func (x *Executor) RecoveryFor(ctx context.Context, opID string) (Recovery, error) {
+	o, err := x.S.DB.QueryRow("SELECT * FROM operation WHERE id=?", opID)
+	if err != nil {
+		return Recovery{}, err
+	}
+	rec := Recovery{Actions: []string{}}
+	st := o.Str("state")
+	if st != "failed" && st != "interrupted" {
+		rec.Explanation = "No recovery is needed for an operation that is " + st + "."
+		return rec, nil
+	}
+	appID := o.Str("app_id")
+	steps, _ := x.S.DB.Query("SELECT name, state FROM operation_step WHERE operation_id=? ORDER BY seq", opID)
+	has := func(name string) bool {
+		for _, s := range steps {
+			if s.Str("name") == name {
+				return true
+			}
+		}
+		return false
+	}
+	// A later lifecycle operation for the same app supersedes this one.
+	if later, err := x.S.DB.QueryRow("SELECT id FROM operation WHERE app_id=? AND rowid>(SELECT rowid FROM operation WHERE id=?) AND state!='cleaned_up' LIMIT 1", appID, opID); err == nil {
+		rec.Explanation = "A later operation (" + later.Str("id") + ") has run for this app, so this one can no longer be retried or cleaned up from here."
+		return rec, nil
+	}
+	switch o.Str("kind") {
+	case "install":
+		if x.resumable(o) {
+			rec.Actions, rec.Retry = append(rec.Actions, "retry"), "resume"
+		}
+		if !x.installedBefore(appID, opID) {
+			rec.Actions = append(rec.Actions, "cleanup")
+			rec.Keeps = "Removes this install's containers and its registration. App data volumes, your folders, outputs and models are kept."
+		}
+		switch {
+		case len(rec.Actions) == 0:
+			rec.Explanation = "The app existed before this install, and the approved plan can no longer be resumed safely. Review the app and prepare a new plan."
+		case rec.Retry == "":
+			rec.Explanation = "The approved plan no longer matches the recipe, so Retry needs a new plan. Clean up removes what this install created."
+		default:
+			rec.Explanation = "Retry resumes from the failed step under the same approval."
+		}
+	case "update":
+		rb := rollbackOutcome(o.Str("recovery"), steps)
+		if rb == "" && !has("create_start") {
+			rb = "not_needed"
+		}
+		rec.Rollback = rb
+		switch rb {
+		case "succeeded", "not_needed":
+			rec.Actions, rec.Retry = append(rec.Actions, "retry"), "fresh_plan"
+			rec.Explanation = "The previous version, its containers and data are in place. Retry prepares a fresh update plan for your approval; it starts a new operation."
+			if rb == "succeeded" {
+				rec.Explanation = "The update was rolled back: " + rec.Explanation
+			}
+		default:
+			rec.AppState = x.observedState(ctx, appID)
+			rec.Explanation = "The update did not finish and the rollback " + map[string]string{"failed": "failed", "unknown": "outcome is unknown"}[rb] +
+				". Resume and clean-up are not offered because they could affect the restored containers, the snapshot or your data. Check the app's state before acting."
+		}
+	case "remove", "delete_data":
+		rec.Actions, rec.Retry = append(rec.Actions, "retry"), "resume"
+		rec.Explanation = "Retry continues the removal from the failed step."
+	default:
+		rec.Explanation = "The server cannot determine a safe recovery for this operation."
+	}
+	return rec, nil
+}
+
+func (x *Executor) observedState(ctx context.Context, appID string) string {
+	cs, err := x.Eng.InspectProject(ctx, Project(appID))
+	if err != nil {
+		return "unknown (the containers could not be inspected)"
+	}
+	if len(cs) == 0 {
+		return "no containers present"
+	}
+	var parts []string
+	for _, c := range cs {
+		parts = append(parts, c.Service+" "+c.State)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// resumable: the approved plan still verifies and its recipe is unchanged.
+func (x *Executor) resumable(o sqlite.Row) bool {
+	if o.Str("plan_id") == "" {
+		return false
+	}
+	p, _, _, err := x.GetPlan(o.Str("plan_id"))
+	if err != nil || !p.Verify() {
+		return false
+	}
+	if p.RecipeID != "" {
+		r, err := x.Recipes(p.RecipeID)
+		if err != nil || r.Digest() != p.RecipeDigest {
+			return false
+		}
+	}
+	return true
+}
+
+// installedBefore reports whether the app was installed before an operation
+// started (so a failed install does not own the app's containers).
+// Insertion order (rowid) is used rather than timestamps, which can tie.
+func (x *Executor) installedBefore(appID, opID string) bool {
+	rows, _ := x.S.DB.Query("SELECT kind, state FROM operation WHERE app_id=? AND rowid<(SELECT rowid FROM operation WHERE id=?) ORDER BY rowid", appID, opID)
+	installed := false
+	for _, r := range rows {
+		if r.Str("state") != "succeeded" {
+			continue
+		}
+		switch r.Str("kind") {
+		case "install", "update":
+			installed = true
+		case "remove", "delete_data":
+			installed = false
+		}
+	}
+	return installed
+}
+
+func allowed(rec Recovery, action string) bool {
+	for _, a := range rec.Actions {
+		if a == action {
+			return true
+		}
+	}
+	return false
+}
+
+// withAppLock runs fn holding the app's lifecycle lock.
+func (x *Executor) withAppLock(opID string, fn func(appID string) error) error {
+	o, err := x.S.DB.QueryRow("SELECT app_id FROM operation WHERE id=?", opID)
 	if err != nil {
 		return err
 	}
-	if n == 0 {
-		return errors.New("only interrupted or failed operations can be resumed")
+	mu, ok := x.lock(o.Str("app_id"))
+	if !ok {
+		return ErrConflict
 	}
-	_, _, _ = x.S.DB.Exec("DELETE FROM operation_step WHERE operation_id=? AND state='failed'", opID)
+	defer mu.Unlock()
+	return fn(o.Str("app_id"))
+}
+
+// Resume re-runs an interrupted or failed operation from its first
+// incomplete step under the original approval, only where RecoveryFor
+// allows it (rechecked under the app's lifecycle lock).
+func (x *Executor) Resume(opID string) error {
+	err := x.withAppLock(opID, func(string) error {
+		rec, err := x.RecoveryFor(context.Background(), opID)
+		if err != nil {
+			return err
+		}
+		if !allowed(rec, "retry") || rec.Retry != "resume" {
+			return fmt.Errorf("%w: %s", ErrNotEligible, rec.Explanation)
+		}
+		_, n, err := x.S.DB.Exec("UPDATE operation SET state='queued', error=NULL, version=version+1 WHERE id=? AND state IN ('interrupted','failed')", opID)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotEligible
+		}
+		_, _, _ = x.S.DB.Exec("DELETE FROM operation_step WHERE operation_id=? AND state='failed'", opID)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
 	x.start(opID)
 	return nil
 }
 
-// Cleanup removes side effects of a failed install: containers are removed,
-// volumes and pre-existing user files are never deleted.
-func (x *Executor) Cleanup(ctx context.Context, opID string) error {
-	o, err := x.S.DB.QueryRow("SELECT * FROM operation WHERE id=?", opID)
-	if err != nil {
-		return err
-	}
-	if s := o.Str("state"); s != "failed" && s != "interrupted" {
-		return errors.New("only failed or interrupted operations can be cleaned up")
-	}
-	appID := o.Str("app_id")
-	file := filepath.Join(x.Paths.Projects, appID, "compose.json")
-	if _, err := os.Stat(file); err == nil {
-		if _, err := x.Eng.Compose(ctx, Project(appID), file, "down", "--remove-orphans"); err != nil {
+// PrepareRetry prepares a fresh update plan for a failed update whose
+// rollback succeeded (or that never replaced containers). Approving it
+// starts a new operation with a new journal that deploys the candidate
+// before checking or recording its version.
+func (x *Executor) PrepareRetry(ctx context.Context, opID string) (plan.Plan, error) {
+	var p plan.Plan
+	err := x.withAppLock(opID, func(appID string) error {
+		rec, err := x.RecoveryFor(ctx, opID)
+		if err != nil {
 			return err
 		}
-	}
-	_, _, _ = x.S.DB.Exec("UPDATE app SET state='removed', version=version+1 WHERE id=? AND state IN ('failed','installing')", appID)
-	_, _, err = x.S.DB.Exec("UPDATE operation SET state='cleaned_up', version=version+1 WHERE id=?", opID)
-	return err
+		if !allowed(rec, "retry") || rec.Retry != "fresh_plan" {
+			return fmt.Errorf("%w: %s", ErrNotEligible, rec.Explanation)
+		}
+		p, err = x.PlanUpdate(ctx, appID)
+		return err
+	})
+	return p, err
+}
+
+// Cleanup removes side effects owned by a failed install: its containers
+// and its registration. Volumes, pre-existing user files and apps that
+// existed before the install are never touched. Rechecked under the app's
+// lifecycle lock; rejected for updates (rolled back or not).
+func (x *Executor) Cleanup(ctx context.Context, opID string) error {
+	return x.withAppLock(opID, func(appID string) error {
+		rec, err := x.RecoveryFor(ctx, opID)
+		if err != nil {
+			return err
+		}
+		if !allowed(rec, "cleanup") {
+			return fmt.Errorf("%w: %s", ErrNotEligible, rec.Explanation)
+		}
+		file := filepath.Join(x.Paths.Projects, appID, "compose.json")
+		if _, err := os.Stat(file); err == nil {
+			if _, err := x.Eng.Compose(ctx, Project(appID), file, "down", "--remove-orphans"); err != nil {
+				return err
+			}
+		}
+		_, _, _ = x.S.DB.Exec("UPDATE app SET state='removed', version=version+1 WHERE id=? AND state IN ('failed','installing')", appID)
+		_, _, err = x.S.DB.Exec("UPDATE operation SET state='cleaned_up', version=version+1 WHERE id=?", opID)
+		x.S.Audit("owner", "operation.cleanup", opID, map[string]string{"app": appID})
+		return err
+	})
 }
 
 // ---------- private extraction workflow (spec v1.1 §6 fallback) ----------

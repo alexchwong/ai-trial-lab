@@ -9,7 +9,7 @@ The lab has two configurations:
 
 A conversation never switches routes on its own, and no route falls back to another.
 
-## Quick start (AI Trial Lab 1.0.0-rc1)
+## Quick start (AI Trial Lab 1.0.0-rc2)
 
 **Prerequisites**
 
@@ -32,20 +32,21 @@ Configure providers in **Settings → Providers**.
 
 | Route | How it works |
 |---|---|
-| ChatGPT plan | Each app signs in on OpenAI's own page. No automatic paid fallback. |
-| OpenRouter | Off until you add a dedicated key with a spending limit. The lab reads the limit back with the key and refuses keys without one. One key per paid app. |
-| Claude plan | **Experimental.** Anthropic's billing for plans used through third-party agents changed during 2026 and may be charged as extra usage. Off unless you acknowledge this. |
+| ChatGPT plan | Lab-wide. Each app signs in on OpenAI's own page; the lab does not observe that sign-in. No automatic paid fallback. |
+| OpenRouter | Per app. Off until you add a dedicated key with a spending limit and enable it for that app. The lab reads the limit back with the key and refuses keys without one. |
+| Claude plan | Lab-wide and **experimental.** Anthropic's billing for plans used through third-party agents changed during 2026 and may be charged as extra usage. Off unless you acknowledge this. |
 | Local | Runs on your computer. Makes no provider requests. |
 
-The top bar shows the active routes and the remaining OpenRouter cap. A reading that is not available is shown as "unavailable", never as zero.
+Route changes apply to new install and update plans; installed apps keep their approved route until updated. Each app's row shows its configured route and, for OpenRouter, its balance. A known zero, a stale reading and an unavailable reading are shown differently.
 
 ## Features
 
-- **Apps:** a catalogue with per-feature compatibility (compatible, partially compatible, unknown, incompatible), plus **Assess an app by URL** for apps not in the catalogue. Every install, update and removal goes through a plan you approve. Progress shows each step, and failures offer **Retry** or **Clean up**.
-- **Folders & storage:** **Send to app…** copies files with a preview and a receipt. The **Who can access what** table shows each app's live access. Storage shows shared and unique image sizes and folder totals.
-- **Private:** import an existing GGUF model, chat with it through a local relay, and run a fixed extraction workflow that reads from the Private Inbox. Copying private files to a cloud folder always needs your approval.
-- **Activity:** every operation with its steps, plus an audit log.
-- **Settings:** providers, models, **Run checks** (one downloadable report) and redacted diagnostics.
+- **Home:** whether the lab can run apps, what blocks it, free space and apps that need attention.
+- **Apps:** installed apps with their state, configured route and actions (**Open**, **Start**/**Stop**, **Manage**). A searchable catalogue shows per-feature compatibility with reasons, plus **Assess an app by URL** for apps not in the catalogue. Every install, update and removal goes through a plan you approve. Failures show only the recovery actions the lab can do safely.
+- **Folders & storage:** each folder with its zone, who can read or write it (observed or remembered), size, **Open folder** and **Send to app…**. Private-to-cloud copies are bound to the exact files and recipients you reviewed. Storage and model details open on demand.
+- **Private:** import an existing GGUF model, chat with it through a local relay, and run a fixed extraction workflow that reads from the Private Inbox.
+- **Activity:** operations, transfer receipts and audit events in one list, filterable by type and app.
+- **Settings:** providers, models, **Run checks** and exports (diagnostics, and the checks report after a run).
 
 Starter catalogue: OpenClaw, Hermes Agent, Private local model (llama.cpp), Node-RED, Obsidian, Zotero, LM Studio, Unsloth Studio and Google NotebookLM.
 

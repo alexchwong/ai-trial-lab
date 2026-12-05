@@ -25,6 +25,7 @@ type PlanRequest struct {
 	MaxDownload int64  `json:"max_download_bytes,omitempty"`
 	Model       string `json:"model,omitempty"` // model digest for runtimes that need one
 	RequestedBy string `json:"-"`               // owner or agent
+	kind        string // install (default) or update
 }
 
 // AppID returns the instance id for a recipe and profile.
@@ -50,6 +51,9 @@ func (x *Executor) PlanInstall(ctx context.Context, req PlanRequest) (plan.Plan,
 	}
 	if req.Profile == "" {
 		req.Profile = r.Profiles[0]
+	}
+	if req.MaxDownload < 0 {
+		return plan.Plan{}, errors.New("the maximum download must be positive")
 	}
 	if !contains(r.Profiles, req.Profile) {
 		return plan.Plan{}, fmt.Errorf("%s does not support the %s profile", r.ID, req.Profile)
@@ -78,7 +82,11 @@ func (x *Executor) PlanInstall(ctx context.Context, req PlanRequest) (plan.Plan,
 	if req.Profile == "private" && route.ID != "local" && route.ID != "none" {
 		return plan.Plan{}, errors.New("private instances only use local routes")
 	}
-	p := plan.Plan{ID: store.NewID("plan"), AppID: appID, Kind: "install", Profile: req.Profile, RecipeID: r.ID, RecipeDigest: r.Digest(),
+	kind := req.kind
+	if kind == "" {
+		kind = "install"
+	}
+	p := plan.Plan{ID: store.NewID("plan"), AppID: appID, Kind: kind, Profile: req.Profile, RecipeID: r.ID, RecipeDigest: r.Digest(),
 		Version: r.Version, Route: route.ID, Billing: route.Billing, InstallKind: r.InstallKind, MaxDownload: req.MaxDownload,
 		Experimental: route.Experimental, Model: req.Model}
 	switch r.InstallKind {
@@ -109,6 +117,9 @@ func (x *Executor) PlanInstall(ctx context.Context, req PlanRequest) (plan.Plan,
 	}
 	if route.Experimental {
 		p.Warnings = append(p.Warnings, "Experimental route: billing is unverified and may be charged as extra usage by the provider. Not covered by release testing.")
+	}
+	if p.Kind == "update" {
+		p.Effects = append(p.Effects, "Saves the current configuration and a data snapshot first (temporary extra disk), and restores both if the update fails.")
 	}
 	p.Disk.FreeBytes = x.HostCaps().DataFreeMiB << 20
 	p.Seal()
@@ -245,13 +256,23 @@ func (x *Executor) planNative(r *recipe.Recipe, p *plan.Plan) error {
 	case t.PackageManager != nil:
 		p.Privileges = append(p.Privileges, "package_manager_install:"+t.PackageManager.Kind)
 		p.Artifacts = append(p.Artifacts, plan.Download{Ref: t.PackageManager.Kind + ":" + t.PackageManager.ID, Bytes: -1, Verify: "package_manager"})
+		p.Warnings = append(p.Warnings,
+			"Verification is delegated to "+t.PackageManager.Kind+": the lab does not check the package's bytes or publisher itself.",
+			"Download size is unknown and no lab download limit applies: "+t.PackageManager.Kind+" downloads what the package needs.")
 	case t.URL != "":
 		p.Privileges = append(p.Privileges, "run_native_installer")
 		v := "sha256"
 		if t.Signature != nil {
 			v = "sha256+" + t.Signature.Type
+		} else {
+			p.Warnings = append(p.Warnings, "The installer is checked against the recipe's SHA-256 only; no publisher signature is verified.")
 		}
 		p.Artifacts = append(p.Artifacts, plan.Download{Ref: t.URL, Digest: "sha256:" + t.SHA256, Bytes: -1, Verify: v})
+		if p.MaxDownload > 0 {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("Download size is unknown; the lab stops the download above %d MiB.", p.MaxDownload>>20))
+		} else {
+			p.Warnings = append(p.Warnings, "Download size is unknown and no lab download limit applies to this installer.")
+		}
 	}
 	p.Disk.AppTransferBytes, p.Disk.AfterExtractBytes, p.Disk.Estimated = -1, -1, true
 	p.Warnings = append(p.Warnings, threatModelNotice)
@@ -375,8 +396,8 @@ func (x *Executor) Approve(planID string, expectVersion int64, idemKey, actor st
 		if !p.Verify() {
 			return errors.New("plan body does not match its approval digest; it was modified after it was proposed")
 		}
-		if p.Disk.AppTransferBytes < 0 && p.MaxDownload <= 0 && p.Kind == "install" && p.InstallKind == recipe.KindContainer {
-			return errors.New("choose a maximum download budget: the download size is unknown")
+		if p.Disk.AppTransferBytes < 0 && p.MaxDownload <= 0 && p.InstallKind == recipe.KindContainer {
+			return errors.New("the download size is unknown: set a maximum download budget and prepare a replacement plan before approving")
 		}
 		if newer, err := tx.QueryRow("SELECT id FROM install_plan WHERE app_id=? AND status='proposed' AND created_at>(SELECT created_at FROM install_plan WHERE id=?) LIMIT 1", p.AppID, planID); err == nil {
 			return fmt.Errorf("plan is stale: a newer plan %s exists for this app", newer.Str("id"))
@@ -408,6 +429,44 @@ func (x *Executor) Approve(planID string, expectVersion int64, idemKey, actor st
 		x.start(opID)
 	}
 	return opID, nil
+}
+
+// ReplaceWithBudget prepares a replacement for a proposed container plan
+// whose download size is unknown, binding the owner's positive budget, and
+// supersedes the old proposal so it can no longer be approved.
+func (x *Executor) ReplaceWithBudget(ctx context.Context, planID string, budget int64) (plan.Plan, error) {
+	if budget <= 0 {
+		return plan.Plan{}, errors.New("enter a positive maximum download")
+	}
+	old, st, _, err := x.GetPlan(planID)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	if st != "proposed" {
+		return plan.Plan{}, fmt.Errorf("plan is %s; only a proposed plan can be replaced", st)
+	}
+	if old.InstallKind != recipe.KindContainer || old.Disk.AppTransferBytes >= 0 {
+		return plan.Plan{}, errors.New("a download budget applies only to container plans whose download size is unknown")
+	}
+	p, err := x.PlanInstall(ctx, PlanRequest{RecipeID: old.RecipeID, Profile: old.Profile, Route: old.Route, Model: old.Model,
+		MaxDownload: budget, RequestedBy: "owner", kind: old.Kind})
+	if err != nil {
+		return p, err
+	}
+	if old.Kind == "update" {
+		if last, err := x.S.DB.QueryRow("SELECT body_json FROM install_plan WHERE app_id=? AND status='applied' ORDER BY created_at DESC LIMIT 1", old.AppID); err == nil {
+			var prev plan.Plan
+			if json.Unmarshal([]byte(last.Str("body_json")), &prev) == nil {
+				p.Warnings = append(p.Warnings, RevisionReasons(prev, p)...)
+				p.Seal()
+				b, _ := json.Marshal(p)
+				_, _, _ = x.S.DB.Exec("UPDATE install_plan SET body_json=?, binding_digest=? WHERE id=?", string(b), p.Digest, p.ID)
+			}
+		}
+	}
+	_, _, err = x.S.DB.Exec("UPDATE install_plan SET status='superseded', version=version+1 WHERE id=? AND status='proposed'", planID)
+	x.S.Audit("owner", "plan.replaced", planID, map[string]any{"replacement": p.ID, "max_download_bytes": budget})
+	return p, err
 }
 
 // Cancel cancels a proposed plan.

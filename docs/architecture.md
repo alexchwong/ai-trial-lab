@@ -67,14 +67,27 @@ Behaviour contracts for AI Trial Lab. The specification is `AI_Trial_Lab_Technic
   - the version is stale;
   - the body no longer matches its digest;
   - a newer proposed plan exists;
-  - a container plan has unknown size and no budget;
+  - a container plan (install or update) has unknown size and no positive budget;
   - another operation is queued or running for the app.
 - `Executor.step` inserts an `intent` row, runs the side effect, then records `done`/`failed` with redacted detail and the side effects so far. Done steps are skipped on resume.
 - Container install steps: register → validate_host → stage_verify → create_start → verify_mounts → readiness → functional_test → ready.
   - `verify_mounts` compares observed bind mounts with the plan and fails on unapproved mounts, read-only→writable drift, privileged mode, host networking or unapproved capabilities.
 - Update: snapshot (helper `tar-create` per labelled volume) → the install steps → `rollback` step on failure (prior `compose.prior.json`, volume restore, `up`). The operation state is held until rollback ends.
 - Remove: `compose down` (volumes kept), package-manager uninstall or vendor notice, grants revoked, model references dropped. Delete data removes volumes labelled `ailab.app=<id>` only.
-- Reconcile at startup marks queued/running operations `interrupted`, with the observed container count. Resume re-queues from the first incomplete step. Cleanup removes containers only.
+- Unknown download size: `ReplaceWithBudget(planID, budget)` prepares a replacement plan from the same recipe, profile, route and model with the positive budget bound into its digest, and marks the old proposal `superseded`. Native installers keep their own budget semantics; their plans state when no lab limit applies and when verification is delegated to a package manager.
+- `PlanUpdate` carries forward the previous plan's route, approved model and budget.
+- Reconcile runs once per supervisor start (not on engine recheck). It marks queued/running operations `interrupted`, with the observed container count; an interrupted update that had started replacing containers records `recovery={"rollback":"unknown"}`.
+- Recovery (`RecoveryFor`, shown as `recovery` on `GET /operations/{id}`) lists the allowed actions. `Resume`, `PrepareRetry` and `Cleanup` recheck it under the app's lifecycle lock, so stale UI state or direct API calls get `ErrNotEligible` (HTTP 409):
+
+  | Operation | Allowed |
+  |---|---|
+  | Install, failed or interrupted | `retry` = resume when the plan still verifies and its recipe digest is unchanged; `cleanup` only when the app was not installed before this operation (it removes containers and the registration, never volumes). |
+  | Update, rollback succeeded (or failed before `create_start`) | `retry` = `fresh_plan`: `PrepareRetry` prepares a new update plan; approval starts a new operation with a new journal. No resume, no cleanup. |
+  | Update, rollback failed or unknown | None. The observed container state is reported. |
+  | Remove / delete data | `retry` = resume. |
+  | Superseded by a later operation for the app, or unknown kinds | None. |
+
+  `Run` refuses an update whose recovery metadata records a rollback. After a rollback the candidate's `verification` rows are marked `rolled_back`; only the operation that deploys a version records it as installed.
 
 ## Compose contract
 
@@ -88,19 +101,23 @@ Behaviour contracts for AI Trial Lab. The specification is `AI_Trial_Lab_Technic
 ## Folders and transfers
 
 - Default folders: `public-inbox`, `exchange`, `models`, `private-inbox`, `private-outbox`, plus per-app `<id>-inbox` and `<id>-outbox`. Paths overlapping config, auth or run are refused.
-- Matrix cell states: `none`, `read`, `read_write`, `pending`, `host_account` (native apps), `explicit_uploads` (web apps). Live cells come from observed mounts; stopped apps show intent marked as not live. Warnings cover drift, parent and subfolder overlap, and unmanaged mounts (model files in the inventory are managed).
+- Matrix cell states: `none`, `read`, `read_write`, `partial_read`, `partial_read_write`, `pending`, `host_account` (native apps), `explicit_uploads` (web apps). Each cell has a `basis`: `observed` (aggregated over the app's running services), `remembered` (last applied grant) or `scope`. Each instance has an `observation`: `inspected`, `partial` (some services stopped), `stopped`, `inspection_unavailable` or `scope`, its per-service states, an app-wide `scope` statement for native and web apps, and its own warnings (unmanaged mounts). Drift is reported on the affected cell; pending grant changes carry a `pending` description. Model files in the inventory are managed.
 - Transfers:
   - `safeJoin` refuses absolute paths, traversal and symlinked components; walks never follow links;
-  - files are staged as `.ailab-partial-*` in the destination directory, then the byte count and two hashes are verified, followed by an atomic rename;
+  - files are staged as `.ailab-partial-*` in the destination directory, then the byte count and two hashes are verified, and the file is published with a hard link (fails if the name exists; check-then-rename where links are unsupported);
   - collisions get ` (n)`;
-  - private → non-private needs `human_approved`;
-  - each transfer is recorded in `transfer` with its classification.
+  - previews report the destination's recipients (`Manager.Recipients`, set by the lab: owning app, remembered grants, observed mounts of running services, native host-account apps; incomplete when a project cannot be inspected) and exposure: `configured` (a recipient has a declared cloud route; not an assertion of upload), `possible`, `unknown` or `none`;
+  - private → cloud is bound: `PreviewTransfer` persists a `transfer_preview` (copy action, zones, request, expanded items with destination names, collision outcomes and SHA-256 per file, recipients, exposure; 30-minute expiry) and returns `preview_ref`. `POST /transfers` with `preview_ref` and `human_approved` calls `CommitBound`; without a reference a private → cloud request returns `ErrPreviewRequired`; Move is rejected on bound commits. `CommitBound` recomputes the preview and requires a fresh review (`ErrReviewChanged`, 409) if items, sizes, names, collisions, recipients or exposure changed; it hashes each file while staging and leaves a file with changed content `needs_review` and unpublished. A per-reference lock and a unique index on `transfer.preview_ref` prevent concurrent duplicates (`ErrInProgress`). Intent is persisted in `transfer_item` before copying, `staged` with the staging path before publishing, then the outcome. Repeating a finished commit returns its receipt. `ReconcileTransfers` (startup, or on the next commit) marks a staged file complete only if the destination hashes to the reviewed digest, discards an unpublished staged copy, and otherwise records `unresolved` for owner review;
+  - other zone pairs keep the unbound behaviour (including Move);
+  - each transfer is recorded in `transfer` with its classification; `GET /transfers/{id}` reopens any receipt.
 
 ## Providers and secrets
 
 - `secrets.env`: 0600 file in a 0700 directory, atomic replace, literal `KEY=value` lines, and refusal when it is group- or other-readable. Entry names are `<REF>__<APP>`. Grants are written to `run/<app>/secret-<ref>` (Compose file secret) or `env-<service>` (a single key).
 - OpenRouter: `GET /api/v1/key` with the key itself. A cap is verified only when `limit > 0`. A route can be enabled only with a verified cap. The background poll disables a route whose cap disappears.
 - `claude_plan` is always experimental and starts disabled.
+- Route scope: ChatGPT and Claude plan routes are lab-wide (`scope: lab`) and report sign-in as not observed; OpenRouter is per app. `providers.ChangeEffect` states what enabling or disabling changes: enablement is checked when a plan is prepared, so installed apps keep their deployed route, sign-in or key copy until updated or removed.
+- Quota readings: `Cap.remaining_usd` is nullable (provider omitted it) and `balance_reported` marks readings taken since then; older stored readings are normalised to unavailable until refreshed. `QuotaState` returns `known` (including a known zero), `stale` (older than 30 minutes) or `unavailable`.
 
 ## Agent adapter
 
@@ -109,6 +126,18 @@ Behaviour contracts for AI Trial Lab. The specification is `AI_Trial_Lab_Technic
 ## Persistence
 
 SQLite in WAL mode with foreign keys. Mutable rows carry a `version` for optimistic concurrency (`store.ErrStale` → HTTP 409). `PRAGMA user_version` holds the schema version; `lab.db.v<N>.snapshot` keeps the previous one.
+
+Schema 2 adds `transfer_preview`, `transfer_item`, `transfer.preview_ref`/`updated_at`, `operation.recovery` and `verification.operation_id`. Existing receipts and history are kept; legacy operations have no recovery metadata and are classified from their journal where possible.
+
+## Management UI
+
+`web/static` is framework-free: `app.js` builds the DOM with text nodes only; `index.html` holds the shell and one shared dialogue; `app.css` has no inline styles (CSP). Rules:
+
+- Results and failures render inline next to what they concern and stay until replaced; updates are announced through a polite live region. There are no toasts.
+- On-demand detail uses native `<details>`; occasional actions sit in a per-app `Manage` menu and open action-specific confirmations listing what is removed and kept.
+- The dialogue has a visible title, traps focus, closes on Escape and returns focus to its trigger. Closing never approves, cancels a saved plan or deletes data.
+- Rows carry stable `data-key`s; the 20-second background refresh (Home, Apps, Activity) restores open details, focus and inline status, and is skipped while a dialogue is open or a field has focus. Searches, filters and recipient lookups abort stale requests.
+- Read endpoints used by the UI include `GET /apps` (route with basis `configured`/`unknown`, provider readiness and quota state, scoped `last_check`, latest operation), `GET /folders/{id}/recipients`, `GET /activity/feed?type=&app=` (operations, transfers and audit events merged by time), `POST /apps/{id}/remove-preview|delete-preview|disconnect-preview`, `POST /models/import-preview`, `POST /plans/{id}/replace` and `POST /operations/{id}/retry`.
 
 ## Test infrastructure
 

@@ -17,7 +17,7 @@ import (
 )
 
 // SchemaVersion is the current schema version stored in PRAGMA user_version.
-var SchemaVersion = 1
+var SchemaVersion = 2
 
 var migrations = map[int]string{
 	1: `
@@ -81,6 +81,26 @@ CREATE TABLE audit_event (
   subject TEXT, detail TEXT);
 CREATE INDEX op_app ON operation(app_id, state);
 CREATE INDEX step_op ON operation_step(operation_id);
+`,
+	// 2: UI simplification v1.1. Bound private-to-cloud transfers with
+	// per-file intent and outcome, operation recovery metadata and
+	// verification rows scoped to the operation that produced them.
+	// Existing transfers and history are preserved; legacy operations have
+	// no recovery metadata and are treated as unknown.
+	2: `
+CREATE TABLE transfer_preview (
+  id TEXT PRIMARY KEY, binding_json TEXT NOT NULL, binding_digest TEXT NOT NULL,
+  created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+ALTER TABLE transfer ADD COLUMN preview_ref TEXT;
+ALTER TABLE transfer ADD COLUMN updated_at TEXT;
+CREATE UNIQUE INDEX transfer_by_preview ON transfer(preview_ref) WHERE preview_ref IS NOT NULL;
+CREATE TABLE transfer_item (
+  transfer_id TEXT NOT NULL REFERENCES transfer(id), seq INTEGER NOT NULL, source TEXT NOT NULL,
+  dest TEXT NOT NULL, dir INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL, preview_sha256 TEXT,
+  staging TEXT, state TEXT NOT NULL CHECK(state IN ('pending','staged','complete','failed','needs_review','unresolved')),
+  sha256 TEXT, error TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(transfer_id, seq));
+ALTER TABLE operation ADD COLUMN recovery TEXT;
+ALTER TABLE verification ADD COLUMN operation_id TEXT;
 `,
 }
 

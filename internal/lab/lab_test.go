@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -255,5 +256,119 @@ func TestSingleInstance(t *testing.T) {
 	_ = l
 	if _, err := New(Options{Engine: testutil.NewFakeDocker(), Host: nopHost{}}); err != ErrAlreadyRunning {
 		t.Fatalf("second supervisor started: %v", err)
+	}
+}
+
+// Sensitive handoff through the API: unbound and unapproved private →
+// cloud commits are refused; a bound commit copies and repeats safely;
+// the review lists known recipients and exposure.
+func TestBoundTransferViaAPI(t *testing.T) {
+	l, _ := newLab(t)
+	c := signIn(t, l)
+	src, _ := l.Folders.Get("private-outbox")
+	_ = os.WriteFile(filepath.Join(src.Path, "r.txt"), []byte("private"), 0o600)
+	body := `{"source_folder":"private-outbox","dest_folder":"exchange","files":["r.txt"]}`
+	if w := c.do("POST", "/api/v1/transfers", body); w.Code < 400 || !strings.Contains(w.Body.String(), "preview") {
+		t.Fatalf("unbound private → cloud accepted: %d %s", w.Code, w.Body)
+	}
+	w := c.do("POST", "/api/v1/transfers/preview", body)
+	var p struct {
+		PreviewRef string `json:"preview_ref"`
+		Exposure   string `json:"exposure"`
+		Recipients struct {
+			Complete bool `json:"complete"`
+		} `json:"recipients"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &p)
+	if w.Code != 200 || p.PreviewRef == "" || p.Exposure == "" {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if w := c.do("POST", "/api/v1/transfers", `{"preview_ref":"`+p.PreviewRef+`"}`); w.Code < 400 {
+		t.Fatal("bound commit without approval accepted")
+	}
+	if w := c.do("POST", "/api/v1/transfers", `{"preview_ref":"`+p.PreviewRef+`","human_approved":true,"move":true}`); w.Code < 400 {
+		t.Fatal("move accepted on bound commit")
+	}
+	w = c.do("POST", "/api/v1/transfers", `{"preview_ref":"`+p.PreviewRef+`","human_approved":true}`)
+	var rc struct{ ID, State string }
+	_ = json.Unmarshal(w.Body.Bytes(), &rc)
+	if w.Code != 200 || rc.State != "complete" {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	w2 := c.do("POST", "/api/v1/transfers", `{"preview_ref":"`+p.PreviewRef+`","human_approved":true}`)
+	if !strings.Contains(w2.Body.String(), rc.ID) {
+		t.Fatal("repeat commit did not return the existing receipt", w2.Body.String())
+	}
+	if w := c.do("GET", "/api/v1/transfers/"+rc.ID, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"sha256"`) {
+		t.Fatalf("receipt not reopenable: %s", w.Body)
+	}
+	w = c.do("GET", "/api/v1/activity/feed?type=transfer", "")
+	if !strings.Contains(w.Body.String(), rc.ID) {
+		t.Fatal("receipt missing from Activity", w.Body.String())
+	}
+}
+
+// A legacy generic verification pass is not presented as a badge; a
+// current readiness-only result states the check it performed and its
+// limited scope.
+func TestAppViewScopedChecks(t *testing.T) {
+	l, _ := newLab(t)
+	c := signIn(t, l)
+	_, _, _ = l.S.DB.Exec(`INSERT INTO app(id,profile,name,recipe_id,recipe_digest,install_kind,state,installed_version,created_at,updated_at)
+		VALUES('legacy','cloud','Legacy','node-red','x','container','ready','1','t','t')`)
+	_, _, _ = l.S.DB.Exec(`INSERT INTO verification(app_id,app_version,platform,route,feature,result,verified_at) VALUES('legacy','1','linux/amd64','none','flows','pass','t')`)
+	_, _, _ = l.S.DB.Exec(`INSERT INTO install_plan(id,app_id,kind,body_json,binding_digest,status,requested_by,created_at) VALUES('plan_r','ready-app','install','{"version":"3","route":"none"}','d','applied','owner','t')`)
+	_, _, _ = l.S.DB.Exec(`INSERT INTO app(id,profile,name,recipe_id,recipe_digest,install_kind,state,installed_version,created_at,updated_at)
+		VALUES('ready-app','cloud','Ready','node-red','x','container','ready','3','t','t')`)
+	_, _, _ = l.S.DB.Exec(`INSERT INTO operation(id,plan_id,app_id,profile,kind,state,created_at,updated_at) VALUES('op_r','plan_r','ready-app','cloud','install','succeeded','t','t')`)
+	_, _, _ = l.S.DB.Exec(`INSERT INTO operation_step(operation_id,seq,name,state,detail,started_at,finished_at) VALUES('op_r',1,'readiness','done','HTTP 200 from /','t','t')`)
+	w := c.do("GET", "/api/v1/apps", "")
+	var apps []map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &apps)
+	for _, a := range apps {
+		if _, ok := a["verified"]; ok {
+			t.Fatal("generic verified badge data still returned")
+		}
+		switch a["id"] {
+		case "legacy":
+			if a["last_check"] != nil {
+				t.Fatal("legacy pass shown as a current check", a["last_check"])
+			}
+			if a["provider"].(map[string]any)["basis"] != "unknown" {
+				t.Fatal("legacy route not unknown")
+			}
+		case "ready-app":
+			lc, _ := a["last_check"].(map[string]any)
+			ch := lc["checks"].([]any)[0].(map[string]any)
+			if ch["check"] != "readiness" || !strings.Contains(ch["scope"].(string), "reachability only") {
+				t.Fatal(ch)
+			}
+			if a["provider"].(map[string]any)["basis"] != "configured" {
+				t.Fatal("last-approved route not labelled configured")
+			}
+		}
+	}
+	if strings.Contains(c.do("GET", "/api/v1/recipes", "").Body.String(), `"verified":true`) {
+		t.Fatal("catalogue still claims verification")
+	}
+}
+
+// Provider rows carry scope, the unobserved sign-in label and distinct
+// quota states; Claude enablement still needs acknowledgement.
+func TestRouteReportStates(t *testing.T) {
+	l, _ := newLab(t)
+	c := signIn(t, l)
+	w := c.do("GET", "/api/v1/routes", "")
+	b := w.Body.String()
+	if !strings.Contains(b, "Sign-in not observed by ATL") || !strings.Contains(b, `"scope":"lab"`) || !strings.Contains(b, "every app that offers it") {
+		t.Fatal(b)
+	}
+	w = c.do("POST", "/api/v1/routes/claude_plan/enable", `{"enabled":true,"acknowledge_experimental":true,"version":1}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Lab-wide") {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	w = c.do("GET", "/api/v1/quota", "")
+	if !strings.Contains(w.Body.String(), `"state":"unavailable"`) {
+		t.Fatal("missing quota not unavailable", w.Body.String())
 	}
 }

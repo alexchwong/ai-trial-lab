@@ -32,6 +32,9 @@ type Folder struct {
 type Manager struct {
 	S     *store.Store
 	Paths config.Paths
+	// Recipients reports which apps can read a folder (grants, live mounts,
+	// native host-account apps) for transfer review. Set by the lab.
+	Recipients func(Folder) RecipientScope
 }
 
 // EnsureDefaults creates the default folders (spec §7).
@@ -142,20 +145,41 @@ func rowFolder(r sqlite.Row) Folder {
 
 // Cell is one matrix entry.
 type Cell struct {
-	State   string   `json:"state"` // none, read, read_write, pending, unmanaged, host_account, explicit_uploads
-	Live    bool     `json:"live"`
+	State string `json:"state"` // none, read, read_write, partial_read, partial_read_write, pending, host_account, explicit_uploads
+	Live  bool   `json:"live"`
+	// Basis distinguishes observed access (live inspection of running
+	// services) from remembered permissions (last applied grants) and from
+	// app-wide scope (native host-account software, websites).
+	Basis   string   `json:"basis"` // observed, remembered, scope
 	Detail  []string `json:"detail,omitempty"`
-	Warning string   `json:"warning,omitempty"`
+	Warning string   `json:"warning,omitempty"` // drift on this folder for this app
+	// Pending describes a grant change not yet observed in effect.
+	Pending string `json:"pending,omitempty"`
+}
+
+// ServiceObservation is one service's inspected state.
+type ServiceObservation struct {
+	Service string `json:"service"`
+	State   string `json:"state"`
 }
 
 // Instance is a matrix column.
 type Instance struct {
 	AppID   string `json:"app_id"`
+	Name    string `json:"name,omitempty"`
 	Profile string `json:"profile"`
 	Kind    string `json:"kind"` // container, native, web
 	Project string `json:"project,omitempty"`
 	Running bool   `json:"running"`
 	Route   string `json:"route,omitempty"`
+	// Observation: inspected (all services running and inspected), partial
+	// (some services stopped), stopped, inspection_unavailable, or scope
+	// (native/web: access is app-wide and not inspected per folder).
+	Observation string               `json:"observation"`
+	Services    []ServiceObservation `json:"services,omitempty"`
+	// Scope is the app-wide access statement shown once per app.
+	Scope    string   `json:"scope,omitempty"`
+	Warnings []string `json:"warnings,omitempty"` // unmanaged mounts and inspection gaps for this app
 }
 
 // Matrix is rows=folders, columns=instances.
@@ -166,15 +190,22 @@ type Matrix struct {
 	Warnings  []string                   `json:"warnings"`
 }
 
-// BuildMatrix combines grants (intent) with observed mounts (live state).
-// observed maps app id → its containers' observed state; a missing entry
-// means the instance is stopped and only intent is shown.
+// HostAccountScope and ExplicitUploadScope are the app-wide statements.
+const (
+	HostAccountScope   = "Runs as your account: it can read and change everything your account can, including every lab folder, private data and provider keys. Lab isolation does not apply (spec v1.1 §6)."
+	ExplicitUploadScope = "A website: it receives only files you upload to it yourself in the browser. The lab grants it no folders."
+)
+
+// BuildMatrix combines grants (remembered intent) with observed mounts
+// (live state). observed maps app id → its containers as inspected,
+// running or not; instances whose Observation is already
+// "inspection_unavailable" show remembered permissions only.
 func (m *Manager) BuildMatrix(instances []Instance, observed map[string][]engine.ContainerState, extraManaged ...string) (Matrix, error) {
 	fs, err := m.List()
 	if err != nil {
 		return Matrix{}, err
 	}
-	mx := Matrix{Folders: fs, Instances: instances, Cells: map[string]map[string]Cell{}}
+	mx := Matrix{Folders: fs, Cells: map[string]map[string]Cell{}}
 	grants, err := m.S.DB.Query("SELECT folder_id, app_id, access, state FROM grant_")
 	if err != nil {
 		return mx, err
@@ -183,43 +214,94 @@ func (m *Manager) BuildMatrix(instances []Instance, observed map[string][]engine
 	for _, g := range grants {
 		intent[g.Str("folder_id")+"|"+g.Str("app_id")] = g
 	}
+	running := map[string][]engine.ContainerState{}
+	for i := range instances {
+		in := &instances[i]
+		switch in.Kind {
+		case "native":
+			in.Observation, in.Scope = "scope", HostAccountScope
+			continue
+		case "web":
+			in.Observation, in.Scope = "scope", ExplicitUploadScope
+			continue
+		}
+		if in.Observation == "inspection_unavailable" {
+			in.Warnings = append(in.Warnings, "Could not inspect this app's containers; showing remembered permissions only.")
+			continue
+		}
+		cs := observed[in.AppID]
+		nRun := 0
+		in.Services = nil
+		for _, c := range cs {
+			in.Services = append(in.Services, ServiceObservation{Service: c.Service, State: c.State})
+			if c.State == "running" {
+				nRun++
+				running[in.AppID] = append(running[in.AppID], c)
+			}
+		}
+		switch {
+		case nRun == 0:
+			in.Observation, in.Running = "stopped", false
+		case nRun < len(cs):
+			in.Observation, in.Running = "partial", true
+		default:
+			in.Observation, in.Running = "inspected", true
+		}
+	}
+	mx.Instances = instances
 	for _, f := range fs {
 		mx.Cells[f.ID] = map[string]Cell{}
 		for _, in := range instances {
-			c := Cell{State: "none"}
+			var c Cell
 			switch in.Kind {
 			case "native":
-				c = Cell{State: "host_account", Live: true, Detail: []string{"native app runs as your account and can read all lab data, keys and the private workspace (spec v1.1 §6)"}}
+				c = Cell{State: "host_account", Live: true, Basis: "scope"}
 			case "web":
-				c = Cell{State: "explicit_uploads", Live: true}
+				c = Cell{State: "explicit_uploads", Live: true, Basis: "scope"}
 			default:
+				remembered := Cell{State: "none", Basis: "remembered"}
 				if g, ok := intent[f.ID+"|"+in.AppID]; ok && g.Str("state") != "revoked" {
-					c.State = g.Str("access")
+					remembered.State = g.Str("access")
 					if g.Str("state") == "pending" {
-						c.State = "pending"
+						remembered.Pending = "change to " + strings.ReplaceAll(g.Str("access"), "_", "/") + " requested, not yet applied"
+						remembered.State = "pending"
 					}
 				}
-				if obs, ok := observed[in.AppID]; ok && in.Running {
-					c = liveCell(f, obs, c)
+				obs := running[in.AppID]
+				if len(obs) > 0 {
+					c = liveCell(f, obs, remembered)
+					c.Pending = remembered.Pending
+					if in.Observation == "partial" {
+						c.Detail = append(c.Detail, "some services are stopped; their access is not observed")
+					}
 					if c.Warning != "" {
 						mx.Warnings = append(mx.Warnings, in.AppID+": "+c.Warning)
 					}
 				} else {
-					c.Detail = append(c.Detail, "stopped: showing last applied configuration, not live access")
+					c = remembered
+					switch in.Observation {
+					case "inspection_unavailable":
+						c.Detail = append(c.Detail, "inspection unavailable: last applied permission, not observed access")
+					default:
+						c.Detail = append(c.Detail, "stopped: last applied permission, not live access")
+					}
 				}
 			}
 			mx.Cells[f.ID][in.AppID] = c
 		}
 	}
 	// Unmanaged mounts: observed sources outside any lab folder.
-	for app, cs := range observed {
-		for _, ct := range cs {
+	for i := range mx.Instances {
+		in := &mx.Instances[i]
+		for _, ct := range running[in.AppID] {
 			for _, mt := range ct.Mounts {
 				if mt.Type != "bind" {
 					continue
 				}
 				if !m.isManagedSource(mt.Source, fs) && !inList(mt.Source, extraManaged) {
-					mx.Warnings = append(mx.Warnings, fmt.Sprintf("%s: unmanaged mount %s → %s", app, mt.Source, mt.Destination))
+					w := fmt.Sprintf("unmanaged mount %s → %s (%s, service %s)", mt.Source, mt.Destination, access(mt.RW), ct.Service)
+					in.Warnings = append(in.Warnings, w)
+					mx.Warnings = append(mx.Warnings, in.AppID+": "+w)
 				}
 			}
 		}
@@ -229,7 +311,7 @@ func (m *Manager) BuildMatrix(instances []Instance, observed map[string][]engine
 }
 
 func liveCell(f Folder, obs []engine.ContainerState, intent Cell) Cell {
-	c := Cell{State: "none", Live: true}
+	c := Cell{State: "none", Live: true, Basis: "observed"}
 	for _, ct := range obs {
 		for _, mt := range ct.Mounts {
 			if mt.Type != "bind" {
@@ -245,12 +327,12 @@ func liveCell(f Folder, obs []engine.ContainerState, intent Cell) Cell {
 				c.Detail = append(c.Detail, fmt.Sprintf("%s mounts parent %s (broader effective access)", ct.Service, src))
 			case within(src, f.Path):
 				c.Detail = append(c.Detail, fmt.Sprintf("%s mounts subfolder %s", ct.Service, src))
-				if c.State == "none" {
+				if !strings.HasPrefix(c.State, "read") {
 					effective = "partial_" + access(mt.RW)
 				}
 			}
 			if effective != "" {
-				if rank(effective) > rank(c.State) {
+				if rank(effective) > rank(c.State) || (strings.HasPrefix(c.State, "partial_") && !strings.HasPrefix(effective, "partial_") && rank(effective) >= rank(c.State)) {
 					c.State = effective
 				}
 				c.Detail = append(c.Detail, fmt.Sprintf("%s → %s (%s)", ct.Service, mt.Destination, access(mt.RW)))
@@ -259,7 +341,7 @@ func liveCell(f Folder, obs []engine.ContainerState, intent Cell) Cell {
 	}
 	norm := strings.TrimPrefix(c.State, "partial_")
 	if intent.State != "pending" && norm != intent.State && !(norm == "none" && intent.State == "none") {
-		c.Warning = fmt.Sprintf("drift on %s: granted %s, observed %s", f.ID, intent.State, c.State)
+		c.Warning = fmt.Sprintf("drift: granted %s, observed %s", strings.ReplaceAll(intent.State, "_", "/"), strings.ReplaceAll(c.State, "_", " "))
 	}
 	return c
 }

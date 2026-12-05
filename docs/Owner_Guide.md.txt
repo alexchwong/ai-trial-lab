@@ -22,56 +22,74 @@ Double-clicking **Start AI Lab** again later simply reopens the page.
 
 Open **Settings → Providers**.
 
-- **ChatGPT plan** is on by default. Each app signs in on OpenAI's own page when you first use it. The lab never sees your password.
-- **OpenRouter** (pay as you go) stays off until you add a key. Create a dedicated key **with a spending limit** on OpenRouter's key settings page, paste it under "Add a capped OpenRouter key", and choose the app it is for. The lab reads the limit back and refuses keys without one.
-- **Claude plan** is marked *experimental*. Anthropic's billing for plans used through third-party agents changed several times in 2026, and it may be charged as extra usage. It stays off unless you tick the acknowledgement and enable it.
+Each provider has one row showing whether it is enabled, what it costs, and what changing it does.
 
-No route ever falls back to another one. If a limit is reached, the app stops and tells you.
+- **ChatGPT plan** is a lab-wide route and is on by default. Each app signs in on OpenAI's own page when you first use it. The row says **Sign-in not observed by ATL**: the lab never sees that sign-in or your password.
+- **OpenRouter** (pay as you go) is set up per app. Create a dedicated key **with a spending limit** on OpenRouter's key settings page. Then, under **Add a capped OpenRouter key**, choose the app, paste the key and choose **Verify and save**. The lab reads the limit back and refuses keys without one. Saving does not enable the route: enable it in that app's OpenRouter row. You can also start from the app's **Manage → Set up OpenRouter key…**.
+- **Claude plan** is *experimental* and lab-wide. Anthropic's billing for plans used through third-party agents changed several times in 2026, and it may be charged as extra usage. It stays off until you tick the acknowledgement next to that warning and choose **Enable**. Enabling it makes the route available to every app that offers it.
+
+Enabling or disabling a route affects new install and update plans. An app that is already installed keeps its approved route, sign-in or key copy until it is updated or removed. To stop it immediately, sign out in the app or revoke access at the provider.
+
+The balance of an OpenRouter key appears on its row and on the app's row. A reported balance of $0.00 is shown as zero. A reading that is old is shown as **stale**, and a missing one as **unavailable**. No route ever falls back to another one. If a limit is reached, the app stops and tells you.
 
 ## 3. Install one app
 
-Open **Apps**, find an app in the catalogue and choose **Install…**.
+Open **Apps**. Search the catalogue under **Add an app**. Each entry shows its main feature and whether it works on this computer, with the reason when it does not. Entries marked **Unreviewed recipe** have not been reviewed by a person. The button names what happens: **Install…**, **Register existing app…** (an app you already installed) or **Add shortcut…** (a website).
 
-1. Pick where it runs (*Cloud*, or *Private* for apps that support it) and which provider route it uses.
-2. Choose **Prepare plan**. Read the plan: where it runs, how it is billed, which folders it can read or write, what it downloads and how much disk it needs.
-3. Choose **Approve**. Progress appears step by step. If a step fails, you see which one, what was already done, and a **Retry** or **Clean up** button.
-4. When it is ready, choose **Open**.
+1. Pick where it runs (*Cloud*, or *Private* for apps that support it) and which model and billing route it uses. Apps that need a model show a model list; **Import GGUF…** adds one without leaving the install.
+2. Choose **Prepare plan**. Read the plan: where it runs, where model requests go and how they are billed, which folders, credentials and privileges it gets, and the download, installed size and free space. **Download details** shows each download and its full digest, which you can copy.
+3. If the download size is unknown, enter a **Maximum download** and choose **Prepare replacement plan**. The old plan can no longer be approved.
+4. Choose **Approve**. Progress appears step by step. Closing the window does not stop or approve anything.
+5. When it is ready, choose **Open** on the app's row.
 
-To try an app that is not in the catalogue, paste its official website, GitHub page or image name into **Assess an app by URL**. The lab shows what it found, what is still unknown, and a recipe you can add to your catalogue. Installing it still needs a plan you approve.
+Plans prepared by the agent wait under **Waiting for your approval** until you review them.
 
-Apps installed natively (outside a container) run as your user account and can read everything the lab stores, including keys and the private workspace. Their plans say this before you approve.
+If an install or update fails, the app's row shows what failed. **Details and recovery** offers only the actions the lab can do safely:
+
+- A failed install can be **retried** when its plan still applies, and **cleaned up** when the install created the app. Clean-up keeps app data volumes, your folders, outputs and models.
+- A failed update that was rolled back keeps the previous version and its data. **Retry with a fresh plan** prepares a new plan for you to approve.
+- If a rollback failed, the lab shows what it observed and offers no automatic action.
+
+To try an app that is not in the catalogue, paste its official website, GitHub page or image name into **Or assess an app by its URL**. The lab shows whether it can run here, what is still unknown and what blocks it. **Add to catalogue** adds it and shows its new row. Installing it still needs a plan you approve.
+
+Apps installed natively (outside a container) run as your user account and can read everything the lab stores, including keys and the private workspace. Their row and plan say this.
 
 ## 4. Send one file
 
 Open **Folders & storage**.
 
 1. Put a file in **Public Inbox** (use **Open folder** to see it in Explorer, Finder or your file manager).
-2. Choose **Send to app…** on that folder, select the file and the destination app's Inbox, then **Preview** and **Copy**.
-3. The receipt shows exactly what was copied, with its size and checksum. The original stays where it was.
+2. Choose **Send to app…** on that folder and pick the destination folder. The window shows which apps can read it and whether its contents may reach a cloud model.
+3. Tick the files, then choose **Preview**. The review lists each file, its size and its name in the destination, including any rename to avoid overwriting.
+4. Choose **Copy**. The result shows what was copied and anything that was not, with the reason. The original stays where it was. **Open receipt** shows sizes and checksums; receipts are also kept in **Activity**.
 
-Copying from a private folder to a cloud folder always needs you to tick an approval for that exact selection.
+Copying from a private folder to a cloud folder always needs you to tick an approval for exactly the files you reviewed. If any of those files, the destination names or the apps that can read the destination change before you copy, the lab asks you to preview again.
 
-The table **Who can access what** shows each app's live access to each folder.
+Each folder row shows which apps can read or write it. **View** switches between **By folder**, **By app** and a comparison table. Access is marked as observed (seen on a running app) or remembered (the last applied permission, when the app is stopped or could not be inspected). Drift and unexpected mounts are shown on the affected row.
 
 ## 5. Private, offline use (optional)
 
-1. In **Settings → Private models**, import a GGUF model file you already have. Files on a Windows drive are copied into the lab, and the lab tells you before it copies. Other files are used in place, read-only, and never deleted.
+1. In **Settings → Private models** (or **Folders & storage → Private models**), choose **Import GGUF…**, enter the path of a model file you already have and choose **Check file**. Files on a Windows drive are copied into the lab, and the check shows where the copy goes and how much extra disk it needs before anything is copied. Other files are used in place, read-only, and never deleted. If the same model is already in the lab, it is reused.
 2. Install **Private local model (llama.cpp)** with the *Private* profile and choose that model.
 3. Private apps run on a network with no internet access and get no cloud keys. Opening one from **Apps** signs you in through a local relay.
 4. If the model is stopped, private requests fail with a clear message. Nothing is sent to a cloud provider instead.
 
 ## 6. Undo the trial
 
-On **Apps**, each app has separate buttons:
+On **Apps**, each app has **Stop** (keeps everything) and a **Manage** menu. Each action in **Manage** lists what it removes and what it keeps before you confirm. Closing that window does nothing.
 
-- **Stop**: keeps everything.
-- **Remove**: removes the app's services and shortcuts, and keeps its outputs and data.
-- **Delete data…**: shows exactly what will be deleted first.
-- **Disconnect account**: removes that app's saved sign-in.
+- **Remove…**: removes the app's services, shortcuts and registration, and keeps its outputs and data.
+- **Delete data…**: deletes the app's data volumes and unregisters the app.
+- **Disconnect account…**: removes that app's saved sign-in.
+
+In **Private models**, **Forget…** stops listing a model you own (your file is untouched) and **Remove copy…** deletes a copy the lab made. Neither is available while an app uses the model.
 
 The lab never removes your other Docker images, other Linux environments, models you already had, or apps you installed yourself.
 
 ## If something goes wrong
 
-- **Settings → Run checks** produces one report you can download.
+- **Home** shows whether the lab can run apps, what blocks it, and a **Recheck** button.
+- **Activity** lists operations, transfer receipts and audit events. Filter by type or app; **Details** opens the steps, receipt or event.
+- **Settings → Run checks** runs the checks and lists pass, fail or skipped with a short reason. **Download checks report** becomes available after a run in that page.
 - **Settings → Download diagnostics** saves a report without prompts, file contents, keys, sign-in links or private paths. Share that file when asking for help.
+- If the page says it is not signed in, close the tab and double-click **Start AI Lab** again.

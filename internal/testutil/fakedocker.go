@@ -23,6 +23,7 @@ type FakeDocker struct {
 	Version    string
 	FailPull   bool
 	FailUp     bool
+	FailExec   bool // compose exec (functional checks) fails
 	Tamper     func(project string, cs []FakeContainer) []FakeContainer
 }
 
@@ -187,6 +188,9 @@ func (f *FakeDocker) compose(args []string) ([]byte, []byte, error) {
 			f.Containers[project][i].State = "running"
 		}
 	case "exec":
+		if f.FailExec {
+			return nil, nil, errors.New("exec failed")
+		}
 		return []byte("ok"), nil, nil
 	}
 	return nil, nil, nil

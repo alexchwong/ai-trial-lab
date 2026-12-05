@@ -184,6 +184,40 @@ type Entry struct {
 	Provenance   string   `json:"provenance"`
 	External     bool     `json:"external"`
 	References   []string `json:"references"`
+	// Reused is set on an import result when the same model (by digest)
+	// was already in the inventory, so nothing new was copied or added.
+	Reused bool `json:"reused,omitempty"`
+}
+
+// ImportPreview is shown before an import that copies a file.
+type ImportPreview struct {
+	Source      string `json:"source"`
+	Copy        bool   `json:"copy"`
+	Destination string `json:"destination"`
+	SizeBytes   int64  `json:"size_bytes"`
+	ExtraBytes  int64  `json:"extra_bytes"`
+	Note        string `json:"note"`
+}
+
+// PreviewImport describes what Import will do without reading the model.
+func (inv *Inventory) PreviewImport(src string, copyIt bool) (ImportPreview, error) {
+	fi, err := os.Lstat(src)
+	if err != nil {
+		return ImportPreview{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return ImportPreview{}, errors.New("model must be a regular file (symbolic links are not followed)")
+	}
+	p := ImportPreview{Source: src, Copy: copyIt, SizeBytes: fi.Size()}
+	if copyIt {
+		p.Destination = filepath.Join(inv.ManagedDir, "<checksum>-"+filepath.Base(src))
+		p.ExtraBytes = fi.Size()
+		p.Note = "The file is on a Windows drive, which is slow to read from the lab, so it is copied into the lab's Models folder and verified. Your original is not changed. If the same model is already in the lab, it is reused and nothing is copied."
+	} else {
+		p.Destination = src
+		p.Note = "Your original is referenced read-only; nothing is copied. If the same model is already in the lab, it is reused."
+	}
+	return p, nil
 }
 
 // ImportOptions control an import.
@@ -220,6 +254,7 @@ func (inv *Inventory) Import(ctx context.Context, src string, opt ImportOptions)
 	e := Entry{Digest: digest, Path: src, SizeBytes: fi.Size(), Format: "gguf", Architecture: info.Architecture,
 		Quantisation: info.Quantisation, Provenance: opt.Provenance, External: !opt.Copy}
 	if existing, err := inv.Get(digest); err == nil {
+		existing.Reused = true
 		return existing, nil // already known: single managed copy preferred
 	}
 	if opt.Copy {

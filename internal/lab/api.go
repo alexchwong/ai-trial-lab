@@ -15,7 +15,6 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/compat"
 	"github.com/alexchwong/ai-trial-lab/internal/diag"
-	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/folders"
 	"github.com/alexchwong/ai-trial-lab/internal/jobs"
 	"github.com/alexchwong/ai-trial-lab/internal/models"
@@ -47,16 +46,6 @@ func (l *Lab) policy() compat.Policy {
 	return p
 }
 
-func (l *Lab) verifiedFeatures(appID string) map[string]bool {
-	out := map[string]bool{}
-	caps := l.Caps()
-	rows, _ := l.S.DB.Query(`SELECT feature, result FROM verification WHERE app_id=? AND platform=? ORDER BY id`, appID, caps.OS+"/"+caps.Arch)
-	for _, r := range rows {
-		out[r.Str("feature")] = r.Str("result") == "pass"
-	}
-	return out
-}
-
 func (l *Lab) routes(mux *http.ServeMux) {
 	api := "/api/v1"
 	h := func(pattern string, fn func(http.ResponseWriter, *http.Request) (any, error)) {
@@ -65,7 +54,8 @@ func (l *Lab) routes(mux *http.ServeMux) {
 			if err != nil {
 				code := http.StatusBadRequest
 				switch {
-				case errors.Is(err, store.ErrStale), errors.Is(err, jobs.ErrConflict):
+				case errors.Is(err, store.ErrStale), errors.Is(err, jobs.ErrConflict), errors.Is(err, jobs.ErrNotEligible),
+					errors.Is(err, folders.ErrReviewChanged), errors.Is(err, folders.ErrInProgress):
 					code = http.StatusConflict
 				case errors.Is(err, sqlite.ErrNoRows):
 					code = http.StatusNotFound
@@ -105,9 +95,13 @@ func (l *Lab) routes(mux *http.ServeMux) {
 			if q != "" && !strings.Contains(strings.ToLower(rc.Name+" "+rc.Summary+" "+rc.ID), q) {
 				continue
 			}
-			res := compat.Evaluate(rc, caps, pol, l.verifiedFeatures(rc.ID))
+			// Generic verification badges are not shown: a recipe test does not map
+			// to a feature, so per-feature verification is not claimed.
+			res := compat.Evaluate(rc, caps, pol, nil)
 			out = append(out, map[string]any{"id": rc.ID, "name": rc.Name, "summary": rc.Summary, "install_kind": rc.InstallKind,
-				"profiles": rc.Profiles, "routes": rc.Routes, "compatibility": res, "provenance": rc.Provenance, "version": rc.Version, "sources": rc.Sources})
+				"profiles": rc.Profiles, "routes": rc.Routes, "compatibility": res, "provenance": rc.Provenance, "version": rc.Version, "sources": rc.Sources,
+				"unreviewed": rc.Provenance.GeneratedBy != "curated" || !rc.Provenance.Reviewed, "needs_model": needsModel(rc),
+				"native_scope": nativeScope(rc)})
 		}
 		return out, nil
 	})
@@ -147,8 +141,14 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		return l.X.PlanInstall(r.Context(), in)
 	})
 	h(method("GET", "/plans"), func(w http.ResponseWriter, r *http.Request) (any, error) {
-		rows, err := l.S.DB.Query("SELECT id, app_id, kind, status, requested_by, created_at, version FROM install_plan ORDER BY created_at DESC LIMIT 100")
-		return rows, err
+		q := "SELECT id, app_id, kind, status, requested_by, created_at, version FROM install_plan"
+		var args []any
+		if st := r.URL.Query().Get("status"); st != "" {
+			q += " WHERE status=?"
+			args = append(args, st)
+		}
+		rows, err := l.S.DB.Query(q+" ORDER BY created_at DESC LIMIT 100", args...)
+		return rowsToMaps(rows), err
 	})
 	h(method("GET", "/plans/{id}"), func(w http.ResponseWriter, r *http.Request) (any, error) {
 		p, st, ver, err := l.X.GetPlan(r.PathValue("id"))
@@ -165,6 +165,15 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		op, err := l.X.Approve(r.PathValue("id"), in.Version, in.IdempotencyKey, "owner")
 		return map[string]string{"operation": op}, err
 	})
+	h(method("POST", "/plans/{id}/replace"), func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var in struct {
+			MaxDownload int64 `json:"max_download_bytes"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		return l.X.ReplaceWithBudget(r.Context(), r.PathValue("id"), in.MaxDownload)
+	})
 	h(method("POST", "/plans/{id}/cancel"), func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return map[string]bool{"cancelled": true}, l.X.Cancel(r.PathValue("id"))
 	})
@@ -178,8 +187,21 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	h(method("POST", "/operations/{id}/resume"), func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return map[string]bool{"resumed": true}, l.X.Resume(r.PathValue("id"))
 	})
+	h(method("POST", "/operations/{id}/retry"), func(w http.ResponseWriter, r *http.Request) (any, error) {
+		id := r.PathValue("id")
+		rec, err := l.X.RecoveryFor(r.Context(), id)
+		if err != nil {
+			return nil, err
+		}
+		if rec.Retry == "fresh_plan" {
+			p, err := l.X.PrepareRetry(r.Context(), id)
+			return map[string]any{"plan": p}, err
+		}
+		return map[string]any{"operation": id}, l.X.Resume(id)
+	})
 	h(method("POST", "/operations/{id}/cleanup"), func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return map[string]bool{"cleaned": true}, l.X.Cleanup(r.Context(), r.PathValue("id"))
+		rec, _ := l.X.RecoveryFor(r.Context(), r.PathValue("id"))
+		return map[string]any{"cleaned": true, "kept": rec.Keeps}, l.X.Cleanup(r.Context(), r.PathValue("id"))
 	})
 
 	// ----- apps -----
@@ -197,6 +219,14 @@ func (l *Lab) routes(mux *http.ServeMux) {
 			return nil, err
 		}
 		return map[string]bool{"opened": true}, l.Host.OpenFolder(f.Path)
+	})
+	h(method("GET", "/folders/{id}/recipients"), func(w http.ResponseWriter, r *http.Request) (any, error) {
+		f, err := l.Folders.Get(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		rs := l.recipientsFor(f)
+		return map[string]any{"folder": f.ID, "zone": f.Zone, "recipients": rs, "exposure": rs.Exposure(f.Zone)}, nil
 	})
 	h(method("GET", "/folders/{id}/files"), func(w http.ResponseWriter, r *http.Request) (any, error) {
 		f, err := l.Folders.Get(r.PathValue("id"))
@@ -244,16 +274,29 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	h(method("POST", "/transfers"), func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var in struct {
 			folders.TransferRequest
-			HumanApproved bool `json:"human_approved"`
+			HumanApproved bool   `json:"human_approved"`
+			PreviewRef    string `json:"preview_ref"`
 		}
 		if err := decode(r, &in); err != nil {
 			return nil, err
 		}
-		rc, err := l.Folders.ExecuteTransfer(in.TransferRequest, in.HumanApproved)
+		var rc folders.Receipt
+		var err error
+		if in.PreviewRef != "" {
+			// Bound private → cloud commit: everything comes from the stored
+			// preview; request fields other than move and approval are ignored.
+			rc, err = l.Folders.CommitBound(in.PreviewRef, in.Move, in.HumanApproved)
+		} else {
+			rc, err = l.Folders.ExecuteTransfer(in.TransferRequest, in.HumanApproved)
+		}
 		if err == nil {
-			l.S.Audit("owner", "transfer", rc.ID, map[string]any{"from": in.SourceFolder, "to": in.DestFolder, "files": len(rc.Files), "state": rc.State})
+			l.S.Audit("owner", "transfer", rc.ID, map[string]any{"from": in.SourceFolder, "to": in.DestFolder, "files": len(rc.Files),
+				"failed": len(rc.Failed), "state": rc.State, "bound": in.PreviewRef != ""})
 		}
 		return rc, err
+	})
+	h(method("GET", "/transfers/{id}"), func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return l.Folders.GetReceipt(r.PathValue("id"))
 	})
 	h(method("GET", "/transfers"), func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return l.S.DB.Query("SELECT id, source_folder, dest_folder, classification, state, approved_by_human, created_at, files_json FROM transfer ORDER BY created_at DESC LIMIT 100")
@@ -285,7 +328,10 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		rt.Enabled = in.Enabled
 		l.S.Audit("owner", "route.enable", rt.ID, map[string]bool{"enabled": in.Enabled})
-		return rt, l.Providers.Upsert(rt, in.Version)
+		if err := l.Providers.Upsert(rt, in.Version); err != nil {
+			return nil, err
+		}
+		return map[string]any{"route": rt, "effect": providers.ChangeEffect(rt, in.Enabled)}, nil
 	})
 	h(method("POST", "/routes/openrouter"), func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var in struct {
@@ -330,7 +376,10 @@ func (l *Lab) routes(mux *http.ServeMux) {
 			_ = l.Secrets.Delete(rt.SecretRef)
 		}
 		rt.Enabled, rt.State, rt.SecretRef, rt.Cap = false, providers.Eligible, "", nil
-		return map[string]string{"revoke": "Also revoke the key on OpenRouter's key settings page. Outputs were not deleted."}, l.Providers.Upsert(rt, -1)
+		l.S.Audit("owner", "route.openrouter.key_removed", rt.ID, nil)
+		return map[string]string{
+			"scope":  "Removed the key from this lab's secret store and disabled OpenRouter for " + rt.AppID + ". If " + rt.AppID + " is installed with this key, its running copy keeps the key until the app is updated or removed. Outputs were not deleted.",
+			"revoke": "The key still works at OpenRouter until you revoke it on OpenRouter's key settings page."}, l.Providers.Upsert(rt, -1)
 	})
 	h(method("GET", "/quota"), func(w http.ResponseWriter, r *http.Request) (any, error) {
 		if r.URL.Query().Get("refresh") == "1" {
@@ -352,6 +401,15 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		copyIt := in.Copy || models.NeedsCopy(in.Path, l.Caps().WSL)
 		return l.Models.Import(r.Context(), in.Path, models.ImportOptions{Copy: copyIt, Provenance: in.Provenance})
+	})
+	h(method("POST", "/models/import-preview"), func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var in struct {
+			Path string `json:"path"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		return l.Models.PreviewImport(in.Path, models.NeedsCopy(in.Path, l.Caps().WSL))
 	})
 	h(method("POST", "/models/{digest}/remove"), func(w http.ResponseWriter, r *http.Request) (any, error) {
 		deleted, err := l.Models.RemoveUnreferenced(r.PathValue("digest"))
@@ -399,6 +457,9 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	// ----- activity / diagnostics / checks / settings -----
 	h(method("GET", "/activity"), func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return l.S.DB.Query("SELECT at, actor, action, subject, detail FROM audit_event ORDER BY id DESC LIMIT 200")
+	})
+	h(method("GET", "/activity/feed"), func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return l.activityFeed(r.URL.Query().Get("type"), r.URL.Query().Get("app"))
 	})
 	mux.HandleFunc(method("GET", "/diagnostics"), func(w http.ResponseWriter, r *http.Request) {
 		b, err := diag.Build(l.S, l.Redactor, l.Version, l.Probe(), l.lastChecks)
@@ -451,7 +512,14 @@ func (l *Lab) operation(id string) (any, error) {
 		return nil, err
 	}
 	steps, _ := l.S.DB.Query("SELECT seq, name, state, detail, side_effects, started_at, finished_at FROM operation_step WHERE operation_id=? ORDER BY seq", id)
-	return map[string]any{"operation": o, "steps": steps}, nil
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rec, _ := l.X.RecoveryFor(ctx, id)
+	name := o.Str("app_id")
+	if a, err := l.S.DB.QueryRow("SELECT name FROM app WHERE id=?", o.Str("app_id")); err == nil {
+		name = a.Str("name")
+	}
+	return map[string]any{"operation": o, "steps": steps, "recovery": rec, "app_name": name}, nil
 }
 
 func (l *Lab) sse(w http.ResponseWriter, r *http.Request) {
@@ -494,17 +562,67 @@ func (l *Lab) apps() ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []map[string]any
+	routes, _ := l.Providers.List()
+	out := []map[string]any{}
 	for _, r := range rows {
 		m := map[string]any(r)
-		m["verified"] = l.verifiedFeatures(r.Str("id"))
+		id := r.Str("id")
+		m["delivery"] = installKindClass(r.Str("install_kind"))
 		m["advisories"] = l.AdvisoriesFor(r.Str("recipe_id"), r.Str("installed_version"), "")
-		if strings.HasPrefix(r.Str("install_kind"), "native") || r.Str("install_kind") == recipe.KindUserPackage || r.Str("install_kind") == recipe.KindExternalRuntime {
-			m["access_note"] = "host-account access, including all lab data"
+		if m["delivery"] == "native" {
+			m["access_note"] = "Host-account access: runs as your account and can read all lab data, private files and keys."
+		}
+		route, basis := l.appRoute(id)
+		prov := map[string]any{"route": route, "basis": basis}
+		for _, rt := range routes {
+			if rt.Kind != route || (rt.AppID != "" && rt.AppID != id) {
+				continue
+			}
+			prov["enabled"] = rt.Enabled
+			prov["scope"] = providers.Scope(rt.Kind)
+			switch rt.Kind {
+			case providers.ChatGPTPlan, providers.ClaudePlan:
+				prov["sign_in"] = providers.SignInNotObserved
+			case providers.OpenRouter:
+				smp, _ := l.Providers.LatestSample(rt.ID)
+				c, at := rt.Cap, ""
+				if smp != nil {
+					if rc, ok := smp["reading"].(*providers.Cap); ok {
+						c, at = rc, smp["last_updated"].(string)
+					}
+				} else if c != nil {
+					at = c.CheckedAt
+				}
+				prov["quota"] = map[string]any{"state": providers.QuotaState(c, at, time.Now()), "cap": c, "measured_at": at}
+			}
+		}
+		m["provider"] = prov
+		m["last_check"] = l.lastCheck(id, r.Str("installed_version"))
+		if op, err := l.S.DB.QueryRow("SELECT id, kind, state, error, updated_at FROM operation WHERE app_id=? ORDER BY rowid DESC LIMIT 1", id); err == nil {
+			m["latest_operation"] = map[string]any(op)
 		}
 		out = append(out, m)
 	}
 	return out, nil
+}
+
+func needsModel(r *recipe.Recipe) bool {
+	for _, s := range r.Services {
+		if s.ModelTarget != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// nativeScope is the plain-language host-access boundary for recipes that
+// run outside lab containers.
+func nativeScope(r *recipe.Recipe) string {
+	switch r.InstallKind {
+	case recipe.KindContainer, recipe.KindWebLink:
+		return ""
+	}
+	return "Runs as your account outside lab isolation: it can read all lab data, private files and keys. A local backend it starts is not a verified private boundary."
 }
 
 func (l *Lab) appAction(ctx context.Context, id, action string) (any, error) {
@@ -550,8 +668,35 @@ func (l *Lab) appAction(ctx context.Context, id, action string) (any, error) {
 		}
 		return nil, errors.New("this app has no UI to open")
 	case "delete-preview":
-		vols, _, _ := l.Eng.R.Run(ctx, nil, "volume", "ls", "-q", "--filter", "label=ailab.app="+id)
-		return map[string]any{"volumes": strings.Fields(string(vols)), "kept": []string{"app Outbox and Inbox files", "provider sign-in (disconnect separately)", "models", "other apps' data"}}, nil
+		vols, _, err := l.Eng.R.Run(ctx, nil, "volume", "ls", "-q", "--filter", "label=ailab.app="+id)
+		out := map[string]any{"volumes": strings.Fields(string(vols)),
+			"deleted": []string{"the app's data volumes listed here", "the app's services and its registration in the lab"},
+			"kept":    []string{"files in the app's Inbox and Outbox", "provider sign-in (use Disconnect account separately)", "models", "other apps' data"}}
+		if err != nil {
+			out["volumes_error"] = "The app's volumes could not be listed; nothing will be deleted that is not labelled as this app's."
+		}
+		return out, nil
+	case "remove-preview":
+		out := map[string]any{"kept": []string{"files in the app's Inbox and Outbox", "the app's data (delete it separately)", "provider sign-in (disconnect separately)", "models"}}
+		switch installKindClass(a.Str("install_kind")) {
+		case "container":
+			out["removed"] = []string{"the app's containers and network", "its launch entry", "its registration in the lab and its folder grants"}
+		case "web":
+			out["removed"] = []string{"the web shortcut", "its registration in the lab"}
+		default:
+			removed := []string{"the lab's shortcut and its registration in the lab"}
+			if rc, err := l.Recipe(a.Str("recipe_id")); err == nil && rc.Native != nil {
+				removed = append(removed, "the installed package, where the recipe uses a package manager; otherwise use the vendor's uninstaller")
+			}
+			out["removed"] = removed
+		}
+		return out, nil
+	case "disconnect-preview":
+		d := filepath.Join(l.Paths.Auth, id)
+		_, statErr := os.Stat(d)
+		return map[string]any{"present": statErr == nil,
+			"deleted": []string{"the app's provider sign-in stored by the lab for this app"},
+			"kept":    []string{"the app itself and its registration", "outputs and app data", "the account at the provider (sign out or revoke access there to end other sessions)"}}, nil
 	}
 	return nil, fmt.Errorf("unknown action %q", action)
 }
@@ -562,29 +707,9 @@ func blocksCloud(adv any) bool {
 }
 
 func (l *Lab) matrix(ctx context.Context) (any, error) {
-	rows, err := l.S.DB.Query("SELECT id, profile, install_kind, state FROM app WHERE state!='removed'")
+	inst, obs, err := l.matrixInstances(ctx)
 	if err != nil {
 		return nil, err
-	}
-	var inst []folders.Instance
-	realObs := map[string][]engine.ContainerState{}
-	for _, r := range rows {
-		kind := "container"
-		switch r.Str("install_kind") {
-		case recipe.KindWebLink:
-			kind = "web"
-		case recipe.KindContainer:
-		default:
-			kind = "native"
-		}
-		in := folders.Instance{AppID: r.Str("id"), Profile: r.Str("profile"), Kind: kind, Project: jobs.Project(r.Str("id"))}
-		if kind == "container" {
-			if cs, err := l.Eng.InspectProject(ctx, in.Project); err == nil && len(cs) > 0 {
-				in.Running = cs[0].State == "running"
-				realObs[in.AppID] = cs
-			}
-		}
-		inst = append(inst, in)
 	}
 	var modelPaths []string
 	if ms, err := l.Models.List(); err == nil {
@@ -592,7 +717,7 @@ func (l *Lab) matrix(ctx context.Context) (any, error) {
 			modelPaths = append(modelPaths, m.Path)
 		}
 	}
-	return l.Folders.BuildMatrix(inst, realObs, modelPaths...)
+	return l.Folders.BuildMatrix(inst, obs, modelPaths...)
 }
 
 func (l *Lab) storageReport(ctx context.Context) (any, error) {
@@ -622,8 +747,38 @@ func (l *Lab) routeReport() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"routes": rs, "states": []string{providers.Eligible, providers.Connected, providers.Expired, providers.Blocked, providers.Unknown},
-		"policy": "No route falls back to another. A paid route is never used unless you enabled it for that app."}, nil
+	var out []map[string]any
+	for _, r := range rs {
+		m := map[string]any{"id": r.ID, "app_id": r.AppID, "provider": r.Provider, "kind": r.Kind, "state": r.State,
+			"experimental": r.Experimental, "enabled": r.Enabled, "billing_note": r.BillingNote, "version": r.Version,
+			"scope": providers.Scope(r.Kind), "enable_effect": providers.ChangeEffect(r, true), "disable_effect": providers.ChangeEffect(r, false),
+			"has_key": r.SecretRef != ""}
+		switch r.Kind {
+		case providers.ChatGPTPlan, providers.ClaudePlan:
+			m["sign_in"] = providers.SignInNotObserved
+			m["eligibility"] = "Available to apps that offer this route. Each app signs in on the provider's own page; the lab never sees the sign-in."
+		case providers.OpenRouter:
+			c, at := r.Cap, ""
+			if c != nil {
+				at = c.CheckedAt
+			}
+			if smp, _ := l.Providers.LatestSample(r.ID); smp != nil {
+				if rc, ok := smp["reading"].(*providers.Cap); ok {
+					c, at = rc, smp["last_updated"].(string)
+				}
+			}
+			m["cap"] = c
+			m["quota"] = map[string]any{"state": providers.QuotaState(c, at, time.Now()), "measured_at": at}
+			if c != nil && c.Verified {
+				m["eligibility"] = "Verified cap on a dedicated key for " + r.AppID + "."
+			} else {
+				m["eligibility"] = "No verified cap: add a capped key before enabling."
+			}
+		}
+		out = append(out, m)
+	}
+	return map[string]any{"routes": out, "states": []string{providers.Eligible, providers.Connected, providers.Expired, providers.Blocked, providers.Unknown},
+		"policy": "No route falls back to another. ChatGPT and Claude are lab-wide routes; OpenRouter is set up per app with its own capped key."}, nil
 }
 
 func (l *Lab) quotaReport() (any, error) {
@@ -631,20 +786,20 @@ func (l *Lab) quotaReport() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []map[string]any
+	out := []map[string]any{}
 	for _, r := range rs {
 		if !r.Enabled {
 			continue
 		}
 		s, _ := l.Providers.LatestSample(r.ID)
-		item := map[string]any{"route": r.ID, "kind": r.Kind, "app": r.AppID}
-		if s == nil {
-			item["reading"] = "unavailable"
-		} else {
-			item["reading"], item["last_updated"] = s["reading"], s["last_updated"]
+		item := map[string]any{"route": r.ID, "kind": r.Kind, "app": r.AppID, "state": providers.QuotaUnavailable, "reading": nil}
+		if s != nil {
+			c, _ := s["reading"].(*providers.Cap)
+			item["reading"], item["last_updated"] = c, s["last_updated"]
+			item["state"] = providers.QuotaState(c, s["last_updated"].(string), time.Now())
 		}
-		if r.Kind == providers.ClaudePlan {
-			item["note"] = "Claude plan quota is not exposed by every integration; shown as unavailable rather than zero."
+		if r.Kind == providers.ClaudePlan || r.Kind == providers.ChatGPTPlan {
+			item["note"] = "Plan quota is not exposed to the lab; shown as unavailable rather than zero."
 		}
 		out = append(out, item)
 	}

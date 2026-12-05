@@ -329,3 +329,180 @@ func TestPrivateNeedsMinimumEngine(t *testing.T) {
 		t.Fatal(st, msg)
 	}
 }
+
+// Regression: an update that fails at a late step (functional test) is
+// rolled back. The old operation must not be resumed or cleaned up — its
+// journal records the candidate as deployed while the restored version is
+// what runs — and Retry must go through a fresh plan whose new operation
+// deploys the candidate before checking or recording its version.
+func TestRolledBackUpdateRecovery(t *testing.T) {
+	e := setup(t, 1)
+	e.install(t)
+	e.rs["web"].Version = "2"
+	e.fd.FailExec = true
+	p, err := e.x.PlanUpdate(context.Background(), "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := e.x.Approve(p.ID, 1, "", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.x.Wait()
+	if st, msg := opState(t, e.x, old); st != "failed" || !strings.Contains(msg, "rolled back") {
+		t.Fatal(st, msg)
+	}
+	appVersion := func() (string, string) {
+		a, _ := e.x.S.DB.QueryRow("SELECT installed_version, state FROM app WHERE id='web'")
+		return a.Str("installed_version"), a.Str("state")
+	}
+	if v, st := appVersion(); v != "1" || st != "ready" {
+		t.Fatal("rollback did not restore version 1", v, st)
+	}
+	rec, err := e.x.RecoveryFor(context.Background(), old)
+	if err != nil || rec.Rollback != "succeeded" || rec.Retry != "fresh_plan" || allowed(rec, "cleanup") {
+		t.Fatalf("%+v %v", rec, err)
+	}
+	// Old Resume and old Clean up are rejected (stale UI or direct API).
+	if err := e.x.Resume(old); !errors.Is(err, ErrNotEligible) {
+		t.Fatalf("resume of rolled-back update allowed: %v", err)
+	}
+	if err := e.x.Cleanup(context.Background(), old); !errors.Is(err, ErrNotEligible) {
+		t.Fatalf("cleanup of rolled-back update allowed: %v", err)
+	}
+	// Even a direct run of the old journal refuses.
+	if err := e.x.Run(context.Background(), old); !errors.Is(err, ErrNotEligible) {
+		t.Fatalf("old journal re-ran: %v", err)
+	}
+	if st, msg := opState(t, e.x, old); st != "failed" || !strings.Contains(msg, "rolled back") {
+		t.Fatal("rejected re-run changed the recorded failure", st, msg)
+	}
+	if len(e.fd.Containers["ailab-web"]) == 0 || len(e.fd.Volumes) == 0 {
+		t.Fatal("restored containers or data removed")
+	}
+	if v, _ := appVersion(); v != "1" {
+		t.Fatal("old operation recorded the candidate version", v)
+	}
+	if r, _ := e.x.S.DB.QueryRow("SELECT result FROM verification WHERE operation_id=?", old); r.Str("result") != "rolled_back" {
+		t.Fatal("candidate check outcome still counted", r)
+	}
+	// Retry: fresh plan, fresh approval, new operation and journal.
+	e.fd.FailExec = false
+	np, err := e.x.PrepareRetry(context.Background(), old)
+	if err != nil || np.Kind != "update" || np.ID == p.ID {
+		t.Fatal(np, err)
+	}
+	newOp, err := e.x.Approve(np.ID, 1, "", "owner")
+	if err != nil || newOp == old {
+		t.Fatal(newOp, err)
+	}
+	e.x.Wait()
+	if st, msg := opState(t, e.x, newOp); st != "succeeded" {
+		t.Fatal(st, msg)
+	}
+	steps, _ := e.x.S.DB.Query("SELECT name FROM operation_step WHERE operation_id=? ORDER BY seq", newOp)
+	var names []string
+	for _, s := range steps {
+		names = append(names, s.Str("name"))
+	}
+	j := strings.Join(names, " ")
+	if !strings.Contains(j, "snapshot stage_verify create_start verify_mounts functional_test ready") {
+		t.Fatalf("new operation did not deploy before checking: %s", j)
+	}
+	if v, _ := appVersion(); v != "2" {
+		t.Fatal("new version not recorded", v)
+	}
+	// The old operation is superseded by the later one: nothing to offer.
+	if rec, _ := e.x.RecoveryFor(context.Background(), old); len(rec.Actions) != 0 {
+		t.Fatalf("superseded operation still offers %v", rec.Actions)
+	}
+}
+
+// A failed rollback leaves state unresolved: no resume, no cleanup.
+func TestFailedRollbackOffersNoGenericRecovery(t *testing.T) {
+	e := setup(t, 1)
+	e.install(t)
+	e.rs["web"].Version = "2"
+	e.fd.FailExec = true
+	p, _ := e.x.PlanUpdate(context.Background(), "web")
+	e.fd.FailUp = true // the candidate fails to start and the restore fails too
+	old, _ := e.x.Approve(p.ID, 1, "", "owner")
+	e.x.Wait()
+	rec, _ := e.x.RecoveryFor(context.Background(), old)
+	if rec.Rollback == "succeeded" || len(rec.Actions) != 0 || rec.AppState == "" {
+		t.Fatalf("%+v", rec)
+	}
+	if err := e.x.Resume(old); !errors.Is(err, ErrNotEligible) {
+		t.Fatal("resume allowed after failed rollback")
+	}
+}
+
+// Cleanup of a failed install never removes an app that existed before it.
+func TestCleanupOnlyOwnedInstall(t *testing.T) {
+	e := setup(t, 1)
+	e.install(t)
+	e.fd.FailExec = true
+	p, _ := e.x.PlanInstall(context.Background(), PlanRequest{RecipeID: "web", Route: "none"})
+	op, _ := e.x.Approve(p.ID, 1, "", "owner")
+	e.x.Wait()
+	if st, _ := opState(t, e.x, op); st != "failed" {
+		t.Fatal(st)
+	}
+	if err := e.x.Cleanup(context.Background(), op); !errors.Is(err, ErrNotEligible) {
+		t.Fatalf("cleanup removed a pre-existing app: %v", err)
+	}
+}
+
+// An unknown-size container plan needs a positive budget bound through a
+// replacement plan; the old proposal cannot be approved.
+func TestUnknownSizeReplacementPlan(t *testing.T) {
+	e := setup(t, 0)
+	e.x.Resolver = nil
+	e.rs["web"].Artifacts[0].Digest = dg
+	p, _ := e.x.PlanInstall(context.Background(), PlanRequest{RecipeID: "web", Route: "none"})
+	if _, err := e.x.ReplaceWithBudget(context.Background(), p.ID, 0); err == nil {
+		t.Fatal("zero budget accepted")
+	}
+	np, err := e.x.ReplaceWithBudget(context.Background(), p.ID, 500<<20)
+	if err != nil || np.MaxDownload != 500<<20 {
+		t.Fatal(np, err)
+	}
+	if _, err := e.x.Approve(p.ID, 2, "", "owner"); err == nil {
+		t.Fatal("superseded proposal approved")
+	}
+	if _, st, _, _ := e.x.GetPlan(p.ID); st != "superseded" {
+		t.Fatal(st)
+	}
+	if _, err := e.x.Approve(np.ID, 1, "", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	e.x.Wait()
+	// Updates with unknown size need a budget too.
+	up, _ := e.x.PlanUpdate(context.Background(), "web")
+	if up.MaxDownload != 500<<20 {
+		t.Fatal("update did not carry the approved budget", up.MaxDownload)
+	}
+}
+
+// The model approved at install is carried forward on update.
+func TestUpdateCarriesApprovedModel(t *testing.T) {
+	e := setup(t, 1)
+	r := webRecipe()
+	r.ID = "llm"
+	r.Services[0].ModelTarget = "/models/m.gguf"
+	e.rs["llm"] = r
+	if _, err := e.x.PlanInstall(context.Background(), PlanRequest{RecipeID: "llm", Route: "none"}); err == nil || !strings.Contains(err.Error(), "choose a model") {
+		t.Fatalf("missing model not reported: %v", err)
+	}
+	_, _, _ = e.x.S.DB.Exec(`INSERT INTO artifact(digest,kind,path,size_bytes,format,architecture,quantisation,external,created_at) VALUES('sha256:m','model','/x/m.gguf',1,'gguf','llama','Q4',1,'t')`)
+	p, err := e.x.PlanInstall(context.Background(), PlanRequest{RecipeID: "llm", Route: "none", Model: "sha256:m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = e.x.Approve(p.ID, 1, "", "owner")
+	e.x.Wait()
+	up, err := e.x.PlanUpdate(context.Background(), "llm")
+	if err != nil || up.Model != "sha256:m" {
+		t.Fatal("approved model not carried forward", up.Model, err)
+	}
+}
