@@ -193,13 +193,69 @@ func lastJSONLine(b []byte) []byte {
 	return b
 }
 
-// Probe runs a helper network probe (dial/resolve) on the subject's network;
-// used by qualification to observe denial of direct egress.
+// Probe runs a helper network probe on the subject's app network.
 func (s *Sandbox) Probe(ctx context.Context, subject string, argv []string) (string, int, error) {
+	return s.ProbeOn(ctx, AppNetwork(subject), subject, argv)
+}
+
+// ProbeOn runs a helper network probe on a named ATL network.
+func (s *Sandbox) ProbeOn(ctx context.Context, network, subject string, argv []string) (string, int, error) {
 	spec := &engine.Spec{Name: "atl_" + subject + "_probe_" + strconv.FormatInt(time.Now().UnixNano(), 36), Image: s.HelperImage, Argv: argv,
-		Network: AppNetwork(subject), MemoryBytes: 64 << 20, PidsLimit: 32, TmpfsBytes: 1 << 20, Labels: labels(subject, "call", "")}
+		Network: network, MemoryBytes: 64 << 20, PidsLimit: 32, TmpfsBytes: 1 << 20, Labels: labels(subject, "call", "")}
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	out, code, err := s.E.RunOnce(cctx, spec)
 	return strings.TrimSpace(string(out)), code, err
+}
+
+// Isolation is the result of a controlled egress-isolation probe.
+type Isolation struct {
+	Outcome string `json:"outcome"` // pass, fail, blocked
+	Detail  string `json:"detail"`
+}
+
+// IsolationProbe checks that a subject's network cannot reach outside it,
+// using a controlled target ATL starts on the edge network and a positive
+// control: the target must be reachable from the edge network (otherwise the
+// result is blocked, not a pass) and unreachable from the subject's network.
+func (s *Sandbox) IsolationProbe(ctx context.Context, subject string) Isolation {
+	if err := s.E.EnsureNetwork(ctx, EdgeNetwork, false, map[string]string{engine.LabelManaged: "true", engine.LabelApp: "atl"}); err != nil {
+		return Isolation{"blocked", "edge network unavailable: " + err.Error()}
+	}
+	name := ContainerName("atl", "isolation_target")
+	_ = s.E.Remove(ctx, name)
+	spec := &engine.Spec{Name: name, Image: s.HelperImage, Argv: []string{"fake-app", "--listen", ":8080"}, Network: EdgeNetwork,
+		MemoryBytes: 32 << 20, PidsLimit: 32, TmpfsBytes: 1 << 20, Labels: labels("atl", "isolation_target", "")}
+	id, err := s.E.Create(ctx, spec, "")
+	if err != nil {
+		return Isolation{"blocked", "controlled target could not be created: " + err.Error()}
+	}
+	defer s.E.Remove(context.Background(), id)
+	if err := s.E.Start(ctx, id); err != nil {
+		return Isolation{"blocked", "controlled target could not start: " + err.Error()}
+	}
+	ip, err := s.E.ContainerIP(ctx, id, EdgeNetwork)
+	if err != nil {
+		return Isolation{"blocked", err.Error()}
+	}
+	target := ip + ":8080"
+	reached := false
+	for i := 0; i < 10 && !reached; i++ {
+		if _, code, err := s.ProbeOn(ctx, EdgeNetwork, "atl", []string{"dial", "--timeout", "3", target}); err == nil && code == 0 {
+			reached = true
+		} else {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	if !reached {
+		return Isolation{"blocked", "positive control failed: the controlled target was not reachable from the edge network, so the test is inconclusive"}
+	}
+	out, code, err := s.Probe(ctx, subject, []string{"dial", "--timeout", "3", target})
+	if err != nil {
+		return Isolation{"blocked", "probe could not run: " + err.Error()}
+	}
+	if code == 0 {
+		return Isolation{"fail", "the app network reached the controlled target " + target}
+	}
+	return Isolation{"pass", "controlled target " + target + " reachable from the edge network (positive control) and refused from the app network: " + out}
 }

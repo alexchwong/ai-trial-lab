@@ -9,11 +9,13 @@ Owner-controlled. An agent never merges to `main`, tags or publishes.
    builds and verifies every installer ZIP (layout, manifest commit, checksums, no credentials),
    runs an installed-launch smoke check, rebuilds byte-identically and uploads the candidate ZIPs as
    workflow artifacts named by PR number and commit.
-3. **Owner qualification (Gate E).** The owner downloads the candidate for their Strix, double-clicks
-   it, sets up llama.cpp through ATL with a GPU device grant, selects a local GGUF, runs inference in
-   ATL's private view, records the manual observations and downloads the report from
-   *Settings → Run qualification*. Missing owner run, CPU-only fallback or absent GPU-use evidence
-   blocks release. Record the result in `docs/STATUS.md`.
+3. **Candidate evidence.** A tester on each configuration for which support is claimed downloads the
+   candidate, completes the app lifecycle through the normal UI with a small CPU app, and collects
+   evidence in *Settings → Candidate evidence (testers)* (candidate builds only), naming the tested
+   app. Accelerator support is qualified separately per configuration with an app holding a device
+   grant and a supported evidence adapter; a missing accelerator result leaves only that claim
+   unqualified. Record results in `docs/STATUS.md`. *Note: specification v1.3 §9 Gate E still
+   names a single reference run; see the open decision in `docs/STATUS.md`.*
 4. **Merge.** The owner merges the qualified PR. `main-package.yml` rebuilds the final ZIPs from the
    event SHA, verifies them, checks byte-identical rebuilds and uploads them with version, manifest,
    provenance and SHA-256. It has no release-write permission and never publishes.

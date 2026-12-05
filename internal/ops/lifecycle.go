@@ -430,3 +430,59 @@ func (m *Manager) PrivateEligible(ctx context.Context, appID string) (*Runtime, 
 	}
 	return rt, nil
 }
+
+// Capability is an allowlisted private operation an app has demonstrated.
+type Capability struct {
+	Operation string `json:"operation"` // openai_chat
+	PortName  string `json:"port_name"`
+	Path      string `json:"path"`
+	Model     string `json:"model,omitempty"`
+	CheckID   string `json:"check_id"`
+}
+
+// PrivateCapabilities derives typed private operations from the app's
+// committed verification: a mandatory or optional HTTP check that passed
+// against the chat-completions endpoint proves the openai_chat operation on
+// that port. Nothing is offered on assumption.
+func (m *Manager) PrivateCapabilities(appID string) ([]Capability, error) {
+	a, err := m.S.DB.QueryRow("SELECT manifest_operation FROM app WHERE id=?", appID)
+	if err != nil {
+		return nil, errf(404, "not_found", false, "app not found")
+	}
+	man := m.manifestOf(appID)
+	out := []Capability{}
+	if man == nil || a.Str("manifest_operation") == "" {
+		return out, nil
+	}
+	raw, err := m.Report(a.Str("manifest_operation"))
+	if err != nil {
+		return out, nil
+	}
+	rep, err := contract.DecodeReport(raw)
+	if err != nil || rep.Result != "pass" {
+		return out, nil
+	}
+	passed := map[string]bool{}
+	for _, c := range rep.Checks {
+		if c.Outcome == "pass" {
+			passed[c.CheckID] = true
+		}
+	}
+	for _, ch := range man.HealthChecks {
+		h := ch.HTTP
+		if !passed[ch.ID] || ch.Kind != "http" || h == nil || h.Method != "POST" || !strings.HasSuffix(h.Path, "/chat/completions") {
+			continue
+		}
+		c := Capability{Operation: "openai_chat", PortName: h.PortName, Path: h.Path, CheckID: ch.ID}
+		if h.Body != nil {
+			var body struct {
+				Model string `json:"model"`
+			}
+			if json.Unmarshal([]byte(*h.Body), &body) == nil {
+				c.Model = body.Model
+			}
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}

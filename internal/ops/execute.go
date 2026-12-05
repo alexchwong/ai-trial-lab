@@ -332,7 +332,7 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 		}
 		return map[string]any{"removed": cs[0].ID}, nil, nil, m.E.Remove(ctx, cs[0].ID)
 	case *contract.FetchSource, *contract.RunBuild:
-		return nil, nil, nil, errors.New("the bounded source-build path is not qualified in this release")
+		return nil, nil, nil, errors.New("source builds are not supported in this release")
 	}
 	return nil, nil, nil, fmt.Errorf("unsupported action %s", s.Action)
 }

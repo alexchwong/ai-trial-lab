@@ -9,12 +9,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/ops"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
 // PrivateChat is a typed local call to an allowlisted app operation: an
-// OpenAI-compatible chat completion on a named service port. It is how the
-// Strix test runs inference through ATL's own UI.
+// OpenAI-compatible chat completion on a named service port. It is offered
+// only when the app's verification demonstrated that operation on that port.
 type PrivateChat struct {
 	PortName  string `json:"port_name"`
 	Model     string `json:"model"`
@@ -56,6 +57,22 @@ func (l *Lab) PrivateChat(ctx context.Context, appID string, b PrivateChat) (*Pr
 	if err != nil {
 		return nil, err
 	}
+	caps, err := l.Ops.PrivateCapabilities(appID)
+	if err != nil {
+		return nil, err
+	}
+	var capability *ops.Capability
+	for i := range caps {
+		if caps[i].Operation == "openai_chat" && caps[i].PortName == b.PortName {
+			capability = &caps[i]
+		}
+	}
+	if capability == nil {
+		return nil, &apiError{Code: "capability_unverified", Reason: "no verified chat operation on port " + b.PortName + "; this app's private actions are limited to what its verification demonstrated", HTTP: 422}
+	}
+	if b.Model == "" {
+		b.Model = capability.Model
+	}
 	port := 0
 	for _, p := range rt.Ports {
 		if p.Name == b.PortName {
@@ -71,7 +88,7 @@ func (l *Lab) PrivateChat(ctx context.Context, appID string, b PrivateChat) (*Pr
 	req, _ := json.Marshal(map[string]any{"model": b.Model, "max_tokens": b.MaxTokens, "stream": false,
 		"messages": []map[string]string{{"role": "user", "content": b.Prompt}}})
 	start := time.Now()
-	res, err := l.SB.HTTPCall(ctx, appID, "POST", fmt.Sprintf("http://%s:%d/v1/chat/completions", rt.ServiceID, port), "application/json", string(req), 300*time.Second)
+	res, err := l.SB.HTTPCall(ctx, appID, "POST", fmt.Sprintf("http://%s:%d%s", rt.ServiceID, port, capability.Path), "application/json", string(req), 300*time.Second)
 	if err != nil {
 		return nil, &apiError{Code: "call_failed", Reason: err.Error(), Retryable: true, HTTP: 502}
 	}
@@ -93,7 +110,9 @@ func (l *Lab) PrivateChat(ctx context.Context, appID string, b PrivateChat) (*Pr
 	}
 	out := &PrivateResult{Text: StripMarkup(body.Choices[0].Message.Content), Usage: body.Usage, Timings: body.Timings, Model: body.Model,
 		ElapsedMS: time.Since(start).Milliseconds()}
-	ev, _ := json.Marshal(map[string]any{"app": appID, "at": store.Now(), "model": body.Model, "usage": body.Usage, "timings": body.Timings, "chars": len(out.Text)})
-	_ = l.S.SetSetting("qual.last_private_inference", string(ev), -1)
+	// Evidence is kept per app and runtime, never as a global "last run".
+	ev, _ := json.Marshal(map[string]any{"app": appID, "runtime": rt.ContainerID, "operation": "openai_chat", "at": store.Now(), "model": body.Model,
+		"usage": body.Usage, "timings": body.Timings, "chars": len(out.Text)})
+	_ = l.S.SetSetting("private_use:"+appID+":"+rt.ContainerID, string(ev), -1)
 	return out, nil
 }

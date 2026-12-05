@@ -134,7 +134,7 @@ func TestProposalValidation(t *testing.T) {
 	}, "exactly one app service")
 	check(t, func(p map[string]any) {
 		p["steps"] = append(steps(p), map[string]any{"id": "b", "action": "run_build", "params": map[string]any{}, "depends_on": []any{}})
-	}, "build path")
+	}, "source builds are not supported")
 	check(t, func(p map[string]any) {
 		params(p, 1)["env"] = []any{map[string]any{"name": "API_KEY", "value": "x", "credential_ref": nil}}
 	}, "must use a credential reference")
@@ -161,6 +161,8 @@ func TestProposalValidation(t *testing.T) {
 		p["checks"].([]any)[0].(map[string]any)["mandatory"] = false
 	}, "made optional")
 	check(t, func(p map[string]any) { params(p, 3)["check_id"] = "zz" }, "unknown check")
+	check(t, func(p map[string]any) { p["limits"].(map[string]any)["duration_max_seconds"] = 9999 }, "must keep the requested ceiling")
+	check(t, func(p map[string]any) { p["limits"].(map[string]any)["spend_max_micros"] = 5 }, "exceeds the authorised allowance")
 }
 
 // Audit regression: a request with no mandatory functional check is refused,

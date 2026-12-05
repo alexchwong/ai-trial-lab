@@ -724,3 +724,21 @@ func (e Engine) EnvMatches(ctx context.Context, id, name, want string) (bool, er
 	}
 	return false, nil
 }
+
+// ContainerIP returns a container's address on a network.
+func (e Engine) ContainerIP(ctx context.Context, id, network string) (string, error) {
+	out, _, err := e.R.Run(ctx, nil, "container", "inspect", "--format", "{{json .NetworkSettings.Networks}}", id)
+	if err != nil {
+		return "", err
+	}
+	var nets map[string]struct {
+		IPAddress string `json:"IPAddress"`
+	}
+	if err := json.Unmarshal(out, &nets); err != nil {
+		return "", err
+	}
+	if n, ok := nets[network]; ok && n.IPAddress != "" {
+		return n.IPAddress, nil
+	}
+	return "", fmt.Errorf("container has no address on %s", network)
+}

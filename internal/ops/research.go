@@ -252,7 +252,7 @@ func (m *Manager) storeProposal(op *Op, raw json.RawMessage) error {
 	}
 	base := int(r.Int("current_revision"))
 	p.Revision = base + 1
-	vctx := contract.Context{Request: op.Request, AppID: op.AppID, Resource: m.Reg.Info, Sources: ids, BuildPathEnabled: m.BuildPathEnabled}
+	vctx := contract.Context{Request: op.Request, AppID: op.AppID, Resource: m.Reg.Info, Sources: ids}
 	if err := contract.ValidateProposal(p, vctx); err != nil {
 		return err
 	}
@@ -462,8 +462,7 @@ func (m *Manager) inventory() map[string]any {
 		}
 		out = append(out, r{x.ID, x.Kind, x.Label, x.Sensitivity})
 	}
-	return map[string]any{"resources": out, "environment_id": m.EnvironmentID, "engine_arch": m.Arch,
-		"build_path_enabled": m.BuildPathEnabled}
+	return map[string]any{"resources": out, "environment_id": m.EnvironmentID, "engine_arch": m.Arch}
 }
 
 // buildPrompt gives the installer the structured request, inventory,

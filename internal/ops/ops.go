@@ -86,8 +86,6 @@ type Manager struct {
 	Cat      *catalogue.Catalogue
 	// EnvironmentID identifies this host/engine combination in requests.
 	EnvironmentID string
-	// BuildPathEnabled enables the bounded Strix build path (§4).
-	BuildPathEnabled bool
 	// Arch is the engine architecture (amd64, arm64) for image resolution.
 	Arch string
 	// PortBase is the first host loopback port for publication.

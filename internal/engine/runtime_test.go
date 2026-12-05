@@ -9,7 +9,7 @@ func spec() *Spec {
 	return &Spec{Name: "atl_app1_app", Image: "ghcr.io/x/y@sha256:" + strings.Repeat("a", 64), Network: "atl_app_app1",
 		Binds:   []Bind{{Source: "/home/u/in", Target: "/in", ReadOnly: true}},
 		Volumes: []VolumeMount{{Name: "atl_app1_data", Target: "/data"}},
-		Devices: []Device{{Path: "/dev/dri/renderD128", GroupGID: 992}},
+		Devices: []Device{{Path: "/dev/dri/renderD129", GroupGID: 44}},
 		Publish: []Publish{{HostPort: 41000, ContainerPort: 80}},
 		Env:     map[string]string{"A": "secret-value"},
 		Labels:  map[string]string{LabelManaged: "true", LabelApp: "app1", LabelRole: "app"}}
@@ -22,7 +22,7 @@ func TestCreateArgsHardening(t *testing.T) {
 	}
 	j := strings.Join(a, " ")
 	for _, want := range []string{"--cap-drop ALL", "--security-opt no-new-privileges:true", "--read-only", "--network atl_app_app1",
-		"readonly", "--device /dev/dri/renderD128:/dev/dri/renderD128:rw", "--group-add 992", "--publish 127.0.0.1:41000:80/tcp", "--env-file /run/env"} {
+		"readonly", "--device /dev/dri/renderD129:/dev/dri/renderD129:rw", "--group-add 44", "--publish 127.0.0.1:41000:80/tcp", "--env-file /run/env"} {
 		if !strings.Contains(j, want) {
 			t.Errorf("missing %q in %s", want, j)
 		}

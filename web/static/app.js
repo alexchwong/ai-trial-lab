@@ -100,6 +100,7 @@ async function boot() {
   try {
     const s = await api("GET", "/session");
     state.csrf = s.csrf;
+    state.candidate = !!s.candidate_mode;
     document.getElementById("version").textContent = "v" + s.version + " · " + s.platform;
   } catch (e) {
     main().replaceChildren(status("Not signed in. Double-click Start AI Trial Lab to open the lab.", "bad"));
@@ -236,25 +237,33 @@ function actionButton(a, action, card) {
   return b;
 }
 
-// Private work: ATL-owned view and a typed local call. Output is text only.
-function privateView(a) {
-  const ports = (a.ports || []).map(p => el("option", { value: p.name }, p.name + " (" + p.container_port + ")"));
-  const port = el("select", {}, ports);
-  const model = el("input", { type: "text", value: "local" });
-  const prompt = el("textarea", {}, "Say hello in one sentence.");
+// Private work: ATL-owned view and typed local calls. Only operations the
+// app's verification demonstrated are offered. Output is text only.
+async function privateView(a) {
+  let caps = [];
+  try { caps = await api("GET", "/apps/" + a.id + "/private/capabilities"); } catch (e) { caps = []; }
+  const intro = el("p", { class: "muted" }, "Runs through ATL's own view on the app's private network. No app page, script, frame or remote asset is loaded.");
+  if (!caps.length) {
+    dialog("Private view: " + a.name, [intro, status("No private action is available: this app's verification did not demonstrate a supported operation (for example an OpenAI-compatible chat endpoint).", "warn")], []);
+    return;
+  }
+  const cap = el("select", {}, caps.map((c, i) => el("option", { value: String(i) }, "Chat (" + c.port_name + " " + c.path + ")")));
+  const model = el("input", { type: "text", value: caps[0].model || "" });
+  cap.addEventListener("change", () => { model.value = caps[Number(cap.value)].model || ""; });
+  const prompt = el("textarea", {});
   const out = el("div", { class: "private-output", "aria-live": "polite" });
   const meta = el("div", { class: "muted" });
   const run = el("button", { type: "button", class: "primary" }, "Run");
-  const box = el("div", {}, field("Service port", port), field("Model name sent to the server", model), field("Prompt", prompt), run, el("h3", {}, "Output"), out, meta);
   run.addEventListener("click", async () => {
+    const c = caps[Number(cap.value)];
     out.textContent = "Running locally…";
     try {
-      const r = await api("POST", "/apps/" + a.id + "/private/chat", { port_name: port.value, model: model.value, prompt: prompt.value, max_tokens: 256 });
+      const r = await api("POST", "/apps/" + a.id + "/private/chat", { port_name: c.port_name, model: model.value, prompt: prompt.value, max_tokens: 256 });
       out.textContent = r.text;
-      meta.textContent = "Model " + (r.model || "?") + " · " + r.elapsed_ms + " ms" + (r.timings ? " · " + JSON.stringify(r.timings) : "");
+      meta.textContent = "Model " + (r.model || "?") + " · " + r.elapsed_ms + " ms";
     } catch (e) { out.textContent = "Error: " + e.message; }
   });
-  dialog("Private view: " + a.name, [el("p", { class: "muted" }, "Runs through ATL's own view on the app's private network. No app page, script, frame or remote asset is loaded."), box], []);
+  dialog("Private view: " + a.name, [intro, field("Verified operation", cap), field("Model name sent to the server", model), field("Prompt", prompt), run, el("h3", {}, "Output"), out, meta], []);
 }
 
 // ---------- operation panel ----------
@@ -376,6 +385,7 @@ async function requestForm(container, opts) {
   const fixture = el("input", { type: "text", placeholder: "e.g. GET / or a prompt" });
   const expected = el("input", { type: "text", placeholder: "e.g. HTTP 200 containing the app name" });
   const mem = el("input", { type: "number", min: "0", placeholder: "MiB (optional)" });
+  const cpu = el("input", { type: "number", min: "0.1", step: "0.1", placeholder: "cores (optional)" });
   const dur = el("input", { type: "number", min: "60", value: "1800" });
   const dl = el("input", { type: "number", min: "0", placeholder: "MB (optional, enforced or refused)" });
   const spend = el("input", { type: "number", min: "0", step: "0.01", value: "0" });
@@ -387,7 +397,8 @@ async function requestForm(container, opts) {
     el("fieldset", {}, el("legend", {}, "Resources you offer the app"), resBoxes.length ? resBoxes : el("p", { class: "muted" }, "No named folders or models yet (Workspace).")),
     el("label", { class: "check" }, priv, "Private workload (no internet, no cloud credentials, results in ATL's own view)"),
     el("fieldset", {}, el("legend", {}, "Functional check (required evidence)"), field("Feature", feature), field("Check kind", kind), field("Input fixture", fixture), field("Expected observable result", expected)),
-    el("details", {}, el("summary", {}, "Limits"), field("Memory ceiling (MiB)", mem), field("Operation duration (seconds)", dur), field("Download ceiling (MB)", dl),
+    el("details", {}, el("summary", {}, "Limits"), field("Memory ceiling (MiB)", mem), field("CPU ceiling (cores)", cpu, "Enforced by the container engine."), field("Operation duration (seconds)", dur), field("Download ceiling (MB)", dl),
+      el("p", { class: "muted" }, "A hard writable-storage ceiling is not offered: this engine cannot enforce one on app volumes, so estimates are shown instead."),
       field("Spend allowance (USD)", spend, "Zero blocks pay-per-use routes. A pay-per-use key is usable only if its provider-enforced remaining cap is no larger than this allowance.")));
   const submit = el("button", { type: "submit", class: "primary" }, install ? "Start assessment" : "Ask the installer");
   form.append(submit);
@@ -398,7 +409,7 @@ async function requestForm(container, opts) {
       app_route_policy: { route_id: appRoute.value || null, require_known_billing: true },
       resource_ids: resBoxes.map(l => l.querySelector("input")).filter(c => c.checked).map(c => c.value),
       checks: [{ id: "c1", feature: feature.value, mandatory: true, kind: kind.value, fixture: fixture.value, expected: expected.value, http: null, cli: null }],
-      limits: { memory_max_bytes: mem.value ? Number(mem.value) * 1048576 : null, cpu_max_millis: null, duration_max_seconds: Number(dur.value) || 1800,
+      limits: { memory_max_bytes: mem.value ? Number(mem.value) * 1048576 : null, cpu_max_millis: cpu.value ? Math.round(Number(cpu.value) * 1000) : null, duration_max_seconds: Number(dur.value) || 1800,
         download_max_bytes: dl.value ? Number(dl.value) * 1e6 : null, writable_max_bytes: null, spend_max_micros: Math.round((Number(spend.value) || 0) * 1e6), currency: "USD" },
       private: priv.checked };
     if (install) { body.name = name.value; body.official_url = url.value; } else { body.app_id = opts.app.id; }
@@ -463,8 +474,8 @@ async function pageWorkspace() {
   add.append(field("Label", lab), field("Path", path), field("Sensitivity", sens, "Private folders are never reachable by cloud-capable apps; use a reviewed copy instead."),
     el("button", { type: "button", onclick: async () => { if (await act(add, () => api("POST", "/resources/folders", { label: lab.value, path: path.value, sensitivity: sens.value }), "Folder added.")) pageWorkspace(); } }, "Add folder"));
   const mod = el("div", { class: "card" }, el("h3", {}, "Models"));
-  const mp = el("input", { type: "text", placeholder: "/path/to/model.gguf" });
-  mod.append(el("ul", {}, (w.models || []).map(x => el("li", {}, x.path + " · " + bytes(x.size_bytes) + " · " + (x.architecture || "") + " " + (x.quantisation || "")))), field("Import a local GGUF (read-only reference)", mp),
+  const mp = el("input", { type: "text", placeholder: "/path/to/model file" });
+  mod.append(el("ul", {}, (w.models || []).map(x => el("li", {}, x.path + " · " + bytes(x.size_bytes) + " · " + (x.architecture || "") + " " + (x.quantisation || "")))), field("Register a local model file (read-only; GGUF metadata is read when present)", mp),
     el("button", { type: "button", onclick: async () => { if (await act(mod, () => api("POST", "/models/import", { path: mp.value, copy: false }), "Model registered.")) pageWorkspace(); } }, "Import"));
   m.replaceChildren(el("h2", {}, "Workspace"),
     el("section", { class: "card" }, el("h3", {}, "Sandbox"), eng.reachable ? status("Docker Engine " + eng.server_version + " (" + eng.os + "/" + eng.arch + "), local", "ok") : status("Engine not reachable", "bad"),
@@ -509,7 +520,7 @@ async function pageSettings() {
   try { [routes, s] = await Promise.all([api("GET", "/routes"), api("GET", "/settings")]); } catch (e) { m.replaceChildren(status(e.message, "bad")); return; }
   m.replaceChildren(el("h2", {}, "Settings"), el("h3", {}, "Model routes"),
     el("p", { class: "muted" }, "Installer and app routes are configured separately. Nothing falls back to another route. Disabling a route blocks model work at once; local Stop and Remove keep working."),
-    ...routes.map(routeCard), newRoute(), policyCard(s), qualCard());
+    ...routes.map(routeCard), newRoute(), policyCard(s), state.candidate ? await evidenceCard(routes) : null);
 }
 
 function routeCard(r) {
@@ -543,7 +554,7 @@ function routeCard(r) {
 function newRoute() {
   const c = el("section", { class: "card" }, el("h3", {}, "Add a route"));
   const kind = el("select", {}, [["chatgpt_subscription", "ChatGPT subscription"], ["claude_subscription", "Claude subscription (experimental)"], ["local", "Local model"], ["openrouter", "OpenRouter (capped key)"]].map(([v, t]) => el("option", { value: v }, t)));
-  const label = el("input", { type: "text" }), model = el("input", { type: "text", placeholder: "model id" }), ep = el("input", { type: "url", placeholder: "local route: endpoint of an ATL-managed server, e.g. http://llama:8080/v1" });
+  const label = el("input", { type: "text" }), model = el("input", { type: "text", placeholder: "model id" }), ep = el("input", { type: "url", placeholder: "local route: OpenAI-compatible endpoint of an ATL-managed app, http://<service>:<port>/v1" });
   c.append(field("Route", kind), field("Label", label), field("Model", model), field("Local endpoint", ep),
     el("button", { type: "button", class: "primary", onclick: async () => { if (await act(c, () => api("POST", "/routes", { kind: kind.value, label: label.value || kind.value, model: model.value, endpoint: ep.value }), "Route added (disabled).")) pageSettings(); } }, "Add route"));
   return c;
@@ -562,24 +573,32 @@ function policyCard(s) {
   return c;
 }
 
-function qualCard() {
-  const c = el("section", { class: "card" }, el("h3", {}, "Run qualification"),
-    el("p", { class: "muted" }, "Guides the owner test: set up llama.cpp in My apps with a GPU device grant, choose a local GGUF in Workspace, run a prompt in its private view, then run this check and download the single redacted report."));
+// Candidate builds only: evidence for a tester qualifying this candidate on
+// their configuration. Final builds keep diagnostics but not this card.
+async function evidenceCard(routes) {
+  const apps = (await api("GET", "/apps").catch(() => [])).filter(a => a.management_kind === "managed" && a.state === "ready");
+  const c = el("section", { class: "card" }, el("h3", {}, "Candidate evidence (testers)"),
+    el("p", { class: "muted" }, "Name the app you tested. Checks describe that app's requested features and observed results; accelerator checks apply only if it holds a device grant. Observations are bound to the app's runtime or route and to this candidate."));
+  const app = el("select", {}, el("option", { value: "" }, "(no app tested yet)"), apps.map(a => el("option", { value: a.id }, a.name + " · " + a.id)));
+  const adapter = el("select", {}, el("option", { value: "" }, "None (acceleration unverified)"), el("option", { value: "llama.cpp" }, "llama.cpp server log"));
+  const archive = el("input", { type: "text", placeholder: "optional: path to the downloaded archive" });
   const out = el("div");
-  const run = el("button", { type: "button", class: "primary" }, "Run qualification");
+  const run = el("button", { type: "button", class: "primary" }, "Collect evidence");
   run.addEventListener("click", async () => {
-    const r = await act(c, () => api("POST", "/qualification/run"), "Report updated.");
+    const r = await act(c, () => api("POST", "/qualification/run", { app_id: app.value, accelerator_adapter: adapter.value, archive_path: archive.value }), "Evidence updated.");
     if (!r) return;
-    out.replaceChildren(el("table", {}, el("tr", {}, el("th", {}, "Check"), el("th", {}, "Outcome"), el("th", {}, "Observed")),
-      r.checks.map(k => el("tr", {}, el("td", {}, k.title + (k.manual ? " (manual)" : "")), el("td", {}, badge(k.outcome, { pass: "ok", fail: "bad", blocked: "warn" }[k.outcome] || "")), el("td", {}, k.observed || "")))));
+    out.replaceChildren(el("div", { class: "table-wrap" }, el("table", {}, el("tr", {}, el("th", {}, "Check"), el("th", {}, "Outcome"), el("th", {}, "Observed")),
+      r.checks.map(k => el("tr", {}, el("td", {}, k.title + (k.manual ? " (manual)" : "")), el("td", {}, badge(k.outcome, { pass: "ok", fail: "bad", blocked: "warn" }[k.outcome] || "")), el("td", {}, k.observed || ""))))));
   });
-  const ids = ["persistent_login", "private_view_local_render", "exact_copy_disclosure", "gpu_inference_owner", "private_repair_release_controls"];
-  const sel = el("select", {}, ids.map(i => el("option", { value: i }, i)));
+  const ids = [["app_feature_used", "app"], ["private_view_local_render", "app"], ["exact_copy_disclosure", "app"], ["accelerated_use_observed", "app"], ["persistent_login", "route"], ["private_repair_release_controls", ""]];
+  const sel = el("select", {}, ids.map(([i]) => el("option", { value: i }, i)));
+  const route = el("select", {}, routes.map(r => el("option", { value: r.id }, r.label)));
   const note = el("input", { type: "text", "aria-label": "Observation note" });
-  c.append(run, el("button", { type: "button", onclick: () => window.open("/api/v1/qualification/report", "_blank", "noopener") }, "Download report"),
-    el("h3", {}, "Record a manual observation"), el("div", { class: "row" }, sel, note,
-      el("button", { type: "button", onclick: () => act(c, () => api("POST", "/qualification/observe", { check_id: sel.value, outcome: "pass", note: note.value }), "Recorded.") }, "Passed"),
-      el("button", { type: "button", class: "danger", onclick: () => act(c, () => api("POST", "/qualification/observe", { check_id: sel.value, outcome: "fail", note: note.value }), "Recorded.") }, "Failed")), out);
+  const obs = outcome => act(c, () => api("POST", "/qualification/observe", { check_id: sel.value, outcome, note: note.value, app_id: app.value, route_id: route.value }), "Recorded.");
+  c.append(field("Tested app", app), field("Accelerator evidence adapter", adapter), field("Archive", archive), el("div", { class: "row" }, run,
+    el("button", { type: "button", onclick: () => window.open("/api/v1/qualification/report", "_blank", "noopener") }, "Download evidence")),
+    el("h3", {}, "Record a manual observation"), el("div", { class: "row" }, sel, field("Route (for sign-in checks)", route), note,
+      el("button", { type: "button", onclick: () => obs("pass") }, "Passed"), el("button", { type: "button", class: "danger", onclick: () => obs("fail") }, "Failed")), out);
   return c;
 }
 
