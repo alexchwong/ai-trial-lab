@@ -2,7 +2,8 @@
 
 Read this file before changing the repository. It owns development rules, safety invariants and the
 one-command checks. The specification is `docs/ATL_Redo_Technical_Specification_v1.4.md.txt` (v1.3 is kept for
-history; `docs/spec_v1.4_from_v1.3.py` regenerates v1.4 from it); change it only on owner instruction. `AGENTS.md`, `CLAUDE.md` and `.clinerules` point here.
+history; `docs/spec_v1.4_from_v1.3.py` regenerates v1.4 from it) as amended by
+`docs/ATL_Lifecycle_and_Private_Parity_Spec_0.1.0.md.txt`, which takes precedence where they differ; change them only on owner instruction. `AGENTS.md`, `CLAUDE.md` and `.clinerules` point here.
 
 ## Documents
 
@@ -14,6 +15,7 @@ history; `docs/spec_v1.4_from_v1.3.py` regenerates v1.4 from it); change it only
 | `docs/releases.md` | Release procedure (build, qualify, merge, publish). |
 | `docs/STATUS.md` | Archive SHA, reuse provenance, trial configuration, qualification evidence, outstanding owner decisions. |
 | `NEWS.md` | Newest version first; one user-visible change per bullet, at most 20 words. Published sections are immutable. |
+| `web/static/novnc/PROVENANCE.txt` | Source, tag, commit and licence of the bundled noVNC client (unmodified). |
 
 Update the owning document in the same change as the behaviour it describes.
 
@@ -70,13 +72,25 @@ width for console errors, CSP violations and horizontal overflow; report if that
   host namespaces, engine sockets, arbitrary host mounts or host command strings.
 - Mounts, devices and destinations derive from the resource registry (`internal/resources`).
   Private resources are never reachable by a cloud-capable runtime; private runtimes have no egress
-  and no cloud credentials.
+  and no cloud credentials. Private context never reaches a cloud installer, cloud inference or a
+  private-to-Cloud copy; there is no release path (amendment §3). Private planning runs only on the
+  local-only private installer. Private services are reached only through fixed-target link relays
+  (`relay` helper mode) attached to the two internal app networks.
+- Private web apps open only in the isolated display browser; never publish a private app's port or
+  load its pages in the host browser, and never fall back to doing so when the display is unavailable.
+- Web Research: only the broker (`internal/research`) has public retrieval authority. Nothing is sent
+  before the owner approves the exact canonical value and recipients; approvals are single-use and in
+  memory only. Never log or export queries, URLs with parameters, page content or results.
 - Egress only through the per-app helper proxy with an explicit allowlist; every connection's
   resolved address is revalidated. Public fetches (`internal/fetch`) refuse non-HTTPS, credentials
   in URLs, and local, private and metadata addresses on every redirect.
 - Journal intent before each side effect; reconcile against labelled engine objects on restart;
-  never replay uncertain effects. Never delete volumes, models or folders except through the
-  deterministic delete-data preview and confirmation.
+  never replay uncertain effects. Never delete volumes, images or containers except through the
+  lifecycle inventory (`internal/ops/inventory.go`): recorded inventory plus observed identity, never
+  labels or name prefixes alone. Permanent deletion needs a single-use preview bound to the
+  inventory digest, consumed in the same transaction that admits the mutation. Never force image
+  removal, prune globally or touch host folders and model files. A partial removal is shown as
+  Cleanup incomplete, never as success.
 - No route falls back to another. Paid routes start disabled; OpenRouter needs a verified
   provider-reported cap; Claude subscription billing is experimental and unknown.
 - Secrets live only in `secrets.env` and are injected as engine env files, never in argv, the

@@ -58,9 +58,9 @@ The installer reads the official page and replies in **My apps → Installer con
     |  [Approve revision 1]    Digest sha256:…                     |
     +--------------------------------------------------------------+
 
-If the request involves a private folder or a private app and your installer route is a cloud
-subscription, nothing is sent until you have read the exact text and pressed **Release exactly this
-content**. To leave something out, send a revised message instead, or cancel.
+**ATL 0.1.0 is not fully private.** A request that involves a private folder or a private app is
+never sent to a cloud installer. Choose a Local route to your private endpoint (see *Private setup*
+below); with a cloud route the request stops at once and tells you how to set one up.
 
 Approve only if every grant makes sense. To change something, write a message and tick
 *This changes what I want*; you will get a new revision. **Cancel** stops everything at once.
@@ -71,9 +71,43 @@ and runs your check. The app is marked **ready** only if that check passes.
 ## 4. Use it
 
 Press **Open**. Web apps open on `127.0.0.1` only. API apps show their endpoint; command-line apps
-offer **Run**, which runs the command their verification exercised and shows its output. Private apps open in ATL's own view, which offers
-only the actions the app's verification demonstrated (for example a chat endpoint); the reply appears
-as plain text. If none was demonstrated, the view says so.
+offer **Run**, which runs the command their verification exercised and shows its output.
+
+A private web app opens in a new window showing its own interface, running in an isolated browser
+inside the app's private network. Only the picture and your keyboard and mouse cross into ATL;
+clipboard, downloads and file transfer are not connected. If the isolated browser is not set up,
+Open says so and does not publish the app instead. Closing the window, stopping the app or ending
+your session closes the display.
+
+## Private setup
+
+1. Install a local model service (for example an OpenAI-compatible server) the ordinary way.
+2. **Settings → Private installer and display → Make private endpoint…** shows exactly what changes:
+   external destinations, credentials and host publication are revoked, cloud-capable consumers
+   lose access, and the service restarts on its private network (with fresh state if it was
+   cloud-capable before). Approve it; the service becomes eligible only if the private check passes.
+3. Add a **Local** route to that endpoint, approve the `installer` consumer and **Check connection**.
+4. Use that route for private requests. Private plans are made by a separate private installer that
+   has no internet access and keeps its own state.
+5. Optionally **Prepare display browser download** to open private web apps; its digest, size, source
+   and permissions are shown before you approve the download.
+
+## Web Research
+
+    +--------------------------------------------------------------+
+    | Web Research   ATL 0.1.0 is not fully private.               |
+    |  Awaiting your review (1)                                    |
+    |  [x] Select  web_fetch  mcp  app app_…                       |
+    |  Recipients: https://docs.example.org                        |
+    |  Exact outgoing URL: https://docs.example.org/guide?v=2      |
+    |  [Edit] [Reject]                 [Approve selected and send] |
+    +--------------------------------------------------------------+
+
+A private app can ask for public pages through its MCP endpoint (**Enable Web Research (MCP)** on
+its card), or you can propose requests yourself in **Workspace → Web Research**. Nothing is sent
+until you approve the exact text or URL shown, to the recipients shown. Reject anything confidential
+or doubtful; an approval cannot be recalled. A redirect to another address waits for your review.
+Results are plain text; **Import into the app** writes one into a private folder only that app reads.
 
 ## 5. Share a file
 
@@ -81,10 +115,24 @@ In **Workspace → Copy files between folders**, list the source files, tick the
 **Preview copy**. The preview names every file, the destination, every app that can read it and any
 renamed file (existing files are never overwritten). Confirm to copy exactly those bytes.
 
-## 6. Stop or remove
+## 6. Stop, uninstall, reinstall
 
-**Stop** and **Remove (keep data)** work even if every model route is disabled. Removal keeps the
-app's data and outputs; **Delete retained data** shows the exact volumes first.
+**Stop**, **Uninstall (keep data)**, **Uninstall**, **Reinstall** and **Delete retained data** work even
+if every model route is disabled.
+
+    +--------------------------------------------------------------+
+    | Uninstall whoami and delete its data?                        |
+    |  Removed:   container …  network …  volume atl_…_data        |
+    |  Preserved: image (used by app …) · folder Inputs            |
+    |  Estimated reclaimable: 12 MB plus unknown (volume size)     |
+    |  Deleted volumes cannot be recovered by ATL.                 |
+    |  Type whoami to confirm permanent deletion: [        ]       |
+    |  [Delete permanently] [Cancel preview]                       |
+    +--------------------------------------------------------------+
+
+Uninstall keeping data leaves the app under *uninstalled · data retained*; **Reinstall** brings back
+the same version with the same data. If a removal stops part-way, the app shows **Cleanup
+incomplete** with the remaining items; press **Retry cleanup**.
 
 ## If something goes wrong
 

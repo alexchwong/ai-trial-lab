@@ -92,5 +92,15 @@ Only these owner decisions changed; all other text is unchanged from v1.3.
 3. **Attribution:** work is attributed to its author, Alex C H Wong.
 4. **Smaller behaviours:** personal OpenClaw instance is opt-in; proposals declare a launch target that verification exercises; billing determinacy is a documented per-route-kind default.
 """
+s += """
+## 🟪 Superseded by the lifecycle and private parity amendment
+
+`ATL_Lifecycle_and_Private_Parity_Spec_0.1.0.md.txt` (reviewed revision, owner-approved for implementation) amends this contract for 0.1.0 and takes precedence where they differ:
+
+- §5 removal and retained-data deletion → amendment §2 (uninstall keeping data, uninstall, exact reinstall, inventory-bound previews, Cleanup incomplete).
+- §2.2 and §6 release of reviewed private payloads to a cloud installer, exact-copy disclosure to cloud-capable consumers, and cloud repair of private content → removed by amendment §3; private planning uses a local-only private installer.
+- §6 ATL-owned private views and typed local calls (synthetic chat) → amendment §4 original interfaces (isolated display, verified CLI and API).
+- §9 Gate E private-render, exact-copy disclosure and private cloud-repair clauses → amendment §8 (`private_native_interface`, `private_to_cloud_denied`, `private_installer_local_only`).
+"""
 open(dst, "w", encoding="utf-8").write(s)
 print(f"applied {len(EDITS)} edits")
