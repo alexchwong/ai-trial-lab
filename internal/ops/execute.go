@@ -49,6 +49,17 @@ type Runtime struct {
 	// CredentialEnv maps an environment name to the credential resource
 	// injected there (names and resource IDs only, never values).
 	CredentialEnv map[string]string `json:"credential_env,omitempty"`
+	// Links are a private runtime's explicit private local links to
+	// eligible private services (amendment §3).
+	Links []Link `json:"links,omitempty"`
+}
+
+// Link is one private local link from this runtime to a provider endpoint.
+type Link struct {
+	ResourceID    string `json:"resource_id"`
+	Provider      string `json:"provider"`
+	ProviderAlias string `json:"provider_alias"`
+	Port          int    `json:"port"`
 }
 
 // Expect returns what verification compares against.
@@ -467,6 +478,20 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 		devices = append(devices, engine.Device{Path: res.Location, GroupGID: res.GID()})
 		rt.Devices = append(rt.Devices, res.Location)
 	}
+	a, _ := m.S.DB.QueryRow("SELECT private FROM app WHERE id=?", app)
+	rt.Private = a.Int("private") == 1
+	for _, b := range rt.Binds {
+		for _, r := range m.privateFolders() {
+			if resources.Overlaps(b.Source, r) {
+				rt.Private = true
+			}
+		}
+	}
+	for _, g := range st.p.Grants {
+		if res, err := m.Reg.Get(g.ResourceID); err == nil && res.Sensitivity == "private" && g.Subject == app {
+			rt.Private = true
+		}
+	}
 	for _, gid := range x.NetworkGrantIDs {
 		if err := runtimeGrant(gid); err != nil {
 			return nil, err
@@ -481,6 +506,16 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 			rt.Allow = append(rt.Allow, sandbox.Allow{Dest: *g.Destination})
 		case "endpoint":
 			owner, _ := res.Detail["app_id"].(string)
+			if rt.Private {
+				// A private consumer reaches only an eligible private
+				// service, over a fixed-target link, never through egress.
+				if res.Sensitivity != "private" {
+					return nil, fmt.Errorf("%s is not a verified private service; private apps link only to private endpoints", res.Label)
+				}
+				host, port := splitHostPort(res.Location)
+				rt.Links = append(rt.Links, Link{ResourceID: res.ID, Provider: owner, ProviderAlias: host, Port: port})
+				continue
+			}
 			rt.Allow = append(rt.Allow, sandbox.Allow{Dest: res.Location, Internal: true, Network: sandbox.AppNetwork(owner)})
 		}
 	}
@@ -512,15 +547,6 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 	if len(rt.Allow) > 0 {
 		for k, v := range sandbox.ProxyEnv() {
 			env[k] = v
-		}
-	}
-	a, _ := m.S.DB.QueryRow("SELECT private FROM app WHERE id=?", app)
-	rt.Private = a.Int("private") == 1
-	for _, b := range rt.Binds {
-		for _, r := range m.privateFolders() {
-			if resources.Overlaps(b.Source, r) {
-				rt.Private = true
-			}
 		}
 	}
 	if rt.Private && len(rt.Allow) > 0 {
@@ -610,6 +636,19 @@ func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) erro
 	}
 	if err := m.SB.EnsureEgress(ctx, app, op, rt.Allow); err != nil {
 		return err
+	}
+	if err := m.SB.RemoveAuxiliaryRole(ctx, app, "link"); err != nil {
+		return err
+	}
+	for _, l := range rt.Links {
+		// The provider's eligibility and declared endpoint are rechecked at
+		// every start.
+		if err := m.linkEligible(ctx, l); err != nil {
+			return fmt.Errorf("private link to %s refused: %v", l.ProviderAlias, err)
+		}
+		if err := m.SB.EnsureLink(ctx, app, resources.UniqueAlias(app, rt.ServiceID), l.Provider, l.ProviderAlias, l.Port, op); err != nil {
+			return err
+		}
 	}
 	if err := m.E.Start(ctx, rt.ContainerID); err != nil {
 		return err

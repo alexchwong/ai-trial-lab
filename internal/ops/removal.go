@@ -65,8 +65,12 @@ func (m *Manager) runManaged(ctx context.Context, opID string, p *Preview) {
 	if err != nil || op.State != Applying {
 		return
 	}
-	if p.Action == ActReinstall {
+	switch p.Action {
+	case ActReinstall:
 		m.runReinstall(ctx, op)
+		return
+	case ActMakePrivate:
+		m.runPrivatize(ctx, op)
 		return
 	}
 	var inv *Inventory

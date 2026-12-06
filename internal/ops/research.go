@@ -79,7 +79,17 @@ func (m *Manager) research(ctx context.Context, opID string) {
 		return
 	}
 	route := pf.Route
-	if err := m.WithInstaller(ctx, route, opID, func() error { return nil }); err != nil {
+	private := m.privateOperation(op)
+	if private {
+		// Amendment §3: private planning runs only on the local-only private
+		// installer against an eligible ATL-managed local endpoint. There is
+		// no cloud release path for private context.
+		if err := m.privatePlanningReady(ctx, route); err != nil {
+			m.fail(opID, Blocked, "private_planning_unavailable", err.Error())
+			return
+		}
+	}
+	if err := m.WithInstallerFor(ctx, installerFor(private), route, opID, func() error { return nil }); err != nil {
 		m.fail(opID, Failed, "installer_unavailable", err.Error())
 		return
 	}
@@ -95,8 +105,6 @@ func (m *Manager) research(ctx context.Context, opID string) {
 		if url == "" {
 			cands, cerr := m.searchCandidates(ctx, op, route)
 			switch {
-			case errors.Is(cerr, errReleasePending):
-				return
 			case cerr != nil:
 				// The owner can still supply the URL in this operation
 				// (audit 6a39fbb L6); a reply with an https URL resumes it.
@@ -132,9 +140,6 @@ func (m *Manager) research(ctx context.Context, opID string) {
 		return
 	}
 	model := m.OC.ModelID(route.Kind, route.Model)
-	if !m.releaseGate(op, route, prompt) {
-		return
-	}
 	reply, err := m.turn(ctx, opID, route, model, prompt)
 	if err != nil {
 		m.turnFailed(opID, err)
@@ -194,9 +199,15 @@ func (m *Manager) turn(ctx context.Context, opID string, route routes.Route, mod
 		return nil, err
 	}
 	var res *installer.TurnResult
-	err := m.WithInstaller(ctx, route, opID, func() error {
+	inst := installerFor(m.privateOperation(op))
+	if inst == installer.PrivateInstaller {
+		if err := m.privatePlanningReady(ctx, route); err != nil {
+			return nil, err
+		}
+	}
+	err := m.WithInstallerFor(ctx, inst, route, opID, func() error {
 		var terr error
-		res, terr = m.OC.Turn(ctx, installer.InstanceFor(installer.Installer), m.sessionFor(opID), model, 300*time.Second, msg)
+		res, terr = m.OC.Turn(ctx, installer.InstanceFor(inst), m.sessionFor(opID), model, 300*time.Second, msg)
 		return terr
 	})
 	basis := map[string]string{routes.ChatGPT: "subscription", routes.Claude: "unknown", routes.Local: "none", routes.OpenRouter: "unknown"}[route.Kind]
@@ -390,6 +401,9 @@ func (m *Manager) officialURL(op *Op) (string, string) {
 // route, if enabled. It never enables a route, uses a paid fallback or sends
 // private data in queries.
 func (m *Manager) searchCandidates(ctx context.Context, op *Op, route routes.Route) ([]installer.Candidate, error) {
+	if m.privateOperation(op) {
+		return nil, errors.New("automatic identity lookup is never used for private operations.")
+	}
 	v, _, _ := m.S.GetSetting("search.enabled")
 	if v != "true" {
 		return nil, errors.New("automatic identity lookup is not enabled in Settings.")
@@ -402,9 +416,6 @@ func (m *Manager) searchCandidates(ctx context.Context, op *Op, route routes.Rou
 Reply with exactly one JSON object and nothing else:
 {"type":"candidates","candidates":[{"name":"...","url":"https://...","why":"..."}]}
 List at most three plausible official identities (project site or official source repository), most likely first.`, name)
-	if !m.releaseGate(op, route, msg) {
-		return nil, errReleasePending
-	}
 	r, err := m.turn(ctx, op.ID, route, m.OC.ModelID(route.Kind, route.Model), msg)
 	if err != nil {
 		return nil, err
@@ -431,34 +442,130 @@ func (m *Manager) LockInstaller() func() {
 	return m.installerMu.Unlock
 }
 
-// WithInstaller runs fn while holding the shared installer bound to exactly
-// this route: configuration and use cannot interleave with another
+// WithInstaller runs fn while holding the shared Cloud installer bound to
+// exactly this route: configuration and use cannot interleave with another
 // operation, route check or sign-in.
 func (m *Manager) WithInstaller(ctx context.Context, route routes.Route, opID string, fn func() error) error {
+	return m.WithInstallerFor(ctx, installer.Installer, route, opID, fn)
+}
+
+// WithInstallerFor is WithInstaller for a named installer identity
+// (installer or the private installer).
+func (m *Manager) WithInstallerFor(ctx context.Context, inst string, route routes.Route, opID string, fn func() error) error {
 	m.installerMu.Lock()
 	defer m.installerMu.Unlock()
-	if err := m.ensureInstallerRoute(ctx, route, opID); err != nil {
+	if err := m.ensureInstallerRoute(ctx, inst, route, opID); err != nil {
 		return err
 	}
 	return fn()
 }
 
-// ensureInstallerRoute (re)configures the installer instance for exactly
+// InstallerForRoute names the installer identity that may use a route: a
+// local route to a private endpoint is usable only by the private installer.
+func (m *Manager) InstallerForRoute(route routes.Route) string {
+	if route.Kind == routes.Local {
+		if _, res, err := m.localEndpoint(route.Endpoint); err == nil && res.Sensitivity == "private" {
+			return installer.PrivateInstaller
+		}
+	}
+	return installer.Installer
+}
+
+func installerFor(private bool) string {
+	if private {
+		return installer.PrivateInstaller
+	}
+	return installer.Installer
+}
+
+// ensureInstallerRoute (re)configures an installer instance for exactly
 // this route when it is not already configured for it. Callers hold
-// installerMu.
-func (m *Manager) ensureInstallerRoute(ctx context.Context, route routes.Route, opID string) error {
-	cur, _, _ := m.S.GetSetting("instance.installer.route")
-	if cur == route.ID+"@"+fmt.Sprint(route.Version) {
+// installerMu. The private installer is reconfigured on every route or
+// endpoint change and never receives search settings or credentials.
+func (m *Manager) ensureInstallerRoute(ctx context.Context, inst string, route routes.Route, opID string) error {
+	key := "instance." + inst + ".route"
+	want := route.ID + "@" + fmt.Sprint(route.Version)
+	var rc *installer.RouteConfig
+	var err error
+	if inst == installer.PrivateInstaller {
+		rc, err = m.PrivateRouteConfig(ctx, route)
+		if err != nil {
+			return err
+		}
+		want += "|" + rc.Link.Provider + "|" + rc.Endpoint
+	}
+	if cur, _, _ := m.S.GetSetting(key); cur == want {
 		return nil
 	}
-	rc, err := m.RouteConfig(route)
+	if rc == nil {
+		if rc, err = m.RouteConfig(route); err != nil {
+			return err
+		}
+	}
+	if err := m.OC.Ensure(ctx, installer.InstanceFor(inst), rc, opID); err != nil {
+		return err
+	}
+	return m.S.SetSetting(key, want, -1)
+}
+
+// privateOperation reports whether an operation carries private context:
+// the app is a private workload, or the request offers or the app holds
+// private resources.
+func (m *Manager) privateOperation(op *Op) bool {
+	if a, err := m.S.DB.QueryRow("SELECT private FROM app WHERE id=?", op.AppID); err == nil && a.Int("private") == 1 {
+		return true
+	}
+	var ids []string
+	if op.Request != nil {
+		ids = append(ids, op.Request.ResourceIDs...)
+	}
+	if gs, err := m.Reg.Grants(op.AppID, "", "committed"); err == nil {
+		for _, g := range gs {
+			ids = append(ids, g.ResourceID)
+		}
+	}
+	for _, id := range ids {
+		if res, err := m.Reg.Get(id); err == nil && res.Sensitivity == "private" {
+			return true
+		}
+	}
+	return false
+}
+
+// PrivateSetupInstruction is shown while no eligible local endpoint exists.
+const PrivateSetupInstruction = "Private planning needs an eligible local model endpoint. Install a local model service through the ordinary install (public inputs only), then choose it under Settings → Private installer to reconfigure it as a private endpoint. Deterministic actions such as start, stop and uninstall remain available."
+
+// privatePlanningReady checks the route is a local route to an ATL-managed
+// private endpoint whose provider is currently eligible.
+func (m *Manager) privatePlanningReady(ctx context.Context, route routes.Route) error {
+	if route.Kind != routes.Local {
+		return fmt.Errorf("private operations never use a cloud installer route. %s", PrivateSetupInstruction)
+	}
+	_, res, err := m.localEndpoint(route.Endpoint)
 	if err != nil {
-		return err
+		return fmt.Errorf("%v. %s", err, PrivateSetupInstruction)
 	}
-	if err := m.OC.Ensure(ctx, installer.InstanceFor(installer.Installer), rc, opID); err != nil {
-		return err
+	if res.Sensitivity != "private" {
+		return fmt.Errorf("the local endpoint %s is not a verified private endpoint. %s", res.Label, PrivateSetupInstruction)
 	}
-	return m.S.SetSetting("instance.installer.route", route.ID+"@"+fmt.Sprint(route.Version), -1)
+	owner, _ := res.Detail["app_id"].(string)
+	if _, err := m.PrivateEligible(ctx, owner); err != nil {
+		return fmt.Errorf("the private endpoint's service is not eligible: %v", err)
+	}
+	return nil
+}
+
+// PrivateRouteConfig is the private installer's route: the approved local
+// endpoint over a private link, with no egress, no search and no credentials.
+func (m *Manager) PrivateRouteConfig(ctx context.Context, route routes.Route) (*installer.RouteConfig, error) {
+	if err := m.privatePlanningReady(ctx, route); err != nil {
+		return nil, err
+	}
+	_, res, _ := m.localEndpoint(route.Endpoint)
+	owner, _ := res.Detail["app_id"].(string)
+	host, port := splitHostPort(res.Location)
+	return &installer.RouteConfig{RouteID: route.ID, Kind: route.Kind, Model: route.Model, Endpoint: route.Endpoint,
+		Link: &installer.Link{Provider: owner, ProviderAlias: host, Port: port}}, nil
 }
 
 // RouteConfig resolves a route's credential and egress allowlist.
@@ -495,11 +602,7 @@ func (m *Manager) RouteConfig(route routes.Route) (*installer.RouteConfig, error
 		}
 	}
 	if privateEndpoint != nil {
-		for _, a := range rc.Allow {
-			if !a.Internal {
-				return nil, fmt.Errorf("%w: %s is private and cannot be reached by an instance that also has outside egress (%s)", resources.ErrPolicy, privateEndpoint.Label, a.Dest)
-			}
-		}
+		return nil, fmt.Errorf("%w: %s is a private endpoint; only the private installer and verified private apps may reach it", resources.ErrPolicy, privateEndpoint.Label)
 	}
 	return rc, nil
 }
@@ -653,104 +756,15 @@ func (m *Manager) spendBound(ctx context.Context, req *contract.Request, refresh
 	return nil
 }
 
-var errReleasePending = errors.New("awaiting the owner's release of the outbound content")
+// sessionFor is the installer session of an operation.
+func (m *Manager) sessionFor(opID string) string { return opID }
 
-// Release is outbound content held for the owner's exact review.
-type Release struct {
-	Digest    string `json:"digest"`
-	RouteID   string `json:"route_id"`
-	Recipient string `json:"recipient"`
-	Payload   string `json:"payload"`
-	At        string `json:"at"`
-}
-
-// requiresRelease reports whether owner-authored content of this operation
-// may be private and the installer route leaves the computer: the app is a
-// private workload, or the request offers or the app holds private
-// resources, and the route is not local.
-func (m *Manager) requiresRelease(op *Op, route routes.Route) bool {
-	if route.Kind == routes.Local {
-		return false
+func splitHostPort(hp string) (string, int) {
+	i := strings.LastIndex(hp, ":")
+	if i < 0 {
+		return hp, 0
 	}
-	if a, err := m.S.DB.QueryRow("SELECT private FROM app WHERE id=?", op.AppID); err == nil && a.Int("private") == 1 {
-		return true
-	}
-	ids := append([]string{}, op.Request.ResourceIDs...)
-	if gs, err := m.Reg.Grants(op.AppID, "", "committed"); err == nil {
-		for _, g := range gs {
-			ids = append(ids, g.ResourceID)
-		}
-	}
-	for _, id := range ids {
-		if res, err := m.Reg.Get(id); err == nil && res.Sensitivity == "private" {
-			return true
-		}
-	}
-	return false
-}
-
-// releaseGate holds outbound content of a private operation until the owner
-// approves its exact bytes and recipient (spec §6). It returns true when the
-// content may be sent: not private, or released with a matching digest. A
-// release is consumed once and switches the operation to a fresh session.
-func (m *Manager) releaseGate(op *Op, route routes.Route, payload string) bool {
-	if !m.requiresRelease(op, route) {
-		return true
-	}
-	d := contract.Digest([]byte(route.ID + "\n" + payload))
-	if v, _, _ := m.S.GetSetting("release.approved:" + op.ID); v == d {
-		_ = m.S.SetSetting("release.approved:"+op.ID, "consumed", -1)
-		_ = m.S.SetSetting("session:"+op.ID, op.ID+"-rel-"+strings.TrimPrefix(d, "sha256:")[:12], -1)
-		_ = m.S.SetSetting("release.pending:"+op.ID, "", -1)
-		return true
-	}
-	rel := Release{Digest: d, RouteID: route.ID, Recipient: route.Label + " (" + route.Kind + ", model " + route.Model + ")", Payload: payload, At: store.Now()}
-	b, _ := json.Marshal(rel)
-	_ = m.S.SetSetting("release.pending:"+op.ID, string(b), -1)
-	m.step(op.ID, "awaiting_release")
-	m.addMessage(op.ID, "system", "This operation involves private data and the installer route leaves this computer. Nothing was sent: review the exact outbound content and recipient, then release it or cancel.")
-	return false
-}
-
-// PendingRelease returns content held for review, if any.
-func (m *Manager) PendingRelease(opID string) *Release {
-	v, _, _ := m.S.GetSetting("release.pending:" + opID)
-	if v == "" {
-		return nil
-	}
-	var r Release
-	if json.Unmarshal([]byte(v), &r) != nil {
-		return nil
-	}
-	return &r
-}
-
-// ApproveRelease approves the exact pending content by digest and resumes.
-func (m *Manager) ApproveRelease(opID, digest string) (*Op, error) {
-	op, err := m.Get(opID)
-	if err != nil {
-		return nil, err
-	}
-	pr := m.PendingRelease(opID)
-	if op.State != Researching || op.CurrentStep != "awaiting_release" || pr == nil {
-		return nil, errf(409, "state_conflict", false, "no outbound content is awaiting release")
-	}
-	if pr.Digest != digest {
-		return nil, errf(409, "digest_mismatch", false, "the released digest does not match the reviewed content")
-	}
-	if err := m.S.SetSetting("release.approved:"+opID, digest, -1); err != nil {
-		return nil, err
-	}
-	m.S.Audit("owner", "operation.release", opID, map[string]any{"digest": digest, "route": pr.RouteID})
-	m.step(opID, "released")
-	m.spawn(opID, func(ctx context.Context) { m.research(ctx, opID) })
-	return m.Get(opID)
-}
-
-// sessionFor is the installer session of an operation (fresh after a release).
-func (m *Manager) sessionFor(opID string) string {
-	if v, _, _ := m.S.GetSetting("session:" + opID); v != "" {
-		return v
-	}
-	return opID
+	n := 0
+	fmt.Sscan(hp[i+1:], &n)
+	return hp[:i], n
 }

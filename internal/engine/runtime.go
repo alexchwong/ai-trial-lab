@@ -22,6 +22,8 @@ const (
 	LabelOperation = "atl.operation"
 	LabelStep      = "atl.step"
 	LabelRole      = "atl.role"
+	// LabelProvider marks a private link relay with the provider app it reaches.
+	LabelProvider = "atl.provider"
 )
 
 var nameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
@@ -422,6 +424,22 @@ func (e Engine) ContainerState(ctx context.Context, id string) (*Container, erro
 		return nil, fmt.Errorf("container %s: ambiguous inspection", id)
 	}
 	return &cs[0], nil
+}
+
+// NetworkSubnets returns an ATL network's IPv4 and IPv6 subnets.
+func (e Engine) NetworkSubnets(ctx context.Context, name string) ([]string, error) {
+	if !strings.HasPrefix(name, "atl_") {
+		return nil, fmt.Errorf("network %q is not an ATL network", name)
+	}
+	out, _, err := e.R.Run(ctx, nil, "network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", name)
+	if err != nil {
+		return nil, err
+	}
+	s := strings.Fields(string(out))
+	if len(s) == 0 {
+		return nil, fmt.Errorf("network %s has no subnet", name)
+	}
+	return s, nil
 }
 
 // NetworkPresent observes whether an ATL network exists.

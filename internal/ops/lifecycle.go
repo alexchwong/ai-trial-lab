@@ -154,8 +154,12 @@ func (m *Manager) doLifecycle(ctx context.Context, op *Op) (string, error) {
 		if err := m.SB.RemoveAuxiliary(ctx, op.AppID); err != nil {
 			return "", err
 		}
+		// Consumers' links to this app's endpoint end with it.
+		if err := m.SB.RemoveLinksTo(ctx, op.AppID); err != nil {
+			return "", err
+		}
 		_, _, err := m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), op.AppID)
-		return "stopped; egress and publication removed", err
+		return "stopped; egress, publication and private links removed", err
 	}
 	return "", errf(400, "malformed", false, "unknown action")
 }
@@ -206,9 +210,50 @@ func (m *Manager) revalidate(ctx context.Context, appID string, rt *Runtime) []s
 		if err := m.privateEngine(); err != nil {
 			bad = append(bad, err.Error())
 		}
+		for _, l := range rt.Links {
+			if err := m.linkShallow(l); err != nil {
+				bad = append(bad, "private link to "+l.ProviderAlias+": "+err.Error())
+			}
+		}
 	}
 	sort.Strings(bad)
 	return bad
+}
+
+// linkShallow checks a link's provider from the records only: a managed,
+// ready, private app whose declared endpoint is still registered as private
+// and whose own runtime has no egress (its downstream stays private).
+func (m *Manager) linkShallow(l Link) error {
+	res, err := m.Reg.Get(l.ResourceID)
+	if err != nil || res.Kind != "endpoint" || res.Sensitivity != "private" {
+		return errors.New("the provider endpoint is no longer a registered private endpoint")
+	}
+	if owner, _ := res.Detail["app_id"].(string); owner != l.Provider || res.Location != fmt.Sprintf("%s:%d", l.ProviderAlias, l.Port) {
+		return errors.New("the provider's declared endpoint changed")
+	}
+	a, err := m.S.DB.QueryRow("SELECT state, private, management_kind FROM app WHERE id=?", l.Provider)
+	if err != nil || a.Int("private") != 1 || a.Str("management_kind") != "managed" {
+		return errors.New("the provider is not a managed private app")
+	}
+	prt := m.runtimeOf(l.Provider)
+	if prt == nil || !prt.Private || len(prt.Allow) > 0 {
+		return errors.New("the provider's runtime is not private")
+	}
+	for _, d := range prt.Links {
+		if r2, err := m.Reg.Get(d.ResourceID); err != nil || r2.Sensitivity != "private" {
+			return errors.New("the provider links to a service outside the private boundary")
+		}
+	}
+	return nil
+}
+
+// linkEligible is linkShallow plus the provider's observed eligibility.
+func (m *Manager) linkEligible(ctx context.Context, l Link) error {
+	if err := m.linkShallow(l); err != nil {
+		return err
+	}
+	_, err := m.PrivateEligible(ctx, l.Provider)
+	return err
 }
 
 func (m *Manager) manifestOf(appID string) *contract.Manifest {

@@ -154,7 +154,7 @@ func New(opt Options) (*Lab, error) {
 	envID := "env_" + runtime.GOOS + "_" + arch
 	l.Ops = &ops.Manager{S: s, Paths: p, Reg: l.Reg, Routes: l.Routes, Secrets: l.Secrets, E: l.Eng, SB: l.SB, OC: l.OC, Fetch: f,
 		Registry: registry.Client{HTTP: opt.HTTP}, Cat: l.Cat, EnvironmentID: envID, Arch: arch}
-	l.Transfers = &transfer.Manager{S: s, Reg: l.Reg, Staging: p.Staging, CloudCapable: l.cloudCapable}
+	l.Transfers = &transfer.Manager{S: s, Reg: l.Reg, Staging: p.Staging, CloudCapable: l.cloudCapable, PrivateApp: l.privateApp}
 	l.Models = &models.Inventory{S: s, ManagedDir: p.Models}
 	if v, _, _ := s.GetSetting("port"); v != "" && opt.Port == 0 {
 		l.Port, _ = strconv.Atoi(v)
@@ -301,6 +301,13 @@ func (l *Lab) findHelper(arch string) string {
 
 // cloudCapable reports whether an app's runtime has external egress, cloud
 // credentials or an unverified boundary.
+// privateApp reports whether an app is a verified private recipient: a
+// managed private workload that is not cloud-capable.
+func (l *Lab) privateApp(appID string) bool {
+	a, err := l.S.DB.QueryRow("SELECT management_kind, private FROM app WHERE id=?", appID)
+	return err == nil && a.Str("management_kind") == "managed" && a.Int("private") == 1 && !l.cloudCapable(appID)
+}
+
 func (l *Lab) cloudCapable(appID string) bool {
 	a, err := l.S.DB.QueryRow("SELECT management_kind, runtime_json FROM app WHERE id=?", appID)
 	if err != nil {

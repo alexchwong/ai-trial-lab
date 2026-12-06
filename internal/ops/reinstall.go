@@ -284,62 +284,15 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 		fail("artifact_mismatch", fmt.Errorf("the image at %s is not the verified image (%s); nothing substituted", rec.ImageRef, id))
 		return
 	}
-	st := &execState{op: op, p: &contract.Proposal{Grants: rec.Grants, Limits: rec.Limits}, rev: 0,
-		images: map[string]string{rec.Service.ImageID: rec.ImageRef}, imageIDs: map[string]string{rec.Service.ImageID: rec.ImageID},
-		grants: map[string]contract.Grant{}, checks: map[string]contract.CheckResult{}, reinstall: rec}
-	for _, g := range rec.Grants {
-		st.grants[g.ID] = g
-	}
-	m.step(op.ID, "create")
-	m.journalEffect(op.ID, 1, Item{Kind: "container", Name: "runtime"}, "create", effIntent, "")
-	svc := rec.Service
-	rt, err := m.createService(ctx, st, &svc)
-	if err != nil {
-		m.journalEffect(op.ID, 1, Item{Kind: "container", Name: "runtime"}, "create", effFailed, err.Error())
-		fail("create_failed", err)
-		return
-	}
-	st.rt = rt
-	m.journalEffect(op.ID, 1, Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}, "create", effDone, "created")
-	m.step(op.ID, "start")
-	if err := m.startRuntime(ctx, rt, op.ID); err != nil {
-		fail("start_failed", err)
-		return
-	}
-	// Verify launch: observed boundary plus the recorded functional checks.
-	m.step(op.ID, "verifying")
-	cs, err := m.E.Inspect(ctx, rt.ContainerID)
-	if err != nil || len(cs) != 1 {
-		fail("verification_failed", errors.New("the new runtime could not be observed"))
-		return
-	}
-	if bad := engine.Verify(cs[0], rt.Expect()); len(bad) > 0 {
-		fail("verification_failed", fmt.Errorf("observed boundary differs: %s", strings.Join(bad, "; ")))
-		return
-	}
-	man, err := contract.DecodeManifest(rec.Manifest)
+	rt, man, results, err := m.recreateAndVerify(ctx, op, rec, true)
 	if err != nil {
 		fail("verification_failed", err)
 		return
 	}
-	var results []contract.CheckResult
-	passed := 0
-	for _, ch := range man.HealthChecks {
-		if ch.Kind == "interactive" {
-			continue
-		}
-		cr, _ := m.runCheck(ctx, rt, ch)
-		results = append(results, cr)
-		if cr.Outcome == "pass" {
-			passed++
-		} else if ch.Mandatory {
-			fail("verification_failed", fmt.Errorf("check %s did not pass after reinstall: %s", ch.ID, deref2(cr.Observed)))
-			return
-		}
-	}
-	if passed == 0 {
-		fail("verification_failed", errors.New("no recorded functional check could be exercised; the launch is unverified"))
-		return
+	cs, _ := m.E.Inspect(ctx, rt.ContainerID)
+	observed := ""
+	if len(cs) == 1 {
+		observed = cs[0].ImageID
 	}
 	rtb, _ := json.Marshal(rt)
 	ids := []string{rt.ContainerID}
@@ -348,7 +301,7 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 	man.OperationID = &opID
 	mb, _ := contract.Encode(man)
 	rep := &contract.Report{SchemaVersion: contract.VerificationV1, OperationID: op.ID, Revision: 0, Checks: results, Deviations: []string{}, Result: "pass",
-		Unresolved: []string{}, Observations: []contract.Observation{{Subject: rt.ContainerID, Property: "image", Expected: rec.ImageID, Observed: cs[0].ImageID, At: store.Now()}}}
+		Unresolved: []string{}, Observations: []contract.Observation{{Subject: rt.ContainerID, Property: "image", Expected: rec.ImageID, Observed: observed, At: store.Now()}}}
 	repb, _ := contract.Encode(rep)
 	err = m.S.DB.Tx(func(tx *sqlite.Tx) error {
 		if err := m.Reg.Commit(tx, op.ID, op.AppID, rt.ContainerID); err != nil {
@@ -375,6 +328,65 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 		}
 	}
 	m.S.Audit("supervisor", "lifecycle.reinstalled", op.AppID, map[string]any{"operation": op.ID, "runtime": rt.ContainerID, "image": rec.ImageID})
+}
+
+// recreateAndVerify creates the app's single runtime from a record under
+// the operation's fresh grants, starts it and verifies the observed boundary
+// and the recorded functional checks. attachExisting selects the
+// existing-volume path (reinstall); otherwise named volumes are ensured.
+func (m *Manager) recreateAndVerify(ctx context.Context, op *Op, rec *ReinstallRecord, attachExisting bool) (*Runtime, *contract.Manifest, []contract.CheckResult, error) {
+	st := &execState{op: op, p: &contract.Proposal{Grants: rec.Grants, Limits: rec.Limits}, rev: 0,
+		images: map[string]string{rec.Service.ImageID: rec.ImageRef}, imageIDs: map[string]string{rec.Service.ImageID: rec.ImageID},
+		grants: map[string]contract.Grant{}, checks: map[string]contract.CheckResult{}}
+	if attachExisting {
+		st.reinstall = rec
+	}
+	for _, g := range rec.Grants {
+		st.grants[g.ID] = g
+	}
+	m.step(op.ID, "create")
+	m.journalEffect(op.ID, 1, Item{Kind: "container", Name: "runtime"}, "create", effIntent, "")
+	svc := rec.Service
+	rt, err := m.createService(ctx, st, &svc)
+	if err != nil {
+		m.journalEffect(op.ID, 1, Item{Kind: "container", Name: "runtime"}, "create", effFailed, err.Error())
+		return nil, nil, nil, err
+	}
+	m.journalEffect(op.ID, 1, Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}, "create", effDone, "created")
+	m.step(op.ID, "start")
+	if err := m.startRuntime(ctx, rt, op.ID); err != nil {
+		return rt, nil, nil, err
+	}
+	m.step(op.ID, "verifying")
+	cs, err := m.E.Inspect(ctx, rt.ContainerID)
+	if err != nil || len(cs) != 1 {
+		return rt, nil, nil, errors.New("the new runtime could not be observed")
+	}
+	if bad := engine.Verify(cs[0], rt.Expect()); len(bad) > 0 {
+		return rt, nil, nil, fmt.Errorf("observed boundary differs: %s", strings.Join(bad, "; "))
+	}
+	man, err := contract.DecodeManifest(rec.Manifest)
+	if err != nil {
+		return rt, nil, nil, err
+	}
+	var results []contract.CheckResult
+	passed := 0
+	for _, ch := range man.HealthChecks {
+		if ch.Kind == "interactive" {
+			continue
+		}
+		cr, _ := m.runCheck(ctx, rt, ch)
+		results = append(results, cr)
+		if cr.Outcome == "pass" {
+			passed++
+		} else if ch.Mandatory {
+			return rt, nil, nil, fmt.Errorf("check %s did not pass: %s", ch.ID, deref2(cr.Observed))
+		}
+	}
+	if passed == 0 {
+		return rt, nil, nil, errors.New("no recorded functional check could be exercised; the launch is unverified")
+	}
+	return rt, man, results, nil
 }
 
 func deref2(s *string) string {
