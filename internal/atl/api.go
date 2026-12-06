@@ -256,8 +256,59 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		return map[string]any{"exit": code, "output": redact.String(out), "truncated": trunc}, nil
 	})
+	// Managed lifecycle (amendment §2): single-use previews bound to the
+	// inventory digest; confirmation admits the mutation and consumes the
+	// preview in one transaction.
+	h("POST "+p+"/apps/{id}/lifecycle/preview", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var b struct {
+			Action string `json:"action"`
+		}
+		if err := decode(r, &b); err != nil {
+			return nil, err
+		}
+		return l.Ops.PreviewLifecycle(r.Context(), r.PathValue("id"), b.Action)
+	})
+	h("POST "+p+"/lifecycle/previews/{pid}/confirm", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var b struct {
+			Digest string `json:"digest"`
+		}
+		if err := decode(r, &b); err != nil {
+			return nil, err
+		}
+		op, err := l.Ops.ConfirmLifecycle(r.Context(), r.PathValue("pid"), b.Digest, r.Header.Get("Idempotency-Key"))
+		if err != nil {
+			return nil, err
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{"operation_id": op.ID, "state": op.State})
+		return nil, nil
+	})
+	h("POST "+p+"/lifecycle/previews/{pid}/cancel", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return map[string]any{"cancelled": r.PathValue("pid")}, l.Ops.CancelPreview(r.PathValue("pid"))
+	})
+	h("POST "+p+"/apps/{id}/retry-cleanup", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		op, pv, err := l.Ops.RetryCleanup(r.Context(), r.PathValue("id"), r.Header.Get("Idempotency-Key"))
+		if err != nil {
+			return nil, err
+		}
+		if pv != nil {
+			return map[string]any{"preview": pv, "note": "Permanent deletion remains: confirm this fresh preview."}, nil
+		}
+		return map[string]any{"operation_id": op.ID, "state": op.State}, nil
+	})
+	h("GET "+p+"/apps/{id}/lifecycle", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		id := r.PathValue("id")
+		out := map[string]any{"cleanup": l.Ops.CleanupState(id)}
+		if rec := l.Ops.ReinstallRecordOf(id); rec != nil {
+			out["reinstall_record"] = map[string]any{"image_ref": rec.ImageRef, "image_id": rec.ImageID, "version": rec.ObservedVersion,
+				"volumes": rec.Volumes, "grants": len(rec.Grants), "verified_operation": rec.VerifiedOperation, "private": rec.Private}
+		}
+		return out, nil
+	})
+	// Compatibility: the earlier retained-data deletion endpoints.
 	h("POST "+p+"/apps/{id}/delete-data/preview", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return l.Ops.PreviewDeleteData(r.Context(), r.PathValue("id"))
+		return l.Ops.PreviewLifecycle(r.Context(), r.PathValue("id"), ops.ActDeleteData)
 	})
 	h("POST "+p+"/apps/{id}/delete-data/confirm", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
@@ -267,8 +318,15 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
-		v, err := l.Ops.ConfirmDeleteData(r.Context(), b.PreviewID, b.Digest)
-		return map[string]any{"removed_volumes": v, "note": "Space is reclaimed by the engine; observed free space is shown in Workspace."}, err
+		key := r.Header.Get("Idempotency-Key")
+		if key == "" {
+			key = "delete-data-" + b.PreviewID
+		}
+		op, err := l.Ops.ConfirmLifecycle(r.Context(), b.PreviewID, b.Digest, key)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"operation_id": op.ID, "state": op.State}, nil
 	})
 	h("GET "+p+"/apps/{id}/private/capabilities", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return l.Ops.PrivateCapabilities(r.PathValue("id"))
@@ -578,7 +636,8 @@ func (l *Lab) operationView(id string) (any, error) {
 	}
 	report, _ := l.Ops.Report(id)
 	charges, _ := l.Routes.Charges(id)
-	return map[string]any{"operation": op, "permitted_actions": permitted(op), "messages": msgs, "sources": srcs, "steps": stepView,
+	effects, _ := l.Ops.Effects(id)
+	return map[string]any{"operation": op, "permitted_actions": permitted(op), "messages": msgs, "sources": srcs, "steps": stepView, "effects": effects,
 		"proposal": proposal, "unknowns": unknowns, "report": report, "installer_charges": charges, "poll_interval_ms": 1000,
 		"pending_release": l.Ops.PendingRelease(id),
 		"free_bytes":      l.Ops.Capacity()}, nil
@@ -620,7 +679,7 @@ func permitted(op *ops.Op) []string {
 // appsView lists apps with lifecycle state, management kind, actual route,
 // drift and actions.
 func (l *Lab) appsView() (any, error) {
-	rows, err := l.S.DB.Query("SELECT * FROM app WHERE state<>'cancelled' ORDER BY created_at DESC")
+	rows, err := l.S.DB.Query("SELECT * FROM app WHERE state NOT IN ('cancelled','purged') ORDER BY created_at DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -647,6 +706,9 @@ func (l *Lab) appsView() (any, error) {
 			v["ports"] = rt.Ports
 		}
 		v["actions"] = appActions(a.Str("management_kind"), a.Str("state"))
+		if a.Str("state") == ops.AppCleanupIncomplete {
+			v["cleanup"] = l.Ops.CleanupState(id)
+		}
 		out = append(out, v)
 	}
 	return out, nil
@@ -661,13 +723,17 @@ func appActions(kind, state string) []string {
 	}
 	switch state {
 	case "ready":
-		return []string{"launch", "stop", "configure", "repair", "update", "remove_keep_data"}
+		return []string{"launch", "stop", "configure", "repair", "update", "remove_keep_data", "uninstall"}
 	case "stopped", "suspended":
-		return []string{"start", "repair", "update", "remove_keep_data"}
+		return []string{"start", "repair", "update", "remove_keep_data", "uninstall"}
 	case "failed":
-		return []string{"repair", "remove_keep_data"}
-	case "removed":
-		return []string{"delete_data"}
+		return []string{"repair", "remove_keep_data", "uninstall"}
+	case ops.AppRetained:
+		return []string{"reinstall", "delete_retained_data"}
+	case ops.AppCleanupIncomplete:
+		return []string{"retry_cleanup"}
+	case ops.AppInspectionRequired:
+		return []string{"inspect"}
 	}
 	return []string{}
 }

@@ -18,6 +18,10 @@ import (
 // engine objects and observed digests. Completed effects are recorded so
 // they are skipped; uncertain effects require a fresh plan or bounded
 // cleanup. Nothing is replayed blindly.
+// destructive lists journalled lifecycle actions that are never replayed:
+// after a restart they are reconciled resource by resource.
+var destructive = map[string]bool{ActRemoveKeep: true, ActUninstall: true, ActDeleteData: true, ActRetryCleanup: true, ActReinstall: true}
+
 func (m *Manager) Reconcile(ctx context.Context) []string {
 	rows, err := m.S.DB.Query("SELECT * FROM operation WHERE state IN ('researching','applying','verifying')")
 	if err != nil {
@@ -26,6 +30,11 @@ func (m *Manager) Reconcile(ctx context.Context) []string {
 	var notes []string
 	for _, r := range rows {
 		op := rowOp(r)
+		if destructive[op.Action] {
+			m.reconcileLifecycle(ctx, op)
+			notes = append(notes, fmt.Sprintf("lifecycle operation %s (%s) reconciled after restart", op.ID, op.Action))
+			continue
+		}
 		rec := map[string]any{"previous_state": op.State, "actions": []string{}}
 		var actions []string
 		switch {
