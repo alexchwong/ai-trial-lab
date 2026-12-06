@@ -84,8 +84,14 @@ async function api(method, path, body, extraHeaders, raw) {
     e.uncertain = true;
     throw e;
   }
-  let data = null;
-  try { data = await r.json(); } catch (_) { data = null; }
+  let data = null, unreadable = false;
+  try { data = await r.json(); } catch (_) { data = null; unreadable = true; }
+  if (r.ok && unreadable) {
+    // A success status with an unreadable body: the effect, if any, is unknown.
+    const e = new Error("ATL sent an unreadable response");
+    e.uncertain = true; e.status = r.status;
+    throw e;
+  }
   if (!r.ok) {
     const e = new Error((data && data.reason) || ("HTTP " + r.status));
     e.code = data && data.code; e.op = data && data.operation_id; e.status = r.status;
@@ -94,8 +100,12 @@ async function api(method, path, body, extraHeaders, raw) {
   }
   return data;
 }
-// Go encodes an empty list as null; list endpoints are normalised to arrays.
-async function apiList(path) { const x = await api("GET", path); return Array.isArray(x) ? x : []; }
+// The server always sends lists as arrays (empty as []); anything else is malformed.
+async function apiList(path) {
+  const x = await api("GET", path);
+  if (!Array.isArray(x)) throw new Error("ATL sent an unexpected response for " + path.split("?")[0]);
+  return x;
+}
 function normRoute(r) { r.consumers = r.consumers || []; r.evidence = r.evidence || []; return r; }
 async function getRoutes() { return (await apiList("/routes")).map(normRoute); }
 
@@ -888,7 +898,7 @@ function buildRequest(opts, routes, res, settings, mt) {
     routes.filter(r => r.enabled && !installerEligible(r)).map(r => el("option", { value: r.id, disabled: true }, routeName(r) + " · not available: " + (r.connection !== "verified" ? CONNECTION[r.connection] || r.connection : "not allowed for the installation assistant"))));
   const prevInst = mt && mt.request && eligible.find(r => r.id === mt.request.installer_route_id);
   if (prevInst) instSel.value = prevInst.id;
-  else if (eligible.length === 1 && eligible[0].kind !== "openrouter") instSel.value = eligible[0].id;
+  else if (install && eligible.length === 1 && eligible[0].kind !== "openrouter") instSel.value = eligible[0].id;
   const instHint = el("div");
   form.append(field("Installation assistant uses", instSel, "It stays fixed for this request and never switches to another provider."), instHint);
   if (mt && mt.request && !prevInst) form.append(status("The provider used last time is no longer available for the installation assistant; choose one.", "warn"));
@@ -1028,13 +1038,18 @@ function buildRequest(opts, routes, res, settings, mt) {
     if (install) { body.name = name.value.trim(); body.official_url = url.value.trim(); } else { body.app_id = a.id; }
     const raw = JSON.stringify(body);
     const scope = "create:" + (install ? "install" : a.id + ":" + action);
+    const gen = state.gen;
     try {
       submit.disabled = true;
       msgs.replaceChildren(status("Sending…"));
       const r = await api("POST", "/operations", undefined, { "Idempotency-Key": idemFor(scope, raw) }, raw);
       delete state.idem[scope];
+      announce("Request recorded.");
+      if (!current(gen)) return; // the owner has moved on; never pull them back
       state.openOp = r.operation_id;
-      if (state.page === "apps") { form.closest(".request.card").remove(); refreshAppList(); showOperation(r.operation_id, { force: true, scroll: true }); } else go("apps");
+      const holder = form.closest(".request.card");
+      if (holder) holder.remove();
+      if (state.page === "apps") { refreshAppList(); showOperation(r.operation_id, { force: true, scroll: true }); } else go("apps");
     } catch (e) {
       msgs.replaceChildren(status(e.uncertain ? "ATL could not confirm whether the request was recorded (" + e.message + "). Sending the same form again is safe: it reuses the same request. Changing anything creates a new request." : e.message, "bad"),
         e.op ? el("button", { type: "button", onclick: () => { state.openOp = e.op; go("apps"); } }, "Show that operation") : null);
@@ -1216,14 +1231,16 @@ function transferCard(folders) {
     if (!src.value) { files.replaceChildren(); return; }
     files.replaceChildren(status("Listing files…"));
     try {
-      const fs = await api("GET", "/folders/" + src.value + "/files");
+      const fs = await apiList("/folders/" + src.value + "/files");
       if (n !== listSeq || !current(gen)) return;
-      files.replaceChildren(...(fs && fs.length ? fs.map(f => el("label", { class: "check" }, el("input", { type: "checkbox", value: f.path, onchange: invalidate }), f.path + " (" + bytes(f.bytes) + ")")) : [el("p", { class: "muted" }, "This folder has no files.")]));
+      files.replaceChildren(...(fs.length ? fs.map(f => el("label", { class: "check" }, el("input", { type: "checkbox", value: f.path, onchange: invalidate }), f.path + " (" + bytes(f.bytes) + ")")) : [el("p", { class: "muted" }, "This folder has no files.")]));
     } catch (e) { if (n === listSeq && current(gen)) files.replaceChildren(status("Could not list files: " + e.message, "bad")); }
     sync();
   };
   src.addEventListener("change", list);
   dst.addEventListener("change", invalidate);
+  const refresh = el("button", { type: "button" }, "Refresh list");
+  refresh.addEventListener("click", list);
   prevBtn.addEventListener("click", async () => {
     const n = ++prevSeq;
     pending = true; sync();
@@ -1251,7 +1268,7 @@ function transferCard(folders) {
       kv([["Total", bytes(p.total_bytes)], ["Apps that can read the destination", p.recipients.length ? p.recipients.map(r => (state.apps.find(a => a.id === r.app_id) || { name: r.app_id }).name + " (" + (MODE[r.mode] || r.mode) + (r.cloud_capable ? ", can reach the internet or cloud AI" : "") + ")").join(", ") : "none"], ["Preview expires", p.expires_at]]),
       el("p", { class: "muted" }, "If the files or the apps that can read them change, ATL refuses the copy and you preview again."), copy));
   });
-  box.append(field("From", src), files, field("To", dst), prevBtn, review);
+  box.append(field("From", src), el("div", { class: "row" }, refresh), files, field("To", dst), prevBtn, review);
   return box;
 }
 
@@ -1275,6 +1292,20 @@ async function pageSettings() {
     el("details", { class: "card" }, el("summary", {}, "Advanced: qualification"), qual));
 }
 
+// Explicit consent before a test that may be charged (OpenRouter). Shows the
+// route and its current cap; onConfirm runs only after the owner confirms.
+function paidTestConsent(r, onConfirm) {
+  const box = el("div", { class: "card consent" });
+  const ack = el("input", { type: "checkbox" });
+  const go = el("button", { type: "button", class: "primary", disabled: true }, "Run the paid test");
+  ack.addEventListener("change", () => { go.disabled = !ack.checked; });
+  go.addEventListener("click", async () => { go.disabled = true; ack.disabled = true; await onConfirm(go); box.remove(); });
+  box.append(el("p", {}, "The connection test sends a short paid request to " + routeName(r) + " (" + r.model + ")."), capView(r),
+    el("label", { class: "check" }, ack, "I accept that the test is a paid request charged to this key"),
+    el("div", { class: "row" }, go, el("button", { type: "button", onclick: () => box.remove() }, "Cancel")));
+  return box;
+}
+
 function capView(r) {
   if (!r.cap) return status("No provider-enforced spending cap has been read yet. A pay-per-use key is unusable without one.", "warn");
   return status("Provider-enforced cap " + money(r.cap.limit_micros, r.cap.currency) + " · remaining " + (r.cap.remaining_micros === null ? "Unknown" : money(r.cap.remaining_micros, r.cap.currency)) + " · reading " + r.quota_state + ". The cap is shared by everything using this key; it is not a per-operation budget.", r.quota_state === "known" ? "" : "warn");
@@ -1293,7 +1324,11 @@ function providerCard(r) {
   if (!r.enabled) slot.append(el("button", { type: "button", class: "primary", onclick: () => guidedSetup(r, slot) }, "Continue setup"));
   const sec = el("div", { class: "row" });
   const btn = (label, fn, kind) => { const b = el("button", { type: "button", class: kind || "" }, label); b.addEventListener("click", () => fn(b)); return b; };
-  sec.append(btn("Check connection", b => call("/check", "Connection checked.", undefined, b)));
+  sec.append(btn("Check connection", b => {
+    if (r.kind !== "openrouter") return call("/check", "Connection checked.", undefined, b);
+    for (const x of c.querySelectorAll(".consent")) x.remove();
+    b.after(paidTestConsent(r, () => call("/check", "Connection checked.", undefined, b)));
+  }));
   for (const who of ["installer", "personal"]) if (!(r.consumers || []).includes(who)) sec.append(btn("Allow for " + (who === "installer" ? "installation assistant" : "personal assistant"), b => call("/consumers", "Allowed.", { consumer: who, approve: true }, b)));
   if (r.kind === "chatgpt_subscription" || r.kind === "claude_subscription") sec.append(btn("Sign out", async b => {
     const x = await act(c, () => api("POST", "/routes/" + r.id + "/sign-out"), "", b);
@@ -1412,10 +1447,8 @@ function guidedSetup(r0, slot, keep) {
     const ready1 = r.kind === "local" || (r.kind === "openrouter" ? !!(r.cap && r.cap.verified) : signedIn);
     // Step 2: allow and test (and, for ChatGPT/local, activate on a verified result).
     const paid = r.kind === "openrouter", combined = r.kind === "chatgpt_subscription" || r.kind === "local";
-    const consent = paid ? el("input", { type: "checkbox" }) : null;
-    const go2 = el("button", { type: "button", class: "primary", disabled: !ready1 || paid }, "Allow the installation assistant to use this provider and test the connection");
-    if (consent) consent.addEventListener("change", () => { go2.disabled = !ready1 || !consent.checked; });
-    go2.addEventListener("click", async () => {
+    const go2 = el("button", { type: "button", class: "primary", disabled: !ready1 }, "Allow the installation assistant to use this provider and test the connection");
+    const run2 = async () => {
       go2.disabled = true;
       const done = [];
       try {
@@ -1440,12 +1473,21 @@ function guidedSetup(r0, slot, keep) {
         msg.replaceChildren(status((done.length ? "Done: " + done.join("; ") + ". " : "") + "Stopped: " + e.message + ". Nothing else was changed; you can try again.", "bad"));
       }
       render();
+    };
+    go2.addEventListener("click", () => {
+      if (!paid) return run2();
+      for (const x of box.querySelectorAll(".consent")) x.remove();
+      go2.after(paidTestConsent(r, run2));
     });
     box.append(el("h5", {}, "2. Allow and test"),
       el("p", {}, "The test sends a short harmless message to " + name() + ". It may use " + (paid ? "money from the key's balance" : r.kind === "local" ? "your computer's resources" : "your plan's usage quota") + "."),
       combined ? el("p", { class: "muted" }, "If the test succeeds, this also turns the provider on.") : null,
-      consent ? el("label", { class: "check" }, consent, "I accept that the test is a paid request charged to this key") : null,
       r.connection === "verified" && (r.consumers || []).includes("installer") ? badge("done", "ok") : go2);
+    if (combined && !r.enabled && r.connection === "verified" && (r.consumers || []).includes("installer")) {
+      const on = el("button", { type: "button", class: "primary" }, "Turn on " + name());
+      on.addEventListener("click", async () => { if (await act(box, () => api("POST", "/routes/" + r.id + "/enable"), "Turned on.", on)) { await latest().catch(() => null); render(); } });
+      box.append(el("p", {}, "The test passed, but the provider is not on yet."), on);
+    }
     // Step 3: separate activation for paid and experimental providers.
     if (!combined) {
       const on = el("button", { type: "button", class: "primary", disabled: r.connection !== "verified" }, "Turn on " + name() + (r.experimental ? " (billing unknown)" : ""));

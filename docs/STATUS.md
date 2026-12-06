@@ -101,10 +101,25 @@ prompt's explanatory text (`internal/ops/research.go`), a contract regression te
 | Evidence | Result |
 | --- | --- |
 | `scripts/check.sh --integration` (local Docker Engine 29.9.3, Linux amd64) | Pass. |
-| Headless Chrome 1280 and 375 px, fixture scenarios `lab`, `setup`, `planned` (`scripts/ui-check.mjs`) | 73 checks pass covering A01–A05, A07, A08, A10–A19; no console errors, exceptions or CSP violations; no page overflow. Fixture-backed: not live evidence. |
+| Headless Chrome 1280 and 375 px, fixture scenarios `lab`, `setup`, `planned` (`scripts/ui-check.mjs`) | 91 checks pass covering A01–A05, A07, A08, A10–A19 and the PR #3 audit findings; no console errors, exceptions or CSP violations; no page overflow. Fixture-backed: not live evidence. |
 | A06 | `TestPlainLanguageCheckInstallerChoosesProbe`: everyday check accepted with an installer-chosen HTTP probe; changed fixture, optional check, missing launch check and malformed probe rejected. |
 | A09 | Fail-closed paths implemented (missing manifest/operation/proposal, revision or request mismatch, unknown grants or privacy, disabled prior provider); not browser-exercised with fixture data. |
 | Live owner walkthrough (spec §6.2) | **Pending — owner.** Needs a live OpenClaw, a real provider and the installed candidate. |
+
+### Implementation audit of PR #3 (`005f81c`) — dispositions
+
+| ID | Finding | Disposition |
+| --- | --- | --- |
+| B1 | Secondary Check connection skipped paid-test consent | Fixed: OpenRouter tests from the guided panel and from More actions share one consent step showing the route and current cap; nothing is sent until confirmed. |
+| B2 | Maintenance preselected a substitute installation assistant | Fixed: the single-route default applies to new installs only; maintenance leaves the choice empty and blocks submission until the owner picks one. |
+| M1 | Verified, approved but inactive ChatGPT/local route stranded in guided setup | Fixed: Continue setup offers an explicit Turn on for that state. |
+| M2 | Late request result could navigate away or touch a detached form | Fixed: results after navigation are recorded but do not navigate; DOM updates are guarded. The detached-`closest()` crash was not reproducible (the form stays inside its holder); the guard is kept. |
+| M3 | Unreadable or wrong-shaped list became "no access" | Fixed: an unreadable success body is an uncertain error, and list reads require an array (the server sends empty lists as `[]`). |
+| M4 | No Refresh list after a failed listing | Fixed: Refresh list reruns the guarded listing and discards any reviewed preview. |
+
+Each fix has a browser check that runs the real UI path with a delayed, failed or malformed response.
+Against the pre-fix UI these checks fail for B2, M2 (navigation), M3 and M4; the run then stops before
+B1 and M1, whose missing controls are evident from the code.
 
 Deferred or limited: added maintenance checks are sent with the request-side default kind (the
 installer chooses the probe); conflicting saved checks require an explicit choice rather than an

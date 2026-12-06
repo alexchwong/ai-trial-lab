@@ -59,8 +59,9 @@ not guess names) and press **Add**. The provider is added but stays off. Then fo
 
 If a step fails, the screen says what was done and what stopped; nothing switches to another provider.
 If ATL could not confirm whether a provider was added, it lists matching providers so you can resume
-one instead of creating a duplicate. **More actions** on each provider keeps Check connection,
-Allow, Sign out and Turn off. Signing out does not confirm that the provider revoked access.
+one instead of creating a duplicate. **More actions** on each provider keeps Check connection
+(for OpenRouter it first shows the cap and asks you to confirm the paid test), Allow, Sign out and
+Turn off. If a test passed but the provider did not turn on, **Continue setup** offers **Turn on**. Signing out does not confirm that the provider revoked access.
 
 ## 3. Install one app
 
@@ -138,7 +139,8 @@ A previous provider that is now off, or a folder that no longer exists, is never
 
 ## 6. Share a file
 
-In **Workspace → Copy files between folders**, choose the source; its files are listed automatically.
+In **Workspace → Copy files between folders**, choose the source; its files are listed automatically
+(**Refresh list** lists them again, for example after an error).
 Tick files, choose the destination and press **Preview copy**. The preview names every file, the
 destination, every app that can read it and any renamed file (existing files are never overwritten,
 and the original is not deleted). Any change to your selection discards the preview. Press **Copy**

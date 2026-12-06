@@ -77,6 +77,12 @@ async function type(selector, value) {
 }
 // Records every API request the page makes (method, path, headers, body).
 const installRecorder = `(() => { if (window.__calls) return; window.__calls = []; const f = window.fetch; window.fetch = async (u, o) => { o = o || {}; window.__calls.push({ m: o.method || "GET", u: String(u), h: o.headers || {}, b: o.body });
+  const fk = window.__fake;
+  if (fk && fk.m === (o.method || "GET") && new RegExp(fk.u).test(String(u))) {
+    if (fk.once) window.__fake = null;
+    if (fk.delay) await new Promise(r => setTimeout(r, fk.delay));
+    else return new Response(fk.body, { status: fk.status, headers: { "Content-Type": "application/json" } });
+  }
   const r = await f(u, o); if (window.__lose && window.__lose.m === (o.method || "GET") && new RegExp(window.__lose.u).test(String(u))) { window.__lose = null; throw new TypeError("simulated lost response"); } return r; }; })()`;
 const calls = async filter => evaluate(`window.__calls.filter(c => ${filter})`);
 
@@ -323,6 +329,139 @@ async function runProviders() {
   check("A17 combined action names the provider; nothing sent before consent", (await evaluate(`${btn}.textContent`)).startsWith("Allow this personal assistant to use") && (await calls(`c.m === "POST"`)).length === 0, await evaluate(`${btn}.textContent`));
   await shot("personal-dialog");
   await evaluate(`document.getElementById("dialog").close()`);
+  await runAuditFixes();
+}
+
+// ADP FIX AUDIT (PR #3 audit B1, B2, M1–M4): negative cases through the real UI paths.
+const cardOf = n => `[...document.querySelectorAll("#app-list [data-key]")].find(c => c.querySelector("h3") && c.querySelector("h3").textContent === ${JSON.stringify(n)})`;
+async function openAction(app, labels) {
+  const got = await evaluate(`(() => { const c = ${cardOf(app)}; if (!c) return ""; c.querySelector("details").open = true;
+    for (const l of ${JSON.stringify(labels)}) { const b = [...c.querySelectorAll("button")].find(b => b.textContent === l); if (b) { b.click(); return l; } } return ""; })()`);
+  if (!got) throw new Error("no action " + labels + " on " + app);
+  await waitFor(`!!document.querySelector("form.request") || !!document.querySelector(".request .status.bad")`);
+  await sleep(300);
+  return got;
+}
+const closeForms = () => evaluate(`document.querySelectorAll(".request.card").forEach(x => x.remove())`);
+const formText = () => evaluate(`(document.querySelector(".request.card")||{}).textContent||""`);
+async function runAuditFixes() {
+  await nav("My apps");
+  await waitFor(`document.querySelectorAll("#app-list .card").length > 3`);
+  // M3: grants read — malformed success, unexpected shape and HTTP error never become "no access".
+  for (const [label, fake] of [["malformed JSON", { status: 200, body: "{not json" }], ["object instead of list", { status: 200, body: '{"x":1}' }], ["HTTP 500", { status: 500, body: '{"code":"internal","reason":"boom"}' }]]) {
+    await closeForms();
+    await evaluate(`window.__fake = ${JSON.stringify(Object.assign({ m: "GET", u: "/grants\\?" }, fake))}`);
+    await openAction("Toolbox", ["Configure…"]);
+    await evaluate(`window.__fake = null`);
+    await type("form.request textarea", "Add a help command");
+    await evaluate(`window.__calls = []`);
+    await evaluate(`document.querySelector("form.request button[type=submit]").click()`);
+    await sleep(300);
+    const t = await formText();
+    check("M3 grants " + label + ": fallback shown and submission blocked", t.includes("Current access could not be read") && t.includes("current access is unknown") && (await calls(`c.m === "POST"`)).length === 0, t.slice(0, 300));
+  }
+  await closeForms();
+  await openAction("Toolbox", ["Configure…"]);
+  check("M3 valid empty or real grant list is not treated as an error", !(await formText()).includes("Current access could not be read"));
+  // M2b: a delayed success after the form was closed does not error or navigate.
+  await type("form.request textarea", "Add a help command");
+  await evaluate(`window.__calls = []; window.__fake = { m: "POST", u: "/operations$", delay: 1500, once: true }`);
+  await evaluate(`document.querySelector("form.request button[type=submit]").click()`);
+  await sleep(100);
+  await closeForms();
+  await sleep(2500);
+  const shown = await waitFor(`(document.getElementById("op-panel")||{}).textContent.includes("Configure Toolbox")`, 4000);
+  check("M2 delayed success after the form was closed: operation shown, no client error, still on My apps", shown && (await calls(`c.m === "POST" && /operations$/.test(c.u)`)).length === 1
+    && (await evaluate(`document.querySelector("main h2").textContent`)) === "My apps" && problems.length === 0, problems);
+  // M2a: a delayed success after navigating away never pulls the owner back.
+  await nav("Discover");
+  await waitFor(`document.querySelectorAll(".grid .card").length > 0`);
+  await click("Assess any app");
+  await waitFor(`!!document.querySelector("form.request")`);
+  await evaluate(`(() => { const i = document.querySelectorAll("form.request input[type=text]"); i[0].value = "LateApp";
+    const f = [...document.querySelectorAll("form.request .check-item input")]; f[0].value = "Open the app's main page"; f[1].value = "The main page loads";
+    const sel = [...document.querySelectorAll("form.request select")][0]; sel.value = [...sel.options].find(o => o.value && !o.disabled).value; sel.dispatchEvent(new Event("change")); })()`);
+  await type("form.request textarea", "I want to try a late app");
+  await evaluate(`window.__calls = []; window.__fake = { m: "POST", u: "/operations$", delay: 1500, once: true }`);
+  await evaluate(`document.querySelector("form.request button[type=submit]").click()`);
+  await sleep(100);
+  await nav("Settings");
+  await sleep(2500);
+  check("M2 delayed success after navigation: owner stays on Settings", (await calls(`c.m === "POST" && /operations$/.test(c.u)`)).length === 1 && (await evaluate(`document.querySelector("main h2").textContent`)) === "Settings" && problems.length === 0, problems);
+  // M4: Refresh list recovers from a failed listing and discards a reviewed preview.
+  await nav("Workspace");
+  await waitFor(`!!document.querySelector(".files")`);
+  const sel = `[...document.querySelectorAll("main select")].filter(s => s.closest("section") && s.closest("section").textContent.includes("Copy files"))`;
+  await evaluate(`window.__fake = { m: "GET", u: "/files$", status: 500, body: '{"code":"internal","reason":"listing failed"}', once: true }`);
+  await evaluate(`(() => { const s=${sel}; s[0].value = s[0].options[1].value; s[0].dispatchEvent(new Event("change")); })()`);
+  await waitFor(`document.querySelector(".files").textContent.includes("Could not list files")`);
+  let listed = false;
+  try { await click("Refresh list"); listed = await waitFor(`document.querySelectorAll(".files input").length > 0`); } catch (e) { listed = false; }
+  check("M4 Refresh list recovers after a failed listing", listed);
+  if (!listed) { await evaluate(`(() => { const s=${sel}; s[0].value = ""; s[0].dispatchEvent(new Event("change")); s[0].value = s[0].options[1].value; s[0].dispatchEvent(new Event("change")); })()`); await waitFor(`document.querySelectorAll(".files input").length > 0`); }
+  await evaluate(`(() => { const s=${sel}; s[1].value = s[1].options[2].value; s[1].dispatchEvent(new Event("change")); document.querySelector(".files input").click(); })()`);
+  await click("Preview copy");
+  await waitFor(`[...document.querySelectorAll("button")].some(b => b.textContent === "Copy")`);
+  let discarded = false;
+  try { await click("Refresh list"); await sleep(500); discarded = !(await evaluate(`[...document.querySelectorAll("button")].some(b => b.textContent === "Copy")`)); } catch (e) { discarded = false; }
+  check("M4 Refresh list discards the reviewed preview", discarded);
+  // B2: maintenance never substitutes a different installation assistant.
+  await evaluate(`(async () => { const rs = await (await fetch("/api/v1/routes")).json(); const id = rs.find(r => r.model === "gpt-5").id;
+    await fetch("/api/v1/routes/" + id + "/disable", { method: "POST", headers: { "X-CSRF-Token": state.csrf, "Content-Type": "application/json" } }); })()`);
+  await nav("My apps");
+  await waitFor(`document.querySelectorAll("#app-list .card").length > 3`);
+  const eligible = await evaluate(`state.routes.filter(installerEligible).map(r => r.model)`);
+  await closeForms();
+  await openAction("Whoami", ["Repair…", "Configure…"]);
+  const instVal = await evaluate(`[...document.querySelectorAll("form.request select")][0].value`);
+  check("B2 prior installer off and exactly one other eligible: nothing preselected, warning shown", eligible.length === 1 && instVal === "" && (await formText()).includes("no longer available for the installation assistant"), { eligible, instVal });
+  await type("form.request textarea", "Restore Whoami");
+  await evaluate(`window.__calls = []`);
+  await evaluate(`document.querySelector("form.request button[type=submit]").click()`);
+  await sleep(300);
+  check("B2 submission blocked until a provider is chosen", (await calls(`c.m === "POST"`)).length === 0 && (await formText()).includes("Choose the provider for the installation assistant"));
+  const chosen = await evaluate(`(() => { const s = [...document.querySelectorAll("form.request select")][0]; s.value = [...s.options].find(o => o.value && !o.disabled).value; s.dispatchEvent(new Event("change")); return s.value; })()`);
+  await evaluate(`document.querySelector("form.request button[type=submit]").click()`);
+  await waitFor(`(window.__calls||[]).some(c => c.m === "POST" && /operations$/.test(c.u))`);
+  const bb = JSON.parse((await calls(`c.m === "POST" && /operations$/.test(c.u)`))[0].b);
+  check("B2 submitted body carries only the owner's explicit choice", bb.installer_route_id === chosen, { chosen, sent: bb.installer_route_id });
+  await closeForms();
+  // B1: the secondary Check connection asks for paid-test consent first.
+  await nav("Settings");
+  await waitFor(`document.querySelectorAll("main section.card").length > 2`);
+  await evaluate(`window.__calls = []`);
+  const orCard = `[...document.querySelectorAll("main [data-key]")].find(c => c.textContent.includes("Model: example/model"))`;
+  await evaluate(`(() => { const c = ${orCard}; c.querySelector("details:last-of-type").open = true; [...c.querySelectorAll("button")].find(b => b.textContent === "Check connection").click(); })()`);
+  await sleep(300);
+  const consentText = await evaluate(`(${orCard}.querySelector(".consent")||{}).textContent||""`);
+  check("B1 secondary Check connection sends nothing before consent; shows route and cap", (await calls(`/check$/.test(c.u)`)).length === 0 && consentText.includes("OpenRouter (example/model)") && consentText.includes("No provider-enforced spending cap"), consentText);
+  check("B1 paid test button disabled until acknowledged", await evaluate(`[...${orCard}.querySelectorAll(".consent button")].find(b => b.textContent === "Run the paid test").disabled`));
+  await shot("audit-b1-consent");
+  await evaluate(`(() => { const c = ${orCard}; c.querySelector(".consent input[type=checkbox]").click(); [...c.querySelectorAll(".consent button")].find(b => b.textContent === "Run the paid test").click(); })()`);
+  await waitFor(`(window.__calls||[]).some(c => /check$/.test(c.u))`);
+  check("B1 confirmed consent sends exactly one check", (await calls(`/check$/.test(c.u)`)).length === 1);
+  await sleep(1000);
+  // M1: check passes, enable fails; Continue setup offers explicit activation.
+  await nav("Settings");
+  await waitFor(`document.querySelectorAll("main section.card").length > 2`);
+  await connectChatGPT("gpt-6");
+  await click("Add ChatGPT");
+  await waitFor(`!!document.querySelector(".guided")`);
+  await evaluate(`window.__fake = { m: "POST", u: "/enable$", status: 500, body: '{"code":"internal","reason":"enable failed (simulated)"}', once: true }`);
+  await allowAndTest();
+  check("M1 failed enable reported after a passing test", (await evaluate(text(".guided"))).includes("Stopped"));
+  await nav("Settings");
+  await waitFor(`document.querySelectorAll("main section.card").length > 2`);
+  const g6 = `[...document.querySelectorAll("main [data-key]")].find(c => c.textContent.includes("Model: gpt-6"))`;
+  await evaluate(`[...${g6}.querySelectorAll("button")].find(b => b.textContent === "Continue setup").click()`);
+  await sleep(300);
+  const hasOn = await evaluate(`[...${g6}.querySelectorAll(".guided button")].some(b => b.textContent.startsWith("Turn on"))`);
+  await shot("audit-m1-continue");
+  check("M1 Continue setup offers explicit Turn on for a verified, approved, inactive route", hasOn);
+  await evaluate(`window.__calls = []; [...${g6}.querySelectorAll(".guided button")].find(b => b.textContent.startsWith("Turn on")).click()`);
+  await waitFor(`${g6}.querySelector(".guided") && [...${g6}.querySelectorAll(".guided button")].some(b => b.textContent === "Finish")`);
+  check("M1 Turn on enables the route", (await calls(`/enable$/.test(c.u)`)).length === 1 && (await evaluate(`${g6}.querySelector(".guided").textContent`)).includes("Finish"));
+  await viewport(375); await overflow("Settings after audit fixes 375"); await viewport(1280);
 }
 
 async function runSetup() {
