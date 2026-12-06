@@ -1,17 +1,21 @@
 # Architecture (0.1.0)
 
-Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt`. This page maps it to code.
+Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt` as amended by
+`ATL_Lifecycle_and_Private_Parity_Spec_0.1.0.md.txt`. This page maps them to code.
 
 ## Components
 
 | Component | Code | Role |
 | --- | --- | --- |
 | Launchers | `cmd/ailab`, `cmd/ailab-win`, `packaging/` | Double-click start; one supervisor per OS user; reconnect on second launch. |
-| Supervisor | `internal/atl` | Loopback HTTP server, session/CSRF/Origin/Host guard, `/api/v1`, bootstrap, qualification, diagnostics, private views. |
+| Supervisor | `internal/atl` | Loopback HTTP server, session/CSRF/Origin/Host guard, `/api/v1`, bootstrap, qualification, diagnostics. |
+| Private display | `internal/atl/private.go`, `websocket.go`, `browser.lock.json`, `web/static/display.*`, `web/static/novnc` | Open by verified launch kind; private web apps in an isolated browser on the app network; authenticated same-origin WebSocket (single-use ticket, owner session, app, instance) bridged to the browser's VNC backend through an engine exec byte stream; bundled noVNC. |
+| Web Research | `internal/research`, `internal/atl/research.go`, helper `mcp-gateway` | Broker with pending requests and single-use approvals bound to app, session, tool, canonical value and recipients; no-redirect fetch policy; optional pinned SearXNG profile; MCP Streamable HTTP per app through a gateway that reaches the broker over attached stdio; panel and private-folder import. |
 | Contracts | `internal/contract`, `internal/contract/schema/*.json` | v1 Request, Proposal, Manifest, Verification report and step params; strict decoders, canonical encoder, SHA-256 digests. |
-| Operations | `internal/ops` | Intake with idempotency, research, revisions, atomic approval, journalled execution, verification, cancellation, reconcile/resume/cleanup/retry, lifecycle, registration, delete-data. |
-| Installer | `internal/installer` | OpenClaw lock, instance setup, agent CLI adapter (`--json` envelope), structured replies. |
-| Sandbox | `internal/sandbox`, `cmd/ailab-helper` | Per-app internal networks, egress proxy, loopback forwarder, typed in-network HTTP calls and probes. |
+| Operations | `internal/ops` | Intake with idempotency, research, revisions, atomic approval, journalled execution, verification, cancellation, reconcile/resume/cleanup/retry, lifecycle, registration. |
+| Managed lifecycle | `internal/ops/inventory.go`, `removal.go`, `reinstall.go`, `privatize.go` | Inventory from the recorded runtime, reinstall record and operations plus observed identity; single-use previews bound to the inventory digest; per-resource effect journal; Cleanup incomplete and Retry cleanup; exact reinstall through the existing-volume path; `make_private` reconfiguration of the first local endpoint. |
+| Installer | `internal/installer` | OpenClaw lock, instance setup (Cloud installer, local-only private installer `privinstaller`, optional personal), agent CLI adapter (`--json` envelope), structured replies. |
+| Sandbox | `internal/sandbox`, `cmd/ailab-helper` | Per-app internal networks, egress proxy, loopback forwarder, private link relays (`relay`), research gateway (`mcp-gateway`), typed in-network HTTP calls and probes. |
 | Engine | `internal/engine` | Docker CLI with fixed argv; typed hardened `Spec`; independent inspection and `Verify`. |
 | Resources | `internal/resources` | Registry (folders, models, devices, endpoints, credentials, egress, loopback) and grants (proposed → provisional → committed → revoked); privacy rules. |
 | Routes | `internal/routes` | Four route kinds, preflight, evidence, caps and quota states, charges. |
@@ -24,8 +28,15 @@ Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt`. This page maps it to code.
 `researching → awaiting_approval → applying → verifying → succeeded`, with `blocked`, `failed`,
 `cancelled` terminal per attempt and `interrupted` after a restart. Owner messages that change terms
 supersede the revision (or pause before the next effect). Retry creates a linked attempt.
-Lifecycle actions (`start`, `stop`, `remove_keep_data`) are deterministic operations with no
-proposal and no model route.
+Lifecycle actions (`start`, `stop`, `remove_keep_data`, `uninstall`, `delete_retained_data`,
+`reinstall`, `retry_cleanup`, `make_private`) are deterministic operations with no proposal and no
+model route. Destructive ones and reinstall are admitted by consuming a preview in the same
+transaction; on restart they are reconciled resource by resource, never replayed.
+
+App states added by the amendment: `retained` (uninstalled, data and reinstall record kept),
+`cleanup_incomplete` (a removal stopped part-way; start, update and reinstall blocked),
+`inspection_required` (a legacy removed record whose ownership cannot be proven) and `purged`
+(hidden; minimal audit record).
 
 ## Execution
 
@@ -46,6 +57,11 @@ observation) and commits the manifest, runtime grants and report in one transact
 - `atl_egress`: only egress proxies attach (allowlist host:port; internal endpoint grants only for
   named services on attached networks).
 - `atl_edge`: only loopback forwarders attach; publication is `127.0.0.1:<port>`.
+- Private links: a `relay` container attached only to the consumer's and the provider's internal
+  networks. It answers to the provider's alias on the consumer network, accepts only the consumer's
+  address and dials only the provider's container inside the provider network.
+- Private apps never use `atl_egress` or `atl_edge`. The private installer reaches its endpoint only
+  through a link. The research gateway and the display browser attach only to the app's network.
 
 ## API
 

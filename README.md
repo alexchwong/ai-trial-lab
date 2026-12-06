@@ -1,6 +1,6 @@
 # AI Trial Lab
 
-AI Trial Lab (ATL) lets you try AI applications on your own computer without a terminal. Name an app or paste its official URL; ATL's installer (an OpenClaw instance) researches it from public sources and proposes a plan. You see exactly what it will download, which folders, network destinations and devices it may use, how models are billed and how it will be tested, and nothing happens until you approve that exact plan. You can then use the app, share selected files with it and remove it while keeping its data.
+AI Trial Lab (ATL) lets you try AI applications on your own computer without a terminal. Name an app or paste its official URL; ATL's installer (an OpenClaw instance) researches it from public sources and proposes a plan. You see exactly what it will download, which folders, network destinations and devices it may use, how models are billed and how it will be tested, and nothing happens until you approve that exact plan. You can then use the app, share selected files with it, uninstall it while keeping its data, reinstall exactly that version later, or delete it completely.
 
 Version 0.1.0 is a clean redo of the 1.x lab. It keeps its state in a new location and leaves any 1.x state untouched.
 
@@ -21,10 +21,30 @@ The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.
 
 ## Pages
 
-- **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair, update and remove apps; open the installer conversation, review and approve plans, follow progress and cancel. Stop and Remove work even when every model route is disabled. Private apps open in ATL's own view.
+- **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair and update apps; **Uninstall (keep data)**, **Uninstall** (also deletes the app's data), **Reinstall** and **Delete retained data**; open the installer conversation, review and approve plans, follow progress and cancel. These lifecycle actions work even when every model route is disabled. Private apps open in their own interface (see Private mode).
 - **Discover:** search suggestions or assess any app by name or URL. Register an existing app or an HTTPS shortcut.
-- **Workspace:** sandbox status, folder-by-app access (desired and observed), sizes, models, named folders and file copies (Preview → Confirm → Copy).
-- **Settings:** model routes, policy, the optional web-search route, diagnostics export and **Run qualification** (evidence for a named app on your configuration).
+- **Workspace:** **Web Research** review panel, sandbox status, folder-by-app access (desired and observed), sizes, models, named folders and file copies (Preview → Confirm → Copy).
+- **Settings:** model routes, the **private installer** and isolated display setup, policy, the optional web-search route for name lookup, diagnostics export and **Run qualification** (evidence for a named app on your configuration).
+
+## Uninstall, reinstall and delete
+
+- **Uninstall (keep data)** removes the app's container, helpers, network and its image when no other app needs it. It keeps its settings, databases, history, private volumes and outputs, and the exact verified version, so the app moves to *uninstalled · data retained*.
+- **Reinstall** recreates the app under the same ID from that exact digest and attaches the original data volumes. It never substitutes a newer version or creates an empty store; a missing digest, volume or grant is shown as a blocked reason.
+- **Uninstall** and **Delete retained data** first show the exact targets, what is preserved (shared images, model files, named folders, anything ATL cannot prove is the app's own) and an estimate of reclaimable space. You confirm by typing the app's name; the confirmation is single-use, expires after 15 minutes and is refused if anything changed.
+- Results report logical bytes removed separately from measured storage reclaimed (or “unknown”). If a removal stops part-way, the app shows **Cleanup incomplete** with what remains and one **Retry cleanup** action; nothing is replayed blindly.
+- Deleted data cannot be recovered by ATL. Keep an independent backup of anything you may need.
+
+## Private mode
+
+**ATL 0.1.0 is not fully private.** Private mode restricts where an app can send data and run inference:
+
+1. Its documents, prompts, history and outputs stay inside the private boundary: no internet, no cloud credentials, no copies to Cloud apps or non-private folders.
+2. Inference and AI-assisted private setup use only an ATL-managed local model endpoint. Private plans are made by a separate, local-only **private installer**; private context is never sent to a cloud installer.
+3. Public web retrieval happens only through **Web Research**, after you approve the exact text or URL. Approved text leaves this computer and may reveal confidential information even with names removed; it cannot be recalled.
+
+First setup: install a local model service through the ordinary install (public inputs only), then in **Settings → Private installer and display** make it the private endpoint, add a Local route to it and use that route for private requests.
+
+A private web app opens in an isolated browser inside its private network; ATL shows it through its own display, so the app's pages never load in your browser and only the picture and your input cross over. Command-line and API apps keep their verified command and endpoint.
 
 ## Model routes and billing
 
@@ -40,11 +60,13 @@ No paid route starts enabled. A route is fixed for an operation and never falls 
 ## Safety model
 
 - Each managed app runs in one hardened container (no added capabilities, no privilege escalation, read-only root) on its own internal network with no internet unless you approved specific destinations. Approved destinations go through a per-app proxy that rechecks every connection.
-- Folders are granted read-only by default; models read-only; app state in private volumes. Private folders are never reachable by an app that has internet access or cloud credentials; copy a reviewed file instead.
+- Folders are granted read-only by default; models read-only; app state in private volumes. Private folders are never reachable by an app that has internet access or cloud credentials, and private content is never copied to such an app.
 - Web UIs are published only on `127.0.0.1`, and only when you approve it. Nothing is exposed to your LAN.
 - ATL records every step before doing it, reconciles after a restart and never replays an uncertain step.
 
 ## Limitations in 0.1.0
+
+**ATL 0.1.0 is not fully private.** Approved Web Research queries and URLs leave the machine; search providers and sites can infer a subject from rare details, URL parameters, IP address or timing, and an approval cannot be recalled. Isolation relies on this computer, Docker, the browser image, the broker and the approved local services; a host administrator, a compromised helper or a software defect can expose data. Nothing about a passing qualification implies anonymity, guaranteed de-identification or suitability for confidential clinical material.
 
 - Installs one prebuilt, digest-pinned container per app. Multi-service apps, source builds and native desktop installs get an assessment explaining the limitation.
 - Accelerator use is only claimed where it has been qualified; a GPU device can be granted, but acceleration is reported as unverified unless evidence exists.
@@ -52,6 +74,9 @@ No paid route starts enabled. A route is fixed for an operation and never falls 
 - The OpenClaw CLI contract and digest lock in this build are **unqualified**; bootstrap discloses this and asks you to acknowledge it (see `docs/STATUS.md`).
 - Local model routes must use an ATL-managed endpoint; servers running directly on the host are not reachable from the sandbox.
 - A hard writable-storage ceiling cannot be enforced on engine volumes and is refused rather than treated as an estimate.
+- Private apps cannot use external sign-in, cloud inference or mandatory direct internet access; ATL names the dependency. Native MCP research depends on the app's MCP client; other apps use the Web Research panel.
+- The isolated display browser, Web Research search (SearXNG) and local-model compatibility depend on the host and app. The display browser lock is **unqualified** and search is disabled until an ATL-managed SearXNG profile is pinned; page retrieval works without it.
+- Exact reinstall needs the recorded digest to be available and the retained data intact.
 - Only the platforms recorded in `docs/STATUS.md` are qualified; others are unverified.
 
 ## License
