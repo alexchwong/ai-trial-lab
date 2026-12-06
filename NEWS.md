@@ -17,4 +17,7 @@
 - Private views offer only actions the app's verification demonstrated.
 - Model files in any format can be registered read-only; GGUF metadata is read when present.
 - Run qualification collects evidence for a named app, bound to its runtime and route.
+- Private operations show you the exact content before it is sent to a cloud installer route.
+- Command-line apps run their verified command from Open; API apps show their endpoint.
+- If no official source can be found, ATL asks you for the URL and continues.
 - New data location; 1.x state is left untouched.

@@ -214,11 +214,16 @@ func (l *Lab) CheckRoute(ctx context.Context, id string) (routes.Route, error) {
 			return l.Routes.Get(id)
 		}
 	}
-	if err := l.Ops.EnsureInstallerRoute(ctx, r, "route-check"); err != nil {
+	var res *installer.TurnResult
+	var turnErr error
+	if err := l.Ops.WithInstaller(ctx, r, "route-check", func() error {
+		res, turnErr = l.OC.Turn(ctx, installer.InstanceFor(installer.Installer), "atl-route-check-"+id, l.OC.ModelID(r.Kind, r.Model), 120*time.Second, l.OC.Lock.TestTurn)
+		return nil
+	}); err != nil {
 		l.Routes.Record(id, "config", "fail", err.Error(), routes.Failed)
 		return l.Routes.Get(id)
 	}
-	res, err := l.OC.Turn(ctx, installer.InstanceFor(installer.Installer), "atl-route-check-"+id, l.OC.ModelID(r.Kind, r.Model), 120*time.Second, l.OC.Lock.TestTurn)
+	err = turnErr
 	if err != nil {
 		state := routes.Failed
 		if strings.Contains(strings.ToLower(err.Error()), "auth") || strings.Contains(strings.ToLower(err.Error()), "login") {
@@ -250,15 +255,19 @@ func (l *Lab) SignIn(ctx context.Context, id string, out bool) (string, error) {
 	if l.OC.Image == "" {
 		return "", &apiError{Code: "not_bootstrapped", Reason: "set up OpenClaw first", HTTP: 409}
 	}
-	if err := l.Ops.EnsureInstallerRoute(ctx, r, "sign-in"); err != nil {
-		return "", err
-	}
 	argv := l.OC.Lock.LoginArgv[r.Kind]
 	kind := "sign_in"
 	if out {
 		argv, kind = l.OC.Lock.LogoutArgv[r.Kind], "revocation"
 	}
-	text, code, err := l.OC.Interactive(ctx, installer.InstanceFor(installer.Installer), argv)
+	var text string
+	var code int
+	if werr := l.Ops.WithInstaller(ctx, r, "sign-in", func() error {
+		text, code, err = l.OC.Interactive(ctx, installer.InstanceFor(installer.Installer), argv)
+		return nil
+	}); werr != nil {
+		return "", werr
+	}
 	result := "pass"
 	if err != nil || code != 0 {
 		result = "fail"
@@ -289,7 +298,9 @@ func (l *Lab) DisableRoute(ctx context.Context, id string) (map[string]any, erro
 	for _, name := range []string{installer.Installer, installer.Personal} {
 		cur, _, _ := l.S.GetSetting("instance." + name + ".route")
 		if strings.HasPrefix(cur, id+"@") {
+			unlock := l.Ops.LockInstaller()
 			err := l.OC.Ensure(ctx, installer.InstanceFor(name), nil, "route-disable")
+			unlock()
 			_ = l.S.SetSetting("instance."+name+".route", "", -1)
 			out[name+"_local_access_removed"] = err == nil
 		}
@@ -317,8 +328,20 @@ func (l *Lab) DisableRoute(ctx context.Context, id string) (map[string]any, erro
 }
 
 // PersonalStatus reports whether the opt-in personal instance exists.
-func (l *Lab) PersonalStatus() map[string]any {
+//
+// A personal instance left by an earlier build (which created it at
+// bootstrap) is recognised as already created, without starting it
+// (audit 6a39fbb L7).
+func (l *Lab) PersonalStatus(ctx context.Context) map[string]any {
 	v, _, _ := l.S.GetSetting("instance.personal.created")
+	if v != "true" {
+		inst := installer.InstanceFor(installer.Personal)
+		if cs, err := l.Eng.Inspect(ctx, inst.Container); err == nil && len(cs) == 1 {
+			_ = l.S.SetSetting("instance.personal.created", "true", -1)
+			l.S.Audit("supervisor", "personal.reconciled_existing", inst.Container, map[string]any{"running": cs[0].Running})
+			v = "true"
+		}
+	}
 	route, _, _ := l.S.GetSetting("instance.personal.route")
 	return map[string]any{"created": v == "true", "route": strings.SplitN(route, "@", 2)[0],
 		"creates": []string{"engine volume atl_personal_state", "network atl_app_personal", "a loopback-only web UI"}}

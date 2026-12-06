@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -250,10 +251,12 @@ func (l *Lab) Probe() engine.Probe {
 
 // EnsureHelperImage builds the local helper image from the shipped static
 // binary with `docker import` (no registry needed).
+//
+// The tag is derived from the binary's content, not the version alone, so a
+// rebuilt candidate with the same version never reuses an older helper image
+// (audit 6a39fbb C6). It runs once at startup, before any worker uses the
+// sandbox.
 func (l *Lab) EnsureHelperImage(ctx context.Context, arch string) error {
-	if _, _, err := l.Eng.ImageInfo(ctx, l.HelperImage); err == nil {
-		return nil
-	}
 	path := l.findHelper(arch)
 	if path == "" {
 		return errors.New("helper binary not found next to the supervisor")
@@ -261,6 +264,13 @@ func (l *Lab) EnsureHelperImage(ctx context.Context, arch string) error {
 	bin, err := os.ReadFile(path)
 	if err != nil {
 		return err
+	}
+	sum := sha256.Sum256(bin)
+	digest := hex.EncodeToString(sum[:])
+	l.HelperImage = "atl/helper:" + Version + "-" + digest[:16]
+	l.SB.HelperImage = l.HelperImage
+	if _, _, err := l.Eng.ImageInfo(ctx, l.HelperImage); err == nil {
+		return nil
 	}
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -271,7 +281,7 @@ func (l *Lab) EnsureHelperImage(ctx context.Context, arch string) error {
 	_, _ = tw.Write(bin)
 	_ = tw.Close()
 	_, _, err = l.Eng.R.Run(ctx, buf.Bytes(), "import", "--change", `ENTRYPOINT ["/atl-helper"]`, "--change", "USER 65534:65534",
-		"--change", "LABEL atl.managed=true", "-", l.HelperImage)
+		"--change", "LABEL atl.managed=true", "--change", "LABEL atl.helper.sha256="+digest, "-", l.HelperImage)
 	return err
 }
 

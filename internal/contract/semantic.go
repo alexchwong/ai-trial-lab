@@ -690,7 +690,7 @@ func validateLaunch(p *Proposal, services map[string]*CreateService, e *Validati
 			e.add("/launch/path", "a web launch declares the path to open")
 		}
 		if _, ok := LaunchCheck(p); !ok {
-			e.add("/launch", "no http check in the plan exercises the declared port")
+			e.add("/launch", "no http check in the plan exercises the declared port and path (web launches need a GET check)")
 		}
 	case "cli":
 		if len(l.Argv) == 0 || l.PortName != nil || l.Path != nil {
@@ -707,17 +707,33 @@ func validateLaunch(p *Proposal, services map[string]*CreateService, e *Validati
 // target: an http check on the launch port (and path, for web), or a cli
 // check running the launch argv.
 func LaunchCheck(p *Proposal) (Check, bool) {
+	cs := LaunchChecks(p)
+	if len(cs) == 0 {
+		return Check{}, false
+	}
+	return cs[0], true
+}
+
+// LaunchChecks returns every check that exercises the declared launch
+// target exactly: an HTTP check on the launch port and, when a path is
+// declared, that path (web launches additionally need GET, which is what a
+// browser does); or a CLI check running exactly the launch argv.
+func LaunchChecks(p *Proposal) []Check {
 	l := p.Launch
+	var out []Check
 	for _, c := range p.Checks {
 		switch {
 		case (l.Interface == "web" || l.Interface == "api") && c.HTTP != nil && l.PortName != nil && c.HTTP.PortName == *l.PortName:
-			if l.Interface == "web" && l.Path != nil && c.HTTP.Path != *l.Path {
+			if l.Path != nil && c.HTTP.Path != *l.Path {
 				continue
 			}
-			return c, true
+			if l.Interface == "web" && c.HTTP.Method != "GET" {
+				continue
+			}
+			out = append(out, c)
 		case l.Interface == "cli" && c.CLI != nil && strings.Join(c.CLI.Argv, "\x00") == strings.Join(l.Argv, "\x00"):
-			return c, true
+			out = append(out, c)
 		}
 	}
-	return Check{}, false
+	return out
 }

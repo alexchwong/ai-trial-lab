@@ -101,7 +101,7 @@ for t in "${TARGETS[@]}"; do
     supervisor_linux "$arch" "$out/linux/ailab" || { rm -rf "$out"; continue; }
     helper "$arch" "$out/linux/ailab-helper-linux-$arch"
     CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath \
-      -ldflags "-s -w -H windowsgui -X main.Version=$VERSION" -o "$out/Start AI Lab.exe" "$ROOT/cmd/ailab-win"
+      -ldflags "-s -w -H windowsgui -X main.Version=$VERSION -X main.SourceSHA=$SHA" -o "$out/Start AI Lab.exe" "$ROOT/cmd/ailab-win"
     if [ -n "${WINDOWS_SIGN_CMD:-}" ]; then
       $WINDOWS_SIGN_CMD "$out/Start AI Lab.exe" && echo "$t: Start AI Lab.exe signed" >> "$SIGNLOG"
     else

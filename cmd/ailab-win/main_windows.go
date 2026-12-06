@@ -28,8 +28,11 @@ import (
 //go:embed bootstrap.sh
 var bootstrapScript []byte
 
-// Version is set at build time.
-var Version = "1.0.0-dev"
+// Version and SourceSHA are set at build time.
+var (
+	Version   = "1.0.0-dev"
+	SourceSHA = "unknown"
+)
 
 const distro = "ailab"
 
@@ -253,8 +256,9 @@ func chooseEngine(distros []string) string {
 }
 
 func ensureSupervisorBinary(st *state) error {
-	want := Version
-	if out, err := wslOut(labDistro, "", "/opt/ailab/ailab", "version"); err == nil && strings.HasPrefix(strings.TrimSpace(out), want+" ") {
+	// The installed supervisor is reused only when it is this exact
+	// candidate (version and source SHA), never a same-version rebuild.
+	if out, err := wslOut(labDistro, "", "/opt/ailab/ailab", "version"); err == nil && sameCandidate(out, Version, SourceSHA) {
 		return nil
 	}
 	exe, _ := os.Executable()
@@ -473,4 +477,11 @@ func logf(f string, a ...any) {
 	if logFile != nil {
 		fmt.Fprintf(logFile, time.Now().Format(time.RFC3339)+" "+f+"\n", a...)
 	}
+}
+
+// sameCandidate reports whether `ailab version` output ("<version> <os/arch>
+// <sha>") names exactly this build.
+func sameCandidate(out, version, sha string) bool {
+	f := strings.Fields(strings.TrimSpace(out))
+	return len(f) == 3 && f[0] == version && f[2] == sha && sha != "unknown"
 }

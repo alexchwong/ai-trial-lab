@@ -70,6 +70,8 @@ supervisor)
   install -d -m 0755 /opt/ailab
   install -m 0755 "$SRC/linux/ailab" /opt/ailab/ailab
   for h in "$SRC"/linux/ailab-helper-linux-*; do install -m 0755 "$h" /opt/ailab/; done
+  # The package manifest identifies this exact candidate to qualification.
+  if [ -f "$SRC/MANIFEST.json" ]; then install -m 0644 "$SRC/MANIFEST.json" /opt/ailab/MANIFEST.json; fi
   done_stage supervisor
   ;;
 verify)

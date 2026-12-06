@@ -35,17 +35,19 @@ import (
 const imgDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
 type harness struct {
-	t       *testing.T
-	m       *Manager
-	fe      *testutil.FakeEngine
-	route   routes.Route
-	inbox   resources.Resource
-	base    string
-	mu      sync.Mutex
-	reply   func(prompt string) string // installer behaviour
-	httpRes func(argv []string) (string, int)
-	turns   int
-	lastSrc string
+	t         *testing.T
+	m         *Manager
+	fe        *testutil.FakeEngine
+	route     routes.Route
+	inbox     resources.Resource
+	base      string
+	mu        sync.Mutex
+	reply     func(prompt string) string // installer behaviour
+	httpRes   func(argv []string) (string, int)
+	turns     int
+	turnArgv  []string
+	turnInput []string
+	lastSrc   string
 }
 
 func newHarness(t *testing.T) *harness {
@@ -117,6 +119,8 @@ func newHarness(t *testing.T) *harness {
 		case strings.Contains(j, " agent "):
 			h.mu.Lock()
 			h.turns++
+			h.turnArgv = append(h.turnArgv, j)
+			h.turnInput = append(h.turnInput, string(stdin))
 			fn := h.reply
 			if src := srcRe.FindStringSubmatch(string(stdin)); src != nil {
 				h.lastSrc = src[1]
@@ -209,7 +213,7 @@ func (h *harness) waitState(id string, states ...string) *Op {
 	for time.Now().Before(deadline) {
 		op, _ := h.m.Get(id)
 		for _, s := range states {
-			if op.State == s && (s != Researching || op.CurrentStep == "awaiting_owner") {
+			if op.State == s && (s != Researching || op.CurrentStep == "awaiting_owner" || op.CurrentStep == "awaiting_release") {
 				return op
 			}
 		}
@@ -221,6 +225,20 @@ func (h *harness) waitState(id string, states ...string) *Op {
 	op, _ := h.m.Get(id)
 	h.t.Fatalf("operation %s stuck in %s/%s (error %+v), wanted %v", id, op.State, op.CurrentStep, op.Error, states)
 	return nil
+}
+
+// release waits for held outbound content and releases it exactly.
+func (h *harness) release(id string) *Release {
+	h.t.Helper()
+	op := h.waitState(id, Researching)
+	pr := h.m.PendingRelease(id)
+	if op.CurrentStep != "awaiting_release" || pr == nil {
+		h.t.Fatalf("no release pending: %s %+v", op.CurrentStep, pr)
+	}
+	if _, err := h.m.ApproveRelease(id, pr.Digest); err != nil {
+		h.t.Fatal(err)
+	}
+	return pr
 }
 
 func (h *harness) approve(op *Op) *Op {
@@ -525,6 +543,7 @@ func TestPrivateFolderRefusedToCloudCapableRuntime(t *testing.T) {
 		})
 	}
 	op := h.create("k", map[string]any{"resource_ids": []string{pr.ID}})
+	h.release(op.ID)
 	op = h.waitState(op.ID, Failed)
 	if !strings.Contains(op.Error.Reason, "private runtimes have no internet egress") {
 		t.Fatalf("%+v", op.Error)
@@ -585,9 +604,17 @@ func TestAssessmentBlocksWithReason(t *testing.T) {
 func TestNameWithoutURLAsksForOfficialURL(t *testing.T) {
 	h := newHarness(t)
 	op := h.create("k", map[string]any{"official_url": "", "name": "Some Unknown App"})
-	op = h.waitState(op.ID, Blocked)
-	if op.Error.Code != "needs_official_url" {
-		t.Fatalf("%+v", op.Error)
+	// Audit 6a39fbb L6: the operation waits for the owner instead of ending.
+	op = h.waitState(op.ID, Researching)
+	if op.CurrentStep != "awaiting_owner" {
+		t.Fatalf("%s %+v", op.CurrentStep, op.Error)
+	}
+	if _, err := h.m.Message(op.ID, "It is at "+h.base+"/whoami", false); err != nil {
+		t.Fatal(err)
+	}
+	op = h.waitState(op.ID, AwaitingApproval, Failed, Blocked)
+	if op.State != AwaitingApproval {
+		t.Fatalf("owner URL did not resume research: %s %+v", op.State, op.Error)
 	}
 }
 
@@ -731,7 +758,9 @@ func TestFailedUpdateWithSharedDataLeavesAppStopped(t *testing.T) {
 // no egress is eligible; once an egress proxy appears it is not.
 func TestPrivateEligibilityObserved(t *testing.T) {
 	h := newHarness(t)
+	h.reply = h.privateProposal
 	op := h.create("k", map[string]any{"private": true})
+	h.release(op.ID)
 	op = h.waitState(op.ID, AwaitingApproval)
 	h.approve(op)
 	op = h.waitState(op.ID, Succeeded, Failed)
@@ -777,5 +806,232 @@ func TestUnexercisedLaunchTargetBlocksReady(t *testing.T) {
 	rep, _ := h.m.Report(op.ID)
 	if !strings.Contains(string(rep), "declared launch target") {
 		t.Fatalf("report does not explain the launch failure: %s", rep)
+	}
+}
+
+// privateProposal is the good proposal without the host-publish grant, which
+// private workloads may not hold (v1.4 §10).
+func (h *harness) privateProposal(p string) string {
+	return h.proposalJSON(p, func(pp map[string]any) {
+		var keep []any
+		for _, g := range pp["grants"].([]any) {
+			if g.(map[string]any)["id"] != "g_pub" {
+				keep = append(keep, g)
+			}
+		}
+		pp["grants"] = keep
+	})
+}
+
+// Audit 6a39fbb C1: a private workload cannot hold a loopback publish grant,
+// and nothing (no forwarder, no container) is created for it.
+func TestPrivateLoopbackGrantRefused(t *testing.T) {
+	h := newHarness(t)
+	op := h.create("k", map[string]any{"private": true})
+	h.release(op.ID)
+	op = h.waitState(op.ID, Failed, AwaitingApproval)
+	if op.State != Failed || !strings.Contains(op.Error.Reason, "cannot be published") {
+		t.Fatalf("%s %+v", op.State, op.Error)
+	}
+	for _, c := range h.fe.Containers {
+		name := c.Name
+		if strings.Contains(name, op.AppID) || strings.Contains(name, "fwd") || strings.Contains(name, "publish") {
+			t.Fatalf("container %s created for a refused private plan", name)
+		}
+	}
+}
+
+// Audit 6a39fbb C4: an engine without the internal-network fix blocks
+// private workloads before anything is proposed for approval.
+func TestOldEngineBlocksPrivate(t *testing.T) {
+	h := newHarness(t)
+	h.fe.Version = "24.0.0"
+	h.reply = h.privateProposal
+	op := h.create("k", map[string]any{"private": true})
+	h.release(op.ID)
+	op = h.waitState(op.ID, Failed, AwaitingApproval)
+	if op.State != Failed || !strings.Contains(op.Error.Reason, "cannot isolate private") {
+		t.Fatalf("%s %+v", op.State, op.Error)
+	}
+}
+
+// Audit 6a39fbb C3: content of a private operation is held until the owner
+// releases the exact payload; the released content is sent once, in a fresh
+// session, and a wrong digest releases nothing.
+func TestReleaseGateHoldsPrivateContent(t *testing.T) {
+	h := newHarness(t)
+	h.reply = h.privateProposal
+	const marker = "PRIVATE-MARKER-7f3c"
+	op := h.create("k", map[string]any{"private": true, "goal": "echo service " + marker})
+	op = h.waitState(op.ID, Researching)
+	if op.CurrentStep != "awaiting_release" {
+		t.Fatalf("step %s", op.CurrentStep)
+	}
+	h.mu.Lock()
+	turns := h.turns
+	h.mu.Unlock()
+	if turns != 0 {
+		t.Fatalf("%d installer turns before release", turns)
+	}
+	pr := h.m.PendingRelease(op.ID)
+	if pr == nil || !strings.Contains(pr.Payload, marker) || pr.RouteID != h.route.ID {
+		t.Fatalf("pending release does not show the exact content: %+v", pr)
+	}
+	if _, err := h.m.ApproveRelease(op.ID, "sha256:"+strings.Repeat("0", 64)); err == nil {
+		t.Fatal("wrong digest released content")
+	}
+	if _, err := h.m.ApproveRelease(op.ID, pr.Digest); err != nil {
+		t.Fatal(err)
+	}
+	op = h.waitState(op.ID, AwaitingApproval, Failed)
+	if op.State != AwaitingApproval {
+		t.Fatalf("%+v", op.Error)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	sent := 0
+	for i, in := range h.turnInput {
+		if strings.Contains(in, marker) {
+			sent++
+			if in != pr.Payload {
+				t.Fatal("sent content differs from the released content")
+			}
+			if strings.Contains(h.turnArgv[i], " "+op.ID+" ") || !strings.Contains(h.turnArgv[i], op.ID+"-rel-") {
+				t.Fatalf("released content not sent in a fresh session: %s", h.turnArgv[i])
+			}
+		}
+	}
+	if sent != 1 {
+		t.Fatalf("released content sent %d times", sent)
+	}
+	if h.m.PendingRelease(op.ID) != nil {
+		t.Fatal("release still pending after delivery")
+	}
+}
+
+// Audit 6a39fbb C2: when an endpoint becomes private, consumers that can
+// reach the cloud lose their grant.
+func TestEndpointTurningPrivateRevokesCloudConsumers(t *testing.T) {
+	h := newHarness(t)
+	res, became, err := h.m.Reg.RegisterEndpoint("app_provider", "app", "api", 8080, false)
+	if err != nil || became {
+		t.Fatal(err, became)
+	}
+	now := store.Now()
+	for _, g := range [][]string{
+		{"gc/ep", res.ID, "app_consumer", "connect", "committed"},
+		{"gc/net", "res_egress", "app_consumer", "connect", "committed"},
+		{"gl/ep", res.ID, "app_local", "connect", "committed"},
+	} {
+		if _, _, err := h.m.S.DB.Exec(`INSERT INTO grant_(id,resource_id,subject,mode,destination,scope,state,created_at,updated_at) VALUES(?,?,?,?,NULL,'runtime',?,?,?)`,
+			g[0], g[1], g[2], g[3], g[4], now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, became, err = h.m.Reg.RegisterEndpoint("app_provider", "app", "api", 8080, true)
+	if err != nil || !became || res.Sensitivity != "private" {
+		t.Fatalf("%v %v %+v", err, became, res)
+	}
+	h.m.reconcileEndpointConsumers(res)
+	state := func(id string) string {
+		r, _ := h.m.S.DB.QueryRow("SELECT state FROM grant_ WHERE id=?", id)
+		return r.Str("state")
+	}
+	if state("gc/ep") != "revoked" {
+		t.Fatal("cloud-capable consumer kept the private endpoint")
+	}
+	if state("gl/ep") != "committed" {
+		t.Fatal("local-only consumer lost the endpoint")
+	}
+}
+
+// Audit 6a39fbb C5: concurrent operations on different installer routes each
+// run their turn with the shared installer configured for their own route.
+func TestConcurrentInstallerRoutesDoNotInterleave(t *testing.T) {
+	h := newHarness(t)
+	r2, err := h.m.Routes.Create(routes.ChatGPT, "ChatGPT alt", "gpt-alt-test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.m.Routes.Record(r2.ID, "functional_call", "pass", "ATL-READY", routes.Verified)
+	h.m.Routes.Approve(r2.ID, "installer", true)
+	if r2, err = h.m.Routes.Enable(r2.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	type seen struct{ configured, argv string }
+	var mu sync.Mutex
+	var obs []seen
+	inner := h.fe.Exec
+	h.fe.Exec = func(c *testutil.FakeContainer, argv []string, stdin []byte) (string, int) {
+		j := strings.Join(argv, " ")
+		if strings.Contains(j, " agent ") {
+			cur, _, _ := h.m.S.GetSetting("instance.installer.route")
+			time.Sleep(30 * time.Millisecond) // widen any interleaving window
+			mu.Lock()
+			obs = append(obs, seen{cur, j})
+			mu.Unlock()
+		}
+		return inner(c, argv, stdin)
+	}
+	var ops []*Op
+	for i := 0; i < 3; i++ {
+		ops = append(ops, h.create(fmt.Sprintf("a%d", i), nil))
+		ops = append(ops, h.create(fmt.Sprintf("b%d", i), map[string]any{"installer_route_id": r2.ID, "name": fmt.Sprintf("whoami%d", i)}))
+	}
+	for _, op := range ops {
+		h.waitState(op.ID, AwaitingApproval, Failed, Blocked)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(obs) < 2 {
+		t.Fatalf("only %d turns observed", len(obs))
+	}
+	for _, o := range obs {
+		want := h.route.ID + "@"
+		if strings.Contains(o.argv, "gpt-alt-test") {
+			want = r2.ID + "@"
+		}
+		if !strings.HasPrefix(o.configured, want) {
+			t.Fatalf("turn %q ran while the installer was configured for %s", o.argv, o.configured)
+		}
+	}
+}
+
+// Audit 6a39fbb L3: a CLI app's Open runs exactly its verified argv in the
+// running runtime, with bounded output; nothing else can be run.
+func TestRunLaunchExecutesVerifiedArgv(t *testing.T) {
+	h := newHarness(t)
+	h.reply = func(p string) string {
+		return h.proposalJSON(p, func(pp map[string]any) {
+			pp["checks"] = append(pp["checks"].([]any), map[string]any{"id": "c2", "feature": "cli", "mandatory": false, "kind": "cli",
+				"fixture": "tool --version", "expected": "exit 0", "http": nil,
+				"cli": map[string]any{"argv": []any{"tool", "--version"}, "timeout_seconds": 30, "expect_exit": 0, "expect_output_contains": nil}})
+			pp["launch"] = map[string]any{"interface": "cli", "service_id": "app", "port_name": nil, "path": nil, "argv": []any{"tool", "--version"}}
+		})
+	}
+	big := strings.Repeat("x", LaunchOutputMax+10)
+	inner := h.fe.Exec
+	var ran []string
+	h.fe.Exec = func(c *testutil.FakeContainer, argv []string, stdin []byte) (string, int) {
+		if len(argv) > 0 && argv[0] == "tool" {
+			ran = append(ran, strings.Join(argv, " "))
+			return big, 0
+		}
+		return inner(c, argv, stdin)
+	}
+	op := h.create("k", nil)
+	op = h.waitState(op.ID, AwaitingApproval)
+	h.approve(op)
+	op = h.waitState(op.ID, Succeeded, Failed)
+	if op.State != Succeeded {
+		t.Fatalf("%+v", op.Error)
+	}
+	before := len(ran)
+	out, code, trunc, err := h.m.RunLaunch(context.Background(), op.AppID)
+	if err != nil || code != 0 || !trunc || len(out) != LaunchOutputMax {
+		t.Fatalf("err %v code %d trunc %v len %d", err, code, trunc, len(out))
+	}
+	if len(ran) != before+1 || ran[len(ran)-1] != "tool --version" {
+		t.Fatalf("ran %v", ran[before:])
 	}
 }

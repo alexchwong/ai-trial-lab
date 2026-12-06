@@ -58,6 +58,10 @@ The installer reads the official page and replies in **My apps → Installer con
     |  [Approve revision 1]    Digest sha256:…                     |
     +--------------------------------------------------------------+
 
+If the request involves a private folder or a private app and your installer route is a cloud
+subscription, nothing is sent until you have read the exact text and pressed **Release exactly this
+content**. To leave something out, send a revised message instead, or cancel.
+
 Approve only if every grant makes sense. To change something, write a message and tick
 *This changes what I want*; you will get a new revision. **Cancel** stops everything at once.
 
@@ -66,7 +70,8 @@ and runs your check. The app is marked **ready** only if that check passes.
 
 ## 4. Use it
 
-Press **Open**. Web apps open on `127.0.0.1` only. Private apps open in ATL's own view, which offers
+Press **Open**. Web apps open on `127.0.0.1` only. API apps show their endpoint; command-line apps
+offer **Run**, which runs the command their verification exercised and shows its output. Private apps open in ATL's own view, which offers
 only the actions the app's verification demonstrated (for example a chat endpoint); the reply appears
 as plain text. If none was demonstrated, the view says so.
 

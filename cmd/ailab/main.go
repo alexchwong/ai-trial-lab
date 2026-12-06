@@ -74,12 +74,14 @@ func controlClient() (*http.Client, error) {
 		}}}, nil
 }
 
-func controlURL() (string, error) {
+func controlURL() (string, error) { return controlGet("/url") }
+
+func controlGet(path string) (string, error) {
 	c, err := controlClient()
 	if err != nil {
 		return "", err
 	}
-	resp, err := c.Get("http://control/url")
+	resp, err := c.Get("http://control" + path)
 	if err != nil {
 		return "", err
 	}
@@ -88,8 +90,26 @@ func controlURL() (string, error) {
 	return strings.TrimSpace(string(b)), err
 }
 
+// runningMatches reports whether the running supervisor is exactly this
+// build; a launcher never reconnects to a different candidate.
+func runningMatches() (bool, string) {
+	id, err := controlGet("/identity")
+	if err != nil {
+		return false, "an older build (no identity)"
+	}
+	f := strings.Fields(id)
+	return len(f) == 2 && f[0] == atl.Version && f[1] == atl.SourceSHA, id
+}
+
 func start() error {
-	if u, err := controlURL(); err == nil {
+	if _, err := controlGet("/health"); err == nil {
+		if ok, other := runningMatches(); !ok {
+			return fmt.Errorf("a different AI Trial Lab build is already running (%s; this is %s %s). Quit it before starting this one", other, atl.Version, atl.SourceSHA)
+		}
+		u, err := controlURL()
+		if err != nil {
+			return err
+		}
 		return hostact.New().OpenURL(u)
 	}
 	exe, err := os.Executable()
@@ -116,8 +136,10 @@ func start() error {
 	_ = cmd.Process.Release()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		if u, err := controlURL(); err == nil {
-			return hostact.New().OpenURL(u)
+		if ok, _ := runningMatches(); ok {
+			if u, err := controlURL(); err == nil {
+				return hostact.New().OpenURL(u)
+			}
 		}
 		time.Sleep(300 * time.Millisecond)
 	}

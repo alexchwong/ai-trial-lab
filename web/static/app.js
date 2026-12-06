@@ -178,7 +178,7 @@ function personalCard(routes, personal) {
   const sel = el("select", {}, enabled.map(r => el("option", { value: r.id }, r.label + " — " + r.billing_basis)));
   const start = async approveCreate => {
     const r = await act(c, () => api("POST", "/personal/configure", { route_id: sel.value, approve_create: approveCreate }), "Personal OpenClaw is running on this computer only.");
-    if (r) window.open(r.url, "_blank", "noopener");
+    if (r) { window.open(r.url, "_blank", "noopener"); if (approveCreate) pageApps(); }
   };
   if (personal && personal.created) {
     c.append(el("div", { class: "row" }, field("Model route", sel, "Approve the route for consumer \"personal\" in Settings first."),
@@ -236,9 +236,21 @@ function actionButton(a, action, card) {
         [{ label: "Delete", kind: "danger", run: () => act(card, () => api("POST", "/apps/" + a.id + "/delete-data/confirm", { preview_id: p.id, digest: p.digest }), "Deleted.") }]);
     } else if (action === "launch") {
       if (a.private) { privateView(a); return; }
-      const r = await act(card, () => api("POST", "/apps/" + a.id + "/launch"), "Opening.");
-      if (r && r.url) window.open(r.url, "_blank", "noopener");
-      else if (r) card.querySelector(".result").replaceChildren(status(r.note || r.endpoint || "No browser launch for this app.", "warn"));
+      const r = await act(card, () => api("POST", "/apps/" + a.id + "/launch"), "Ready.");
+      const res = card.querySelector(".result");
+      if (!r) return;
+      if (r.kind === "url" && r.url) window.open(r.url, "_blank", "noopener");
+      else if (r.kind === "api") res.replaceChildren(el("div", {}, el("p", {}, "API endpoint (not a web page):"), el("pre", {}, r.endpoint), el("p", { class: "muted" }, r.exposure)));
+      else if (r.kind === "cli") {
+        const out = el("pre", {}, "");
+        const run = el("button", { type: "button" }, "Run " + r.argv.join(" "));
+        run.addEventListener("click", async () => {
+          out.textContent = "Running…";
+          const x = await act(res, () => api("POST", "/apps/" + a.id + "/run"), "Finished.");
+          if (x) out.textContent = "exit " + x.exit + (x.truncated ? " (output truncated)" : "") + "\n" + x.output;
+        });
+        res.replaceChildren(el("div", {}, el("p", { class: "muted" }, r.note), run, out));
+      } else res.replaceChildren(status(r.note || r.endpoint || "No browser launch for this app.", "warn"));
     } else {
       requestForm(card, { action, app: a });
     }
@@ -295,6 +307,14 @@ async function showOperation(id) {
   sec.append(conv);
   if (v.sources && v.sources.length) sec.append(el("details", {}, el("summary", {}, "Evidence sources"), el("ul", {}, v.sources.map(s => el("li", {}, s.canonical_url + " (" + s.status + ", " + s.retrieved_at + ", " + bytes(s.bytes) + ")")))));
   const acts = v.permitted_actions || [];
+  if (acts.includes("release") && v.pending_release) {
+    const pr = v.pending_release;
+    const rel = el("button", { type: "button", class: "primary" }, "Release exactly this content");
+    rel.addEventListener("click", async () => { await act(sec, () => api("POST", "/operations/" + id + "/release", { digest: pr.digest }), "Released; sending in a fresh session."); showOperation(id); });
+    sec.append(el("div", { class: "card" }, el("h3", {}, "Review outbound content (private workload)"),
+      status("Nothing has been sent. This exact text would go to " + pr.recipient + ". Remove anything private by sending a revised message instead, or cancel.", "warn"),
+      el("details", { open: true }, el("summary", {}, "Exact outbound content (" + pr.payload.length + " characters, " + pr.digest + ")"), el("pre", {}, pr.payload)), rel));
+  }
   if (v.proposal && (op.state === "awaiting_approval" || op.approved_revision)) sec.append(approvalView(op, v));
   if (acts.includes("message")) {
     const t = el("textarea", { "aria-label": "Message to the installer" });
@@ -529,7 +549,7 @@ async function pageSettings() {
   try { [routes, s] = await Promise.all([api("GET", "/routes"), api("GET", "/settings")]); } catch (e) { m.replaceChildren(status(e.message, "bad")); return; }
   m.replaceChildren(el("h2", {}, "Settings"), el("h3", {}, "Model routes"),
     el("p", { class: "muted" }, "Installer and app routes are configured separately. Nothing falls back to another route. Disabling a route blocks model work at once; local Stop and Remove keep working."),
-    ...routes.map(routeCard), newRoute(), policyCard(s), await evidenceCard(routes));
+    ...routes.map(routeCard), await newRoute(), policyCard(s), await evidenceCard(routes));
 }
 
 function routeCard(r) {
@@ -560,12 +580,20 @@ function routeCard(r) {
   return c;
 }
 
-function newRoute() {
+// Local routes pick an API endpoint that ATL registered for a verified,
+// managed app; the URL uses that runtime's unique network alias.
+async function newRoute() {
   const c = el("section", { class: "card" }, el("h3", {}, "Add a route"));
   const kind = el("select", {}, [["chatgpt_subscription", "ChatGPT subscription"], ["claude_subscription", "Claude subscription (experimental)"], ["local", "Local model"], ["openrouter", "OpenRouter (capped key)"]].map(([v, t]) => el("option", { value: v }, t)));
-  const label = el("input", { type: "text" }), model = el("input", { type: "text", placeholder: "model id" }), ep = el("input", { type: "url", placeholder: "local route: OpenAI-compatible endpoint of an ATL-managed app, http://<service>:<port>/v1" });
-  c.append(field("Route", kind), field("Label", label), field("Model", model), field("Local endpoint", ep),
-    el("button", { type: "button", class: "primary", onclick: async () => { if (await act(c, () => api("POST", "/routes", { kind: kind.value, label: label.value || kind.value, model: model.value, endpoint: ep.value }), "Route added (disabled).")) pageSettings(); } }, "Add route"));
+  const label = el("input", { type: "text" }), model = el("input", { type: "text", placeholder: "model id" });
+  const eps = await api("GET", "/resources?kind=endpoint").catch(() => []);
+  const ep = el("select", {}, el("option", { value: "" }, eps.length ? "(choose an endpoint)" : "(no verified API endpoint yet: install a local model server first)"),
+    eps.map(r => el("option", { value: "http://" + r.location + "/v1" }, r.label + (r.sensitivity === "private" ? " · private" : "") + " · http://" + r.location + "/v1")));
+  const epField = field("Local endpoint (verified API of an ATL-managed app)", ep);
+  const sync = () => { epField.hidden = kind.value !== "local"; };
+  kind.addEventListener("change", sync); sync();
+  c.append(field("Route", kind), field("Label", label), field("Model", model), epField,
+    el("button", { type: "button", class: "primary", onclick: async () => { if (await act(c, () => api("POST", "/routes", { kind: kind.value, label: label.value || kind.value, model: model.value, endpoint: kind.value === "local" ? ep.value : "" }), "Route added (disabled).")) pageSettings(); } }, "Add route"));
   return c;
 }
 

@@ -95,15 +95,23 @@ type Manager struct {
 
 	mu      sync.Mutex
 	workers map[string]context.CancelFunc
-	wg      sync.WaitGroup
-	ctx     context.Context
-	stop    context.CancelFunc
+	// queued holds work requested while the operation's worker was still
+	// unwinding (for example an owner reply racing the worker that just
+	// paused for it); it runs as soon as that worker exits.
+	queued map[string]func(ctx context.Context)
+	// installerMu serialises configuring and using the single shared
+	// installer instance, so a turn always runs on the route it was bound to.
+	installerMu sync.Mutex
+	wg          sync.WaitGroup
+	ctx         context.Context
+	stop        context.CancelFunc
 }
 
 // Start prepares background execution.
 func (m *Manager) Start(ctx context.Context) {
 	m.ctx, m.stop = context.WithCancel(ctx)
 	m.workers = map[string]context.CancelFunc{}
+	m.queued = map[string]func(ctx context.Context){}
 	if m.PortBase == 0 {
 		m.PortBase = 41000
 	}
@@ -130,6 +138,7 @@ func (m *Manager) now() time.Time {
 func (m *Manager) spawn(opID string, fn func(ctx context.Context)) {
 	m.mu.Lock()
 	if _, busy := m.workers[opID]; busy {
+		m.queued[opID] = fn
 		m.mu.Unlock()
 		return
 	}
@@ -142,8 +151,14 @@ func (m *Manager) spawn(opID string, fn func(ctx context.Context)) {
 		defer func() {
 			m.mu.Lock()
 			delete(m.workers, opID)
+			next := m.queued[opID]
+			delete(m.queued, opID)
+			closing := m.ctx.Err() != nil
 			m.mu.Unlock()
 			cancel()
+			if next != nil && !closing {
+				m.spawn(opID, next)
+			}
 		}()
 		defer func() {
 			if r := recover(); r != nil {
@@ -447,7 +462,8 @@ func (m *Manager) Message(opID, body string, revise bool) (*Op, error) {
 		}
 		r, _ := tx.QueryRow("SELECT state, current_step FROM operation WHERE id=?", opID)
 		st := r.Str("state")
-		awaitingOwner := st == Researching && r.Str("current_step") == "awaiting_owner"
+		cur := r.Str("current_step")
+		awaitingOwner := st == Researching && (cur == "awaiting_owner" || cur == "awaiting_release")
 		if revise || awaitingOwner {
 			switch st {
 			case AwaitingApproval, Researching:
