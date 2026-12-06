@@ -168,6 +168,18 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		return l.operationView(r.PathValue("id"))
 	})
+	h("POST "+p+"/operations/{id}/release", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var b struct {
+			Digest string `json:"digest"`
+		}
+		if err := decode(r, &b); err != nil {
+			return nil, err
+		}
+		if _, err := l.Ops.ApproveRelease(r.PathValue("id"), b.Digest); err != nil {
+			return nil, err
+		}
+		return l.operationView(r.PathValue("id"))
+	})
 	h("POST "+p+"/operations/{id}/observe", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b ops.ObserveBody
 		if err := decode(r, &b); err != nil {
@@ -236,6 +248,14 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	h("POST "+p+"/apps/{id}/launch", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return l.launch(r.Context(), r.PathValue("id"))
 	})
+	// Runs a CLI app's verified launch argv in its running runtime (bounded).
+	h("POST "+p+"/apps/{id}/run", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		out, code, trunc, err := l.Ops.RunLaunch(r.Context(), r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"exit": code, "output": redact.String(out), "truncated": trunc}, nil
+	})
 	h("POST "+p+"/apps/{id}/delete-data/preview", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return l.Ops.PreviewDeleteData(r.Context(), r.PathValue("id"))
 	})
@@ -271,7 +291,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		u, err := l.ConfigurePersonal(r.Context(), b.RouteID, b.ApproveCreate)
 		return map[string]any{"url": u}, err
 	})
-	h("GET "+p+"/personal", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PersonalStatus(), nil })
+	h("GET "+p+"/personal", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PersonalStatus(r.Context()), nil })
 
 	// --- resources, folders, models ---
 	h("GET "+p+"/resources", func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -560,7 +580,8 @@ func (l *Lab) operationView(id string) (any, error) {
 	charges, _ := l.Routes.Charges(id)
 	return map[string]any{"operation": op, "permitted_actions": permitted(op), "messages": msgs, "sources": srcs, "steps": stepView,
 		"proposal": proposal, "unknowns": unknowns, "report": report, "installer_charges": charges, "poll_interval_ms": 1000,
-		"free_bytes": l.Ops.Capacity()}, nil
+		"pending_release": l.Ops.PendingRelease(id),
+		"free_bytes":      l.Ops.Capacity()}, nil
 }
 
 func permitted(op *ops.Op) []string {
@@ -568,6 +589,9 @@ func permitted(op *ops.Op) []string {
 	case ops.Researching:
 		if op.CurrentStep == "awaiting_owner" {
 			return []string{"message", "cancel"}
+		}
+		if op.CurrentStep == "awaiting_release" {
+			return []string{"release", "message", "cancel"}
 		}
 		return []string{"cancel"}
 	case ops.AwaitingApproval:
@@ -671,21 +695,32 @@ func (l *Lab) launch(ctx context.Context, id string) (any, error) {
 	case "service":
 		var rt ops.Runtime
 		_ = json.Unmarshal([]byte(a.Str("runtime_json")), &rt)
+		path := "/"
+		if man.Launch.Target != nil {
+			path = *man.Launch.Target
+		}
 		for _, pm := range rt.Ports {
 			if man.Launch.PortName != nil && pm.Name == *man.Launch.PortName {
-				if pm.HostPort > 0 {
-					path := "/"
-					if man.Launch.Target != nil {
-						path = *man.Launch.Target
+				internal := fmt.Sprintf("http://%s:%d%s", resources.UniqueAlias(id, rt.ServiceID), pm.ContainerPort, path)
+				// An API is shown as its full endpoint; ATL never opens a
+				// browser on it (audit 6a39fbb L3).
+				if man.InterfaceKind == "api" {
+					v := map[string]any{"kind": "api", "endpoint": internal, "exposure": "app network only (other ATL apps reach it through an endpoint grant)"}
+					if pm.HostPort > 0 {
+						v["endpoint"] = fmt.Sprintf("http://127.0.0.1:%d%s", pm.HostPort, path)
+						v["exposure"] = "loopback only"
 					}
+					return v, nil
+				}
+				if pm.HostPort > 0 {
 					return map[string]any{"kind": "url", "url": fmt.Sprintf("http://127.0.0.1:%d%s", pm.HostPort, path), "exposure": "loopback only"}, nil
 				}
-				return map[string]any{"kind": "endpoint", "endpoint": fmt.Sprintf("%s:%d on the app's private network", rt.ServiceID, pm.ContainerPort),
+				return map[string]any{"kind": "endpoint", "endpoint": internal + " on the app's private network",
 					"exposure": "not published; request loopback publication through a configure plan"}, nil
 			}
 		}
 	case "argv":
-		return map[string]any{"kind": "cli", "argv": man.Launch.Argv, "note": "Declared command, verified at install. Run it through a configure plan (run_argv); output appears in the app panel."}, nil
+		return map[string]any{"kind": "cli", "argv": man.Launch.Argv, "note": "Verified command; Run executes exactly this in the running app (output bounded)."}, nil
 	}
 	return nil, &apiError{Code: "unsupported", Reason: "no launch target", HTTP: 422}
 }

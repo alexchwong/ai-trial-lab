@@ -150,7 +150,13 @@ func (f *Fetcher) Fetch(ctx context.Context, raw string) (*Result, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
-	tr := &http.Transport{Proxy: nil, DialContext: f.dial, TLSClientConfig: f.TLS, ForceAttemptHTTP2: true,
+	// Each transport gets its own TLS config: net/http mutates it (ALPN), and
+	// concurrent operations fetch at the same time.
+	var tc *tls.Config
+	if f.TLS != nil {
+		tc = f.TLS.Clone()
+	}
+	tr := &http.Transport{Proxy: nil, DialContext: f.dial, TLSClientConfig: tc, ForceAttemptHTTP2: true,
 		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: Timeout, DisableKeepAlives: true}
 	client := &http.Client{Transport: tr, Timeout: Timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {

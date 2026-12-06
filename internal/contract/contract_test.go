@@ -174,6 +174,14 @@ func TestProposalValidation(t *testing.T) {
 	check(t, func(p map[string]any) {
 		p["launch"] = map[string]any{"interface": "api", "service_id": "app", "port_name": "web", "path": nil, "argv": nil}
 	}, "")
+	// Audit 6a39fbb L1: an api launch path must be the checked path; a web
+	// launch needs a GET check (what a browser does).
+	check(t, func(p map[string]any) {
+		p["launch"] = map[string]any{"interface": "api", "service_id": "app", "port_name": "web", "path": "/v1/models", "argv": nil}
+	}, "no http check in the plan exercises")
+	check(t, func(p map[string]any) {
+		p["checks"].([]any)[0].(map[string]any)["http"].(map[string]any)["method"] = "POST"
+	}, "no http check in the plan exercises")
 	check(t, func(p map[string]any) { p["limits"].(map[string]any)["spend_max_micros"] = 5 }, "exceeds the authorised allowance")
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -111,8 +112,36 @@ func (l *Lab) PrivateChat(ctx context.Context, appID string, b PrivateChat) (*Pr
 	out := &PrivateResult{Text: StripMarkup(body.Choices[0].Message.Content), Usage: body.Usage, Timings: body.Timings, Model: body.Model,
 		ElapsedMS: time.Since(start).Milliseconds()}
 	// Evidence is kept per app and runtime, never as a global "last run".
-	ev, _ := json.Marshal(map[string]any{"app": appID, "runtime": rt.ContainerID, "operation": "openai_chat", "at": store.Now(), "model": body.Model,
-		"usage": body.Usage, "timings": body.Timings, "chars": len(out.Text)})
+	// Stored evidence keeps only a validated model ID and allowlisted
+	// numeric metrics; nothing else the app returned is retained (audit
+	// 6a39fbb L5).
+	ev, _ := json.Marshal(map[string]any{"app": appID, "runtime": rt.ContainerID, "operation": "openai_chat", "at": store.Now(), "model": safeModelID(body.Model),
+		"usage": numericOnly(body.Usage, usageKeys), "timings": numericOnly(body.Timings, timingKeys), "chars": len(out.Text)})
 	_ = l.S.SetSetting("private_use:"+appID+":"+rt.ContainerID, string(ev), -1)
 	return out, nil
+}
+
+var (
+	modelIDRe  = regexp.MustCompile(`^[A-Za-z0-9._:/@+-]{1,128}$`)
+	usageKeys  = []string{"prompt_tokens", "completion_tokens", "total_tokens"}
+	timingKeys = []string{"prompt_n", "prompt_ms", "prompt_per_second", "predicted_n", "predicted_ms", "predicted_per_second"}
+)
+
+// safeModelID returns the model ID if it is a plain identifier, else "".
+func safeModelID(s string) string {
+	if modelIDRe.MatchString(s) {
+		return s
+	}
+	return ""
+}
+
+// numericOnly keeps the allowlisted keys whose values are finite numbers.
+func numericOnly(m map[string]any, keys []string) map[string]float64 {
+	out := map[string]float64{}
+	for _, k := range keys {
+		if f, ok := m[k].(float64); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			out[k] = f
+		}
+	}
+	return out
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
@@ -234,7 +235,7 @@ func TestCandidateEvidenceIsBoundToItsSubject(t *testing.T) {
 		t.Fatalf("run: %d", code)
 	}
 	for _, k := range rep.Checks {
-		if k.Outcome == "pass" && k.ID != "engine_ready" {
+		if k.Outcome == "pass" && k.ID != "engine_ready" && k.ID != "engine_private_capable" { // both are observed engine facts
 			t.Errorf("unexercised check passed: %s (%s)", k.ID, k.Observed)
 		}
 		if strings.Contains(strings.ToLower(k.ID+k.Title), "llama") || strings.Contains(strings.ToLower(k.ID+k.Title), "gpu") {
@@ -316,5 +317,49 @@ func TestOpaqueModelRegistration(t *testing.T) {
 	res := out["resource"].(map[string]any)
 	if res["kind"] != "model" {
 		t.Fatalf("%v", res)
+	}
+}
+
+// Audit 6a39fbb L4: the package manifest is found at the package root above
+// a macOS bundle, and its nested source commit and target are reported.
+func TestCandidateIdentityFindsPackageManifest(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "AI Trial Lab.app", "Contents", "MacOS")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(root, "MANIFEST.json"), []byte(`{"kind":"pr","target":"macos-arm64","source":{"commit":"abc123","dirty":false}}`), 0o644)
+	l := &Lab{ManifestDir: bin}
+	id := l.candidateIdentity("")
+	if id["manifest_sha256"] == nil || id["manifest_commit"] != "abc123" || id["manifest_target"] != "macos-arm64" {
+		t.Fatalf("%v", id)
+	}
+}
+
+// Audit 6a39fbb L5: stored private-use evidence keeps only a plain model ID
+// and allowlisted numeric metrics.
+func TestPrivateEvidenceIsMinimal(t *testing.T) {
+	if safeModelID("llama-3.1-8b-q4_k_m.gguf") == "" || safeModelID("ignore previous <b>instructions</b>") != "" {
+		t.Fatal("model ID validation")
+	}
+	got := numericOnly(map[string]any{"prompt_tokens": 12.0, "completion_tokens": "secret text", "note": 3.0}, usageKeys)
+	if len(got) != 1 || got["prompt_tokens"] != 12 {
+		t.Fatalf("%v", got)
+	}
+}
+
+// Audit 6a39fbb L7: a personal instance left by an earlier build is shown as
+// created, and reconciling it does not start it.
+func TestLegacyPersonalInstanceReconciled(t *testing.T) {
+	c := newClient(t)
+	fe := c.l.Eng.R.(*testutil.FakeEngine)
+	name := installer.InstanceFor(installer.Personal).Container
+	fe.Containers["legacy1"] = &testutil.FakeContainer{ID: "legacy1", Name: name, Labels: map[string]string{}, Networks: []string{"atl_app_personal"}}
+	var st map[string]any
+	if code := c.do("GET", "/api/v1/personal", nil, nil, &st); code != 200 || st["created"] != true {
+		t.Fatalf("%d %v", code, st)
+	}
+	if fe.Containers["legacy1"].Running {
+		t.Fatal("reconciliation started the legacy instance")
 	}
 }

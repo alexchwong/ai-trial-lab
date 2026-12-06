@@ -477,19 +477,6 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 			env[k] = v
 		}
 	}
-	for _, pt := range x.Ports {
-		pm := PortMap{Name: pt.Name, ContainerPort: pt.ContainerPort}
-		for _, g := range st.p.Grants {
-			if g.ResourceID == resources.Loopback && g.Subject == app && g.Scope == "runtime" && g.Destination != nil && *g.Destination == pt.Name {
-				hp, err := m.hostPort(app, pt.Name)
-				if err != nil {
-					return nil, err
-				}
-				pm.HostPort = hp
-			}
-		}
-		rt.Ports = append(rt.Ports, pm)
-	}
 	a, _ := m.S.DB.QueryRow("SELECT private FROM app WHERE id=?", app)
 	rt.Private = a.Int("private") == 1
 	for _, b := range rt.Binds {
@@ -502,7 +489,28 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 	if rt.Private && len(rt.Allow) > 0 {
 		return nil, errors.New("a private runtime cannot have internet egress")
 	}
-	spec := &engine.Spec{Name: rt.ContainerName, Image: ref, Argv: x.Argv, Env: env, Network: rt.Network, Aliases: []string{x.ServiceID},
+	if rt.Private {
+		if err := m.privateEngine(); err != nil {
+			return nil, err
+		}
+	}
+	for _, pt := range x.Ports {
+		pm := PortMap{Name: pt.Name, ContainerPort: pt.ContainerPort}
+		for _, g := range st.p.Grants {
+			if g.ResourceID == resources.Loopback && g.Subject == app && g.Scope == "runtime" && g.Destination != nil && *g.Destination == pt.Name {
+				if rt.Private {
+					return nil, errors.New("private workloads cannot be published on the host")
+				}
+				hp, err := m.hostPort(app, pt.Name)
+				if err != nil {
+					return nil, err
+				}
+				pm.HostPort = hp
+			}
+		}
+		rt.Ports = append(rt.Ports, pm)
+	}
+	spec := &engine.Spec{Name: rt.ContainerName, Image: ref, Argv: x.Argv, Env: env, Network: rt.Network, Aliases: []string{x.ServiceID, resources.UniqueAlias(app, x.ServiceID)},
 		Binds: rt.Binds, Volumes: rt.Volumes, Devices: devices, Labels: lbl}
 	if x.Limits.MemoryMaxBytes != nil {
 		spec.MemoryBytes = *x.Limits.MemoryMaxBytes
@@ -548,6 +556,19 @@ func (m *Manager) privateFolders() []string {
 // startRuntime configures egress and publication, then starts the container.
 func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) error {
 	app := strings.TrimPrefix(rt.Network, "atl_app_")
+	if rt.Private {
+		for _, p := range rt.Ports {
+			if p.HostPort > 0 {
+				return errors.New("a private runtime has a host publication; it is refused")
+			}
+		}
+		if len(rt.Allow) > 0 {
+			return errors.New("a private runtime has egress; it is refused")
+		}
+		if err := m.privateEngine(); err != nil {
+			return err
+		}
+	}
 	if err := m.SB.EnsureEgress(ctx, app, op, rt.Allow); err != nil {
 		return err
 	}

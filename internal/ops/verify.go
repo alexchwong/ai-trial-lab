@@ -87,15 +87,20 @@ func (m *Manager) verify(ctx context.Context, st *execState) {
 		rep.Checks = append(rep.Checks, cr)
 	}
 	// v1.4 §4: the declared launch target must be exercised by a passing check.
-	if lc, ok := contract.LaunchCheck(st.p); ok {
+	// Any matching check that passed counts.
+	if lcs := contract.LaunchChecks(st.p); len(lcs) > 0 {
 		passed := false
-		for _, c := range rep.Checks {
-			if c.CheckID == lc.ID && c.Outcome == "pass" {
-				passed = true
+		var ids []string
+		for _, lc := range lcs {
+			ids = append(ids, lc.ID)
+			for _, c := range rep.Checks {
+				if c.CheckID == lc.ID && c.Outcome == "pass" {
+					passed = true
+				}
 			}
 		}
 		if !passed {
-			rep.Unresolved = append(rep.Unresolved, "the declared launch target ("+st.p.Launch.Interface+") was not exercised by a passing check ("+lc.ID+")")
+			rep.Unresolved = append(rep.Unresolved, "the declared launch target ("+st.p.Launch.Interface+") was not exercised by a passing check ("+strings.Join(ids, ", ")+")")
 		}
 	} else {
 		rep.Unresolved = append(rep.Unresolved, "no check exercises the declared launch target")
@@ -253,9 +258,15 @@ observed_version=?, prior_manifest_json=?, runtime_json=?, prior_runtime_json=?,
 		m.fail(st.op.ID, Failed, "commit_failed", err.Error()+". "+m.stopNew(cctx, st))
 		return
 	}
-	for _, p := range st.rt.Ports {
-		if n := strings.ToLower(p.Name); strings.Contains(n, "api") || strings.Contains(n, "inference") || n == "openai" {
-			_, _ = m.Reg.RegisterEndpoint(st.op.AppID, st.rt.ServiceID, p.ContainerPort, st.rt.Private)
+	// v1.4 §4: the declared API launch port is the app's consumable endpoint.
+	if l := st.p.Launch; l.Interface == "api" && l.PortName != nil {
+		for _, p := range st.rt.Ports {
+			if p.Name == *l.PortName {
+				res, becamePrivate, err := m.Reg.RegisterEndpoint(st.op.AppID, st.rt.ServiceID, p.Name, p.ContainerPort, st.rt.Private)
+				if err == nil && becamePrivate {
+					m.reconcileEndpointConsumers(res)
+				}
+			}
 		}
 	}
 	// Remove the replaced runtime only after the new one is committed.

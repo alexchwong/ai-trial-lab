@@ -121,7 +121,9 @@ func gidOf(p string) int {
 func (r *Registry) put(res Resource) error {
 	d, _ := json.Marshal(res.Detail)
 	_, _, err := r.S.DB.Exec(`INSERT INTO resource(id,owner,kind,label,location,sensitivity,detail_json,created_at) VALUES(?,?,?,?,?,?,?,?)
-ON CONFLICT(id) DO UPDATE SET label=excluded.label, location=excluded.location, detail_json=excluded.detail_json`,
+ON CONFLICT(id) DO UPDATE SET label=excluded.label, location=excluded.location, detail_json=excluded.detail_json,
+  sensitivity=excluded.sensitivity,
+  version=version + CASE WHEN sensitivity<>excluded.sensitivity OR location<>excluded.location THEN 1 ELSE 0 END`,
 		res.ID, res.Owner, res.Kind, res.Label, res.Location, res.Sensitivity, string(d), store.Now())
 	return err
 }
@@ -213,14 +215,31 @@ func (r *Registry) RegisterCredential(routeID, secretName string) (Resource, err
 
 // RegisterEndpoint registers a managed service endpoint another app may
 // consume (for example a local inference server).
-func (r *Registry) RegisterEndpoint(appID, service string, port int, private bool) (Resource, error) {
+//
+// The endpoint is identified by app, service and declared port name, and its
+// location uses the app's unique network alias. Re-registration updates the
+// sensitivity and bumps the resource version when authority changes;
+// becamePrivate reports a normal → private transition so callers can
+// reconcile existing consumers.
+func (r *Registry) RegisterEndpoint(appID, service, portName string, port int, private bool) (res Resource, becamePrivate bool, err error) {
 	sens := "normal"
 	if private {
 		sens = "private"
 	}
-	res := Resource{ID: "res_ep_" + appID + "_" + service, Owner: appID, Kind: "endpoint", Label: fmt.Sprintf("%s service %s port %d", appID, service, port),
-		Location: fmt.Sprintf("%s:%d", service, port), Sensitivity: sens, Detail: map[string]any{"app_id": appID, "port": port}}
-	return res, r.put(res)
+	id := "res_ep_" + appID + "_" + service + "_" + portName
+	prev, perr := r.Get(id)
+	res = Resource{ID: id, Owner: appID, Kind: "endpoint", Label: fmt.Sprintf("%s service %s port %s (%d)", appID, service, portName, port),
+		Location: fmt.Sprintf("%s:%d", UniqueAlias(appID, service), port), Sensitivity: sens,
+		Detail: map[string]any{"app_id": appID, "service": service, "port_name": portName, "port": port}}
+	if err = r.put(res); err != nil {
+		return res, false, err
+	}
+	return res, perr == nil && prev.Sensitivity != "private" && private, nil
+}
+
+// UniqueAlias is an app service's network alias that is unique across apps.
+func UniqueAlias(appID, service string) string {
+	return strings.ReplaceAll(strings.ToLower(appID), "_", "-") + "-" + strings.ToLower(service)
 }
 
 // Get returns a resource.
@@ -447,6 +466,13 @@ func (r *Registry) CheckPrivacy(gs []contract.Grant, private bool) error {
 	cloud := CloudCapable(gs, kind)
 	if private && cloud {
 		return fmt.Errorf("%w: private runtimes have no internet egress or cloud credentials", ErrPolicy)
+	}
+	if private {
+		for _, g := range gs {
+			if kind(g.ResourceID) == "port" {
+				return fmt.Errorf("%w: private workloads cannot be published on the host; use ATL's private view", ErrPolicy)
+			}
+		}
 	}
 	if !cloud {
 		return nil

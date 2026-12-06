@@ -11,6 +11,7 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
@@ -193,6 +194,20 @@ func (m *Manager) revalidate(ctx context.Context, appID string, rt *Runtime) []s
 		return append(bad, "runtime cannot be observed")
 	}
 	bad = append(bad, engine.Verify(cs[0], rt.Expect())...)
+	if rt.Private {
+		pubs, err := m.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "publish"})
+		if err != nil || len(pubs) > 0 {
+			bad = append(bad, "a private runtime has a host publication")
+		}
+		for _, p := range rt.Ports {
+			if p.HostPort > 0 {
+				bad = append(bad, "a private runtime records a host port")
+			}
+		}
+		if err := m.privateEngine(); err != nil {
+			bad = append(bad, err.Error())
+		}
+	}
 	sort.Strings(bad)
 	return bad
 }
@@ -485,4 +500,68 @@ func (m *Manager) PrivateCapabilities(appID string) ([]Capability, error) {
 		out = append(out, c)
 	}
 	return out, nil
+}
+
+// reconcileEndpointConsumers revokes grants to an endpoint that became
+// private when the consumer is cloud-capable, and stops that consumer.
+func (m *Manager) reconcileEndpointConsumers(res resources.Resource) {
+	gs, err := m.Reg.Grants("", "", "committed", "provisional", "proposed")
+	if err != nil {
+		return
+	}
+	for _, g := range gs {
+		if g.ResourceID != res.ID || g.Subject == res.Owner {
+			continue
+		}
+		if m.consumerCloudCapable(g.Subject) {
+			_, _ = m.Reg.RevokeGrant(g.ID)
+			if g.State == "committed" {
+				_, _ = m.Lifecycle(g.Subject, "stop", "endpoint-private-"+g.ID+"-"+fmt.Sprint(time.Now().UnixNano()))
+			}
+			m.S.Audit("supervisor", "grant.revoked_endpoint_private", g.ID, map[string]any{"endpoint": res.ID, "consumer": g.Subject})
+		}
+	}
+}
+
+// consumerCloudCapable reports whether an app holds egress or credentials.
+func (m *Manager) consumerCloudCapable(appID string) bool {
+	gs, _ := m.Reg.Grants(appID, "", "committed", "provisional", "proposed")
+	for _, g := range gs {
+		if res, err := m.Reg.Get(g.ResourceID); err == nil && (res.Kind == "destination" || res.Kind == "credential") {
+			return true
+		}
+	}
+	return false
+}
+
+// LaunchOutputMax bounds the output a CLI launch returns to the owner.
+const LaunchOutputMax = 64 << 10
+
+// RunLaunch runs a ready CLI app's verified launch argv (exactly the argv
+// recorded in its manifest at verification) in its running runtime, with a
+// bounded time and output (audit 6a39fbb L3). It never runs other argv.
+func (m *Manager) RunLaunch(ctx context.Context, appID string) (out string, exit int, truncated bool, err error) {
+	a, err := m.S.DB.QueryRow("SELECT state FROM app WHERE id=?", appID)
+	if err != nil {
+		return "", 0, false, errf(404, "not_found", false, "app not found")
+	}
+	man := m.manifestOf(appID)
+	if man == nil || man.Launch.Kind != "argv" || len(man.Launch.Argv) == 0 {
+		return "", 0, false, errf(422, "unsupported", false, "this app has no verified command to run")
+	}
+	rt := m.runtimeOf(appID)
+	if rt == nil || rt.ContainerID == "" || a.Str("state") != "ready" {
+		return "", 0, false, errf(409, "state_conflict", false, "start the app first; its command runs in the running runtime")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	b, code, err := m.E.Exec(cctx, rt.ContainerID, man.Launch.Argv, nil)
+	if err != nil {
+		return "", 0, false, errf(502, "exec_failed", true, "could not run the command: %v", err)
+	}
+	if len(b) > LaunchOutputMax {
+		b, truncated = b[:LaunchOutputMax], true
+	}
+	m.S.Audit("owner", "app.launch_cli", appID, map[string]any{"argv": man.Launch.Argv, "exit": code})
+	return string(b), code, truncated, nil
 }

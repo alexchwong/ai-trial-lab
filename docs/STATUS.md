@@ -72,6 +72,25 @@ the public docs but were not executed against a pinned image.
 | — | Local route example and protocol | Fixed in UI wording (OpenAI-compatible, ATL-managed). Host-run servers remain an open decision. |
 | — | Personal instance always created; launch inferred from port names; billing determinacy by route kind | Resolved in spec v1.4 (decision 4) and implemented: opt-in personal instance, declared and verified launch target, documented per-kind billing defaults. |
 
+## Implementation audit of 6a39fbb (ATL_Implementation_Audit_6a39fbb_v1.4) — dispositions
+
+| # | Finding | Disposition |
+| --- | --- | --- |
+| C1 | Private workloads could be published on the host | Fixed: a private plan holding a loopback publish grant is refused before approval; execution, start and revalidation refuse private runtimes with host ports or egress. |
+| C2 | Endpoint privacy not propagated to consumers | Fixed: endpoints are registered only for a declared, verified API launch port; turning private revokes grants held by cloud-capable consumers and stops them. |
+| C3 | Private content could reach a cloud installer route without review | Fixed: owner-authored content of a private operation is held (`awaiting_release`) until the owner releases the exact payload by digest; it is sent once, in a fresh session. A revised message restarts research. |
+| C4 | Old engines with the internal-network flaw accepted for private use | Fixed: engines older than 25.0.5 block private workloads at research, execution and start; qualification reports `engine_private_capable`. |
+| C5 | Installer route reconfiguration could interleave across operations | Fixed: one installer lock covers reconfiguration and the turn (operations, route checks, sign-in, route disable). Concurrency test added. Also fixed a shared TLS config race in the fetcher found by that test. |
+| C6 | Candidate identity by version only | Fixed: the Windows launcher reuses an installed supervisor only with the same version and source SHA; launchers reconnect only to a matching running supervisor (`/identity` on the control socket); the helper image tag includes its content hash. |
+| L1 | Launch check matched loosely | Fixed: path must match for web and API; web needs GET; any matching passing check counts. |
+| L2 | Local route endpoint typed by hand | Fixed: chosen from verified endpoint resources; URLs use the runtime's unique alias. |
+| L3 | CLI and API launch unusable | Fixed: CLI Open runs exactly the verified argv in the running app (2 min, 64 KiB output); API shows its full endpoint and opens no browser. |
+| L4 | Candidate manifest not found in packages | Fixed: searched up from the binary (zip root, macOS bundle); nested `source.commit`, target and dirty flag reported; the WSL bootstrap copies MANIFEST.json; WSL host reported. |
+| L5 | Separation check and private evidence too loose | Fixed: no shared network or volume and each instance mounts its own state volume; stored private-use evidence keeps only a validated model ID and allowlisted numeric metrics. |
+| L6 | Missing source ended the operation | Fixed: the operation waits for the owner (`awaiting_owner`) and resumes when a reply carries an https URL. |
+| L7 | Legacy personal instance not recognised | Fixed: shown as created without being started; the card refreshes after creation. |
+| — | Spec §4 example wording ("qualified build inputs") | Not changed: v1.4 is frozen; recorded here for the next spec revision. |
+
 ## Outstanding owner decisions
 
 1. Create the archival tag for `ba78ced` (name to be chosen by the owner).

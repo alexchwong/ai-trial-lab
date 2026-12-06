@@ -170,20 +170,50 @@ func (l *Lab) candidateIdentity(archivePath string) map[string]any {
 	dir := l.ManifestDir
 	if dir == "" {
 		if exe, err := os.Executable(); err == nil {
+			if r, err := filepath.EvalSymlinks(exe); err == nil {
+				exe = r
+			}
 			dir = filepath.Dir(exe)
 		}
 	}
-	if dir != "" {
-		if b, err := os.ReadFile(filepath.Join(dir, "MANIFEST.json")); err == nil {
+	// The package manifest sits at the package root: next to the binary
+	// (Linux), at the zip root above the macOS bundle
+	// (AI Trial Lab.app/Contents/MacOS), or copied to /opt/ailab inside the
+	// Windows lab environment. Search upward a few levels.
+	var found string
+	for d, i := dir, 0; d != "" && i < 5; d, i = filepath.Dir(d), i+1 {
+		if _, err := os.Stat(filepath.Join(d, "MANIFEST.json")); err == nil {
+			found = filepath.Join(d, "MANIFEST.json")
+			break
+		}
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	if found != "" {
+		if b, err := os.ReadFile(found); err == nil {
 			sum := sha256.Sum256(b)
 			out["manifest_sha256"] = hex.EncodeToString(sum[:])
-			var man map[string]any
-			if json.Unmarshal(b, &man) == nil {
-				out["manifest_commit"], out["manifest_kind"] = man["source_commit"], man["kind"]
+			var man struct {
+				Kind   string `json:"kind"`
+				Target string `json:"target"`
+				Source struct {
+					Commit string `json:"commit"`
+					Dirty  bool   `json:"dirty"`
+				} `json:"source"`
 			}
-		} else {
-			out["manifest_note"] = "no MANIFEST.json next to the supervisor (built from source)"
+			if json.Unmarshal(b, &man) == nil {
+				out["manifest_commit"], out["manifest_kind"], out["manifest_target"], out["manifest_dirty"] = man.Source.Commit, man.Kind, man.Target, man.Source.Dirty
+				if man.Source.Commit != "" && SourceSHA != "unknown" && man.Source.Commit != SourceSHA {
+					out["manifest_note"] = "the package manifest names a different commit than the running supervisor"
+				}
+			}
 		}
+	} else {
+		out["manifest_note"] = "no package MANIFEST.json found near the supervisor (built from source)"
+	}
+	if _, err := os.Stat("/proc/sys/fs/binfmt_misc/WSLInterop"); err == nil || os.Getenv("WSL_DISTRO_NAME") != "" {
+		out["host_environment"] = "wsl"
 	}
 	if archivePath == "" {
 		out["archive_note"] = "no archive supplied; installed files are identified by the manifest digest"
@@ -228,6 +258,15 @@ func (l *Lab) RunQualification(ctx context.Context, q QualRequest) (*QualReport,
 	} else {
 		add("engine_ready", "Local container engine reachable and supported", "fail", strings.Join(pr.Problems, "; "))
 	}
+	tPriv := "Engine can isolate private workloads (internal networks fixed, CVE-2024-29018)"
+	switch {
+	case !pr.Reachable:
+		add("engine_private_capable", tPriv, "untested", "engine not reachable")
+	case pr.PrivateCapable:
+		add("engine_private_capable", tPriv, "pass", "engine "+pr.ServerVersion)
+	default:
+		add("engine_private_capable", tPriv, "fail", "engine "+pr.ServerVersion+": private workloads are blocked on this engine")
+	}
 	switch {
 	case rec == nil:
 		add("openclaw_bootstrap", "OpenClaw bootstrapped from a tested lock", "blocked", "not bootstrapped")
@@ -240,18 +279,39 @@ func (l *Lab) RunQualification(ctx context.Context, q QualRequest) (*QualReport,
 	if created, _, _ := l.S.GetSetting("instance.personal.created"); created != "true" {
 		add("installer_personal_separation", "Distinct installer and personal state, identity and network", "not_applicable", "the optional personal instance has not been created")
 	} else if cs, err := l.Eng.Inspect(ctx, inst.Container, pers.Container); err == nil && len(cs) == 2 {
-		shared := false
+		// Separation is observed, not inferred from a string comparison: no
+		// shared named volume, no network in common, and each instance
+		// mounts exactly its own expected state volume (audit 6a39fbb L5).
+		var problems []string
 		for _, a := range cs[0].Mounts {
 			for _, b := range cs[1].Mounts {
 				if a.Name != "" && a.Name == b.Name {
-					shared = true
+					problems = append(problems, "shared volume "+a.Name)
 				}
 			}
 		}
-		if !shared && strings.Join(cs[0].Networks, ",") != strings.Join(cs[1].Networks, ",") {
-			add("installer_personal_separation", "Distinct installer and personal state, identity and network", "pass", fmt.Sprintf("%v vs %v", cs[0].Networks, cs[1].Networks))
+		for _, a := range cs[0].Networks {
+			for _, b := range cs[1].Networks {
+				if a == b {
+					problems = append(problems, "shared network "+a)
+				}
+			}
+		}
+		for i, want := range []installer.Instance{inst, pers} {
+			ok := false
+			for _, m := range cs[i].Mounts {
+				if m.Name == want.Volume && m.Destination == l.OC.Lock.StateTarget {
+					ok = true
+				}
+			}
+			if !ok {
+				problems = append(problems, want.Name+" does not mount its own state volume "+want.Volume)
+			}
+		}
+		if len(problems) == 0 {
+			add("installer_personal_separation", "Distinct installer and personal state, identity and network", "pass", fmt.Sprintf("networks %v vs %v; state %s vs %s", cs[0].Networks, cs[1].Networks, inst.Volume, pers.Volume))
 		} else {
-			add("installer_personal_separation", "Distinct installer and personal state, identity and network", "fail", "shared volume or network observed")
+			add("installer_personal_separation", "Distinct installer and personal state, identity and network", "fail", strings.Join(problems, "; "))
 		}
 	} else {
 		add("installer_personal_separation", "Distinct installer and personal state, identity and network", "untested", "instances not running")

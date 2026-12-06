@@ -224,6 +224,7 @@ func (l *Lab) listenUnix(name string) (net.Listener, error) {
 func (l *Lab) controlHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /url", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, l.BootstrapURL()) })
+	mux.HandleFunc("GET /identity", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, Version, SourceSHA) })
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 	return mux
 }
