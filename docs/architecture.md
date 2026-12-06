@@ -17,6 +17,8 @@ Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt`. This page maps it to code.
 | Routes | `internal/routes` | Four route kinds, preflight, evidence, caps and quota states, charges. |
 | Fetch | `internal/fetch` | Public HTTPS research fetch with address revalidation and limits. |
 | Transfers | `internal/transfer` | Preview → Confirm → Copy bound to content and recipient digests. |
+| Web UI | `web/static` (`app.js`, `app.css`, `index.html`) | Four pages, no framework, text nodes only. Presents server state and calls existing endpoints; never an authority. Maintenance forms prefill from the committed manifest's operation, approved proposal and committed grants. |
+| UI fixture (dev only) | `internal/atl/uifixture_test.go` (`-tags uifixture`), `scripts/ui-check.mjs` | Real UI and API over a fake engine and scripted installer for headless-Chrome checks; not shipped, not live evidence. |
 | Reused 1.x | `sqlite`, `secrets`, `redact`, `registry`, `storage`, `models`, `host`, `hostact`, `config` | See `docs/STATUS.md` for provenance. |
 
 ## Operation states

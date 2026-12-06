@@ -29,7 +29,7 @@
 | A. Feasibility trial (real OpenClaw, real model route, CPU app) | **Pending — owner.** Not runnable in the build environment (no registry access, no model credentials). |
 | B. Clean transition | Done on owner instruction (see Archive); archival tag outstanding. |
 | C. Control and recovery | Audit defects fixed (see below); covered by offline behavioural tests (`internal/ops`, `internal/contract`, `internal/transfer`, `internal/atl`) and the real-Docker sandbox suite; live OpenClaw paths pending Gate A. |
-| D. Real application and UI | UI checked in headless Chrome (desktop and 375 px); live install through the UI pending Gate A. |
+| D. Real application and UI | UI checked in headless Chrome (desktop and 375 px) against the development fixture (real UI and API, fake engine, scripted installer); live install through the UI pending Gate A. |
 | E. Candidate qualification (per configuration, spec v1.4) | **Pending.** |
 | F. Release | Not started. |
 
@@ -90,6 +90,26 @@ the public docs but were not executed against a pinned image.
 | L6 | Missing source ended the operation | Fixed: the operation waits for the owner (`awaiting_owner`) and resumes when a reply carries an https URL. |
 | L7 | Legacy personal instance not recognised | Fixed: shown as created without being started; the card refreshes after creation. |
 | — | Spec §4 example wording ("qualified build inputs") | Not changed: v1.4 is frozen; recorded here for the next spec revision. |
+
+## End-user experience simplification (UX spec v1.1, 7 December 2026)
+
+Implemented on baseline `93dd5de` with no change to contracts, schemas, database, endpoints,
+dependencies, approval or execution semantics, or `VERSION`. Changed: `web/static/*`, the installer
+prompt's explanatory text (`internal/ops/research.go`), a contract regression test
+(`TestPlainLanguageCheckInstallerChoosesProbe`), the development UI fixture and browser check, and docs.
+
+| Evidence | Result |
+| --- | --- |
+| `scripts/check.sh --integration` (local Docker Engine 29.9.3, Linux amd64) | Pass. |
+| Headless Chrome 1280 and 375 px, fixture scenarios `lab`, `setup`, `planned` (`scripts/ui-check.mjs`) | 73 checks pass covering A01–A05, A07, A08, A10–A19; no console errors, exceptions or CSP violations; no page overflow. Fixture-backed: not live evidence. |
+| A06 | `TestPlainLanguageCheckInstallerChoosesProbe`: everyday check accepted with an installer-chosen HTTP probe; changed fixture, optional check, missing launch check and malformed probe rejected. |
+| A09 | Fail-closed paths implemented (missing manifest/operation/proposal, revision or request mismatch, unknown grants or privacy, disabled prior provider); not browser-exercised with fixture data. |
+| Live owner walkthrough (spec §6.2) | **Pending — owner.** Needs a live OpenClaw, a real provider and the installed candidate. |
+
+Deferred or limited: added maintenance checks are sent with the request-side default kind (the
+installer chooses the probe); conflicting saved checks require an explicit choice rather than an
+advanced editor; checks added under Configure are always mandatory; model sizes show Unknown for
+registered files without size metadata.
 
 ## Outstanding owner decisions
 

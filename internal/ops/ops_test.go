@@ -1035,3 +1035,66 @@ func TestRunLaunchExecutesVerifiedArgv(t *testing.T) {
 		t.Fatalf("ran %v", ran[before:])
 	}
 }
+
+// UX spec v1.1 A06: an everyday-language request check reaches the installer
+// with the plain-language instructions, and the installer may choose the
+// probe kind while fixture, expected result and mandatory status are kept.
+// Changing those, dropping the launch check or a malformed probe still fails.
+func TestPlainLanguageCheckInstallerChoosesProbe(t *testing.T) {
+	const fixture = "Ask 'What is 2 + 2?' using a sample conversation"
+	const expected = "The app returns an answer of 4"
+	plain := map[string]any{"goal": "I want to ask questions in a chat window", "checks": []map[string]any{{"id": "c1", "feature": "Requested task",
+		"mandatory": true, "kind": "interactive", "fixture": fixture, "expected": expected, "http": nil, "cli": nil}}}
+	chat := func(p map[string]any) {
+		body := `{"messages":[{"role":"user","content":"What is 2 + 2?"}]}`
+		ct := "application/json"
+		four := "4"
+		root := "Hostname"
+		p["checks"] = []any{
+			map[string]any{"id": "c1", "feature": "Answer a question", "mandatory": true, "kind": "http", "fixture": fixture, "expected": expected,
+				"http": map[string]any{"method": "POST", "port_name": "web", "path": "/api/chat", "content_type": ct, "body": body, "expect_status": 200, "expect_body_contains": four}, "cli": nil},
+			map[string]any{"id": "launch", "feature": "Open the app", "mandatory": true, "kind": "http", "fixture": "GET /", "expected": "HTTP 200",
+				"http": map[string]any{"method": "GET", "port_name": "web", "path": "/", "content_type": nil, "body": nil, "expect_status": 200, "expect_body_contains": root}, "cli": nil},
+		}
+	}
+	h := newHarness(t)
+	var prompt string
+	h.reply = func(p string) string { prompt = p; return h.proposalJSON(p, chat) }
+	op := h.create("k", plain)
+	h.waitState(op.ID, AwaitingApproval)
+	for _, want := range []string{"Assume the owner is not technical", fixture, expected, "Do not ask the owner for commands"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("installer prompt lacks %q", want)
+		}
+	}
+	bad := map[string]func(p map[string]any){
+		"fixture changed": func(p map[string]any) {
+			chat(p)
+			p["checks"].([]any)[0].(map[string]any)["fixture"] = "GET /"
+		},
+		"made optional": func(p map[string]any) {
+			chat(p)
+			p["checks"].([]any)[0].(map[string]any)["mandatory"] = false
+		},
+		"launch check omitted": func(p map[string]any) {
+			chat(p)
+			p["checks"] = p["checks"].([]any)[:1]
+		},
+		"malformed probe": func(p map[string]any) {
+			chat(p)
+			p["checks"].([]any)[0].(map[string]any)["cli"] = map[string]any{"argv": []string{"true"}, "timeout_seconds": 5, "expect_exit": 0, "expect_output_contains": nil}
+		},
+	}
+	for name, mut := range bad {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			mut := mut
+			h.reply = func(p string) string { return h.proposalJSON(p, mut) }
+			op := h.create("k", plain)
+			op = h.waitState(op.ID, Failed)
+			if op.Error.Code != "invalid_installer_output" {
+				t.Fatalf("%+v", op.Error)
+			}
+		})
+	}
+}

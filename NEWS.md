@@ -21,3 +21,12 @@
 - Command-line apps run their verified command from Open; API apps show their endpoint.
 - If no official source can be found, ATL asks you for the URL and continues.
 - New data location; 1.x state is left untouched.
+- Describe the app's purpose and one everyday test; technical check settings move under Advanced.
+- The installation assistant turns everyday tests into concrete checks and asks only plain-language questions.
+- Repair, Update and Configure reuse the app's saved checks, provider, folders and exact limits.
+- Guided provider setup: sign in or add a key, then allow and test; paid providers stay separately enabled.
+- Plan review shows each check's actual probe and warns when it ignores the expected result.
+- Request changes replaces the revision checkbox; unsent messages survive progress updates.
+- App cards show the action that fits each state; removed apps and data are listed separately.
+- File copy lists source files automatically; any selection change discards the reviewed preview.
+- Setup prepares the OpenClaw download only when you press Review required download.
