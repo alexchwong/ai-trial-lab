@@ -250,6 +250,10 @@ observed_version=?, prior_manifest_json=?, runtime_json=?, prior_runtime_json=?,
 			nullable(a.Str("runtime_json")), st.rt.Private, store.Now(), st.op.AppID); err != nil {
 			return err
 		}
+		// Promote the reinstall record only now, after verification.
+		if err := putRecordTx(tx, recordFromExecution(st, man, man.Name)); err != nil {
+			return err
+		}
 		return setStateTx(tx, st.op.ID, Succeeded, map[string]any{"current_step": nil})
 	})
 	if err != nil {

@@ -365,11 +365,9 @@ func TestInstallLifecycleEndToEnd(t *testing.T) {
 	if gs, _ := h.m.Reg.Grants(app, "", "committed", "provisional"); len(gs) != 0 {
 		t.Fatal("grants survived removal")
 	}
-	// Deleting retained data uses preview and confirmation bound to the exact volumes.
-	pv, err := h.m.PreviewDeleteData(context.Background(), app)
-	if err != nil || len(pv.Volumes) != 0 {
-		// The fake engine has no `volume ls`; skip deep check but the preview path exists.
-		_ = pv
+	a, _ = h.m.S.DB.QueryRow("SELECT state FROM app WHERE id=?", app)
+	if a.Str("state") != AppRetained {
+		t.Fatalf("after uninstall keeping data the app is %s", a.Str("state"))
 	}
 }
 
@@ -1034,4 +1032,20 @@ func TestRunLaunchExecutesVerifiedArgv(t *testing.T) {
 	if len(ran) != before+1 || ran[len(ran)-1] != "tool --version" {
 		t.Fatalf("ran %v", ran[before:])
 	}
+}
+
+// restart simulates an ATL restart: the running manager stops and a fresh
+// one over the same store and engine reconciles.
+func (h *harness) restart() *Manager {
+	h.t.Helper()
+	old := h.m
+	old.Close()
+	m := &Manager{S: old.S, Paths: old.Paths, Reg: old.Reg, Routes: old.Routes, Secrets: old.Secrets, E: old.E, SB: old.SB, OC: old.OC,
+		Fetch: old.Fetch, Cat: old.Cat, EnvironmentID: old.EnvironmentID, Arch: old.Arch}
+	m.Start(context.Background())
+	h.t.Cleanup(m.Close)
+	m.Reconcile(context.Background())
+	m.Wait()
+	h.m = m
+	return m
 }

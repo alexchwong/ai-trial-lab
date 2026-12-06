@@ -18,7 +18,7 @@ import (
 )
 
 // SchemaVersion is the current schema version stored in PRAGMA user_version.
-var SchemaVersion = 1
+var SchemaVersion = 2
 
 var migrations = map[int]string{
 	1: `
@@ -103,6 +103,44 @@ CREATE TABLE audit_event (
   subject TEXT, detail TEXT);
 CREATE INDEX op_app ON operation(app_id, created_at);
 `,
+	// v2 (lifecycle and private parity amendment, additive): single-use
+	// lifecycle previews bound to an inventory digest, a per-resource
+	// lifecycle effect journal and the reinstall record. Data mapping of
+	// legacy records runs in post[2] inside the same transaction.
+	2: `
+CREATE TABLE lifecycle_preview (
+  id TEXT PRIMARY KEY, app_id TEXT NOT NULL REFERENCES app(id), action TEXT NOT NULL,
+  body BLOB NOT NULL, digest TEXT NOT NULL, expires_at TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('open','consumed','cancelled')), operation_id TEXT,
+  created_at TEXT NOT NULL);
+CREATE TABLE lifecycle_effect (
+  operation_id TEXT NOT NULL REFERENCES operation(id), seq INTEGER NOT NULL,
+  kind TEXT NOT NULL, name TEXT NOT NULL, identity TEXT NOT NULL, effect TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('intent','done','failed','unresolved','preserved')),
+  detail TEXT, at TEXT NOT NULL, PRIMARY KEY(operation_id, seq));
+CREATE TABLE reinstall_record (
+  app_id TEXT PRIMARY KEY REFERENCES app(id), body BLOB NOT NULL, sha256 TEXT NOT NULL,
+  verified_operation TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('current','retired')),
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+`,
+}
+
+// post holds data migrations that run in the same transaction as the
+// schema step with the same number.
+var post = map[int]func(tx *sqlite.Tx) error{2: migrateV2}
+
+// migrateV2 maps legacy records without inventing authority:
+//   - a managed app recorded as "removed" keeps its resources but is marked
+//     inspection_required: its volumes were created without a creation
+//     marker, so ownership and generation cannot be proven for reinstall;
+//   - pending private disclosure approvals made under the superseded rules
+//     are discarded (they confer no authority in the amended design).
+func migrateV2(tx *sqlite.Tx) error {
+	if _, _, err := tx.Exec(`UPDATE app SET state='inspection_required', updated_at=? WHERE management_kind='managed' AND state='removed'`, Now()); err != nil {
+		return err
+	}
+	_, _, err := tx.Exec(`DELETE FROM settings WHERE key LIKE 'release.pending:%' OR key LIKE 'release.approved:%'`)
+	return err
 }
 
 // Store wraps the database.
@@ -162,6 +200,11 @@ func (s *Store) migrate() error {
 		if err := s.DB.Tx(func(tx *sqlite.Tx) error {
 			if err := runScript(tx, sql); err != nil {
 				return err
+			}
+			if fn := post[v]; fn != nil {
+				if err := fn(tx); err != nil {
+					return err
+				}
 			}
 			_, _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", v))
 			return err

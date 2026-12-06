@@ -12,7 +12,6 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
-	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
@@ -41,8 +40,13 @@ func (m *Manager) Lifecycle(appID, action, idemKey string) (*Op, error) {
 	if err != nil {
 		return nil, errf(404, "not_found", false, "app %s not found", appID)
 	}
-	if a.Str("state") == "removed" {
+	switch st := a.Str("state"); {
+	case st == "removed" || st == AppPurged:
 		return nil, errf(409, "state_conflict", false, "the app was removed")
+	case st == AppCleanupIncomplete:
+		return nil, errf(409, "cleanup_incomplete", false, "cleanup is incomplete; use Retry cleanup before %s", action)
+	case a.Str("management_kind") == "managed" && !installed(st):
+		return nil, errf(409, "state_conflict", false, "the app is %s, not installed", st)
 	}
 	if action == "stop" {
 		if act, err := m.S.DB.QueryRow("SELECT id FROM operation WHERE app_id=? AND state IN ('researching','awaiting_approval','applying','verifying','interrupted')", appID); err == nil {
@@ -73,6 +77,20 @@ func (m *Manager) runLifecycle(ctx context.Context, opID string) {
 	op, err := m.Get(opID)
 	if err != nil || op.State != Applying {
 		return
+	}
+	if op.Action == ActRemoveKeep {
+		if a, err := m.S.DB.QueryRow("SELECT management_kind FROM app WHERE id=?", op.AppID); err == nil && a.Str("management_kind") == "managed" {
+			// Uninstall (keep data): exclusively app-owned runtime software,
+			// helpers, network and eligible image; data and record retained.
+			m.captureLegacyRecord(ctx, op.AppID)
+			inv, err := m.Inventory(ctx, op.AppID, ActRemoveKeep)
+			if err != nil {
+				m.fail(opID, Failed, "inventory_failed", err.Error())
+				return
+			}
+			m.removeInventory(ctx, op, inv)
+			return
+		}
 	}
 	m.step(opID, op.Action)
 	_, _, _ = m.S.DB.Exec(`INSERT INTO operation_step(operation_id,revision,step_id,seq,action,ownership_label,state,started_at)
@@ -125,6 +143,9 @@ func (m *Manager) doLifecycle(ctx context.Context, op *Op) (string, error) {
 		_, _, err := m.S.DB.Exec("UPDATE app SET state='ready', updated_at=? WHERE id=?", store.Now(), op.AppID)
 		return "started", err
 	case "stop":
+		if m.OnRevoke != nil {
+			m.OnRevoke(op.AppID)
+		}
 		if rt != nil && rt.ContainerID != "" {
 			if err := m.E.Stop(ctx, rt.ContainerID); err != nil && !strings.Contains(err.Error(), "No such container") {
 				return "", err
@@ -135,28 +156,6 @@ func (m *Manager) doLifecycle(ctx context.Context, op *Op) (string, error) {
 		}
 		_, _, err := m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), op.AppID)
 		return "stopped; egress and publication removed", err
-	case "remove_keep_data":
-		ids, err := m.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelApp: op.AppID})
-		if err != nil {
-			return "", err
-		}
-		for _, id := range ids {
-			if err := m.E.Remove(ctx, id); err != nil {
-				return "", err
-			}
-		}
-		_ = m.E.RemoveNetwork(ctx, sandbox.AppNetwork(op.AppID))
-		err = m.S.DB.Tx(func(tx *sqlite.Tx) error {
-			if err := m.Reg.RevokeApp(tx, op.AppID); err != nil {
-				return err
-			}
-			if _, _, err := tx.Exec("DELETE FROM resource WHERE kind='endpoint' AND owner=?", op.AppID); err != nil {
-				return err
-			}
-			_, _, err := tx.Exec("UPDATE app SET state='removed', updated_at=? WHERE id=?", store.Now(), op.AppID)
-			return err
-		})
-		return fmt.Sprintf("removed %d container(s); app data volumes and outputs kept; shared model files untouched", len(ids)), err
 	}
 	return "", errf(400, "malformed", false, "unknown action")
 }
@@ -251,6 +250,9 @@ func (m *Manager) CheckDrift(ctx context.Context) {
 		if len(bad) == 0 {
 			continue
 		}
+		if m.OnRevoke != nil {
+			m.OnRevoke(app)
+		}
 		_ = m.E.Stop(ctx, rt.ContainerID)
 		_ = m.SB.RemoveAuxiliary(ctx, app)
 		m.suspend(app, bad)
@@ -311,88 +313,6 @@ func (m *Manager) Register(b RegisterBody) (string, error) {
 VALUES(?,?,?,?,?,'registered',?,?,?)`, id, b.Name, string(tj), b.Kind, iface, string(mb), now, now)
 	m.S.Audit("owner", "app.register", id, map[string]any{"kind": b.Kind})
 	return id, err
-}
-
-// DeletePreview lists exactly the supervisor-owned volumes that deleting an
-// app's retained data would remove.
-type DeletePreview struct {
-	ID        string   `json:"id"`
-	AppID     string   `json:"app_id"`
-	Volumes   []string `json:"volumes"`
-	Digest    string   `json:"digest"`
-	ExpiresAt string   `json:"expires_at"`
-	Note      string   `json:"note"`
-}
-
-func (m *Manager) appVolumes(ctx context.Context, appID string) ([]string, error) {
-	out, _, err := m.E.R.Run(ctx, nil, "volume", "ls", "-q", "--filter", "label="+engine.LabelManaged+"=true", "--filter", "label="+engine.LabelApp+"="+appID)
-	if err != nil {
-		return nil, err
-	}
-	v := strings.Fields(string(out))
-	sort.Strings(v)
-	return v, nil
-}
-
-// PreviewDeleteData prepares a deterministic preview bound to app ID and
-// the exact supervisor-owned volumes.
-func (m *Manager) PreviewDeleteData(ctx context.Context, appID string) (*DeletePreview, error) {
-	a, err := m.S.DB.QueryRow("SELECT state, management_kind FROM app WHERE id=?", appID)
-	if err != nil {
-		return nil, errf(404, "not_found", false, "app not found")
-	}
-	if a.Str("state") != "removed" || a.Str("management_kind") != "managed" {
-		return nil, errf(409, "state_conflict", false, "remove the app (keeping data) before deleting its retained data")
-	}
-	vols, err := m.appVolumes(ctx, appID)
-	if err != nil {
-		return nil, err
-	}
-	p := &DeletePreview{ID: store.NewID("del"), AppID: appID, Volumes: vols, ExpiresAt: time.Now().Add(15 * time.Minute).UTC().Format(time.RFC3339),
-		Note: "Shared model files, named folders and other apps' data are not affected."}
-	b, _ := json.Marshal(map[string]any{"app": appID, "volumes": vols})
-	p.Digest = contract.Digest(b)
-	pj, _ := json.Marshal(p)
-	return p, m.S.SetSetting("delete_preview:"+p.ID, string(pj), 0)
-}
-
-// ConfirmDeleteData deletes exactly the previewed volumes if nothing changed.
-func (m *Manager) ConfirmDeleteData(ctx context.Context, previewID, digest string) ([]string, error) {
-	v, _, _ := m.S.GetSetting("delete_preview:" + previewID)
-	if v == "" || v == "consumed" {
-		return nil, errf(409, "preview_invalid", false, "the preview is missing or already used; prepare a new preview")
-	}
-	var p DeletePreview
-	_ = json.Unmarshal([]byte(v), &p)
-	if t, _ := time.Parse(time.RFC3339, p.ExpiresAt); time.Now().After(t) {
-		return nil, errf(409, "preview_expired", false, "the preview expired; prepare a new preview")
-	}
-	if digest != p.Digest {
-		return nil, errf(409, "digest_mismatch", false, "the confirmation does not match the preview")
-	}
-	cur, err := m.appVolumes(ctx, p.AppID)
-	if err != nil {
-		return nil, err
-	}
-	b, _ := json.Marshal(map[string]any{"app": p.AppID, "volumes": cur})
-	if contract.Digest(b) != p.Digest {
-		return nil, errf(409, "preview_changed", false, "the app's data changed since the preview; prepare a new preview")
-	}
-	if err := m.S.SetSetting("delete_preview:"+previewID, "consumed", -1); err != nil {
-		return nil, err
-	}
-	var removed []string
-	for _, vol := range p.Volumes {
-		l, err := m.E.VolumeLabels(ctx, vol)
-		if err != nil || l[engine.LabelApp] != p.AppID || l[engine.LabelManaged] != "true" {
-			continue
-		}
-		if err := m.E.RemoveVolume(ctx, vol); err == nil {
-			removed = append(removed, vol)
-		}
-	}
-	m.S.Audit("owner", "app.delete_data", p.AppID, map[string]any{"volumes": removed})
-	return removed, nil
 }
 
 // PrivateEligible observes, immediately before private content is sent,

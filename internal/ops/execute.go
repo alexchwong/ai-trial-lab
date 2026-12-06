@@ -71,6 +71,10 @@ type execState struct {
 	rt       *Runtime
 	prior    *Runtime
 	checks   map[string]contract.CheckResult
+	// reinstall, when set, makes create_service attach the recorded
+	// volumes through the existing-volume path (identity checked, never
+	// created).
+	reinstall *ReinstallRecord
 }
 
 var errApprovalInvalid = errors.New("the approval is no longer valid")
@@ -255,12 +259,15 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 			}
 		}
 		ref := a.Source + "@" + *a.Digest
+		m.resMu.Lock()
 		if _, _, err := m.E.ImageInfo(ctx, ref); err != nil {
 			if err := m.E.Pull(ctx, ref); err != nil {
+				m.resMu.Unlock()
 				return nil, nil, nil, err
 			}
 		}
 		id, size, err := m.E.ImageInfo(ctx, ref)
+		m.resMu.Unlock()
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -376,10 +383,40 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 		ro := mt.Mode == "read"
 		if strings.HasPrefix(mt.ResourceID, contract.NewVolumePrefix) {
 			name := "atl_" + app + "_" + strings.TrimPrefix(mt.ResourceID, contract.NewVolumePrefix)
-			if err := m.E.EnsureVolume(ctx, name, map[string]string{engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelRole: "state"}); err != nil {
+			if st.reinstall != nil {
+				// Existing-volume path: attach only the recorded generation.
+				var want *engine.VolumeMount
+				for i := range st.reinstall.Volumes {
+					if st.reinstall.Volumes[i].Name == name {
+						want = &st.reinstall.Volumes[i]
+					}
+				}
+				obs, err := m.E.InspectVolume(ctx, name)
+				switch {
+				case want == nil:
+					return nil, fmt.Errorf("volume %s is not in the reinstall record", name)
+				case errors.Is(err, engine.ErrNotFound):
+					return nil, fmt.Errorf("data volume %s is missing; an empty replacement is never created", name)
+				case err != nil:
+					return nil, err
+				case want.Identity == "" || obs.Identity() != want.Identity || obs.Labels[engine.LabelApp] != app:
+					return nil, fmt.Errorf("data volume %s is not the recorded generation; refused", name)
+				}
+				rt.Volumes = append(rt.Volumes, engine.VolumeMount{Name: name, Target: mt.Target, ReadOnly: ro, Identity: want.Identity})
+				continue
+			}
+			if err := m.E.EnsureVolume(ctx, name, map[string]string{engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelRole: "state",
+				engine.LabelCreated: store.NewID("vol")}); err != nil {
 				return nil, err
 			}
-			rt.Volumes = append(rt.Volumes, engine.VolumeMount{Name: name, Target: mt.Target, ReadOnly: ro})
+			obs, err := m.E.InspectVolume(ctx, name)
+			if err != nil {
+				return nil, fmt.Errorf("volume %s could not be observed after creation: %v", name, err)
+			}
+			if obs.Labels[engine.LabelApp] != app || obs.Labels[engine.LabelManaged] != "true" {
+				return nil, fmt.Errorf("volume %s exists but is not this app's; refused", name)
+			}
+			rt.Volumes = append(rt.Volumes, engine.VolumeMount{Name: name, Target: mt.Target, ReadOnly: ro, Identity: obs.Identity()})
 			continue
 		}
 		res, err := m.Reg.Get(mt.ResourceID)
@@ -534,7 +571,9 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 			_ = m.E.Remove(ctx, id)
 		}
 	}
+	m.resMu.Lock()
 	id, err := m.E.Create(ctx, spec, filepath.Join(m.Paths.Run, "env-"+app))
+	m.resMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
