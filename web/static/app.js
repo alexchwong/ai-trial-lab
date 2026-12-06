@@ -570,7 +570,7 @@ async function researchCard() {
   let v;
   try { v = await api("GET", "/research"); } catch (e) { c.append(status(e.message, "bad")); return c; }
   const st = v.status;
-  c.append(status(PRIVACY + " " + st.notice, "warn"),
+  c.append(status(st.notice, "warn"),
     st.search_enabled ? el("p", { class: "muted" }, "Search is enabled through ATL's search instance.") : el("p", { class: "muted" }, "Search is disabled: " + st.search_reason + ". Page retrieval and headings remain available."));
   const apps = (await api("GET", "/apps").catch(() => [])).filter(a => a.private && a.state === "ready");
   const folders = (await api("GET", "/resources?kind=folder").catch(() => [])).filter(f => f.sensitivity === "private");

@@ -831,7 +831,7 @@ func (l *Lab) folderFiles(id string) (any, error) {
 
 func (l *Lab) workspace(ctx context.Context) (any, error) {
 	res, _ := l.Reg.List("")
-	apps, _ := l.S.DB.Query("SELECT id, name, state FROM app WHERE management_kind='managed' AND state<>'removed'")
+	apps, _ := l.S.DB.Query("SELECT id, name, state FROM app WHERE management_kind='managed' AND state NOT IN ('removed','retained','purged','cleanup_incomplete','inspection_required')")
 	type cell struct {
 		Desired  string `json:"desired"`
 		Observed string `json:"observed"`
