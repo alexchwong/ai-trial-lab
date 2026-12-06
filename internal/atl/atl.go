@@ -1,0 +1,332 @@
+package atl
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/catalogue"
+	"github.com/alexchwong/ai-trial-lab/internal/config"
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/fetch"
+	"github.com/alexchwong/ai-trial-lab/internal/hostact"
+	"github.com/alexchwong/ai-trial-lab/internal/installer"
+	"github.com/alexchwong/ai-trial-lab/internal/models"
+	"github.com/alexchwong/ai-trial-lab/internal/ops"
+	"github.com/alexchwong/ai-trial-lab/internal/registry"
+	"github.com/alexchwong/ai-trial-lab/internal/resources"
+	"github.com/alexchwong/ai-trial-lab/internal/routes"
+	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
+	"github.com/alexchwong/ai-trial-lab/internal/secrets"
+	"github.com/alexchwong/ai-trial-lab/internal/store"
+	"github.com/alexchwong/ai-trial-lab/internal/transfer"
+)
+
+// Build identity, set with -ldflags at release time.
+var (
+	Version   = "0.1.0-dev"
+	SourceSHA = "unknown"
+)
+
+// MgmtHost is the management UI hostname.
+const MgmtHost = "lab.localhost"
+
+// Options configure a supervisor instance (tests override engine and HTTP).
+type Options struct {
+	Port           int
+	Engine         engine.Runner
+	Host           hostact.Host
+	HTTP           *http.Client
+	Fetcher        *fetch.Fetcher
+	HelperPath     string
+	NoHelperImage  bool
+	OpenRouterBase string
+	Devices        []resources.Device
+	Arch           string
+}
+
+// Lab is one supervisor.
+type Lab struct {
+	Paths     config.Paths
+	S         *store.Store
+	Eng       engine.Engine
+	Reg       *resources.Registry
+	Routes    *routes.Manager
+	Secrets   *secrets.Store
+	SB        *sandbox.Sandbox
+	OC        *installer.Adapter
+	Ops       *ops.Manager
+	Transfers *transfer.Manager
+	Models    *models.Inventory
+	Cat       *catalogue.Catalogue
+	Host      hostact.Host
+
+	Port        int
+	HelperImage string
+	// ManifestDir holds the packaged MANIFEST.json (default: the executable's directory).
+	ManifestDir string
+	helperPath  string
+	noHelper    bool
+	startedAt   time.Time
+
+	mu       sync.RWMutex
+	probe    engine.Probe
+	boot     bootState
+	sessions sessionStore
+	lock     *os.File
+	ctx      context.Context
+	cancel   context.CancelFunc
+}
+
+// New opens (or initialises) the supervisor for the current user.
+func New(opt Options) (*Lab, error) {
+	p, err := config.Resolve()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.Ensure(); err != nil {
+		return nil, err
+	}
+	lockF, err := acquireInstanceLock(filepath.Join(p.Run, "supervisor.lock"))
+	if err != nil {
+		return nil, err
+	}
+	s, err := store.Open(p.DB)
+	if err != nil {
+		lockF.Close()
+		return nil, err
+	}
+	run := opt.Engine
+	if run == nil {
+		run = engine.CLI{}
+	}
+	h := opt.Host
+	if h == nil {
+		h = hostact.New()
+	}
+	arch := opt.Arch
+	if arch == "" {
+		arch = runtime.GOARCH
+	}
+	l := &Lab{Paths: p, S: s, Eng: engine.Engine{R: run}, Host: h, lock: lockF, helperPath: opt.HelperPath, noHelper: opt.NoHelperImage,
+		HelperImage: "atl/helper:" + Version, startedAt: time.Now()}
+	l.Secrets = &secrets.Store{Path: p.Secrets}
+	l.Reg = &resources.Registry{S: s, Protected: []string{p.Config, p.Staging, p.Run}}
+	devs := opt.Devices
+	if devs == nil {
+		devs = resources.DetectGPUDevices()
+	}
+	if err := l.Reg.EnsureBuiltins(devs); err != nil {
+		return nil, err
+	}
+	l.Routes = &routes.Manager{S: s, HTTP: opt.HTTP, OpenRouterBase: opt.OpenRouterBase}
+	l.SB = &sandbox.Sandbox{E: l.Eng, HelperImage: l.HelperImage}
+	lock, err := installer.LoadLock()
+	if err != nil {
+		return nil, err
+	}
+	l.OC = &installer.Adapter{E: l.Eng, SB: l.SB, Lock: lock, EnvDir: p.Run}
+	if rec := l.bootRecord(); rec != nil {
+		l.OC.Image = rec.Image
+	}
+	l.Cat, err = catalogue.Load()
+	if err != nil {
+		return nil, err
+	}
+	f := opt.Fetcher
+	if f == nil {
+		f = &fetch.Fetcher{}
+	}
+	envID := "env_" + runtime.GOOS + "_" + arch
+	l.Ops = &ops.Manager{S: s, Paths: p, Reg: l.Reg, Routes: l.Routes, Secrets: l.Secrets, E: l.Eng, SB: l.SB, OC: l.OC, Fetch: f,
+		Registry: registry.Client{HTTP: opt.HTTP}, Cat: l.Cat, EnvironmentID: envID, Arch: arch}
+	l.Transfers = &transfer.Manager{S: s, Reg: l.Reg, Staging: p.Staging, CloudCapable: l.cloudCapable}
+	l.Models = &models.Inventory{S: s, ManagedDir: p.Models}
+	if v, _, _ := s.GetSetting("port"); v != "" && opt.Port == 0 {
+		l.Port, _ = strconv.Atoi(v)
+	} else {
+		l.Port = opt.Port
+	}
+	l.ctx, l.cancel = context.WithCancel(context.Background())
+	l.Ops.Start(l.ctx)
+	return l, nil
+}
+
+// Close stops background work and releases the instance lock.
+func (l *Lab) Close() error {
+	l.cancel()
+	l.Ops.Close()
+	err := l.S.Close()
+	if l.lock != nil {
+		l.lock.Close()
+	}
+	return err
+}
+
+// Origin is the management origin.
+func (l *Lab) Origin() string { return fmt.Sprintf("http://%s:%d", MgmtHost, l.Port) }
+
+// Listen binds the management server to loopback only.
+func (l *Lab) Listen() (net.Listener, error) {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", l.Port))
+	if err != nil && l.Port != 0 {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+	}
+	if err != nil {
+		return nil, err
+	}
+	l.Port = ln.Addr().(*net.TCPAddr).Port
+	_ = l.S.SetSetting("port", fmt.Sprint(l.Port), -1)
+	return ln, nil
+}
+
+// Startup probes the engine, prepares the helper image and reconciles
+// interrupted operations against labelled engine objects.
+func (l *Lab) Startup(ctx context.Context) []string {
+	var notes []string
+	pr := l.Eng.Probe(ctx)
+	l.mu.Lock()
+	l.probe = pr
+	l.mu.Unlock()
+	notes = append(notes, pr.Problems...)
+	if pr.Reachable && !l.noHelper {
+		if err := l.EnsureHelperImage(ctx, pr.Arch); err != nil {
+			notes = append(notes, "helper image: "+err.Error())
+		}
+	}
+	notes = append(notes, l.Ops.Reconcile(ctx)...)
+	return notes
+}
+
+func (l *Lab) background(ctx context.Context) {
+	if l.Probe().Reachable {
+		l.Ops.CheckDrift(ctx)
+	}
+	rs, _ := l.Routes.List()
+	for _, r := range rs {
+		if r.Kind == routes.OpenRouter && r.Enabled {
+			if routes.QuotaStateOf(r.Cap, time.Now()) != routes.QuotaKnown {
+				l.refreshCap(ctx, r)
+			}
+		}
+	}
+}
+
+func (l *Lab) refreshCap(ctx context.Context, r routes.Route) {
+	key, ok, err := l.Secrets.Get(r.SecretName)
+	if err != nil || !ok {
+		return
+	}
+	c, err := l.Routes.CheckOpenRouterKey(ctx, key)
+	if err != nil {
+		_, _ = l.Routes.Record(r.ID, "cap", "fail", err.Error(), "")
+		return
+	}
+	_, _ = l.Routes.SetCap(r.ID, c)
+	if !c.Verified {
+		_, _ = l.Routes.Enable(r.ID, false) // a cap that disappears disables the route
+	}
+}
+
+// Probe returns the last engine probe.
+func (l *Lab) Probe() engine.Probe {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.probe
+}
+
+// EnsureHelperImage builds the local helper image from the shipped static
+// binary with `docker import` (no registry needed).
+//
+// The tag is derived from the binary's content, not the version alone, so a
+// rebuilt candidate with the same version never reuses an older helper image
+// (audit 6a39fbb C6). It runs once at startup, before any worker uses the
+// sandbox.
+func (l *Lab) EnsureHelperImage(ctx context.Context, arch string) error {
+	path := l.findHelper(arch)
+	if path == "" {
+		return errors.New("helper binary not found next to the supervisor")
+	}
+	bin, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(bin)
+	digest := hex.EncodeToString(sum[:])
+	l.HelperImage = "atl/helper:" + Version + "-" + digest[:16]
+	l.SB.HelperImage = l.HelperImage
+	if _, _, err := l.Eng.ImageInfo(ctx, l.HelperImage); err == nil {
+		return nil
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, d := range []string{"tmp/", "etc/"} {
+		_ = tw.WriteHeader(&tar.Header{Name: d, Typeflag: tar.TypeDir, Mode: 0o1777})
+	}
+	_ = tw.WriteHeader(&tar.Header{Name: "atl-helper", Mode: 0o755, Size: int64(len(bin)), Typeflag: tar.TypeReg})
+	_, _ = tw.Write(bin)
+	_ = tw.Close()
+	_, _, err = l.Eng.R.Run(ctx, buf.Bytes(), "import", "--change", `ENTRYPOINT ["/atl-helper"]`, "--change", "USER 65534:65534",
+		"--change", "LABEL atl.managed=true", "--change", "LABEL atl.helper.sha256="+digest, "-", l.HelperImage)
+	return err
+}
+
+func (l *Lab) findHelper(arch string) string {
+	if l.helperPath != "" {
+		return l.helperPath
+	}
+	exe, _ := os.Executable()
+	dir := filepath.Dir(exe)
+	for _, c := range []string{"ailab-helper-linux-" + arch, "ailab-helper"} {
+		if _, err := os.Stat(filepath.Join(dir, c)); err == nil {
+			return filepath.Join(dir, c)
+		}
+	}
+	return ""
+}
+
+// cloudCapable reports whether an app's runtime has external egress, cloud
+// credentials or an unverified boundary.
+func (l *Lab) cloudCapable(appID string) bool {
+	a, err := l.S.DB.QueryRow("SELECT management_kind, runtime_json FROM app WHERE id=?", appID)
+	if err != nil {
+		return true // unknown is treated as cloud-capable
+	}
+	if a.Str("management_kind") != "managed" {
+		return true
+	}
+	var rt ops.Runtime
+	if json.Unmarshal([]byte(a.Str("runtime_json")), &rt) != nil {
+		return true
+	}
+	gs, _ := l.Reg.Grants(appID, "", "committed")
+	for _, g := range gs {
+		if res, err := l.Reg.Get(g.ResourceID); err == nil && (res.Kind == "credential" || res.Kind == "destination") {
+			return true
+		}
+	}
+	return len(rt.Allow) > 0
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// Platform returns a short platform label.
+func Platform() string { return runtime.GOOS + "/" + runtime.GOARCH }

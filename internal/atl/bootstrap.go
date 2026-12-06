@@ -1,0 +1,401 @@
+package atl
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/installer"
+	"github.com/alexchwong/ai-trial-lab/internal/redact"
+	"github.com/alexchwong/ai-trial-lab/internal/registry"
+	"github.com/alexchwong/ai-trial-lab/internal/routes"
+	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
+	"github.com/alexchwong/ai-trial-lab/internal/store"
+)
+
+// BootPlan is shown to the owner before the OpenClaw bootstrap download.
+type BootPlan struct {
+	Repository     string   `json:"repository"`
+	Tag            string   `json:"tag"`
+	Digest         string   `json:"digest"`
+	DigestSource   string   `json:"digest_source"` // lock, or resolved_at_bootstrap
+	Platform       string   `json:"platform"`
+	DownloadBytes  *int64   `json:"download_bytes"`
+	LockQualified  bool     `json:"lock_qualified"`
+	LockNote       string   `json:"lock_note"`
+	StateLocations []string `json:"state_locations"`
+	Instances      []string `json:"instances"`
+}
+
+// BootRecord is persisted after a successful bootstrap.
+type BootRecord struct {
+	Image         string `json:"image"`
+	Digest        string `json:"digest"`
+	Version       string `json:"version"`
+	LockQualified bool   `json:"lock_qualified"`
+	At            string `json:"at"`
+}
+
+type bootState struct {
+	State string    `json:"state"` // not_started, planned, running, ready, failed
+	Plan  *BootPlan `json:"plan,omitempty"`
+	Error string    `json:"error,omitempty"`
+	Steps []string  `json:"steps"`
+}
+
+func (l *Lab) bootRecord() *BootRecord {
+	v, _, _ := l.S.GetSetting("bootstrap")
+	if v == "" {
+		return nil
+	}
+	var r BootRecord
+	if json.Unmarshal([]byte(v), &r) != nil {
+		return nil
+	}
+	return &r
+}
+
+// BootStatus reports engine readiness and bootstrap progress.
+func (l *Lab) BootStatus() map[string]any {
+	l.mu.RLock()
+	st := l.boot
+	l.mu.RUnlock()
+	rec := l.bootRecord()
+	if rec != nil && st.State != "running" {
+		st.State = "ready"
+	}
+	if st.State == "" {
+		st.State = "not_started"
+	}
+	return map[string]any{"engine": l.Probe(), "bootstrap": st, "record": rec, "data_location": l.Paths.Data, "config_location": l.Paths.Config}
+}
+
+// PlanBootstrap resolves the pinned OpenClaw image for the owner to approve.
+func (l *Lab) PlanBootstrap(ctx context.Context) (*BootPlan, error) {
+	pr := l.Eng.Probe(ctx)
+	l.mu.Lock()
+	l.probe = pr
+	l.mu.Unlock()
+	if !pr.Reachable || !pr.Local {
+		return nil, fmt.Errorf("the container engine is not ready: %s", strings.Join(pr.Problems, "; "))
+	}
+	lk := l.OC.Lock
+	p := &BootPlan{Repository: lk.Image.Repository, Tag: lk.Image.Tag, Platform: "linux/" + pr.Arch, LockQualified: lk.Qualified, LockNote: lk.Note,
+		StateLocations: []string{"engine volume atl_installer_state", l.Paths.Config},
+		Instances:      []string{"installer (research and proposals only); your personal OpenClaw is created later, only if you choose to"}}
+	ref, err := registry.Parse(lk.Image.Repository + ":" + lk.Image.Tag)
+	if err != nil {
+		return nil, err
+	}
+	if d := lk.Image.Digests["linux/"+pr.Arch]; d != nil && *d != "" {
+		p.Digest, p.DigestSource = *d, "lock"
+		ref.Digest = *d
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	res, rerr := l.Ops.Registry.Resolve(rctx, ref, "linux", pr.Arch)
+	switch {
+	case rerr == nil && p.Digest == "":
+		p.Digest, p.DigestSource = res.IndexDigest, "resolved_at_bootstrap"
+		n := res.CompressedBytes
+		p.DownloadBytes = &n
+	case rerr == nil:
+		n := res.CompressedBytes
+		p.DownloadBytes = &n
+	case p.Digest == "":
+		return nil, fmt.Errorf("could not resolve %s:%s from the registry: %v", lk.Image.Repository, lk.Image.Tag, rerr)
+	}
+	l.mu.Lock()
+	l.boot = bootState{State: "planned", Plan: p}
+	l.mu.Unlock()
+	return p, nil
+}
+
+// ApproveBootstrap pulls the approved digest and starts both instances.
+// It runs in the background; failures keep diagnostics and allow retry of
+// incomplete work (completed effects are detected and skipped).
+func (l *Lab) ApproveBootstrap(digest string, acknowledgeUnqualified bool) error {
+	l.mu.Lock()
+	plan := l.boot.Plan
+	if plan == nil || plan.Digest != digest || !strings.HasPrefix(digest, "sha256:") {
+		l.mu.Unlock()
+		return &apiError{Code: "digest_mismatch", Reason: "approve the digest shown in the current bootstrap plan", HTTP: 409}
+	}
+	if (!plan.LockQualified || plan.DigestSource != "lock") && !acknowledgeUnqualified {
+		l.mu.Unlock()
+		return &apiError{Code: "unqualified_lock", Reason: "this candidate does not ship a tested OpenClaw lock; the digest was resolved now. Acknowledge that explicitly to continue (qualification stays blocked)", HTTP: 409}
+	}
+	if l.boot.State == "running" {
+		l.mu.Unlock()
+		return &apiError{Code: "conflict", Reason: "bootstrap is already running", HTTP: 409}
+	}
+	l.boot.State, l.boot.Error, l.boot.Steps = "running", "", nil
+	l.mu.Unlock()
+	l.S.Audit("owner", "bootstrap.approve", digest, nil)
+	go l.runBootstrap(plan)
+	return nil
+}
+
+func (l *Lab) bootStep(s string) {
+	l.mu.Lock()
+	l.boot.Steps = append(l.boot.Steps, time.Now().UTC().Format(time.RFC3339)+" "+s)
+	l.mu.Unlock()
+}
+
+func (l *Lab) runBootstrap(plan *BootPlan) {
+	ctx, cancel := context.WithTimeout(l.ctx, 30*time.Minute)
+	defer cancel()
+	err := func() error {
+		ref := plan.Repository + "@" + plan.Digest
+		if _, _, err := l.Eng.ImageInfo(ctx, ref); err != nil {
+			l.bootStep("pulling " + ref)
+			if err := l.Eng.Pull(ctx, ref); err != nil {
+				return err
+			}
+		} else {
+			l.bootStep("image already present: " + ref)
+		}
+		if _, _, err := l.Eng.ImageInfo(ctx, ref); err != nil {
+			return errors.New("the pulled image could not be observed")
+		}
+		l.OC.Image = ref
+		// v1.4 §3: only the installer starts at bootstrap; the personal
+		// instance is opt-in and created on first explicit use.
+		l.bootStep("starting installer instance")
+		if err := l.OC.Ensure(ctx, installer.InstanceFor(installer.Installer), nil, "bootstrap"); err != nil {
+			return fmt.Errorf("installer instance: %w", err)
+		}
+		ver := l.OC.Version(ctx, installer.InstanceFor(installer.Installer))
+		rec := BootRecord{Image: ref, Digest: plan.Digest, Version: ver, LockQualified: plan.LockQualified, At: store.Now()}
+		b, _ := json.Marshal(rec)
+		_ = l.S.SetSetting("instance.installer.route", "", -1)
+		return l.S.SetSetting("bootstrap", string(b), -1)
+	}()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err != nil {
+		l.boot.State, l.boot.Error = "failed", redact.String(err.Error())
+		return
+	}
+	l.boot.State = "ready"
+}
+
+// CheckRoute runs the route preflight then an authorised minimal functional
+// call (a fixed harmless test turn) through the installer on exactly this
+// route, and records the evidence. It never selects a substitute.
+func (l *Lab) CheckRoute(ctx context.Context, id string) (routes.Route, error) {
+	r, err := l.Routes.Get(id)
+	if err != nil {
+		return r, err
+	}
+	if l.OC.Image == "" {
+		return r, &apiError{Code: "not_bootstrapped", Reason: "set up OpenClaw first", HTTP: 409}
+	}
+	pf := l.Routes.Check(id, "installer", false, true)
+	if !pf.OK {
+		return r, &apiError{Code: "route_blocked", Reason: strings.Join(pf.Reasons, "; "), HTTP: 403}
+	}
+	if r.Kind == routes.OpenRouter {
+		key, ok, _ := l.Secrets.Get(r.SecretName)
+		if !ok {
+			return r, &apiError{Code: "missing_key", Reason: "store the OpenRouter key first", HTTP: 409}
+		}
+		c, err := l.Routes.CheckOpenRouterKey(ctx, key)
+		if err != nil {
+			l.Routes.Record(id, "cap", "fail", err.Error(), routes.Failed)
+			return l.Routes.Get(id)
+		}
+		l.Routes.SetCap(id, c)
+		if !c.Verified {
+			l.Routes.Record(id, "cap", "fail", routes.ErrUncapped.Error(), routes.Failed)
+			return l.Routes.Get(id)
+		}
+	}
+	var res *installer.TurnResult
+	var turnErr error
+	if err := l.Ops.WithInstaller(ctx, r, "route-check", func() error {
+		res, turnErr = l.OC.Turn(ctx, installer.InstanceFor(installer.Installer), "atl-route-check-"+id, l.OC.ModelID(r.Kind, r.Model), 120*time.Second, l.OC.Lock.TestTurn)
+		return nil
+	}); err != nil {
+		l.Routes.Record(id, "config", "fail", err.Error(), routes.Failed)
+		return l.Routes.Get(id)
+	}
+	err = turnErr
+	if err != nil {
+		state := routes.Failed
+		if strings.Contains(strings.ToLower(err.Error()), "auth") || strings.Contains(strings.ToLower(err.Error()), "login") {
+			state = routes.NeedsSignIn
+		}
+		l.Routes.Record(id, "functional_call", "fail", err.Error(), state)
+		return l.Routes.Get(id)
+	}
+	if !strings.Contains(res.Text, l.OC.Lock.TestExpect) {
+		l.Routes.Record(id, "functional_call", "fail", "unexpected reply: "+clip(res.Text, 120), routes.Failed)
+		return l.Routes.Get(id)
+	}
+	// A successful response alone cannot establish subscription billing.
+	detail := "test turn answered on model " + l.OC.ModelID(r.Kind, r.Model)
+	if r.Kind == routes.ChatGPT || r.Kind == routes.Claude {
+		detail += "; billing basis not established by this call"
+	}
+	l.Routes.Record(id, "functional_call", "pass", detail, routes.Verified)
+	return l.Routes.Get(id)
+}
+
+// SignIn runs the route's supported app-owned login inside the installer
+// instance; the owner completes it on the provider's sign-in surface.
+func (l *Lab) SignIn(ctx context.Context, id string, out bool) (string, error) {
+	r, err := l.Routes.Get(id)
+	if err != nil {
+		return "", err
+	}
+	if l.OC.Image == "" {
+		return "", &apiError{Code: "not_bootstrapped", Reason: "set up OpenClaw first", HTTP: 409}
+	}
+	argv := l.OC.Lock.LoginArgv[r.Kind]
+	kind := "sign_in"
+	if out {
+		argv, kind = l.OC.Lock.LogoutArgv[r.Kind], "revocation"
+	}
+	var text string
+	var code int
+	if werr := l.Ops.WithInstaller(ctx, r, "sign-in", func() error {
+		text, code, err = l.OC.Interactive(ctx, installer.InstanceFor(installer.Installer), argv)
+		return nil
+	}); werr != nil {
+		return "", werr
+	}
+	result := "pass"
+	if err != nil || code != 0 {
+		result = "fail"
+	}
+	detail := fmt.Sprintf("exit %d", code)
+	if out {
+		detail += "; local sign-in removed=" + fmt.Sprint(result == "pass") + "; provider-side revocation not confirmed"
+	}
+	conn := ""
+	if out && result == "pass" {
+		conn = routes.NeedsSignIn
+	}
+	l.Routes.Record(id, kind, result, detail, conn)
+	if err != nil {
+		return text, err
+	}
+	return text, nil
+}
+
+// DisableRoute blocks model work on a route immediately, stops affected
+// consumers and reconfigures them without the route's access.
+func (l *Lab) DisableRoute(ctx context.Context, id string) (map[string]any, error) {
+	r, err := l.Routes.Enable(id, false)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"route": r}
+	for _, name := range []string{installer.Installer, installer.Personal} {
+		cur, _, _ := l.S.GetSetting("instance." + name + ".route")
+		if strings.HasPrefix(cur, id+"@") {
+			unlock := l.Ops.LockInstaller()
+			err := l.OC.Ensure(ctx, installer.InstanceFor(name), nil, "route-disable")
+			unlock()
+			_ = l.S.SetSetting("instance."+name+".route", "", -1)
+			out[name+"_local_access_removed"] = err == nil
+		}
+	}
+	affected := []string{}
+	apps, _ := l.S.DB.Query("SELECT id FROM app WHERE management_kind='managed' AND state='ready'")
+	for _, a := range apps {
+		gs, _ := l.Reg.Grants(a.Str("id"), "", "committed")
+		for _, g := range gs {
+			if g.ResourceID == "res_cred_"+id {
+				if _, err := l.Ops.Lifecycle(a.Str("id"), "stop", "route-disable-"+id+"-"+a.Str("id")+"-"+fmt.Sprint(time.Now().UnixNano())); err == nil {
+					affected = append(affected, a.Str("id"))
+				}
+				_, _ = l.Reg.RevokeGrant(g.ID)
+			}
+		}
+	}
+	out["stopped_apps"] = affected
+	out["provider_side_revocation"] = "not confirmed: revoke the key or sign out at the provider to be certain"
+	if r.Kind == routes.OpenRouter && r.SecretName != "" {
+		_ = l.Secrets.Delete(r.SecretName)
+		out["local_key_deleted"] = true
+	}
+	return out, nil
+}
+
+// PersonalStatus reports whether the opt-in personal instance exists.
+//
+// A personal instance left by an earlier build (which created it at
+// bootstrap) is recognised as already created, without starting it
+// (audit 6a39fbb L7).
+func (l *Lab) PersonalStatus(ctx context.Context) map[string]any {
+	v, _, _ := l.S.GetSetting("instance.personal.created")
+	if v != "true" {
+		inst := installer.InstanceFor(installer.Personal)
+		if cs, err := l.Eng.Inspect(ctx, inst.Container); err == nil && len(cs) == 1 {
+			_ = l.S.SetSetting("instance.personal.created", "true", -1)
+			l.S.Audit("supervisor", "personal.reconciled_existing", inst.Container, map[string]any{"running": cs[0].Running})
+			v = "true"
+		}
+	}
+	route, _, _ := l.S.GetSetting("instance.personal.route")
+	return map[string]any{"created": v == "true", "route": strings.SplitN(route, "@", 2)[0],
+		"creates": []string{"engine volume atl_personal_state", "network atl_app_personal", "a loopback-only web UI"}}
+}
+
+// ConfigurePersonal creates (on first use, only with explicit approval) or
+// reconfigures the personal OpenClaw with a route and publishes its UI on
+// loopback.
+func (l *Lab) ConfigurePersonal(ctx context.Context, routeID string, approveCreate bool) (string, error) {
+	if v, _, _ := l.S.GetSetting("instance.personal.created"); v != "true" && !approveCreate {
+		return "", &apiError{Code: "approval_required", Reason: "creating your personal OpenClaw needs your approval: it adds its own state volume, network and a loopback-only web UI", HTTP: 409}
+	}
+	r, err := l.Routes.Get(routeID)
+	if err != nil {
+		return "", err
+	}
+	pf := l.Routes.Check(routeID, "personal", false, false)
+	if !pf.OK {
+		return "", &apiError{Code: "route_blocked", Reason: strings.Join(pf.Reasons, "; "), HTTP: 403}
+	}
+	rc, err := l.Ops.RouteConfig(r)
+	if err != nil {
+		return "", err
+	}
+	inst := installer.InstanceFor(installer.Personal)
+	if err := l.OC.Ensure(ctx, inst, rc, "personal"); err != nil {
+		return "", err
+	}
+	_ = l.S.SetSetting("instance.personal.route", r.ID+"@"+fmt.Sprint(r.Version), -1)
+	if err := l.S.SetSetting("instance.personal.created", "true", -1); err != nil {
+		return "", err
+	}
+	return l.publishPersonal(ctx)
+}
+
+func (l *Lab) publishPersonal(ctx context.Context) (string, error) {
+	hp := 0
+	if v, _, _ := l.S.GetSetting("port:personal:web"); v != "" {
+		fmt.Sscan(v, &hp)
+	} else {
+		hp = 40900
+		_ = l.S.SetSetting("port:personal:web", fmt.Sprint(hp), 0)
+	}
+	if err := l.SB.EnsurePublish(ctx, installer.Personal, "personal", "web", "openclaw", l.OC.Lock.GatewayPort, hp); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/", hp), nil
+}
+
+var _ = sandbox.AppNetwork
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}

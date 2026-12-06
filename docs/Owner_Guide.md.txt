@@ -1,0 +1,93 @@
+# AI Trial Lab 0.1.0 — User guide
+
+This guide walks through one complete trial: set up, connect a model, install an app you name,
+use it, share a file and remove it. Each step shows what the screen looks like.
+
+## 1. Download and open
+
+Extract the archive into a folder you will keep and double-click **Start AI Lab**.
+Your browser opens the lab at `lab.localhost`. Opening it again later reconnects to the same lab.
+
+    +--------------------------------------------------------------+
+    | AI Trial Lab   [My apps] [Discover] [Workspace] [Settings]   |
+    |--------------------------------------------------------------|
+    | Set up AI Trial Lab                                          |
+    |  Container engine:  Docker Engine 29.x is ready              |
+    |  OpenClaw (installer and your personal assistant)            |
+    |  [Prepare download]                                          |
+    +--------------------------------------------------------------+
+
+Press **Prepare download**. ATL shows the OpenClaw image, its digest, the download size and where
+state is kept. If the shipped lock is not yet qualified, a notice says so. Press
+**Approve download and start OpenClaw**. This starts the installer only; no model is contacted during
+setup. Your own personal OpenClaw assistant is optional: create it later from **My apps** if you want it.
+
+## 2. Connect a model route
+
+Open **Settings** and add a route:
+
+    +--------------------------------------------------------------+
+    | ChatGPT subscription   [disabled] [not_checked]              |
+    | Billing: ChatGPT subscription (plan usage limits)            |
+    | [Sign in with provider] [installer v] [Approve consumer]     |
+    | [Check connection] [Enable]                                  |
+    +--------------------------------------------------------------+
+
+1. **Sign in with provider** (subscriptions) and follow the instructions on the provider's own page,
+   or for OpenRouter paste a key that has a spending cap.
+2. Choose `installer` and press **Approve consumer**.
+3. **Check connection** sends one harmless test message on exactly this route.
+4. **Enable**. Nothing is ever charged to another route; if this one fails, work stops and says why.
+
+## 3. Install one app
+
+Open **Discover**, pick a suggestion or press **Assess any app** and enter a name or its official URL.
+Describe what you want to do and one concrete check, for example *GET /* → *HTTP 200 containing the
+app name*. Offer only the folders you want it to see.
+
+The installer reads the official page and replies in **My apps → Installer conversation**:
+
+    +--------------------------------------------------------------+
+    | Plan revision 1 — awaiting your approval                     |
+    |  Installer route: ChatGPT — subscription                     |
+    |  Download / installed size: 45 MB / 120 MB                   |
+    |  Grants:  Inputs [folder] read · data volume read_write      |
+    |           Publish "web" on 127.0.0.1                         |
+    |  Test plan: [mandatory] echo: GET / → HTTP 200 ...           |
+    |  [x] I accept these disclosed unknowns                       |
+    |  [Approve revision 1]    Digest sha256:…                     |
+    +--------------------------------------------------------------+
+
+If the request involves a private folder or a private app and your installer route is a cloud
+subscription, nothing is sent until you have read the exact text and pressed **Release exactly this
+content**. To leave something out, send a revised message instead, or cancel.
+
+Approve only if every grant makes sense. To change something, write a message and tick
+*This changes what I want*; you will get a new revision. **Cancel** stops everything at once.
+
+ATL then downloads, creates the container, checks the running container against what you approved
+and runs your check. The app is marked **ready** only if that check passes.
+
+## 4. Use it
+
+Press **Open**. Web apps open on `127.0.0.1` only. API apps show their endpoint; command-line apps
+offer **Run**, which runs the command their verification exercised and shows its output. Private apps open in ATL's own view, which offers
+only the actions the app's verification demonstrated (for example a chat endpoint); the reply appears
+as plain text. If none was demonstrated, the view says so.
+
+## 5. Share a file
+
+In **Workspace → Copy files between folders**, list the source files, tick the ones to copy and press
+**Preview copy**. The preview names every file, the destination, every app that can read it and any
+renamed file (existing files are never overwritten). Confirm to copy exactly those bytes.
+
+## 6. Stop or remove
+
+**Stop** and **Remove (keep data)** work even if every model route is disabled. Removal keeps the
+app's data and outputs; **Delete retained data** shows the exact volumes first.
+
+## If something goes wrong
+
+- The failing step and its redacted error appear in the operation's **Progress** section.
+- After a restart, interrupted work shows **Resume**, **Clean up** or **Retry** only when safe.
+- **Settings → Export redacted diagnostics** produces a report without credentials, prompts or private data.
