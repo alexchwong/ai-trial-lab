@@ -273,6 +273,9 @@ observed_version=?, prior_manifest_json=?, runtime_json=?, prior_runtime_json=?,
 			}
 		}
 	}
+	if st.prior != nil {
+		m.relinkConsumers(ctx, st.op.AppID)
+	}
 	// Remove the replaced runtime only after the new one is committed.
 	if st.prior != nil && st.prior.ContainerID != "" && st.prior.ContainerID != st.rt.ContainerID {
 		cctx, cancel := context.WithTimeout(context.Background(), time.Minute)

@@ -492,7 +492,7 @@ func (m *Manager) ensureInstallerRoute(ctx context.Context, inst string, route r
 		if err != nil {
 			return err
 		}
-		want += "|" + rc.Link.Provider + "|" + rc.Endpoint
+		want += "|" + rc.Link.Provider + "|" + rc.Link.Target + "|" + rc.Endpoint
 	}
 	if cur, _, _ := m.S.GetSetting(key); cur == want {
 		return nil
@@ -564,8 +564,12 @@ func (m *Manager) PrivateRouteConfig(ctx context.Context, route routes.Route) (*
 	_, res, _ := m.localEndpoint(route.Endpoint)
 	owner, _ := res.Detail["app_id"].(string)
 	host, port := splitHostPort(res.Location)
+	prt := m.runtimeOf(owner)
+	if prt == nil || prt.ContainerName == "" {
+		return nil, fmt.Errorf("the private endpoint's runtime is not recorded")
+	}
 	return &installer.RouteConfig{RouteID: route.ID, Kind: route.Kind, Model: route.Model, Endpoint: route.Endpoint,
-		Link: &installer.Link{Provider: owner, ProviderAlias: host, Port: port}}, nil
+		Link: &installer.Link{Provider: owner, ProviderAlias: host, Target: prt.ContainerName, Port: port}}, nil
 }
 
 // RouteConfig resolves a route's credential and egress allowlist.

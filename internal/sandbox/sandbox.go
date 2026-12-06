@@ -136,9 +136,10 @@ func (s *Sandbox) EnsurePublish(ctx context.Context, subject, op, portName, serv
 // relay attached only to the consumer's and the provider's internal app
 // networks. On the consumer network it answers to the provider's unique
 // alias, so the consumer uses the provider's ordinary address; it accepts
-// only the consumer's own address and dials only the provider's alias inside
-// the provider network. It is never attached to an external network.
-func (s *Sandbox) EnsureLink(ctx context.Context, consumer, consumerAlias, provider, providerAlias string, port int, op string) error {
+// only the consumer's own address and dials only the provider's container
+// (providerTarget, a name the relay itself does not carry) inside the
+// provider network. It is never attached to an external network.
+func (s *Sandbox) EnsureLink(ctx context.Context, consumer, consumerAlias, provider, providerAlias, providerTarget string, port int, op string) error {
 	name := ContainerName(consumer, "link_"+provider)
 	_ = s.E.Remove(ctx, name)
 	if err := s.EnsureAppNetwork(ctx, consumer); err != nil {
@@ -152,7 +153,7 @@ func (s *Sandbox) EnsureLink(ctx context.Context, consumer, consumerAlias, provi
 	if err != nil {
 		return err
 	}
-	argv := []string{"relay", "--peer", consumerAlias, "--to", providerAlias, "--port", strconv.Itoa(port)}
+	argv := []string{"relay", "--peer", consumerAlias, "--to", providerTarget, "--port", strconv.Itoa(port)}
 	for _, c := range from {
 		argv = append(argv, "--listen-cidr", c)
 	}

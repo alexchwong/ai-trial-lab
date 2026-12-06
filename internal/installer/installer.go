@@ -121,7 +121,8 @@ type RouteConfig struct {
 // Link names the provider endpoint a private local link reaches.
 type Link struct {
 	Provider      string
-	ProviderAlias string
+	ProviderAlias string // the address the consumer uses
+	Target        string // the provider's container name (dialled by the relay)
 	Port          int
 }
 
@@ -188,7 +189,7 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 		if inst.Name != PrivateInstaller {
 			return errors.New("only the private installer reaches a local endpoint over a private link")
 		}
-		if err := a.SB.EnsureLink(ctx, inst.Name, inst.UniqueAlias(), rc.Link.Provider, rc.Link.ProviderAlias, rc.Link.Port, op); err != nil {
+		if err := a.SB.EnsureLink(ctx, inst.Name, inst.UniqueAlias(), rc.Link.Provider, rc.Link.ProviderAlias, rc.Link.Target, rc.Link.Port, op); err != nil {
 			return err
 		}
 	}

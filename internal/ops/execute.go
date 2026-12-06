@@ -646,7 +646,11 @@ func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) erro
 		if err := m.linkEligible(ctx, l); err != nil {
 			return fmt.Errorf("private link to %s refused: %v", l.ProviderAlias, err)
 		}
-		if err := m.SB.EnsureLink(ctx, app, resources.UniqueAlias(app, rt.ServiceID), l.Provider, l.ProviderAlias, l.Port, op); err != nil {
+		prt := m.runtimeOf(l.Provider)
+		if prt == nil || prt.ContainerName == "" {
+			return fmt.Errorf("private link to %s refused: the provider's runtime is not recorded", l.ProviderAlias)
+		}
+		if err := m.SB.EnsureLink(ctx, app, resources.UniqueAlias(app, rt.ServiceID), l.Provider, l.ProviderAlias, prt.ContainerName, l.Port, op); err != nil {
 			return err
 		}
 	}

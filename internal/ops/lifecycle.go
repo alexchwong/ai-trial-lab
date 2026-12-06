@@ -247,6 +247,37 @@ func (m *Manager) linkShallow(l Link) error {
 	return nil
 }
 
+// relinkConsumers re-creates the relays of running private consumers after a
+// provider's runtime was replaced (update, reinstall, reconfiguration), so
+// each relay dials the provider's current container. A consumer whose link
+// can no longer be made is stopped (fail closed).
+func (m *Manager) relinkConsumers(ctx context.Context, provider string) {
+	_ = m.SB.RemoveLinksTo(ctx, provider)
+	rows, err := m.S.DB.Query("SELECT id FROM app WHERE management_kind='managed' AND state='ready' AND private=1 AND id<>?", provider)
+	if err != nil {
+		return
+	}
+	prt := m.runtimeOf(provider)
+	for _, r := range rows {
+		rt := m.runtimeOf(r.Str("id"))
+		if rt == nil {
+			continue
+		}
+		for _, l := range rt.Links {
+			if l.Provider != provider {
+				continue
+			}
+			err := m.linkEligible(ctx, l)
+			if err == nil && prt != nil {
+				err = m.SB.EnsureLink(ctx, r.Str("id"), resources.UniqueAlias(r.Str("id"), rt.ServiceID), provider, l.ProviderAlias, prt.ContainerName, l.Port, "relink")
+			}
+			if err != nil {
+				_, _ = m.Lifecycle(r.Str("id"), "stop", "relink-"+provider+"-"+r.Str("id")+"-"+fmt.Sprint(time.Now().UnixNano()))
+			}
+		}
+	}
+}
+
 // linkEligible is linkShallow plus the provider's observed eligibility.
 func (m *Manager) linkEligible(ctx context.Context, l Link) error {
 	if err := m.linkShallow(l); err != nil {
