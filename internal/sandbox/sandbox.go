@@ -132,9 +132,75 @@ func (s *Sandbox) EnsurePublish(ctx context.Context, subject, op, portName, serv
 	return s.E.Start(ctx, id)
 }
 
-// RemoveAuxiliary removes the subject's egress proxy and forwarders.
+// EnsureLink creates a private local link (amendment §3): a fixed-target
+// relay attached only to the consumer's and the provider's internal app
+// networks. On the consumer network it answers to the provider's unique
+// alias, so the consumer uses the provider's ordinary address; it accepts
+// only the consumer's own address and dials only the provider's alias inside
+// the provider network. It is never attached to an external network.
+func (s *Sandbox) EnsureLink(ctx context.Context, consumer, consumerAlias, provider, providerAlias string, port int, op string) error {
+	name := ContainerName(consumer, "link_"+provider)
+	_ = s.E.Remove(ctx, name)
+	if err := s.EnsureAppNetwork(ctx, consumer); err != nil {
+		return err
+	}
+	from, err := s.E.NetworkSubnets(ctx, AppNetwork(consumer))
+	if err != nil {
+		return err
+	}
+	to, err := s.E.NetworkSubnets(ctx, AppNetwork(provider))
+	if err != nil {
+		return err
+	}
+	argv := []string{"relay", "--peer", consumerAlias, "--to", providerAlias, "--port", strconv.Itoa(port)}
+	for _, c := range from {
+		argv = append(argv, "--listen-cidr", c)
+	}
+	for _, c := range to {
+		argv = append(argv, "--to-cidr", c)
+	}
+	l := labels(consumer, "link", op)
+	l[engine.LabelProvider] = provider
+	spec := &engine.Spec{Name: name, Image: s.HelperImage, Argv: argv, Network: AppNetwork(consumer), Aliases: []string{providerAlias},
+		ExtraNetworks: []string{AppNetwork(provider)}, MemoryBytes: 32 << 20, PidsLimit: 32, TmpfsBytes: 1 << 20, Labels: l}
+	id, err := s.E.Create(ctx, spec, "")
+	if err != nil {
+		return err
+	}
+	return s.E.Start(ctx, id)
+}
+
+// RemoveLinksTo removes every link relay that reaches a provider.
+func (s *Sandbox) RemoveLinksTo(ctx context.Context, provider string) error {
+	ids, err := s.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelRole: "link", engine.LabelProvider: provider})
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := s.E.Remove(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RemoveAuxiliaryRole removes the subject's helpers of one role.
+func (s *Sandbox) RemoveAuxiliaryRole(ctx context.Context, subject, role string) error {
+	ids, err := s.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelApp: subject, engine.LabelRole: role})
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := s.E.Remove(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RemoveAuxiliary removes the subject's egress proxy, forwarders and links.
 func (s *Sandbox) RemoveAuxiliary(ctx context.Context, subject string) error {
-	for _, role := range []string{"egress", "publish"} {
+	for _, role := range []string{"egress", "publish", "link"} {
 		ids, err := s.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelApp: subject, engine.LabelRole: role})
 		if err != nil {
 			return err

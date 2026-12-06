@@ -216,8 +216,9 @@ func (l *Lab) CheckRoute(ctx context.Context, id string) (routes.Route, error) {
 	}
 	var res *installer.TurnResult
 	var turnErr error
-	if err := l.Ops.WithInstaller(ctx, r, "route-check", func() error {
-		res, turnErr = l.OC.Turn(ctx, installer.InstanceFor(installer.Installer), "atl-route-check-"+id, l.OC.ModelID(r.Kind, r.Model), 120*time.Second, l.OC.Lock.TestTurn)
+	inst := l.Ops.InstallerForRoute(r)
+	if err := l.Ops.WithInstallerFor(ctx, inst, r, "route-check", func() error {
+		res, turnErr = l.OC.Turn(ctx, installer.InstanceFor(inst), "atl-route-check-"+id, l.OC.ModelID(r.Kind, r.Model), 120*time.Second, l.OC.Lock.TestTurn)
 		return nil
 	}); err != nil {
 		l.Routes.Record(id, "config", "fail", err.Error(), routes.Failed)
@@ -295,7 +296,7 @@ func (l *Lab) DisableRoute(ctx context.Context, id string) (map[string]any, erro
 		return nil, err
 	}
 	out := map[string]any{"route": r}
-	for _, name := range []string{installer.Installer, installer.Personal} {
+	for _, name := range []string{installer.Installer, installer.PrivateInstaller, installer.Personal} {
 		cur, _, _ := l.S.GetSetting("instance." + name + ".route")
 		if strings.HasPrefix(cur, id+"@") {
 			unlock := l.Ops.LockInstaller()

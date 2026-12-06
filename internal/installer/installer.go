@@ -83,6 +83,12 @@ func LoadLock() (*Lock, error) {
 const (
 	Installer = "installer"
 	Personal  = "personal"
+	// PrivateInstaller is the dedicated local-only installer identity for
+	// private planning, configuration and repair (amendment §3). Its state
+	// volume, network and sessions are separate from the Cloud installer's;
+	// it never has egress or cloud credentials and reaches only an approved
+	// local endpoint over a private link.
+	PrivateInstaller = "privinstaller"
 )
 
 // Instance is one running OpenClaw.
@@ -107,7 +113,20 @@ type RouteConfig struct {
 	Endpoint   string          // local route
 	Credential string          // secret value, injected as env only
 	Allow      []sandbox.Allow // egress allowlist for this route
+	// Link, for the private installer, is the private local link to the
+	// approved local endpoint (no egress proxy is created).
+	Link *Link
 }
+
+// Link names the provider endpoint a private local link reaches.
+type Link struct {
+	Provider      string
+	ProviderAlias string
+	Port          int
+}
+
+// UniqueAlias is an instance's own DNS name on its network (link peers).
+func (i Instance) UniqueAlias() string { return "atl-" + i.Name }
 
 // Adapter drives OpenClaw instances through the engine.
 type Adapter struct {
@@ -147,6 +166,9 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 		env[k] = v
 	}
 	var allow []sandbox.Allow
+	if inst.Name == PrivateInstaller && rc != nil && (rc.Credential != "" || len(rc.Allow) > 0) {
+		return errors.New("the private installer cannot hold cloud credentials or egress")
+	}
 	if rc != nil {
 		if k := a.Lock.CredentialEnv[rc.Kind]; k != "" && rc.Credential != "" {
 			env[k] = rc.Credential
@@ -161,8 +183,17 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 	if err := a.SB.EnsureEgress(ctx, inst.Name, op, allow); err != nil {
 		return err
 	}
+	_ = a.SB.RemoveAuxiliaryRole(ctx, inst.Name, "link")
+	if rc != nil && rc.Link != nil {
+		if inst.Name != PrivateInstaller {
+			return errors.New("only the private installer reaches a local endpoint over a private link")
+		}
+		if err := a.SB.EnsureLink(ctx, inst.Name, inst.UniqueAlias(), rc.Link.Provider, rc.Link.ProviderAlias, rc.Link.Port, op); err != nil {
+			return err
+		}
+	}
 	spec := &engine.Spec{Name: inst.Container, Image: a.Image, Argv: a.Lock.GatewayArgv, Env: env, Network: inst.Network,
-		Aliases: []string{"openclaw"}, Volumes: []engine.VolumeMount{{Name: inst.Volume, Target: a.Lock.StateTarget}},
+		Aliases: []string{"openclaw", inst.UniqueAlias()}, Volumes: []engine.VolumeMount{{Name: inst.Volume, Target: a.Lock.StateTarget}},
 		MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: 512 << 20, Labels: lbl}
 	id, err := a.E.Create(ctx, spec, a.EnvDir+"/"+inst.Name+".env")
 	if err != nil {
@@ -171,7 +202,7 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 	if err := a.E.Start(ctx, id); err != nil {
 		return err
 	}
-	cfg := a.Lock.InstallerConfig
+	cfg := append([]ConfigEntry{}, a.Lock.InstallerConfig...)
 	if inst.Name == Personal {
 		cfg = a.Lock.PersonalConfig
 	}

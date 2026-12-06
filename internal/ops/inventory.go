@@ -462,7 +462,7 @@ func (m *Manager) helperImage(ref string) bool {
 }
 
 // LabelProvider marks a link relay with the provider app it reaches.
-const LabelProvider = "atl.provider"
+const LabelProvider = engine.LabelProvider
 
 // ---------------------------------------------------------------------
 // Previews and admission
@@ -476,6 +476,7 @@ type Preview struct {
 	ExpiresAt string         `json:"expires_at"`
 	Inventory *Inventory     `json:"inventory,omitempty"`
 	Reinstall *ReinstallPlan `json:"reinstall,omitempty"`
+	Privatize *PrivatizePlan `json:"privatize,omitempty"`
 	Note      string         `json:"note"`
 }
 
@@ -506,6 +507,13 @@ func (m *Manager) PreviewLifecycle(ctx context.Context, appID, action string) (*
 		}
 		p.Reinstall, p.Digest = plan, plan.Digest()
 		p.Note = "Reinstall recreates the app from its recorded digest and attaches its original data. Nothing newer is substituted."
+	case ActMakePrivate:
+		plan, err := m.planPrivatize(ctx, appID)
+		if err != nil {
+			return nil, err
+		}
+		p.Privatize, p.Digest = plan, plan.Digest()
+		p.Note = "The service is stopped, its external destinations, credentials, host publication and cloud-capable consumers are revoked, and it is recreated on its internal network. It becomes eligible only after private verification passes."
 	default:
 		return nil, errf(400, "malformed", false, "no preview for action %s", action)
 	}
@@ -574,6 +582,15 @@ func (m *Manager) ConfirmLifecycle(ctx context.Context, previewID, digest, idemK
 			return nil, err
 		}
 		cur = inv.Digest()
+	case ActMakePrivate:
+		plan, err := m.planPrivatize(ctx, p.AppID)
+		if err != nil {
+			return nil, err
+		}
+		if len(plan.Blocked) > 0 {
+			return nil, errf(409, "privatize_blocked", false, "%s", strings.Join(plan.Blocked, "; "))
+		}
+		cur = plan.Digest()
 	default:
 		inv, err := m.Inventory(ctx, p.AppID, p.Action)
 		if err != nil {

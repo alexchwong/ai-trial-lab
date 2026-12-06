@@ -476,7 +476,7 @@ func (m *Manager) Message(opID, body string, revise bool) (*Op, error) {
 		r, _ := tx.QueryRow("SELECT state, current_step FROM operation WHERE id=?", opID)
 		st := r.Str("state")
 		cur := r.Str("current_step")
-		awaitingOwner := st == Researching && (cur == "awaiting_owner" || cur == "awaiting_release")
+		awaitingOwner := st == Researching && cur == "awaiting_owner"
 		if revise || awaitingOwner {
 			switch st {
 			case AwaitingApproval, Researching:

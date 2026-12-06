@@ -144,6 +144,13 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		switch args[1] {
 		case "inspect":
 			if f.Networks[args[len(args)-1]] {
+				if strings.Contains(strings.Join(args, " "), "IPAM") {
+					h := 0
+					for _, ch := range args[len(args)-1] {
+						h = (h*31 + int(ch)) % 65000
+					}
+					return []byte(fmt.Sprintf("172.%d.%d.0/24 ", 16+h%15, h%250)), nil, nil
+				}
 				return []byte(args[len(args)-1]), nil, nil
 			}
 			return nil, nil, errors.New("Error: No such network: " + args[len(args)-1])

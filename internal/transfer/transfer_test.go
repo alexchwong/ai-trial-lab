@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,7 +21,7 @@ func setup(t *testing.T) (*Manager, resources.Resource, resources.Resource) {
 	for _, d := range []string{"src", "dst", "stage"} {
 		os.MkdirAll(filepath.Join(dir, d), 0o755)
 	}
-	src, _ := reg.RegisterFolder("Private", filepath.Join(dir, "src"), "private", "owner")
+	src, _ := reg.RegisterFolder("Notes", filepath.Join(dir, "src"), "normal", "owner")
 	dst, _ := reg.RegisterFolder("Share", filepath.Join(dir, "dst"), "normal", "owner")
 	os.WriteFile(filepath.Join(dir, "src", "a.txt"), []byte("hello"), 0o644)
 	os.WriteFile(filepath.Join(dir, "dst", "a.txt"), []byte("existing"), 0o644)
@@ -35,7 +36,7 @@ func TestPreviewConfirmCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.Disclosure || len(p.Recipients) != 1 || p.Items[0].Dest != "a (1).txt" || !p.Items[0].Renamed {
+	if p.Private || len(p.Recipients) != 1 || p.Items[0].Dest != "a (1).txt" || !p.Items[0].Renamed {
 		t.Fatalf("%+v", p)
 	}
 	if _, err := m.Confirm(p.ID, "sha256:wrong"); err != ErrInvalid {
@@ -81,5 +82,35 @@ func TestSafeJoin(t *testing.T) {
 	}
 	if _, err := SafeJoin(root, "sub/ok.txt"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Amendment §3: private content never reaches a Cloud recipient or a
+// non-private folder; copies between verified private recipients work.
+func TestPrivateToCloudCopyRefused(t *testing.T) {
+	m, _, dst := setup(t)
+	dir := filepath.Dir(dst.Location)
+	os.MkdirAll(filepath.Join(dir, "psrc"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "pdst"), 0o755)
+	os.WriteFile(filepath.Join(dir, "psrc", "p.txt"), []byte("canary"), 0o644)
+	psrc, _ := m.Reg.RegisterFolder("Private", filepath.Join(dir, "psrc"), "private", "owner")
+	pdst, _ := m.Reg.RegisterFolder("Private out", filepath.Join(dir, "pdst"), "private", "owner")
+	if _, err := m.NewPreview(psrc.ID, dst.ID, []string{"p.txt"}); !errors.Is(err, ErrPrivate) {
+		t.Fatalf("private to a normal folder with a cloud recipient: %v", err)
+	}
+	now := store.Now()
+	m.S.DB.Exec(`INSERT INTO grant_(id,resource_id,subject,mode,scope,state,created_at,updated_at) VALUES('gp',?,'app_priv','read','runtime','committed',?,?)`, pdst.ID, now, now)
+	m.PrivateApp = func(a string) bool { return a == "app_priv" }
+	p, err := m.NewPreview(psrc.ID, pdst.ID, []string{"p.txt"})
+	if err != nil || !p.Private {
+		t.Fatalf("private to private: %v", err)
+	}
+	// A cloud-capable recipient appearing later refuses the copy at confirm.
+	m.S.DB.Exec(`INSERT INTO grant_(id,resource_id,subject,mode,scope,state,created_at,updated_at) VALUES('gc',?,'app_cloud','read','runtime','committed',?,?)`, pdst.ID, now, now)
+	if _, err := m.Confirm(p.ID, p.Digest); err == nil {
+		t.Fatal("copy to a newly cloud-capable recipient allowed")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "pdst", "p.txt")); len(b) != 0 {
+		t.Fatal("private content copied")
 	}
 }

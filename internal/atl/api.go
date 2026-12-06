@@ -168,17 +168,9 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		return l.operationView(r.PathValue("id"))
 	})
+	// Amendment §3: private context is never released to a cloud installer.
 	h("POST "+p+"/operations/{id}/release", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		var b struct {
-			Digest string `json:"digest"`
-		}
-		if err := decode(r, &b); err != nil {
-			return nil, err
-		}
-		if _, err := l.Ops.ApproveRelease(r.PathValue("id"), b.Digest); err != nil {
-			return nil, err
-		}
-		return l.operationView(r.PathValue("id"))
+		return nil, &apiError{Code: "unsupported_action", Reason: "private content is never released to a cloud installer; private planning uses the local private installer", HTTP: 422}
 	})
 	h("POST "+p+"/operations/{id}/observe", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b ops.ObserveBody
@@ -328,16 +320,13 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		return map[string]any{"operation_id": op.ID, "state": op.State}, nil
 	})
-	h("GET "+p+"/apps/{id}/private/capabilities", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return l.Ops.PrivateCapabilities(r.PathValue("id"))
-	})
-	h("POST "+p+"/apps/{id}/private/chat", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		var b PrivateChat
-		if err := decode(r, &b); err != nil {
-			return nil, err
-		}
-		return l.PrivateChat(r.Context(), r.PathValue("id"), b)
-	})
+	// Amendment §4: the generic chat action was removed; stale clients get
+	// an explicit unsupported-action response.
+	for _, path := range []string{"GET " + p + "/apps/{id}/private/capabilities", "POST " + p + "/apps/{id}/private/chat"} {
+		h(path, func(w http.ResponseWriter, r *http.Request) (any, error) {
+			return nil, &apiError{Code: "unsupported_action", Reason: "the generic private chat was removed; open the app's own interface with Open", HTTP: 422}
+		})
+	}
 	h("POST "+p+"/personal/configure", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
 			RouteID       string `json:"route_id"`
@@ -639,8 +628,7 @@ func (l *Lab) operationView(id string) (any, error) {
 	effects, _ := l.Ops.Effects(id)
 	return map[string]any{"operation": op, "permitted_actions": permitted(op), "messages": msgs, "sources": srcs, "steps": stepView, "effects": effects,
 		"proposal": proposal, "unknowns": unknowns, "report": report, "installer_charges": charges, "poll_interval_ms": 1000,
-		"pending_release": l.Ops.PendingRelease(id),
-		"free_bytes":      l.Ops.Capacity()}, nil
+		"free_bytes": l.Ops.Capacity()}, nil
 }
 
 func permitted(op *ops.Op) []string {
@@ -648,9 +636,6 @@ func permitted(op *ops.Op) []string {
 	case ops.Researching:
 		if op.CurrentStep == "awaiting_owner" {
 			return []string{"message", "cancel"}
-		}
-		if op.CurrentStep == "awaiting_release" {
-			return []string{"release", "message", "cancel"}
 		}
 		return []string{"cancel"}
 	case ops.AwaitingApproval:
