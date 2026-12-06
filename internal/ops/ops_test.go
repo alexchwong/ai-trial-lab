@@ -169,7 +169,8 @@ func (h *harness) proposalJSON(prompt string, mutate func(p map[string]any)) str
 "checks":[{"id":"c1","feature":"echo","mandatory":true,"kind":"http","fixture":"GET /","expected":"HTTP 200 containing Hostname",
   "http":{"method":"GET","port_name":"web","path":"/","content_type":null,"body":null,"expect_status":200,"expect_body_contains":"Hostname"},"cli":null}],
 "retention":{"keep_data_on_remove":true,"persistent_data":[{"volume":"data","target":"/data","purpose":"state"}]},
-"recovery":{"rollback":"remove_new","irreversible_migration":false,"backup_resource_id":null}}`,
+"recovery":{"rollback":"remove_new","irreversible_migration":false,"backup_resource_id":null},
+"launch":{"interface":"web","service_id":"app","port_name":"web","path":"/","argv":null}}`,
 		rid, sid, h.base, imgDigest, h.inbox.ID, appID, h.inbox.ID, appID, appID)), &p)
 	if mutate != nil {
 		mutate(p)
@@ -745,5 +746,36 @@ func TestPrivateEligibilityObserved(t *testing.T) {
 	}
 	if _, err := h.m.PrivateEligible(context.Background(), op.AppID); err == nil || !strings.Contains(err.Error(), "cloud_capable") {
 		t.Fatalf("egress-attached app still eligible: %v", err)
+	}
+}
+
+// v1.4 §4: an install whose declared launch target is not exercised by a
+// passing check is not registered ready, even if the mandatory check passes.
+func TestUnexercisedLaunchTargetBlocksReady(t *testing.T) {
+	h := newHarness(t)
+	h.reply = func(p string) string {
+		return h.proposalJSON(p, func(pp map[string]any) {
+			pp["checks"] = append(pp["checks"].([]any), map[string]any{"id": "ui", "feature": "web UI", "mandatory": false, "kind": "http",
+				"fixture": "GET /ui", "expected": "HTTP 200", "cli": nil,
+				"http": map[string]any{"method": "GET", "port_name": "web", "path": "/ui", "content_type": nil, "body": nil, "expect_status": 200, "expect_body_contains": nil}})
+			pp["launch"].(map[string]any)["path"] = "/ui"
+		})
+	}
+	h.httpRes = func(argv []string) (string, int) {
+		if strings.Contains(strings.Join(argv, " "), ":80/ui") {
+			return `{"status":404,"body":"missing"}`, 0
+		}
+		return `{"status":200,"body":"Hostname: abc"}`, 0
+	}
+	op := h.create("k", nil)
+	op = h.waitState(op.ID, AwaitingApproval)
+	h.approve(op)
+	op = h.waitState(op.ID, Failed, Succeeded)
+	if op.State != Failed || !strings.Contains(op.Error.Reason, "verification") {
+		t.Fatalf("%s %+v", op.State, op.Error)
+	}
+	rep, _ := h.m.Report(op.ID)
+	if !strings.Contains(string(rep), "declared launch target") {
+		t.Fatalf("report does not explain the launch failure: %s", rep)
 	}
 }

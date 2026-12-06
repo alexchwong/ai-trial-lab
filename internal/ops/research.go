@@ -482,6 +482,8 @@ Rules: pin images by sha256 digest from the official registry; cite at least one
 in the inventory (or "new-volume:<name>" for app-private state declared in retention.persistent_data, "res_egress" with a destination host:port
 for each required download or API destination, "res_loopback" with destination=<port name> to let the owner open a web UI, and device resources
 for GPU access); use credential_ref for secrets; include every requested check unchanged and give http or cli probes; keep env values non-secret.
+Declare "launch": {"interface":"web|api|cli","service_id":...,"port_name":<port or null>,"path":<path or null>,"argv":<argv or null>}
+and include a check that exercises it (an http check on that port, and path for web; or a cli check running exactly that argv).
 Reply with exactly ONE JSON object and nothing else, one of:
 {"type":"proposal","proposal":{...atl.proposal/1...}}
 {"type":"clarification","question":"..."}

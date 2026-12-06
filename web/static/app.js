@@ -100,7 +100,6 @@ async function boot() {
   try {
     const s = await api("GET", "/session");
     state.csrf = s.csrf;
-    state.candidate = !!s.candidate_mode;
     document.getElementById("version").textContent = "v" + s.version + " · " + s.platform;
   } catch (e) {
     main().replaceChildren(status("Not signed in. Double-click Start AI Trial Lab to open the lab.", "bad"));
@@ -161,27 +160,37 @@ async function pageApps() {
   const m = main();
   m.replaceChildren(el("h2", {}, "My apps"), status("Loading…"));
   let apps, routes;
-  try { [apps, routes, state.resources] = await Promise.all([api("GET", "/apps"), api("GET", "/routes"), api("GET", "/resources")]); } catch (e) { m.replaceChildren(status(e.message, "bad")); return; }
+  let personal;
+  try { [apps, routes, state.resources, personal] = await Promise.all([api("GET", "/apps"), api("GET", "/routes"), api("GET", "/resources"), api("GET", "/personal")]); } catch (e) { m.replaceChildren(status(e.message, "bad")); return; }
   state.routes = routes;
   const list = el("div", {});
-  m.replaceChildren(el("h2", {}, "My apps"), personalCard(routes), list, el("div", { id: "op-panel" }));
+  m.replaceChildren(el("h2", {}, "My apps"), personalCard(routes, personal), list, el("div", { id: "op-panel" }));
   if (!apps.length) list.append(el("p", { class: "muted" }, "No apps yet. Use Discover to assess and install one."));
   for (const a of apps) list.append(appCard(a));
   if (state.openOp) showOperation(state.openOp);
 }
 
-function personalCard(routes) {
-  const c = el("section", { class: "card" }, el("h3", {}, "Personal OpenClaw"),
-    el("p", { class: "muted" }, "Your own assistant: separate state, credentials and network from the installer. Its conversations cannot use installer authority."));
-  const sel = el("select", {}, routes.filter(r => r.enabled).map(r => el("option", { value: r.id }, r.label + " — " + r.billing_basis)));
-  const btn = el("button", { type: "button", class: "primary" }, "Start and open");
-  btn.addEventListener("click", () => act(c, async () => {
-    const r = await api("POST", "/personal/configure", { route_id: sel.value });
-    window.open(r.url, "_blank", "noopener");
-    return r;
-  }, "Personal OpenClaw is running on this computer only."));
-  c.append(routes.some(r => r.enabled) ? el("div", { class: "row" }, field("Model route", sel, "Approve the route for consumer \"personal\" in Settings first."), btn)
-    : el("p", {}, "Enable a model route in Settings to use it."));
+function personalCard(routes, personal) {
+  const c = el("section", { class: "card" }, el("h3", {}, "Personal OpenClaw (optional)"),
+    el("p", { class: "muted" }, "Your own assistant, separate from the installer: its own state, credentials and network. Its conversations cannot use installer authority."));
+  const enabled = routes.filter(r => r.enabled);
+  if (!enabled.length) { c.append(el("p", {}, "Enable a model route in Settings to use it.")); return c; }
+  const sel = el("select", {}, enabled.map(r => el("option", { value: r.id }, r.label + " — " + r.billing_basis)));
+  const start = async approveCreate => {
+    const r = await act(c, () => api("POST", "/personal/configure", { route_id: sel.value, approve_create: approveCreate }), "Personal OpenClaw is running on this computer only.");
+    if (r) window.open(r.url, "_blank", "noopener");
+  };
+  if (personal && personal.created) {
+    c.append(el("div", { class: "row" }, field("Model route", sel, "Approve the route for consumer \"personal\" in Settings first."),
+      el("button", { type: "button", class: "primary", onclick: () => start(false) }, "Start and open")));
+  } else {
+    const create = el("button", { type: "button" }, "Create personal OpenClaw…");
+    create.addEventListener("click", () => dialog("Create your personal OpenClaw?", [
+      el("p", {}, "This is optional. ATL will create:"), el("ul", {}, (personal ? personal.creates : []).map(x => el("li", {}, x))),
+      field("Model route", sel, "Approve the route for consumer \"personal\" in Settings first.")],
+      [{ label: "Create and open", kind: "primary", run: () => start(true) }]));
+    c.append(el("p", {}, "Not created. Nothing runs for it until you choose to create it."), create);
+  }
   return c;
 }
 
@@ -520,7 +529,7 @@ async function pageSettings() {
   try { [routes, s] = await Promise.all([api("GET", "/routes"), api("GET", "/settings")]); } catch (e) { m.replaceChildren(status(e.message, "bad")); return; }
   m.replaceChildren(el("h2", {}, "Settings"), el("h3", {}, "Model routes"),
     el("p", { class: "muted" }, "Installer and app routes are configured separately. Nothing falls back to another route. Disabling a route blocks model work at once; local Stop and Remove keep working."),
-    ...routes.map(routeCard), newRoute(), policyCard(s), state.candidate ? await evidenceCard(routes) : null);
+    ...routes.map(routeCard), newRoute(), policyCard(s), await evidenceCard(routes));
 }
 
 function routeCard(r) {
@@ -573,11 +582,11 @@ function policyCard(s) {
   return c;
 }
 
-// Candidate builds only: evidence for a tester qualifying this candidate on
-// their configuration. Final builds keep diagnostics but not this card.
+// Qualification evidence for whoever is qualifying this build on their
+// configuration (spec v1.4 §9): checks describe the named app.
 async function evidenceCard(routes) {
   const apps = (await api("GET", "/apps").catch(() => [])).filter(a => a.management_kind === "managed" && a.state === "ready");
-  const c = el("section", { class: "card" }, el("h3", {}, "Candidate evidence (testers)"),
+  const c = el("section", { class: "card" }, el("h3", {}, "Run qualification"),
     el("p", { class: "muted" }, "Name the app you tested. Checks describe that app's requested features and observed results; accelerator checks apply only if it holds a device grant. Observations are bound to the app's runtime or route and to this candidate."));
   const app = el("select", {}, el("option", { value: "" }, "(no app tested yet)"), apps.map(a => el("option", { value: a.id }, a.name + " · " + a.id)));
   const adapter = el("select", {}, el("option", { value: "" }, "None (acceleration unverified)"), el("option", { value: "llama.cpp" }, "llama.cpp server log"));
@@ -596,7 +605,7 @@ async function evidenceCard(routes) {
   const note = el("input", { type: "text", "aria-label": "Observation note" });
   const obs = outcome => act(c, () => api("POST", "/qualification/observe", { check_id: sel.value, outcome, note: note.value, app_id: app.value, route_id: route.value }), "Recorded.");
   c.append(field("Tested app", app), field("Accelerator evidence adapter", adapter), field("Archive", archive), el("div", { class: "row" }, run,
-    el("button", { type: "button", onclick: () => window.open("/api/v1/qualification/report", "_blank", "noopener") }, "Download evidence")),
+    el("button", { type: "button", onclick: () => window.open("/api/v1/qualification/report", "_blank", "noopener") }, "Download report")),
     el("h3", {}, "Record a manual observation"), el("div", { class: "row" }, sel, field("Route (for sign-in checks)", route), note,
       el("button", { type: "button", onclick: () => obs("pass") }, "Passed"), el("button", { type: "button", class: "danger", onclick: () => obs("fail") }, "Failed")), out);
   return c;

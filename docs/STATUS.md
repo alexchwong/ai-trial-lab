@@ -30,7 +30,7 @@
 | B. Clean transition | Done on owner instruction (see Archive); archival tag outstanding. |
 | C. Control and recovery | Audit defects fixed (see below); covered by offline behavioural tests (`internal/ops`, `internal/contract`, `internal/transfer`, `internal/atl`) and the real-Docker sandbox suite; live OpenClaw paths pending Gate A. |
 | D. Real application and UI | UI checked in headless Chrome (desktop and 375 px); live install through the UI pending Gate A. |
-| E. Owner Strix qualification | **Pending — owner.** |
+| E. Candidate qualification (per configuration, spec v1.4) | **Pending.** |
 | F. Release | Not started. |
 
 The OpenClaw lock (`internal/installer/openclaw.lock.json`) is **unqualified**: image digests are
@@ -56,28 +56,26 @@ the public docs but were not executed against a pinned image.
 
 | # | Finding | Disposition |
 | --- | --- | --- |
-| 1 | Spec makes one computer the reference architecture | **Owner decision** (normative spec §§1, 2, 4, 6, 9, 11, 12). Implementation no longer depends on it. |
-| 2 | Release authority requires the developer's machine | **Owner decision** (spec §9 Gate E). `docs/releases.md` now describes per-configuration tester evidence and flags the conflict. |
+| 1 | Spec makes one computer the reference architecture | Resolved in spec v1.4 (decision 1). |
+| 2 | Release authority requires the developer's machine | Resolved in spec v1.4 (decision 2); `docs/releases.md` follows it. |
 | 3 | Machine-named build flag | Fixed: flag and plumbing removed; source artifacts and build steps are rejected before approval. |
 | 4 | Qualification target guessed from a name | Fixed: the tester names the app; checks use its runtime, operation and route. |
 | 5 | Report encodes one inference run | Fixed: generic checks (`atl.qualification/2`); private-use evidence stored per app and runtime; isolation tested on the named app. |
 | 6 | GPU success conflates backend logs with acceleration | Fixed: accelerator checks only for apps with device grants; device mapping observed; backend log parsing only through an explicitly selected adapter; otherwise "unverified". |
 | 7 | Hardware fingerprint in tests; unused `fake-llm` | Fixed: anonymous adapter fixtures with several outcomes; `fake-llm` removed; device fixtures varied. |
 | 8 | Every private app opens a chat dialog | Fixed: private actions derived from passed verification checks; chat only when demonstrated. |
-| 9 | Developer acceptance shipped as user guidance | Fixed: evidence collection only in candidate builds; user guide no longer asks to send a report. |
-| 10 | Mandatory attribution to one person | **Owner decision** (spec §10, `DEVEL.md`). |
+| 9 | Developer acceptance shipped as user guidance | User guide no longer asks to send a report. Owner chose to keep v1.3's "Run qualification" action in every build (v1.4 strictly limited to decisions 1–4), so the candidate-only gating was reverted. |
+| 10 | Mandatory attribution to one person | Resolved in spec v1.4 (decision 3): ATL is authored by Alex C H Wong. |
 | — | GGUF-only model inventory | Fixed: other formats register as opaque read-only model files. |
 | — | Isolation test depended on 1.1.1.1 | Fixed: controlled target with positive control (inconclusive → blocked), exercised on real Docker. |
 | — | Limits fixed by the UI | Partly fixed: CPU ceiling exposed; proposals must keep requested ceilings and allowance. Writable ceiling stays refused and disclosed. |
 | — | Local route example and protocol | Fixed in UI wording (OpenAI-compatible, ATL-managed). Host-run servers remain an open decision. |
-| — | Personal instance always created; launch inferred from port names; billing determinacy by route kind | **Owner decisions** (spec §§3, 4, 7 behaviour). |
+| — | Personal instance always created; launch inferred from port names; billing determinacy by route kind | Resolved in spec v1.4 (decision 4) and implemented: opt-in personal instance, declared and verified launch target, documented per-kind billing defaults. |
 
 ## Outstanding owner decisions
 
 1. Create the archival tag for `ba78ced` (name to be chosen by the owner).
 2. After Gate A: confirm or correct the OpenClaw argv and config keys, pin digests, set `qualified: true`.
-3. Spec revision for the general-purpose audit: remove the reference machine and conditional build
-   exception (§§1, 4, 9, 11, 12), per-configuration qualification (§9), contributor attribution (§10),
-   opt-in personal instance (§3), declared launch target (§4).
+3. (Resolved by spec v1.4, 6 December 2026: decisions 1–4 of the general-purpose audit.)
 4. Local routes accept only ATL-managed endpoints; decide whether host-run servers should be supported.
 5. Configure the `release` environment (owner as required reviewer) before `publish.yml` is used.

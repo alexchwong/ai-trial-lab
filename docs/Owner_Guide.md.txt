@@ -19,7 +19,8 @@ Your browser opens the lab at `lab.localhost`. Opening it again later reconnects
 
 Press **Prepare download**. ATL shows the OpenClaw image, its digest, the download size and where
 state is kept. If the shipped lock is not yet qualified, a notice says so. Press
-**Approve download and start OpenClaw**. No model is contacted during setup.
+**Approve download and start OpenClaw**. This starts the installer only; no model is contacted during
+setup. Your own personal OpenClaw assistant is optional: create it later from **My apps** if you want it.
 
 ## 2. Connect a model route
 

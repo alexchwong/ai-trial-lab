@@ -86,6 +86,20 @@ func (m *Manager) verify(ctx context.Context, st *execState) {
 		cr.At = now()
 		rep.Checks = append(rep.Checks, cr)
 	}
+	// v1.4 §4: the declared launch target must be exercised by a passing check.
+	if lc, ok := contract.LaunchCheck(st.p); ok {
+		passed := false
+		for _, c := range rep.Checks {
+			if c.CheckID == lc.ID && c.Outcome == "pass" {
+				passed = true
+			}
+		}
+		if !passed {
+			rep.Unresolved = append(rep.Unresolved, "the declared launch target ("+st.p.Launch.Interface+") was not exercised by a passing check ("+lc.ID+")")
+		}
+	} else {
+		rep.Unresolved = append(rep.Unresolved, "no check exercises the declared launch target")
+	}
 	m.finishVerification(ctx, st, rep)
 }
 
@@ -266,21 +280,13 @@ func (m *Manager) manifest(st *execState, rep *contract.Report) *contract.Manife
 		name = a.Str("name")
 	}
 	opID := st.op.ID
-	iface := "cli"
-	var launch contract.Launch
-	svc := st.rt.ServiceID
-	launch = contract.Launch{Kind: "argv", ServiceID: &svc, Argv: []string{}}
-	for _, p := range st.rt.Ports {
-		pn := p.Name
-		if p.HostPort > 0 && (strings.Contains(strings.ToLower(pn), "web") || strings.Contains(strings.ToLower(pn), "ui")) {
-			iface = "web"
-			launch = contract.Launch{Kind: "service", ServiceID: &svc, PortName: &pn}
-			break
-		}
-		if iface == "cli" {
-			iface = "api"
-			launch = contract.Launch{Kind: "service", ServiceID: &svc, PortName: &pn}
-		}
+	// The manifest records the declared launch target that verification exercised.
+	l := st.p.Launch
+	iface := l.Interface
+	svc := l.ServiceID
+	launch := contract.Launch{Kind: "service", ServiceID: &svc, PortName: l.PortName, Target: l.Path, Argv: []string{}}
+	if iface == "cli" {
+		launch = contract.Launch{Kind: "argv", ServiceID: &svc, Argv: l.Argv}
 	}
 	var gs []contract.Grant
 	for _, g := range st.p.Grants {

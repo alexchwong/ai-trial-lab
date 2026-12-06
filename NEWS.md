@@ -6,7 +6,8 @@
 - Approve an exact plan revision showing downloads, folders, network, devices, costs, retained data and tests.
 - Apps run in one hardened container on a private network, with allowlisted egress through a proxy.
 - Ready only after independent observation and a passing functional check; results kept in a verification report.
-- Separate installer and personal OpenClaw instances with their own state, credentials and network.
+- Separate installer and optional personal OpenClaw instances with their own state, credentials and network.
+- Apps open at the launch target their plan declared and verification exercised.
 - Model routes: ChatGPT subscription, experimental Claude subscription, local model and capped OpenRouter; no fallback.
 - Start, Stop and Remove keeping data work without any model route.
 - Pay-per-use routes need a spend allowance covering the key's provider-enforced remaining cap.
@@ -15,5 +16,5 @@
 - Register existing apps and HTTPS shortcuts at their real management level.
 - Private views offer only actions the app's verification demonstrated.
 - Model files in any format can be registered read-only; GGUF metadata is read when present.
-- Candidate builds collect tester evidence for a named app, bound to its runtime and route.
+- Run qualification collects evidence for a named app, bound to its runtime and route.
 - New data location; 1.x state is left untouched.
