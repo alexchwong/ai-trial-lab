@@ -25,10 +25,11 @@ Update the owning document in the same change as the behaviour it describes.
   branches; the only branches are `main`, `devel` and `legacy/*`. Before starting, check that no
   other branch or open pull request carries unmerged work, and build on the current head of
   `devel`. One writer on `devel` at a time.
-- No history rewrite, force-push or destructive cleanup. ATL is authored by Alex C H Wong: attribute his work, including work done with AI
-  assistants, to him (commit author `Alex C H Wong <80015046+alexchwong@users.noreply.github.com>`);
-  an assistant appears only in the co-author trailer its tool requires. Other contributors
-  attribute their own work truthfully.
+- No history rewrite, force-push or destructive cleanup. For work done by or on behalf of the
+  owner, use `Alex Chit Hei Wong <80015046+alexchwong@users.noreply.github.com>` as both author
+  and committer. Retain accurate AI co-author trailers. Never include AI session URLs or session
+  trailers in commits or pull request descriptions, and verify attribution before pushing.
+  Other contributors attribute their own work truthfully.
 - Commit, push and open pull requests only as the owner authorises. Changes to `main`, tags,
   publication and version bumps need owner approval. `VERSION` is the single version source.
 - Make the smallest change that satisfies the specification. Report new dependencies, scope changes
