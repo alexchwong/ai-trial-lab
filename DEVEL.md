@@ -21,8 +21,11 @@ Update the owning document in the same change as the behaviour it describes.
 
 ## Workflow
 
-- One writer on `devel`; otherwise use task branches. No history rewrite, force-push or destructive
-  cleanup. ATL is authored by Alex C H Wong: attribute his work, including work done with AI
+- All work must be performed strictly on the `devel` branch. Never create task, feature or other
+  branches; the only branches are `main`, `devel` and `legacy/*`. Before starting, check that no
+  other branch or open pull request carries unmerged work, and build on the current head of
+  `devel`. One writer on `devel` at a time.
+- No history rewrite, force-push or destructive cleanup. ATL is authored by Alex C H Wong: attribute his work, including work done with AI
   assistants, to him (commit author `Alex C H Wong <80015046+alexchwong@users.noreply.github.com>`);
   an assistant appears only in the co-author trailer its tool requires. Other contributors
   attribute their own work truthfully.
