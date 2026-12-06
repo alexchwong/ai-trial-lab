@@ -28,6 +28,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/models"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
 	"github.com/alexchwong/ai-trial-lab/internal/registry"
+	"github.com/alexchwong/ai-trial-lab/internal/research"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
@@ -87,6 +88,12 @@ type Lab struct {
 	probe    engine.Probe
 	boot     bootState
 	sessions sessionStore
+	disp     *displays
+	dispInit sync.Once
+	gws      *gateways
+	gwInit   sync.Once
+	// Research is the Web Research broker (amendment §5).
+	Research *research.Broker
 	lock     *os.File
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -161,6 +168,18 @@ func New(opt Options) (*Lab, error) {
 	} else {
 		l.Port = opt.Port
 	}
+	if img, _, _ := s.GetSetting("display.image"); img != "" {
+		l.Ops.BrowserImage = img
+	}
+	// Exposure ends before an app stops, is uninstalled, drifts or loses a
+	// grant: displays close and research access is revoked first.
+	rf := &fetch.Fetcher{TLS: f.TLS, Lookup: f.Lookup, AllowAddr: f.AllowAddr}
+	l.Research = &research.Broker{Fetch: rf, SearchReason: "no ATL-managed SearXNG instance is pinned in this build",
+		Audit: func(action, subject string, d map[string]any) { s.Audit("broker", action, subject, d) }}
+	l.Ops.OnRevoke = func(appID string) {
+		l.CloseDisplays(appID)
+		l.revokeResearch(appID)
+	}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 	l.Ops.Start(l.ctx)
 	return l, nil
@@ -215,6 +234,7 @@ func (l *Lab) Startup(ctx context.Context) []string {
 func (l *Lab) background(ctx context.Context) {
 	if l.Probe().Reachable {
 		l.Ops.CheckDrift(ctx)
+		l.sweepDisplays(ctx)
 	}
 	rs, _ := l.Routes.List()
 	for _, r := range rs {

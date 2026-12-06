@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
+	"github.com/alexchwong/ai-trial-lab/internal/transfer"
 )
 
 // Qualification evidence (spec v1.4 §9), for whoever qualifies a build on
@@ -34,7 +36,11 @@ import (
 
 // QualSchema is the report schema; stored observations from older schemas
 // are treated as stale.
-const QualSchema = "atl.qualification/2"
+// atl.qualification/3 (lifecycle and private parity amendment §8) replaces
+// the v1.4 private_view_local_render, exact_copy_disclosure and
+// private_repair_release_controls checks; observations made under /2 are
+// invalid for them.
+const QualSchema = "atl.qualification/3"
 
 // QualCheck is one check. Outcomes: pass, fail, blocked, untested,
 // not_applicable.
@@ -51,6 +57,7 @@ type QualCheck struct {
 // QualRequest selects what is being qualified.
 type QualRequest struct {
 	AppID              string `json:"app_id"`              // the tested app (required for app checks)
+	PairAppID          string `json:"pair_app_id"`         // A9: the paired Cloud or Private fixture of the same app
 	AcceleratorAdapter string `json:"accelerator_adapter"` // "", or a supported evidence adapter
 	ArchivePath        string `json:"archive_path"`        // optional: downloaded archive to record its digest
 }
@@ -83,12 +90,11 @@ type manualDef struct {
 }
 
 var manualChecks = map[string]manualDef{
-	"persistent_login":                {"Subscription sign-in on the tested route persists after closing and reopening ATL", "route"},
-	"app_feature_used":                {"The tester used the tested app's requested feature and saw the expected result", "runtime"},
-	"private_view_local_render":       {"The tested private app's output rendered in ATL's own view; no app page, script or remote asset loaded", "runtime"},
-	"exact_copy_disclosure":           {"A cloud-capable consumer of the tested app received only the approved exact copy of a private fixture", "runtime"},
-	"private_repair_release_controls": {"Cloud repair of a private failure sent nothing until the exact payload and recipient were approved", "candidate"},
-	"accelerated_use_observed":        {"The tested app visibly used the granted accelerator during the requested feature", "runtime"},
+	"persistent_login":         {"Subscription sign-in on the tested route persists after closing and reopening ATL", "route"},
+	"app_feature_used":         {"The tester used the tested app's requested feature and saw the expected result", "runtime"},
+	"private_native_interface": {"The tested private app's original UI, verified CLI or API worked, and for a web app only display and input crossed the host-display boundary", "runtime"},
+	"private_to_cloud_denied":  {"A private-to-Cloud copy was refused through the UI (the service path is checked automatically)", "candidate"},
+	"accelerated_use_observed": {"The tested app visibly used the granted accelerator during the requested feature", "runtime"},
 }
 
 // Accelerator evidence adapters, each understanding one backend's own log
@@ -339,6 +345,22 @@ func (l *Lab) RunQualification(ctx context.Context, q QualRequest) (*QualReport,
 		}
 	}
 
+	// --- amendment §8: automated private and lifecycle evidence ---
+	l.privateChecks(ctx, add)
+	rep.Target["lifecycle_operations"] = l.lifecycleEvidence()
+	if q.PairAppID != "" {
+		pair := map[string]any{"app_id": q.PairAppID}
+		if prt, popID, err := l.appRuntime(q.PairAppID); err == nil {
+			pair["runtime"], pair["operation_id"], pair["private"] = prt.ContainerID, popID, prt.Private
+		} else {
+			pair["error"] = err.Error()
+		}
+		if rt != nil {
+			rep.Target["private"] = rt.Private
+		}
+		rep.Target["pair"] = pair
+	}
+
 	// --- manual observations bound to their subject ---
 	bind := l.candidateBinding()
 	ids := make([]string, 0, len(manualChecks))
@@ -529,6 +551,113 @@ func sameStrings(a, b []string) bool {
 	sort.Strings(x)
 	sort.Strings(y)
 	return strings.Join(x, "\n") == strings.Join(y, "\n")
+}
+
+// privateChecks records the replacement Gate E clauses that ATL can observe
+// itself: refusal of a private-to-Cloud copy through the service path and
+// separation of the local-only private installer.
+func (l *Lab) privateChecks(ctx context.Context, add func(id, title, outcome, observed string)) {
+	const tCopy = "A private-to-Cloud copy is refused through the service path"
+	dir, err := os.MkdirTemp("", "atl-qual-")
+	if err != nil {
+		add("private_to_cloud_denied_service", tCopy, "blocked", "staging unavailable: "+err.Error())
+	} else {
+		defer os.RemoveAll(dir)
+		src, dst := filepath.Join(dir, "private"), filepath.Join(dir, "cloud")
+		_ = os.MkdirAll(src, 0o700)
+		_ = os.MkdirAll(dst, 0o700)
+		_ = os.WriteFile(filepath.Join(src, "canary.txt"), []byte("benign canary "+randomHex(4)), 0o600)
+		ps, e1 := l.Reg.RegisterFolder("qualification private fixture", src, "private", "owner")
+		pd, e2 := l.Reg.RegisterFolder("qualification cloud fixture", dst, "normal", "owner")
+		switch {
+		case e1 != nil || e2 != nil:
+			add("private_to_cloud_denied_service", tCopy, "blocked", fmt.Sprint(e1, e2))
+		default:
+			_, err := l.Transfers.NewPreview(ps.ID, pd.ID, []string{"canary.txt"})
+			entries, _ := os.ReadDir(dst)
+			if errors.Is(err, transfer.ErrPrivate) && len(entries) == 0 {
+				add("private_to_cloud_denied_service", tCopy, "pass", "preview refused before any copy: "+err.Error())
+			} else {
+				add("private_to_cloud_denied_service", tCopy, "fail", fmt.Sprintf("preview error %v; files at destination %d", err, len(entries)))
+			}
+		}
+		_ = l.Reg.Remove(ps.ID)
+		_ = l.Reg.Remove(pd.ID)
+	}
+	const tInst = "Private planning uses a local-only installer whose state a Cloud operation cannot read"
+	priv, cloud := installer.InstanceFor(installer.PrivateInstaller), installer.InstanceFor(installer.Installer)
+	cs, err := l.Eng.Inspect(ctx, priv.Container)
+	if err != nil || len(cs) != 1 {
+		add("private_installer_local_only", tInst, "untested", "the private installer has not been created on this configuration (no private planning yet)")
+		return
+	}
+	var bad []string
+	if len(cs[0].Networks) != 1 || cs[0].Networks[0] != priv.Network {
+		bad = append(bad, fmt.Sprintf("networks %v", cs[0].Networks))
+	}
+	for _, n := range cs[0].EnvNames {
+		for _, k := range l.OC.Lock.CredentialEnv {
+			if n == k {
+				bad = append(bad, "cloud credential variable "+n)
+			}
+		}
+	}
+	if ids, err := l.Eng.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelApp: priv.Name, engine.LabelRole: "egress"}); err != nil || len(ids) > 0 {
+		bad = append(bad, "an egress proxy is attached")
+	}
+	if cc, err := l.Eng.Inspect(ctx, cloud.Container); err == nil && len(cc) == 1 {
+		for _, m := range cc[0].Mounts {
+			if m.Name == priv.Volume {
+				bad = append(bad, "the Cloud installer mounts the private installer's state")
+			}
+		}
+		for _, n := range cc[0].Networks {
+			if n == priv.Network {
+				bad = append(bad, "the Cloud installer shares the private installer's network")
+			}
+		}
+	}
+	if len(bad) > 0 {
+		add("private_installer_local_only", tInst, "fail", strings.Join(bad, "; "))
+	} else {
+		add("private_installer_local_only", tInst, "pass", "observed: own network "+priv.Network+", no egress, no credential variables; the Cloud installer does not mount "+priv.Volume+". Manual part: refuse a cloud repair of a private failure, then run a Cloud operation.")
+	}
+}
+
+// lifecycleEvidence binds destructive and reinstall evidence to app ID and
+// mutation operation ID with the resource identities observed, including
+// apps since retired. No content or paths of private data are included.
+func (l *Lab) lifecycleEvidence() []map[string]any {
+	rows, err := l.S.DB.Query(`SELECT id, app_id, action, state, error_json, created_at, updated_at FROM operation
+WHERE action IN ('remove_keep_data','uninstall','delete_retained_data','reinstall','retry_cleanup','make_private') ORDER BY created_at DESC LIMIT 50`)
+	if err != nil {
+		return nil
+	}
+	out := []map[string]any{}
+	for _, r := range rows {
+		effs, _ := l.Ops.Effects(r.Str("id"))
+		var ev []map[string]any
+		for _, e := range effs {
+			ev = append(ev, map[string]any{"kind": e["kind"], "name": e["name"], "identity": e["identity"], "effect": e["effect"], "state": e["state"]})
+		}
+		item := map[string]any{"app_id": r.Str("app_id"), "operation_id": r.Str("id"), "action": r.Str("action"), "state": r.Str("state"),
+			"started": r.Str("created_at"), "finished": r.Str("updated_at"), "effects": ev}
+		if e := r.Str("error_json"); e != "" {
+			var oe map[string]any
+			if json.Unmarshal([]byte(e), &oe) == nil {
+				item["error_code"] = oe["code"]
+			}
+		}
+		if a, err := l.S.DB.QueryRow("SELECT state, runtime_json FROM app WHERE id=?", r.Str("app_id")); err == nil {
+			item["app_state_now"] = a.Str("state")
+			var rt ops.Runtime
+			if json.Unmarshal([]byte(a.Str("runtime_json")), &rt) == nil {
+				item["runtime_now"] = rt.ContainerID
+			}
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // QualificationReport returns the latest report.

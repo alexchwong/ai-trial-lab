@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,6 +52,58 @@ func (c CLI) Run(ctx context.Context, stdin []byte, args ...string) ([]byte, []b
 		err = fmt.Errorf("docker %s: %w: %s", firstN(args, 3), err, strings.TrimSpace(lastLine(errb.String())))
 	}
 	return out.Bytes(), errb.Bytes(), err
+}
+
+// Streamer is implemented by runners that can attach to a long-running
+// engine process (an `exec -i` or `run -i`) as a byte stream.
+type Streamer interface {
+	Stream(ctx context.Context, args ...string) (stdin io.WriteCloser, stdout io.ReadCloser, wait func() error, err error)
+}
+
+// Stream starts docker with a fixed argv and returns its attached stdio.
+func (c CLI) Stream(ctx context.Context, args ...string) (io.WriteCloser, io.ReadCloser, func() error, error) {
+	bin := c.Binary
+	if bin == "" {
+		bin = "docker"
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = append(os.Environ(), c.Env...)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, nil, err
+	}
+	return in, out, cmd.Wait, nil
+}
+
+// ExecStream attaches to argv run inside a running container with stdin
+// open (no TTY, no shell): the byte stream of the display bridge.
+func (e Engine) ExecStream(ctx context.Context, id string, argv []string) (io.WriteCloser, io.ReadCloser, func() error, error) {
+	s, ok := e.R.(Streamer)
+	if !ok {
+		return nil, nil, nil, errors.New("this engine runner cannot stream")
+	}
+	return s.Stream(ctx, append([]string{"exec", "-i", id}, argv...)...)
+}
+
+// RunStream runs a hardened, auto-removed container with attached stdio
+// (the research gateway) and returns its stdio.
+func (e Engine) RunStream(ctx context.Context, sp *Spec) (io.WriteCloser, io.ReadCloser, func() error, error) {
+	s, ok := e.R.(Streamer)
+	if !ok {
+		return nil, nil, nil, errors.New("this engine runner cannot stream")
+	}
+	args, err := CreateArgs(sp, "")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return s.Stream(ctx, append([]string{"run", "--rm", "-i"}, args[1:]...)...)
 }
 
 // Engine is the selected container engine.

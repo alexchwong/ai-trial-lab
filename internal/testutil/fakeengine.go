@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -60,6 +61,21 @@ type FakeEngine struct {
 	FailPull bool
 	Tamper   func(c *FakeContainer)
 	Down     bool
+	// StreamFn handles attached `exec -i` / `run -i` streams.
+	StreamFn func(args []string) (io.WriteCloser, io.ReadCloser, func() error, error)
+}
+
+// Stream implements engine.Streamer: StreamFn supplies the attached process
+// (for example one end of a pipe pair).
+func (f *FakeEngine) Stream(_ context.Context, args ...string) (io.WriteCloser, io.ReadCloser, func() error, error) {
+	f.mu.Lock()
+	f.Calls = append(f.Calls, append([]string(nil), args...))
+	fn := f.StreamFn
+	f.mu.Unlock()
+	if fn == nil {
+		return nil, nil, nil, errors.New("fake engine: no stream handler")
+	}
+	return fn(args)
 }
 
 // NewFakeEngine returns an empty fake engine.
@@ -351,6 +367,14 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 			c := f.find(args[4])
 			if c == nil {
 				return nil, nil, errors.New("Error: No such container: " + args[4])
+			}
+			if strings.Contains(args[3], "NetworkSettings") {
+				nets := map[string]any{}
+				for i, n := range c.Networks {
+					nets[n] = map[string]string{"IPAddress": fmt.Sprintf("10.%d.0.%d", i+1, len(c.ID))}
+				}
+				b, _ := json.Marshal(nets)
+				return b, nil, nil
 			}
 			b, _ := json.Marshal(c.Env)
 			return b, nil, nil

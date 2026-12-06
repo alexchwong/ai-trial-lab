@@ -77,6 +77,37 @@ func (l *Lab) redeem(t string) (string, bool) {
 	return id, true
 }
 
+// sessionID returns the request's valid owner session ID.
+func (l *Lab) sessionID(r *http.Request) (string, bool) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return "", false
+	}
+	if _, ok := l.sessionFor(r); !ok {
+		return "", false
+	}
+	return c.Value, true
+}
+
+// sessionValid reports whether an owner session still exists.
+func (l *Lab) sessionValid(id string) bool {
+	l.sessions.mu.Lock()
+	defer l.sessions.mu.Unlock()
+	s, ok := l.sessions.sessions[id]
+	return ok && time.Since(s.created) <= 7*24*time.Hour
+}
+
+// endSession ends an owner session and everything bound to it.
+func (l *Lab) endSession(id string) {
+	l.sessions.mu.Lock()
+	delete(l.sessions.sessions, id)
+	l.sessions.mu.Unlock()
+	l.closeSessionDisplays(id)
+	if l.Research != nil {
+		l.Research.EndSession(id)
+	}
+}
+
 func (l *Lab) sessionFor(r *http.Request) (session, bool) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
@@ -96,6 +127,7 @@ func (l *Lab) sessionFor(r *http.Request) (session, bool) {
 func (l *Lab) Handler() http.Handler {
 	mux := http.NewServeMux()
 	l.routes(mux)
+	mux.HandleFunc("GET /api/v1/display/{inst}/ws", l.serveDisplay)
 	static, _ := fs.Sub(web.FS, "static")
 	files := http.FileServer(http.FS(static))
 	mux.HandleFunc("GET /bootstrap", func(w http.ResponseWriter, r *http.Request) {
@@ -126,7 +158,7 @@ func (l *Lab) Handler() http.Handler {
 func (l *Lab) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://"+fmt.Sprintf("%s:%d", MgmtHost, l.Port)+"; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")

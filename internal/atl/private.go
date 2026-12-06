@@ -2,146 +2,445 @@ package atl
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"html"
-	"math"
-	"regexp"
+	"io"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/contract"
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
+	"github.com/alexchwong/ai-trial-lab/internal/registry"
+	"github.com/alexchwong/ai-trial-lab/internal/resources"
+	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
-// PrivateChat is a typed local call to an allowlisted app operation: an
-// OpenAI-compatible chat completion on a named service port. It is offered
-// only when the app's verification demonstrated that operation on that port.
-type PrivateChat struct {
-	PortName  string `json:"port_name"`
-	Model     string `json:"model"`
-	Prompt    string `json:"prompt"`
-	MaxTokens int    `json:"max_tokens"`
+// Original private interfaces (amendment §4). Open dispatches by the
+// verified launch kind. A private web app opens in an on-demand isolated
+// browser instance on that app's internal network; the owner sees it through
+// ATL's own noVNC client served from ATL's origin. Only display and input
+// cross the boundary: the browser's VNC backend is reached through an engine
+// exec byte stream bridged to an authenticated same-origin WebSocket bound
+// to the owner session, the app and the display instance. The app's port
+// and the VNC backend are never published, and the app's HTML and scripts
+// never load in the ordinary host browser.
+
+//go:embed browser.lock.json
+var browserLockJSON []byte
+
+// BrowserLock is the display browser's pinned image and argv.
+type BrowserLock struct {
+	Schema    string `json:"schema"`
+	Qualified bool   `json:"qualified"`
+	Note      string `json:"note"`
+	Image     struct {
+		Repository string             `json:"repository"`
+		Tag        string             `json:"tag"`
+		Digests    map[string]*string `json:"digests"`
+	} `json:"image"`
+	Source        string            `json:"source"`
+	Permissions   string            `json:"permissions"`
+	Env           map[string]string `json:"env"`
+	ProfileTarget string            `json:"profile_target"`
+	ReadyArgv     []string          `json:"ready_argv"`
+	BridgeArgv    []string          `json:"bridge_argv"`
+	MemoryBytes   int64             `json:"memory_bytes"`
 }
 
-// PrivateResult is rendered as text by ATL's view; it carries no markup.
-type PrivateResult struct {
-	Text      string         `json:"text"`
-	Usage     map[string]any `json:"usage,omitempty"`
-	Timings   map[string]any `json:"timings,omitempty"`
-	Model     string         `json:"model,omitempty"`
-	ElapsedMS int64          `json:"elapsed_ms"`
-}
-
-var (
-	markupRe = regexp.MustCompile(`(?is)<\s*(script|style|iframe|frame|object|embed|img|link|meta|svg|form|base)[^>]*>(.*?<\s*/\s*(script|style|iframe|frame|object|embed|svg|form)\s*>)?`)
-	tagRe    = regexp.MustCompile(`(?s)<[^>]{0,1000}>`)
-)
-
-// StripMarkup removes executable markup and tags from a private result, so
-// the view can render only text (scripts, frames, redirects and remote
-// assets are never loaded).
-func StripMarkup(s string) string {
-	s = markupRe.ReplaceAllString(s, "")
-	s = tagRe.ReplaceAllString(s, "")
-	return html.UnescapeString(s)
-}
-
-// PrivateChat calls the app's endpoint from inside its own network through
-// a one-shot helper; nothing is published on the host for private work.
-func (l *Lab) PrivateChat(ctx context.Context, appID string, b PrivateChat) (*PrivateResult, error) {
-	if strings.TrimSpace(b.Prompt) == "" || len(b.Prompt) > 32000 {
-		return nil, &apiError{Code: "malformed", Reason: "prompt must be 1–32000 characters", HTTP: 400}
-	}
-	// Observe private eligibility before anything is sent.
-	rt, err := l.Ops.PrivateEligible(ctx, appID)
-	if err != nil {
+func loadBrowserLock() (*BrowserLock, error) {
+	var lk BrowserLock
+	dec := json.NewDecoder(strings.NewReader(string(browserLockJSON)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&lk); err != nil {
 		return nil, err
 	}
-	caps, err := l.Ops.PrivateCapabilities(appID)
-	if err != nil {
-		return nil, err
+	if lk.Schema != "atl.browser-lock/1" || lk.Image.Repository == "" || len(lk.BridgeArgv) == 0 || lk.ProfileTarget == "" {
+		return nil, errors.New("invalid browser lock")
 	}
-	var capability *ops.Capability
-	for i := range caps {
-		if caps[i].Operation == "openai_chat" && caps[i].PortName == b.PortName {
-			capability = &caps[i]
+	return &lk, nil
+}
+
+// display is one open isolated browser instance.
+type display struct {
+	ID        string
+	AppID     string
+	Session   string
+	Container string
+	ticket    string
+	ticketExp time.Time
+	conns     map[*wsConn]context.CancelFunc
+}
+
+type displays struct {
+	mu   sync.Mutex
+	byID map[string]*display
+}
+
+// DisplayPlan discloses the browser image before any download.
+type DisplayPlan struct {
+	Reference     string `json:"reference"`
+	Digest        string `json:"digest"`
+	DownloadBytes *int64 `json:"download_bytes"`
+	Source        string `json:"source"`
+	Permissions   string `json:"permissions"`
+	LockQualified bool   `json:"lock_qualified"`
+	LockNote      string `json:"lock_note"`
+}
+
+// DisplayStatus reports whether the display browser is installed.
+func (l *Lab) DisplayStatus(ctx context.Context) map[string]any {
+	img, _, _ := l.S.GetSetting("display.image")
+	out := map[string]any{"image": img, "installed": false}
+	if lk, err := loadBrowserLock(); err == nil {
+		out["lock_qualified"], out["source"], out["permissions"] = lk.Qualified, lk.Source, lk.Permissions
+	}
+	if img != "" {
+		if _, _, err := l.Eng.ImageInfo(ctx, img); err == nil {
+			out["installed"] = true
 		}
 	}
-	if capability == nil {
-		return nil, &apiError{Code: "capability_unverified", Reason: "no verified chat operation on port " + b.PortName + "; this app's private actions are limited to what its verification demonstrated", HTTP: 422}
+	return out
+}
+
+// PlanDisplay resolves the display browser's digest and size for approval.
+func (l *Lab) PlanDisplay(ctx context.Context) (*DisplayPlan, error) {
+	lk, err := loadBrowserLock()
+	if err != nil {
+		return nil, err
 	}
-	if b.Model == "" {
-		b.Model = capability.Model
+	arch := l.Probe().Arch
+	ref, err := registry.Parse(lk.Image.Repository + ":" + lk.Image.Tag)
+	if err != nil {
+		return nil, err
+	}
+	p := &DisplayPlan{Reference: lk.Image.Repository, Source: lk.Source, Permissions: lk.Permissions, LockQualified: lk.Qualified, LockNote: lk.Note}
+	if d := lk.Image.Digests["linux/"+arch]; d != nil && *d != "" {
+		p.Digest, ref.Digest = *d, *d
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	res, rerr := l.Ops.Registry.Resolve(rctx, ref, "linux", arch)
+	switch {
+	case rerr == nil:
+		if p.Digest == "" {
+			p.Digest = res.IndexDigest
+		}
+		n := res.CompressedBytes
+		p.DownloadBytes = &n
+	case p.Digest == "":
+		return nil, fmt.Errorf("could not resolve the display browser image: %v", rerr)
+	}
+	b, _ := json.Marshal(p)
+	return p, l.S.SetSetting("display.plan", string(b), -1)
+}
+
+// ApproveDisplay pulls exactly the approved browser digest.
+func (l *Lab) ApproveDisplay(ctx context.Context, digest string, acknowledgeUnqualified bool) (map[string]any, error) {
+	v, _, _ := l.S.GetSetting("display.plan")
+	var p DisplayPlan
+	if v == "" || json.Unmarshal([]byte(v), &p) != nil || p.Digest != digest {
+		return nil, &apiError{Code: "digest_mismatch", Reason: "approve the digest shown in the current display plan", HTTP: 409}
+	}
+	if !p.LockQualified && !acknowledgeUnqualified {
+		return nil, &apiError{Code: "lock_unqualified", Reason: "the display browser lock is unqualified; acknowledge it explicitly to continue", HTTP: 409}
+	}
+	ref := p.Reference + "@" + p.Digest
+	if err := l.Eng.Pull(ctx, ref); err != nil {
+		return nil, err
+	}
+	if err := l.S.SetSetting("display.image", ref, -1); err != nil {
+		return nil, err
+	}
+	l.Ops.BrowserImage = ref
+	l.S.Audit("owner", "display.image_approved", ref, map[string]any{"qualified": p.LockQualified})
+	return l.DisplayStatus(ctx), nil
+}
+
+// openPrivate dispatches a private app's Open by its verified launch kind.
+func (l *Lab) openPrivate(ctx context.Context, r *http.Request, appID string, man *contract.Manifest, rt *ops.Runtime) (any, error) {
+	if _, err := l.Ops.PrivateEligible(ctx, appID); err != nil {
+		return nil, err
+	}
+	switch man.Launch.Kind {
+	case "argv":
+		return map[string]any{"kind": "cli", "argv": man.Launch.Argv, "note": "Verified command; Run executes exactly this inside the private app (output bounded)."}, nil
+	case "service":
+		if man.InterfaceKind == "api" {
+			for _, pm := range rt.Ports {
+				if man.Launch.PortName != nil && pm.Name == *man.Launch.PortName {
+					return map[string]any{"kind": "api", "endpoint": fmt.Sprintf("http://%s:%d%s", resources.UniqueAlias(appID, rt.ServiceID), pm.ContainerPort, deref(man.Launch.Target)),
+						"exposure": "inside the private boundary only: reachable by approved private apps through a private link; never published on this computer"}, nil
+				}
+			}
+			return nil, &apiError{Code: "launch_unverified", Reason: "the verified API port is not in the runtime record", HTTP: 409}
+		}
+		sid, _ := l.sessionID(r)
+		return l.openDisplay(ctx, appID, sid, man, rt)
+	}
+	return nil, &apiError{Code: "unsupported", Reason: "no verified launch target", HTTP: 422}
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return "/"
+	}
+	return *s
+}
+
+// openDisplay starts (or reuses) the app's isolated browser and issues a
+// single-use ticket for the display stream, bound to the owner session.
+func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *contract.Manifest, rt *ops.Runtime) (any, error) {
+	lk, err := loadBrowserLock()
+	if err != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the display helper lock is invalid: " + err.Error(), HTTP: 503}
+	}
+	img, _, _ := l.S.GetSetting("display.image")
+	if img == "" || !strings.Contains(img, "@sha256:") {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the isolated display browser is not installed: set it up in Settings (its digest, size, source and permissions are shown first). The app is not published as a fallback.", HTTP: 409}
+	}
+	if _, _, err := l.Eng.ImageInfo(ctx, img); err != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the pinned display browser image is missing locally; set it up again in Settings", HTTP: 409}
 	}
 	port := 0
-	for _, p := range rt.Ports {
-		if p.Name == b.PortName {
-			port = p.ContainerPort
+	for _, pm := range rt.Ports {
+		if man.Launch.PortName != nil && pm.Name == *man.Launch.PortName {
+			port = pm.ContainerPort
 		}
 	}
 	if port == 0 {
-		return nil, &apiError{Code: "not_found", Reason: "the app has no port named " + b.PortName, HTTP: 404}
+		return nil, &apiError{Code: "launch_unverified", Reason: "the verified web port is not in the runtime record", HTTP: 409}
 	}
-	if b.MaxTokens <= 0 || b.MaxTokens > 4096 {
-		b.MaxTokens = 256
-	}
-	req, _ := json.Marshal(map[string]any{"model": b.Model, "max_tokens": b.MaxTokens, "stream": false,
-		"messages": []map[string]string{{"role": "user", "content": b.Prompt}}})
-	start := time.Now()
-	res, err := l.SB.HTTPCall(ctx, appID, "POST", fmt.Sprintf("http://%s:%d%s", rt.ServiceID, port, capability.Path), "application/json", string(req), 300*time.Second)
-	if err != nil {
-		return nil, &apiError{Code: "call_failed", Reason: err.Error(), Retryable: true, HTTP: 502}
-	}
-	if res.Status != 200 {
-		return nil, &apiError{Code: "call_failed", Reason: fmt.Sprintf("the app returned HTTP %d", res.Status), Retryable: true, HTTP: 502}
-	}
-	var body struct {
-		Model   string `json:"model"`
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage   map[string]any `json:"usage"`
-		Timings map[string]any `json:"timings"`
-	}
-	if err := json.Unmarshal([]byte(res.Body), &body); err != nil || len(body.Choices) == 0 {
-		return nil, &apiError{Code: "call_failed", Reason: "the app's reply was not an OpenAI-compatible completion", HTTP: 502}
-	}
-	out := &PrivateResult{Text: StripMarkup(body.Choices[0].Message.Content), Usage: body.Usage, Timings: body.Timings, Model: body.Model,
-		ElapsedMS: time.Since(start).Milliseconds()}
-	// Evidence is kept per app and runtime, never as a global "last run".
-	// Stored evidence keeps only a validated model ID and allowlisted
-	// numeric metrics; nothing else the app returned is retained (audit
-	// 6a39fbb L5).
-	ev, _ := json.Marshal(map[string]any{"app": appID, "runtime": rt.ContainerID, "operation": "openai_chat", "at": store.Now(), "model": safeModelID(body.Model),
-		"usage": numericOnly(body.Usage, usageKeys), "timings": numericOnly(body.Timings, timingKeys), "chars": len(out.Text)})
-	_ = l.S.SetSetting("private_use:"+appID+":"+rt.ContainerID, string(ev), -1)
-	return out, nil
-}
-
-var (
-	modelIDRe  = regexp.MustCompile(`^[A-Za-z0-9._:/@+-]{1,128}$`)
-	usageKeys  = []string{"prompt_tokens", "completion_tokens", "total_tokens"}
-	timingKeys = []string{"prompt_n", "prompt_ms", "prompt_per_second", "predicted_n", "predicted_ms", "predicted_per_second"}
-)
-
-// safeModelID returns the model ID if it is a plain identifier, else "".
-func safeModelID(s string) string {
-	if modelIDRe.MatchString(s) {
-		return s
-	}
-	return ""
-}
-
-// numericOnly keeps the allowlisted keys whose values are finite numbers.
-func numericOnly(m map[string]any, keys []string) map[string]float64 {
-	out := map[string]float64{}
-	for _, k := range keys {
-		if f, ok := m[k].(float64); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			out[k] = f
+	origin := fmt.Sprintf("http://%s:%d%s", resources.UniqueAlias(appID, rt.ServiceID), port, deref(man.Launch.Target))
+	l.dmu().Lock()
+	for _, d := range l.disp.byID {
+		if d.AppID == appID && d.Session == sessionID {
+			d.ticket, d.ticketExp = randomHex(24), time.Now().Add(2*time.Minute)
+			out := map[string]any{"kind": "display", "instance": d.ID, "ticket": d.ticket, "page": "/display.html"}
+			l.dmu().Unlock()
+			return out, nil
 		}
+	}
+	l.dmu().Unlock()
+	name := sandbox.ContainerName(appID, "display")
+	_ = l.Eng.Remove(ctx, name)
+	vol := "atl_" + appID + "_browser"
+	lbl := map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "state", engine.LabelCreated: store.NewID("vol")}
+	if err := l.Eng.EnsureVolume(ctx, vol, lbl); err != nil {
+		return nil, err
+	}
+	obs, err := l.Eng.InspectVolume(ctx, vol)
+	if err != nil || obs.Labels[engine.LabelApp] != appID {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the browser profile volume is not this app's", HTTP: 409}
+	}
+	_ = l.S.SetSetting("display.volume:"+appID, vol+"|"+obs.Identity(), -1)
+	env := map[string]string{}
+	for k, v := range lk.Env {
+		env[k] = strings.ReplaceAll(v, "{url}", origin)
+	}
+	spec := &engine.Spec{Name: name, Image: img, Env: env, Network: sandbox.AppNetwork(appID),
+		Volumes: []engine.VolumeMount{{Name: vol, Target: lk.ProfileTarget}}, MemoryBytes: lk.MemoryBytes, PidsLimit: 1024, TmpfsBytes: 512 << 20,
+		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "display"}}
+	id, err := l.Eng.Create(ctx, spec, l.Paths.Run+"/display-"+appID+".env")
+	if err != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not be created: " + err.Error(), HTTP: 502}
+	}
+	if err := l.Eng.Start(ctx, id); err != nil {
+		_ = l.Eng.Remove(context.Background(), id)
+		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not start: " + err.Error(), HTTP: 502}
+	}
+	// Launch verification: isolation observed, then the VNC backend ready.
+	c, err := l.Eng.ContainerState(ctx, id)
+	if err != nil || len(c.Networks) != 1 || c.Networks[0] != sandbox.AppNetwork(appID) || len(c.Ports) != 0 || c.Privileged || len(c.CapAdd) > 0 {
+		_ = l.Eng.Remove(context.Background(), id)
+		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser's isolation could not be verified", HTTP: 502}
+	}
+	ready := false
+	for i := 0; i < 30 && !ready; i++ {
+		if _, code, err := l.Eng.Exec(ctx, id, lk.ReadyArgv, nil); err == nil && code == 0 {
+			ready = true
+		} else {
+			time.Sleep(time.Second)
+		}
+	}
+	if !ready {
+		_ = l.Eng.Remove(context.Background(), id)
+		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser's VNC backend did not become ready (launch verification failed)", HTTP: 502}
+	}
+	d := &display{ID: randomHex(12), AppID: appID, Session: sessionID, Container: id, ticket: randomHex(24), ticketExp: time.Now().Add(2 * time.Minute),
+		conns: map[*wsConn]context.CancelFunc{}}
+	l.dmu().Lock()
+	l.disp.byID[d.ID] = d
+	l.dmu().Unlock()
+	l.S.Audit("owner", "app.display_open", appID, map[string]any{"instance": d.ID})
+	return map[string]any{"kind": "display", "instance": d.ID, "ticket": d.ticket, "page": "/display.html"}, nil
+}
+
+func (l *Lab) dmu() *sync.Mutex {
+	l.dispInit.Do(func() { l.disp = &displays{byID: map[string]*display{}} })
+	return &l.disp.mu
+}
+
+// serveDisplay upgrades the display stream after validating the owner
+// session, exact origin, app, instance and single-use ticket, and rechecking
+// the app's private eligibility.
+func (l *Lab) serveDisplay(w http.ResponseWriter, r *http.Request) {
+	sid, ok := l.sessionID(r)
+	if !ok || r.Header.Get("Origin") != l.Origin() {
+		writeAPIErr(w, &apiError{Code: "origin_refused", Reason: "the display stream needs the owner session and ATL's exact origin", HTTP: 403})
+		return
+	}
+	l.dmu().Lock()
+	d := l.disp.byID[r.PathValue("inst")]
+	valid := d != nil && d.Session == sid && d.ticket != "" && d.ticket == r.URL.Query().Get("ticket") && time.Now().Before(d.ticketExp)
+	if valid {
+		d.ticket = "" // single use
+	}
+	l.dmu().Unlock()
+	if !valid {
+		writeAPIErr(w, &apiError{Code: "display_refused", Reason: "unknown display instance, another session's display, or a used or expired ticket", HTTP: 403})
+		return
+	}
+	if _, err := l.Ops.PrivateEligible(r.Context(), d.AppID); err != nil {
+		l.CloseDisplays(d.AppID)
+		fail(w, err)
+		return
+	}
+	lk, err := loadBrowserLock()
+	if err != nil {
+		writeAPIErr(w, &apiError{Code: "display_unavailable", Reason: err.Error(), HTTP: 503})
+		return
+	}
+	ws, err := upgradeWS(w, r)
+	if err != nil {
+		writeAPIErr(w, &apiError{Code: "malformed", Reason: err.Error(), HTTP: 400})
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	l.dmu().Lock()
+	if _, still := l.disp.byID[d.ID]; !still {
+		l.dmu().Unlock()
+		cancel()
+		ws.Close()
+		return
+	}
+	d.conns[ws] = cancel
+	l.dmu().Unlock()
+	defer func() {
+		cancel()
+		ws.Close()
+		l.dmu().Lock()
+		delete(d.conns, ws)
+		l.dmu().Unlock()
+	}()
+	// The relay target is the browser instance the supervisor selected.
+	in, out, wait, err := l.Eng.ExecStream(ctx, d.Container, lk.BridgeArgv)
+	if err != nil {
+		return
+	}
+	go func() {
+		defer cancel()
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := out.Read(buf)
+			if n > 0 {
+				if werr := ws.WriteBinary(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		ws.Close()
+		_ = in.Close()
+		_ = out.Close()
+	}()
+	for {
+		msg, err := ws.ReadMessage()
+		if err != nil {
+			break
+		}
+		if _, err := in.Write(msg); err != nil {
+			break
+		}
+	}
+	cancel()
+	if wait != nil {
+		_ = wait()
+	}
+	_ = io.EOF
+}
+
+// CloseDisplays closes every display stream of an app and stops its browser.
+func (l *Lab) CloseDisplays(appID string) {
+	l.closeWhere(func(d *display) bool { return d.AppID == appID })
+}
+
+// closeSessionDisplays closes displays bound to an owner session.
+func (l *Lab) closeSessionDisplays(sessionID string) {
+	l.closeWhere(func(d *display) bool { return d.Session == sessionID })
+}
+
+func (l *Lab) closeWhere(match func(*display) bool) {
+	l.dmu().Lock()
+	var gone []*display
+	for id, d := range l.disp.byID {
+		if match(d) {
+			gone = append(gone, d)
+			delete(l.disp.byID, id)
+		}
+	}
+	l.dmu().Unlock()
+	for _, d := range gone {
+		l.dmu().Lock()
+		for ws, cancel := range d.conns {
+			cancel()
+			ws.Close()
+		}
+		l.dmu().Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_ = l.Eng.Remove(ctx, d.Container)
+		cancel()
+		l.S.Audit("supervisor", "app.display_closed", d.AppID, map[string]any{"instance": d.ID})
+	}
+}
+
+// sweepDisplays closes displays whose owner session ended or whose app is
+// no longer eligible.
+func (l *Lab) sweepDisplays(ctx context.Context) {
+	l.dmu().Lock()
+	var ds []*display
+	for _, d := range l.disp.byID {
+		ds = append(ds, d)
+	}
+	l.dmu().Unlock()
+	for _, d := range ds {
+		if !l.sessionValid(d.Session) {
+			l.closeSessionDisplays(d.Session)
+			continue
+		}
+		if _, err := l.Ops.PrivateEligible(ctx, d.AppID); err != nil {
+			l.CloseDisplays(d.AppID)
+		}
+	}
+}
+
+// DisplayInstances lists open displays (diagnostics and tests).
+func (l *Lab) DisplayInstances() []map[string]any {
+	l.dmu().Lock()
+	defer l.dmu().Unlock()
+	out := []map[string]any{}
+	for _, d := range l.disp.byID {
+		out = append(out, map[string]any{"instance": d.ID, "app_id": d.AppID, "streams": len(d.conns)})
 	}
 	return out
 }
