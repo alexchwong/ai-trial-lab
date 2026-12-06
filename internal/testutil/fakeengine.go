@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -46,8 +47,12 @@ type FakeEngine struct {
 	Containers map[string]*FakeContainer
 	Networks   map[string]bool
 	Volumes    map[string]map[string]string
+	VolumeAt   map[string]string // volume → CreatedAt
 	Version    string
-	n          int
+	// Fail, when set, is consulted before every call; a non-nil error is
+	// returned as the engine's failure (for example a denied removal).
+	Fail func(args []string) error
+	n    int
 	// Exec handles `docker exec`: return output and exit code.
 	Exec func(c *FakeContainer, argv []string, stdin []byte) (string, int)
 	// RunOnce handles `docker run --rm` (helper calls).
@@ -56,12 +61,27 @@ type FakeEngine struct {
 	FailPull bool
 	Tamper   func(c *FakeContainer)
 	Down     bool
+	// StreamFn handles attached `exec -i` / `run -i` streams.
+	StreamFn func(args []string) (io.WriteCloser, io.ReadCloser, func() error, error)
+}
+
+// Stream implements engine.Streamer: StreamFn supplies the attached process
+// (for example one end of a pipe pair).
+func (f *FakeEngine) Stream(_ context.Context, args ...string) (io.WriteCloser, io.ReadCloser, func() error, error) {
+	f.mu.Lock()
+	f.Calls = append(f.Calls, append([]string(nil), args...))
+	fn := f.StreamFn
+	f.mu.Unlock()
+	if fn == nil {
+		return nil, nil, nil, errors.New("fake engine: no stream handler")
+	}
+	return fn(args)
 }
 
 // NewFakeEngine returns an empty fake engine.
 func NewFakeEngine() *FakeEngine {
 	return &FakeEngine{Images: map[string]string{}, Containers: map[string]*FakeContainer{}, Networks: map[string]bool{},
-		Volumes: map[string]map[string]string{}, Version: "29.1.0"}
+		Volumes: map[string]map[string]string{}, VolumeAt: map[string]string{}, Version: "29.1.0"}
 }
 
 func (f *FakeEngine) find(ref string) *FakeContainer {
@@ -97,6 +117,11 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 	if f.Down {
 		return nil, nil, errors.New("engine not reachable")
 	}
+	if f.Fail != nil {
+		if err := f.Fail(args); err != nil {
+			return nil, nil, err
+		}
+	}
 	switch args[0] {
 	case "version":
 		return []byte(fmt.Sprintf(`{"Server":{"Version":%q,"Os":"linux","Arch":"amd64"}}`, f.Version)), nil, nil
@@ -114,6 +139,19 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		return nil, nil, nil
 	case "image":
 		ref := args[len(args)-1]
+		if args[1] == "rm" {
+			id, ok := f.Images[ref]
+			if !ok {
+				return nil, nil, errors.New("Error: No such image: " + ref)
+			}
+			for _, c := range f.Containers {
+				if f.Images[c.Image] == id {
+					return nil, nil, errors.New("conflict: unable to remove repository reference (must force) - container is using its referenced image")
+				}
+			}
+			delete(f.Images, ref)
+			return nil, nil, nil
+		}
 		if id, ok := f.Images[ref]; ok {
 			return []byte(id + "|1000\n"), nil, nil
 		}
@@ -122,13 +160,31 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		switch args[1] {
 		case "inspect":
 			if f.Networks[args[len(args)-1]] {
+				if strings.Contains(strings.Join(args, " "), "IPAM") {
+					h := 0
+					for _, ch := range args[len(args)-1] {
+						h = (h*31 + int(ch)) % 65000
+					}
+					return []byte(fmt.Sprintf("172.%d.%d.0/24 ", 16+h%15, h%250)), nil, nil
+				}
 				return []byte(args[len(args)-1]), nil, nil
 			}
-			return nil, nil, errors.New("no such network")
+			return nil, nil, errors.New("Error: No such network: " + args[len(args)-1])
 		case "create":
 			f.Networks[args[len(args)-1]] = true
 		case "rm":
-			delete(f.Networks, args[len(args)-1])
+			n := args[len(args)-1]
+			if !f.Networks[n] {
+				return nil, nil, errors.New("Error: No such network: " + n)
+			}
+			for _, c := range f.Containers {
+				for _, cn := range c.Networks {
+					if cn == n {
+						return nil, nil, errors.New("error while removing network: network " + n + " has active endpoints")
+					}
+				}
+			}
+			delete(f.Networks, n)
 		case "connect":
 			if c := f.find(args[len(args)-1]); c != nil {
 				c.Networks = append(c.Networks, args[len(args)-2])
@@ -148,10 +204,31 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 	case "volume":
 		name := args[len(args)-1]
 		switch args[1] {
+		case "ls":
+			var names []string
+			for n, l := range f.Volumes {
+				ok := true
+				for i := 2; i < len(args)-1; i++ {
+					if args[i] == "--filter" {
+						k, v, _ := strings.Cut(strings.TrimPrefix(args[i+1], "label="), "=")
+						if l[k] != v {
+							ok = false
+						}
+					}
+				}
+				if ok {
+					names = append(names, n)
+				}
+			}
+			return []byte(strings.Join(names, "\n")), nil, nil
 		case "inspect":
 			l, ok := f.Volumes[name]
 			if !ok {
-				return nil, nil, errors.New("no such volume")
+				return nil, nil, errors.New("Error: No such volume: " + name)
+			}
+			if strings.Contains(strings.Join(args, " "), "{{json .}}") {
+				b, _ := json.Marshal(map[string]any{"Name": name, "CreatedAt": f.VolumeAt[name], "Labels": l})
+				return b, nil, nil
 			}
 			if strings.Contains(strings.Join(args, " "), "json .Labels") {
 				b, _ := json.Marshal(l)
@@ -167,8 +244,21 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 				}
 			}
 			f.Volumes[name] = l
+			f.n++
+			f.VolumeAt[name] = fmt.Sprintf("2026-12-06T00:00:%02dZ", f.n%60)
 		case "rm":
+			if _, ok := f.Volumes[name]; !ok {
+				return nil, nil, errors.New("Error: No such volume: " + name)
+			}
+			for _, c := range f.Containers {
+				for _, m := range c.Mounts {
+					if m["Name"] == name {
+						return nil, nil, errors.New("volume is in use")
+					}
+				}
+			}
 			delete(f.Volumes, name)
+			delete(f.VolumeAt, name)
 		}
 		return nil, nil, nil
 	case "create", "run":
@@ -244,6 +334,24 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		for id, c := range f.Containers {
 			ok := true
 			for _, fl := range filters {
+				if vol, isVol := strings.CutPrefix(fl, "volume="); isVol {
+					found := false
+					for _, m := range c.Mounts {
+						if m["Name"] == vol {
+							found = true
+						}
+					}
+					if !found {
+						ok = false
+					}
+					continue
+				}
+				if anc, isAnc := strings.CutPrefix(fl, "ancestor="); isAnc {
+					if f.Images[c.Image] != anc && c.Image != anc {
+						ok = false
+					}
+					continue
+				}
 				k, v, _ := strings.Cut(fl, "=")
 				if c.Labels[k] != v {
 					ok = false
@@ -258,7 +366,15 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		if len(args) > 4 && args[2] == "--format" {
 			c := f.find(args[4])
 			if c == nil {
-				return nil, nil, errors.New("No such container")
+				return nil, nil, errors.New("Error: No such container: " + args[4])
+			}
+			if strings.Contains(args[3], "NetworkSettings") {
+				nets := map[string]any{}
+				for i, n := range c.Networks {
+					nets[n] = map[string]string{"IPAddress": fmt.Sprintf("10.%d.0.%d", i+1, len(c.ID))}
+				}
+				b, _ := json.Marshal(nets)
+				return b, nil, nil
 			}
 			b, _ := json.Marshal(c.Env)
 			return b, nil, nil

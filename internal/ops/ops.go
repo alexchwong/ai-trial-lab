@@ -102,9 +102,19 @@ type Manager struct {
 	// installerMu serialises configuring and using the single shared
 	// installer instance, so a turn always runs on the route it was bound to.
 	installerMu sync.Mutex
-	wg          sync.WaitGroup
-	ctx         context.Context
-	stop        context.CancelFunc
+	// resMu serialises reference checks and deletions of shared-capable
+	// engine objects with competing claims (pulls and container creation).
+	resMu sync.Mutex
+	// BrowserImage is the pinned display browser image (helpers of that
+	// image are ATL-owned objects).
+	BrowserImage string
+	// OnRevoke is called before an app's exposure must end (stop,
+	// uninstall, drift, grant revocation): it closes displays and research
+	// access held by the presentation layer.
+	OnRevoke func(appID string)
+	wg       sync.WaitGroup
+	ctx      context.Context
+	stop     context.CancelFunc
 }
 
 // Start prepares background execution.
@@ -291,7 +301,7 @@ func (m *Manager) Create(idemKey string, raw []byte) (*Op, bool, error) {
 	if err := strictJSON(raw, &b); err != nil {
 		return nil, false, errf(400, "malformed", false, "%v", err)
 	}
-	if b.Action == "start" || b.Action == "stop" || b.Action == "remove_keep_data" {
+	if lifecycleActions[b.Action] || b.Action == ActUninstall || b.Action == ActDeleteData || b.Action == ActReinstall || b.Action == ActRetryCleanup {
 		return nil, false, errf(400, "wrong_endpoint", false, "deterministic lifecycle actions use POST /apps/{id}/lifecycle")
 	}
 	opID := store.NewID("op")
@@ -355,8 +365,11 @@ func (m *Manager) Create(idemKey string, raw []byte) (*Op, bool, error) {
 			if err != nil {
 				return errf(404, "not_found", false, "app %s not found", appID)
 			}
-			if a.Str("management_kind") != "managed" || a.Str("state") == "removed" {
-				return errf(422, "unsupported", false, "%s applies only to installed managed apps", b.Action)
+			if a.Str("management_kind") != "managed" || !installed(a.Str("state")) {
+				if a.Str("state") == AppCleanupIncomplete {
+					return errf(409, "cleanup_incomplete", false, "%s is blocked while cleanup is incomplete; use Retry cleanup first", b.Action)
+				}
+				return errf(422, "unsupported", false, "%s applies only to installed managed apps (this app is %s)", b.Action, a.Str("state"))
 			}
 		}
 		if act, err := tx.QueryRow("SELECT id FROM operation WHERE app_id=? AND state IN ('researching','awaiting_approval','applying','verifying','interrupted')", appID); err == nil {
@@ -463,7 +476,7 @@ func (m *Manager) Message(opID, body string, revise bool) (*Op, error) {
 		r, _ := tx.QueryRow("SELECT state, current_step FROM operation WHERE id=?", opID)
 		st := r.Str("state")
 		cur := r.Str("current_step")
-		awaitingOwner := st == Researching && (cur == "awaiting_owner" || cur == "awaiting_release")
+		awaitingOwner := st == Researching && cur == "awaiting_owner"
 		if revise || awaitingOwner {
 			switch st {
 			case AwaitingApproval, Researching:

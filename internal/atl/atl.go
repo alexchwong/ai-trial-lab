@@ -28,6 +28,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/models"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
 	"github.com/alexchwong/ai-trial-lab/internal/registry"
+	"github.com/alexchwong/ai-trial-lab/internal/research"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
@@ -87,6 +88,12 @@ type Lab struct {
 	probe    engine.Probe
 	boot     bootState
 	sessions sessionStore
+	disp     *displays
+	dispInit sync.Once
+	gws      *gateways
+	gwInit   sync.Once
+	// Research is the Web Research broker (amendment §5).
+	Research *research.Broker
 	lock     *os.File
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -154,12 +161,24 @@ func New(opt Options) (*Lab, error) {
 	envID := "env_" + runtime.GOOS + "_" + arch
 	l.Ops = &ops.Manager{S: s, Paths: p, Reg: l.Reg, Routes: l.Routes, Secrets: l.Secrets, E: l.Eng, SB: l.SB, OC: l.OC, Fetch: f,
 		Registry: registry.Client{HTTP: opt.HTTP}, Cat: l.Cat, EnvironmentID: envID, Arch: arch}
-	l.Transfers = &transfer.Manager{S: s, Reg: l.Reg, Staging: p.Staging, CloudCapable: l.cloudCapable}
+	l.Transfers = &transfer.Manager{S: s, Reg: l.Reg, Staging: p.Staging, CloudCapable: l.cloudCapable, PrivateApp: l.privateApp}
 	l.Models = &models.Inventory{S: s, ManagedDir: p.Models}
 	if v, _, _ := s.GetSetting("port"); v != "" && opt.Port == 0 {
 		l.Port, _ = strconv.Atoi(v)
 	} else {
 		l.Port = opt.Port
+	}
+	if img, _, _ := s.GetSetting("display.image"); img != "" {
+		l.Ops.BrowserImage = img
+	}
+	// Exposure ends before an app stops, is uninstalled, drifts or loses a
+	// grant: displays close and research access is revoked first.
+	rf := &fetch.Fetcher{TLS: f.TLS, Lookup: f.Lookup, AllowAddr: f.AllowAddr}
+	l.Research = &research.Broker{Fetch: rf, SearchReason: "no ATL-managed SearXNG instance is pinned in this build",
+		Audit: func(action, subject string, d map[string]any) { s.Audit("broker", action, subject, d) }}
+	l.Ops.OnRevoke = func(appID string) {
+		l.CloseDisplays(appID)
+		l.revokeResearch(appID)
 	}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 	l.Ops.Start(l.ctx)
@@ -215,6 +234,7 @@ func (l *Lab) Startup(ctx context.Context) []string {
 func (l *Lab) background(ctx context.Context) {
 	if l.Probe().Reachable {
 		l.Ops.CheckDrift(ctx)
+		l.sweepDisplays(ctx)
 	}
 	rs, _ := l.Routes.List()
 	for _, r := range rs {
@@ -301,6 +321,13 @@ func (l *Lab) findHelper(arch string) string {
 
 // cloudCapable reports whether an app's runtime has external egress, cloud
 // credentials or an unverified boundary.
+// privateApp reports whether an app is a verified private recipient: a
+// managed private workload that is not cloud-capable.
+func (l *Lab) privateApp(appID string) bool {
+	a, err := l.S.DB.QueryRow("SELECT management_kind, private FROM app WHERE id=?", appID)
+	return err == nil && a.Str("management_kind") == "managed" && a.Int("private") == 1 && !l.cloudCapable(appID)
+}
+
 func (l *Lab) cloudCapable(appID string) bool {
 	a, err := l.S.DB.QueryRow("SELECT management_kind, runtime_json FROM app WHERE id=?", appID)
 	if err != nil {

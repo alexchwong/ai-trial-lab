@@ -91,6 +91,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		})
 	}
 	const p = "/api/v1"
+	l.researchRoutes(h)
 	h("GET "+p+"/session", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		s, _ := l.sessionFor(r)
 		return map[string]any{"csrf": s.csrf, "version": Version, "source_sha": SourceSHA, "platform": Platform()}, nil
@@ -168,17 +169,9 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		return l.operationView(r.PathValue("id"))
 	})
+	// Amendment §3: private context is never released to a cloud installer.
 	h("POST "+p+"/operations/{id}/release", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		var b struct {
-			Digest string `json:"digest"`
-		}
-		if err := decode(r, &b); err != nil {
-			return nil, err
-		}
-		if _, err := l.Ops.ApproveRelease(r.PathValue("id"), b.Digest); err != nil {
-			return nil, err
-		}
-		return l.operationView(r.PathValue("id"))
+		return nil, &apiError{Code: "unsupported_action", Reason: "private content is never released to a cloud installer; private planning uses the local private installer", HTTP: 422}
 	})
 	h("POST "+p+"/operations/{id}/observe", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b ops.ObserveBody
@@ -246,7 +239,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		return map[string]any{"app_id": id}, err
 	})
 	h("POST "+p+"/apps/{id}/launch", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return l.launch(r.Context(), r.PathValue("id"))
+		return l.launch(r.Context(), r, r.PathValue("id"))
 	})
 	// Runs a CLI app's verified launch argv in its running runtime (bounded).
 	h("POST "+p+"/apps/{id}/run", func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -256,8 +249,59 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		return map[string]any{"exit": code, "output": redact.String(out), "truncated": trunc}, nil
 	})
+	// Managed lifecycle (amendment §2): single-use previews bound to the
+	// inventory digest; confirmation admits the mutation and consumes the
+	// preview in one transaction.
+	h("POST "+p+"/apps/{id}/lifecycle/preview", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var b struct {
+			Action string `json:"action"`
+		}
+		if err := decode(r, &b); err != nil {
+			return nil, err
+		}
+		return l.Ops.PreviewLifecycle(r.Context(), r.PathValue("id"), b.Action)
+	})
+	h("POST "+p+"/lifecycle/previews/{pid}/confirm", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var b struct {
+			Digest string `json:"digest"`
+		}
+		if err := decode(r, &b); err != nil {
+			return nil, err
+		}
+		op, err := l.Ops.ConfirmLifecycle(r.Context(), r.PathValue("pid"), b.Digest, r.Header.Get("Idempotency-Key"))
+		if err != nil {
+			return nil, err
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{"operation_id": op.ID, "state": op.State})
+		return nil, nil
+	})
+	h("POST "+p+"/lifecycle/previews/{pid}/cancel", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return map[string]any{"cancelled": r.PathValue("pid")}, l.Ops.CancelPreview(r.PathValue("pid"))
+	})
+	h("POST "+p+"/apps/{id}/retry-cleanup", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		op, pv, err := l.Ops.RetryCleanup(r.Context(), r.PathValue("id"), r.Header.Get("Idempotency-Key"))
+		if err != nil {
+			return nil, err
+		}
+		if pv != nil {
+			return map[string]any{"preview": pv, "note": "Permanent deletion remains: confirm this fresh preview."}, nil
+		}
+		return map[string]any{"operation_id": op.ID, "state": op.State}, nil
+	})
+	h("GET "+p+"/apps/{id}/lifecycle", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		id := r.PathValue("id")
+		out := map[string]any{"cleanup": l.Ops.CleanupState(id)}
+		if rec := l.Ops.ReinstallRecordOf(id); rec != nil {
+			out["reinstall_record"] = map[string]any{"image_ref": rec.ImageRef, "image_id": rec.ImageID, "version": rec.ObservedVersion,
+				"volumes": rec.Volumes, "grants": len(rec.Grants), "verified_operation": rec.VerifiedOperation, "private": rec.Private}
+		}
+		return out, nil
+	})
+	// Compatibility: the earlier retained-data deletion endpoints.
 	h("POST "+p+"/apps/{id}/delete-data/preview", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return l.Ops.PreviewDeleteData(r.Context(), r.PathValue("id"))
+		return l.Ops.PreviewLifecycle(r.Context(), r.PathValue("id"), ops.ActDeleteData)
 	})
 	h("POST "+p+"/apps/{id}/delete-data/confirm", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
@@ -267,18 +311,47 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
-		v, err := l.Ops.ConfirmDeleteData(r.Context(), b.PreviewID, b.Digest)
-		return map[string]any{"removed_volumes": v, "note": "Space is reclaimed by the engine; observed free space is shown in Workspace."}, err
+		key := r.Header.Get("Idempotency-Key")
+		if key == "" {
+			key = "delete-data-" + b.PreviewID
+		}
+		op, err := l.Ops.ConfirmLifecycle(r.Context(), b.PreviewID, b.Digest, key)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"operation_id": op.ID, "state": op.State}, nil
 	})
-	h("GET "+p+"/apps/{id}/private/capabilities", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return l.Ops.PrivateCapabilities(r.PathValue("id"))
+	// Amendment §4: the generic chat action was removed; stale clients get
+	// an explicit unsupported-action response.
+	for _, path := range []string{"GET " + p + "/apps/{id}/private/capabilities", "POST " + p + "/apps/{id}/private/chat"} {
+		h(path, func(w http.ResponseWriter, r *http.Request) (any, error) {
+			return nil, &apiError{Code: "unsupported_action", Reason: "the generic private chat was removed; open the app's own interface with Open", HTTP: 422}
+		})
+	}
+	// Private display (amendment §4).
+	h("GET "+p+"/display", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return map[string]any{"status": l.DisplayStatus(r.Context()), "instances": l.DisplayInstances()}, nil
 	})
-	h("POST "+p+"/apps/{id}/private/chat", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		var b PrivateChat
+	h("POST "+p+"/display/plan", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PlanDisplay(r.Context()) })
+	h("POST "+p+"/display/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var b struct {
+			Digest                 string `json:"digest"`
+			AcknowledgeUnqualified bool   `json:"acknowledge_unqualified"`
+		}
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
-		return l.PrivateChat(r.Context(), r.PathValue("id"), b)
+		return l.ApproveDisplay(r.Context(), b.Digest, b.AcknowledgeUnqualified)
+	})
+	h("POST "+p+"/apps/{id}/display/close", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		l.CloseDisplays(r.PathValue("id"))
+		return map[string]any{"closed": true}, nil
+	})
+	h("POST "+p+"/session/end", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		if id, ok := l.sessionID(r); ok {
+			l.endSession(id)
+		}
+		return map[string]any{"ended": true}, nil
 	})
 	h("POST "+p+"/personal/configure", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
@@ -578,10 +651,10 @@ func (l *Lab) operationView(id string) (any, error) {
 	}
 	report, _ := l.Ops.Report(id)
 	charges, _ := l.Routes.Charges(id)
-	return map[string]any{"operation": op, "permitted_actions": permitted(op), "messages": msgs, "sources": srcs, "steps": stepView,
+	effects, _ := l.Ops.Effects(id)
+	return map[string]any{"operation": op, "permitted_actions": permitted(op), "messages": msgs, "sources": srcs, "steps": stepView, "effects": effects,
 		"proposal": proposal, "unknowns": unknowns, "report": report, "installer_charges": charges, "poll_interval_ms": 1000,
-		"pending_release": l.Ops.PendingRelease(id),
-		"free_bytes":      l.Ops.Capacity()}, nil
+		"free_bytes": l.Ops.Capacity()}, nil
 }
 
 func permitted(op *ops.Op) []string {
@@ -589,9 +662,6 @@ func permitted(op *ops.Op) []string {
 	case ops.Researching:
 		if op.CurrentStep == "awaiting_owner" {
 			return []string{"message", "cancel"}
-		}
-		if op.CurrentStep == "awaiting_release" {
-			return []string{"release", "message", "cancel"}
 		}
 		return []string{"cancel"}
 	case ops.AwaitingApproval:
@@ -620,7 +690,7 @@ func permitted(op *ops.Op) []string {
 // appsView lists apps with lifecycle state, management kind, actual route,
 // drift and actions.
 func (l *Lab) appsView() (any, error) {
-	rows, err := l.S.DB.Query("SELECT * FROM app WHERE state<>'cancelled' ORDER BY created_at DESC")
+	rows, err := l.S.DB.Query("SELECT * FROM app WHERE state NOT IN ('cancelled','purged') ORDER BY created_at DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -647,6 +717,9 @@ func (l *Lab) appsView() (any, error) {
 			v["ports"] = rt.Ports
 		}
 		v["actions"] = appActions(a.Str("management_kind"), a.Str("state"))
+		if a.Str("state") == ops.AppCleanupIncomplete {
+			v["cleanup"] = l.Ops.CleanupState(id)
+		}
 		out = append(out, v)
 	}
 	return out, nil
@@ -661,18 +734,22 @@ func appActions(kind, state string) []string {
 	}
 	switch state {
 	case "ready":
-		return []string{"launch", "stop", "configure", "repair", "update", "remove_keep_data"}
+		return []string{"launch", "stop", "configure", "repair", "update", "remove_keep_data", "uninstall"}
 	case "stopped", "suspended":
-		return []string{"start", "repair", "update", "remove_keep_data"}
+		return []string{"start", "repair", "update", "remove_keep_data", "uninstall"}
 	case "failed":
-		return []string{"repair", "remove_keep_data"}
-	case "removed":
-		return []string{"delete_data"}
+		return []string{"repair", "remove_keep_data", "uninstall"}
+	case ops.AppRetained:
+		return []string{"reinstall", "delete_retained_data"}
+	case ops.AppCleanupIncomplete:
+		return []string{"retry_cleanup"}
+	case ops.AppInspectionRequired:
+		return []string{"inspect"}
 	}
 	return []string{}
 }
 
-func (l *Lab) launch(ctx context.Context, id string) (any, error) {
+func (l *Lab) launch(ctx context.Context, r *http.Request, id string) (any, error) {
 	a, err := l.S.DB.QueryRow("SELECT * FROM app WHERE id=?", id)
 	if err != nil {
 		return nil, &apiError{Code: "not_found", Reason: "app not found", HTTP: 404}
@@ -682,7 +759,9 @@ func (l *Lab) launch(ctx context.Context, id string) (any, error) {
 		return nil, &apiError{Code: "unsupported", Reason: "the app has no manifest", HTTP: 422}
 	}
 	if a.Int("private") == 1 {
-		return map[string]any{"kind": "private_view", "note": "Private workloads open in ATL's own view; no app-supplied page is opened."}, nil
+		var rt ops.Runtime
+		_ = json.Unmarshal([]byte(a.Str("runtime_json")), &rt)
+		return l.openPrivate(ctx, r, id, man, &rt)
 	}
 	switch man.Launch.Kind {
 	case "url":
@@ -752,7 +831,7 @@ func (l *Lab) folderFiles(id string) (any, error) {
 
 func (l *Lab) workspace(ctx context.Context) (any, error) {
 	res, _ := l.Reg.List("")
-	apps, _ := l.S.DB.Query("SELECT id, name, state FROM app WHERE management_kind='managed' AND state<>'removed'")
+	apps, _ := l.S.DB.Query("SELECT id, name, state FROM app WHERE management_kind='managed' AND state NOT IN ('removed','retained','purged','cleanup_incomplete','inspection_required')")
 	type cell struct {
 		Desired  string `json:"desired"`
 		Observed string `json:"observed"`

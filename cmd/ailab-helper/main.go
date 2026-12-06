@@ -9,6 +9,10 @@
 //	dial, resolve  network probes used by qualification
 //	write-file engine bind-mount probe
 //	fake-app   tiny echo service: the controlled target of isolation probes
+//	relay      private local link: fixed-target relay from one consumer to
+//	           one provider endpoint (amendment §3)
+//	mcp-gateway  app-scoped MCP endpoint; requests travel to the supervisor
+//	           over the engine's attached stdio, never over a network path
 //
 // It is built with CGO_ENABLED=0 and runs as an unprivileged user.
 package main
@@ -58,6 +62,10 @@ func main() {
 		err = proxyProbe(args)
 	case "fake-app":
 		err = fakeApp(args)
+	case "relay":
+		err = relay(args)
+	case "mcp-gateway":
+		err = mcpGateway(args)
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}

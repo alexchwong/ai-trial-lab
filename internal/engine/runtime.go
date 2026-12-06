@@ -22,6 +22,8 @@ const (
 	LabelOperation = "atl.operation"
 	LabelStep      = "atl.step"
 	LabelRole      = "atl.role"
+	// LabelProvider marks a private link relay with the provider app it reaches.
+	LabelProvider = "atl.provider"
 )
 
 var nameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
@@ -39,6 +41,10 @@ type VolumeMount struct {
 	Name     string `json:"name"`
 	Target   string `json:"target"`
 	ReadOnly bool   `json:"read_only"`
+	// Identity is the observed generation (VolumeInfo.Identity) recorded
+	// when ATL created or first attached the volume; empty for records made
+	// before the amendment.
+	Identity string `json:"identity,omitempty"`
 }
 
 // Device is a host device node mapped into a container.
@@ -350,6 +356,124 @@ func (e Engine) RemoveNetwork(ctx context.Context, name string) error {
 		return fmt.Errorf("network %q is not an ATL network", name)
 	}
 	_, _, err := e.R.Run(ctx, nil, "network", "rm", name)
+	return err
+}
+
+// LabelCreated is the ATL creation marker on named volumes: a random value
+// recorded in the app's inventory when ATL creates the volume. Docker
+// volumes have no immutable engine ID, so a volume's identity is its name,
+// engine creation time and this marker together (amendment §2).
+const LabelCreated = "atl.created"
+
+// VolumeInfo is an observed volume.
+type VolumeInfo struct {
+	Name      string            `json:"name"`
+	CreatedAt string            `json:"created_at"`
+	Labels    map[string]string `json:"labels"`
+}
+
+// Identity is the observable identity of a volume generation.
+func (v VolumeInfo) Identity() string { return v.CreatedAt + "|" + v.Labels[LabelCreated] }
+
+// ErrNotFound marks an engine object that was observed to be absent (as
+// opposed to an inspection failure, which leaves the state unresolved).
+var ErrNotFound = errors.New("not found")
+
+func notFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "no such") || strings.Contains(m, "not found")
+}
+
+// InspectVolume observes a volume. A missing volume returns ErrNotFound.
+func (e Engine) InspectVolume(ctx context.Context, name string) (VolumeInfo, error) {
+	out, _, err := e.R.Run(ctx, nil, "volume", "inspect", "--format", "{{json .}}", name)
+	if err != nil {
+		if notFound(err) {
+			return VolumeInfo{}, fmt.Errorf("volume %s: %w", name, ErrNotFound)
+		}
+		return VolumeInfo{}, err
+	}
+	var raw struct {
+		Name      string            `json:"Name"`
+		CreatedAt string            `json:"CreatedAt"`
+		Labels    map[string]string `json:"Labels"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &raw); err != nil {
+		return VolumeInfo{}, err
+	}
+	if raw.Labels == nil {
+		raw.Labels = map[string]string{}
+	}
+	return VolumeInfo{Name: raw.Name, CreatedAt: raw.CreatedAt, Labels: raw.Labels}, nil
+}
+
+// ContainerState observes one container by ID. A missing container returns
+// ErrNotFound; any other failure leaves the state unresolved.
+func (e Engine) ContainerState(ctx context.Context, id string) (*Container, error) {
+	cs, err := e.Inspect(ctx, id)
+	if err != nil {
+		if notFound(err) {
+			return nil, fmt.Errorf("container %s: %w", id, ErrNotFound)
+		}
+		return nil, err
+	}
+	if len(cs) != 1 {
+		return nil, fmt.Errorf("container %s: ambiguous inspection", id)
+	}
+	return &cs[0], nil
+}
+
+// NetworkSubnets returns an ATL network's IPv4 and IPv6 subnets.
+func (e Engine) NetworkSubnets(ctx context.Context, name string) ([]string, error) {
+	if !strings.HasPrefix(name, "atl_") {
+		return nil, fmt.Errorf("network %q is not an ATL network", name)
+	}
+	out, _, err := e.R.Run(ctx, nil, "network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", name)
+	if err != nil {
+		return nil, err
+	}
+	s := strings.Fields(string(out))
+	if len(s) == 0 {
+		return nil, fmt.Errorf("network %s has no subnet", name)
+	}
+	return s, nil
+}
+
+// NetworkPresent observes whether an ATL network exists.
+func (e Engine) NetworkPresent(ctx context.Context, name string) (bool, error) {
+	_, _, err := e.R.Run(ctx, nil, "network", "inspect", "--format", "{{.Name}}", name)
+	if err == nil {
+		return true, nil
+	}
+	if notFound(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+// ContainersUsingImage lists every container (ATL-managed or not) created
+// from an image ID.
+func (e Engine) ContainersUsingImage(ctx context.Context, imageID string) ([]string, error) {
+	out, _, err := e.R.Run(ctx, nil, "ps", "-aq", "--no-trunc", "--filter", "ancestor="+imageID)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(string(out)), nil
+}
+
+// RemoveImageRef removes one image reference without force: the engine
+// refuses while a container uses it, and other references keep the image.
+func (e Engine) RemoveImageRef(ctx context.Context, ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") {
+		return errors.New("invalid image reference")
+	}
+	_, _, err := e.R.Run(ctx, nil, "image", "rm", ref)
+	if notFound(err) {
+		return fmt.Errorf("image %s: %w", ref, ErrNotFound)
+	}
 	return err
 }
 

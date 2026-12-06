@@ -48,6 +48,8 @@ type harness struct {
 	turnArgv  []string
 	turnInput []string
 	lastSrc   string
+	// lastPrivateProvider is the app serving the private endpoint.
+	lastPrivateProvider string
 }
 
 func newHarness(t *testing.T) *harness {
@@ -119,7 +121,7 @@ func newHarness(t *testing.T) *harness {
 		case strings.Contains(j, " agent "):
 			h.mu.Lock()
 			h.turns++
-			h.turnArgv = append(h.turnArgv, j)
+			h.turnArgv = append(h.turnArgv, c.Name+" "+j)
 			h.turnInput = append(h.turnInput, string(stdin))
 			fn := h.reply
 			if src := srcRe.FindStringSubmatch(string(stdin)); src != nil {
@@ -225,20 +227,6 @@ func (h *harness) waitState(id string, states ...string) *Op {
 	op, _ := h.m.Get(id)
 	h.t.Fatalf("operation %s stuck in %s/%s (error %+v), wanted %v", id, op.State, op.CurrentStep, op.Error, states)
 	return nil
-}
-
-// release waits for held outbound content and releases it exactly.
-func (h *harness) release(id string) *Release {
-	h.t.Helper()
-	op := h.waitState(id, Researching)
-	pr := h.m.PendingRelease(id)
-	if op.CurrentStep != "awaiting_release" || pr == nil {
-		h.t.Fatalf("no release pending: %s %+v", op.CurrentStep, pr)
-	}
-	if _, err := h.m.ApproveRelease(id, pr.Digest); err != nil {
-		h.t.Fatal(err)
-	}
-	return pr
 }
 
 func (h *harness) approve(op *Op) *Op {
@@ -365,11 +353,9 @@ func TestInstallLifecycleEndToEnd(t *testing.T) {
 	if gs, _ := h.m.Reg.Grants(app, "", "committed", "provisional"); len(gs) != 0 {
 		t.Fatal("grants survived removal")
 	}
-	// Deleting retained data uses preview and confirmation bound to the exact volumes.
-	pv, err := h.m.PreviewDeleteData(context.Background(), app)
-	if err != nil || len(pv.Volumes) != 0 {
-		// The fake engine has no `volume ls`; skip deep check but the preview path exists.
-		_ = pv
+	a, _ = h.m.S.DB.QueryRow("SELECT state FROM app WHERE id=?", app)
+	if a.Str("state") != AppRetained {
+		t.Fatalf("after uninstall keeping data the app is %s", a.Str("state"))
 	}
 }
 
@@ -542,8 +528,14 @@ func TestPrivateFolderRefusedToCloudCapableRuntime(t *testing.T) {
 			pp["steps"].([]any)[1].(map[string]any)["params"].(map[string]any)["network_grant_ids"] = []any{"g_net"}
 		})
 	}
+	// A cloud installer route is never given private context.
 	op := h.create("k", map[string]any{"resource_ids": []string{pr.ID}})
-	h.release(op.ID)
+	op = h.waitState(op.ID, Blocked)
+	if op.Error.Code != "private_planning_unavailable" || h.turns != 0 {
+		t.Fatalf("%+v turns=%d", op.Error, h.turns)
+	}
+	privRoute := h.privateRoute()
+	op = h.create("k2", map[string]any{"resource_ids": []string{pr.ID}, "installer_route_id": privRoute.ID})
 	op = h.waitState(op.ID, Failed)
 	if !strings.Contains(op.Error.Reason, "private runtimes have no internet egress") {
 		t.Fatalf("%+v", op.Error)
@@ -758,9 +750,9 @@ func TestFailedUpdateWithSharedDataLeavesAppStopped(t *testing.T) {
 // no egress is eligible; once an egress proxy appears it is not.
 func TestPrivateEligibilityObserved(t *testing.T) {
 	h := newHarness(t)
+	priv := h.privateRoute()
 	h.reply = h.privateProposal
-	op := h.create("k", map[string]any{"private": true})
-	h.release(op.ID)
+	op := h.create("k", map[string]any{"private": true, "installer_route_id": priv.ID})
 	op = h.waitState(op.ID, AwaitingApproval)
 	h.approve(op)
 	op = h.waitState(op.ID, Succeeded, Failed)
@@ -827,8 +819,8 @@ func (h *harness) privateProposal(p string) string {
 // and nothing (no forwarder, no container) is created for it.
 func TestPrivateLoopbackGrantRefused(t *testing.T) {
 	h := newHarness(t)
-	op := h.create("k", map[string]any{"private": true})
-	h.release(op.ID)
+	priv := h.privateRoute()
+	op := h.create("k", map[string]any{"private": true, "installer_route_id": priv.ID})
 	op = h.waitState(op.ID, Failed, AwaitingApproval)
 	if op.State != Failed || !strings.Contains(op.Error.Reason, "cannot be published") {
 		t.Fatalf("%s %+v", op.State, op.Error)
@@ -845,68 +837,96 @@ func TestPrivateLoopbackGrantRefused(t *testing.T) {
 // private workloads before anything is proposed for approval.
 func TestOldEngineBlocksPrivate(t *testing.T) {
 	h := newHarness(t)
+	priv := h.privateRoute()
 	h.fe.Version = "24.0.0"
 	h.reply = h.privateProposal
-	op := h.create("k", map[string]any{"private": true})
-	h.release(op.ID)
-	op = h.waitState(op.ID, Failed, AwaitingApproval)
-	if op.State != Failed || !strings.Contains(op.Error.Reason, "cannot isolate private") {
+	op := h.create("k", map[string]any{"private": true, "installer_route_id": priv.ID})
+	op = h.waitState(op.ID, Failed, AwaitingApproval, Blocked)
+	if op.State == AwaitingApproval || !strings.Contains(op.Error.Reason, "cannot isolate private") {
 		t.Fatalf("%s %+v", op.State, op.Error)
 	}
 }
 
-// Audit 6a39fbb C3: content of a private operation is held until the owner
-// releases the exact payload; the released content is sent once, in a fresh
-// session, and a wrong digest releases nothing.
-func TestReleaseGateHoldsPrivateContent(t *testing.T) {
+// Amendment §3 (replaces the v1.4 release gate): private context never
+// reaches a cloud installer route. Nothing is sent and there is no release
+// path; the operation is blocked with the setup instruction.
+func TestPrivateContextNeverReachesCloudInstaller(t *testing.T) {
 	h := newHarness(t)
 	h.reply = h.privateProposal
 	const marker = "PRIVATE-MARKER-7f3c"
 	op := h.create("k", map[string]any{"private": true, "goal": "echo service " + marker})
-	op = h.waitState(op.ID, Researching)
-	if op.CurrentStep != "awaiting_release" {
-		t.Fatalf("step %s", op.CurrentStep)
-	}
-	h.mu.Lock()
-	turns := h.turns
-	h.mu.Unlock()
-	if turns != 0 {
-		t.Fatalf("%d installer turns before release", turns)
-	}
-	pr := h.m.PendingRelease(op.ID)
-	if pr == nil || !strings.Contains(pr.Payload, marker) || pr.RouteID != h.route.ID {
-		t.Fatalf("pending release does not show the exact content: %+v", pr)
-	}
-	if _, err := h.m.ApproveRelease(op.ID, "sha256:"+strings.Repeat("0", 64)); err == nil {
-		t.Fatal("wrong digest released content")
-	}
-	if _, err := h.m.ApproveRelease(op.ID, pr.Digest); err != nil {
-		t.Fatal(err)
-	}
-	op = h.waitState(op.ID, AwaitingApproval, Failed)
-	if op.State != AwaitingApproval {
+	op = h.waitState(op.ID, Blocked)
+	if op.Error.Code != "private_planning_unavailable" || !strings.Contains(op.Error.Reason, "Private installer") {
 		t.Fatalf("%+v", op.Error)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	sent := 0
+	if h.turns != 0 {
+		t.Fatalf("%d installer turns", h.turns)
+	}
+	for _, c := range h.fe.Calls {
+		if strings.Contains(strings.Join(c, " "), marker) {
+			t.Fatal("private content reached the engine")
+		}
+	}
+}
+
+// Amendment §3: private planning runs on the separate private installer,
+// which reaches only the eligible private endpoint over a link, holds no
+// egress or credentials and keeps its sessions out of the Cloud installer.
+func TestPrivatePlanningUsesLocalOnlyInstaller(t *testing.T) {
+	h := newHarness(t)
+	priv := h.privateRoute()
+	provider := h.lastPrivateProvider
+	h.reply = h.privateProposal
+	const marker = "PRIVATE-MARKER-91ab"
+	op := h.create("k", map[string]any{"private": true, "goal": "echo service " + marker, "installer_route_id": priv.ID})
+	op = h.waitState(op.ID, AwaitingApproval)
+	h.mu.Lock()
 	for i, in := range h.turnInput {
-		if strings.Contains(in, marker) {
-			sent++
-			if in != pr.Payload {
-				t.Fatal("sent content differs from the released content")
-			}
-			if strings.Contains(h.turnArgv[i], " "+op.ID+" ") || !strings.Contains(h.turnArgv[i], op.ID+"-rel-") {
-				t.Fatalf("released content not sent in a fresh session: %s", h.turnArgv[i])
+		if strings.Contains(in, marker) && !strings.Contains(h.turnArgv[i], "atl_privinstaller_openclaw") {
+			t.Fatalf("private content sent to %s", h.turnArgv[i])
+		}
+	}
+	h.mu.Unlock()
+	var link, egress bool
+	for _, c := range h.fe.Containers {
+		if c.Labels[engine.LabelApp] == "privinstaller" {
+			link = link || (c.Labels[engine.LabelRole] == "link" && c.Labels[engine.LabelProvider] == provider)
+			egress = egress || c.Labels[engine.LabelRole] == "egress"
+			for _, e := range c.Env {
+				if strings.Contains(e, "KEY") || strings.Contains(e, "TOKEN") {
+					t.Fatalf("credential in private installer: %s", e)
+				}
 			}
 		}
 	}
-	if sent != 1 {
-		t.Fatalf("released content sent %d times", sent)
+	if !link || egress {
+		t.Fatalf("private installer link=%v egress=%v", link, egress)
 	}
-	if h.m.PendingRelease(op.ID) != nil {
-		t.Fatal("release still pending after delivery")
+	inst := h.fe.Containers[findContainer(h, "atl_privinstaller_openclaw")]
+	for _, m := range inst.Mounts {
+		if m["Name"] == "atl_installer_state" {
+			t.Fatal("private installer shares the Cloud installer state")
+		}
 	}
+	// Stopping the provider withdraws the link.
+	h.lifecycle(provider, "stop", "stop-provider")
+	for _, c := range h.fe.Containers {
+		if c.Labels[engine.LabelRole] == "link" && c.Labels[engine.LabelProvider] == provider {
+			t.Fatal("link survived the provider's stop")
+		}
+	}
+}
+
+func findContainer(h *harness, name string) string {
+	for id, c := range h.fe.Containers {
+		if c.Name == name {
+			return id
+		}
+	}
+	h.t.Fatalf("no container %s", name)
+	return ""
 }
 
 // Audit 6a39fbb C2: when an endpoint becomes private, consumers that can
@@ -1034,4 +1054,67 @@ func TestRunLaunchExecutesVerifiedArgv(t *testing.T) {
 	if len(ran) != before+1 || ran[len(ran)-1] != "tool --version" {
 		t.Fatalf("ran %v", ran[before:])
 	}
+}
+
+// restart simulates an ATL restart: the running manager stops and a fresh
+// one over the same store and engine reconciles.
+func (h *harness) restart() *Manager {
+	h.t.Helper()
+	old := h.m
+	old.Close()
+	m := &Manager{S: old.S, Paths: old.Paths, Reg: old.Reg, Routes: old.Routes, Secrets: old.Secrets, E: old.E, SB: old.SB, OC: old.OC,
+		Fetch: old.Fetch, Cat: old.Cat, EnvironmentID: old.EnvironmentID, Arch: old.Arch}
+	m.Start(context.Background())
+	h.t.Cleanup(m.Close)
+	m.Reconcile(context.Background())
+	m.Wait()
+	h.m = m
+	return m
+}
+
+// apiProposal installs an API model service (with a download destination
+// and host publication, so making it private has something to revoke).
+func (h *harness) apiProposal(p string) string {
+	return h.proposalJSON(p, func(pp map[string]any) {
+		app := regexp.MustCompile(`app_[0-9a-f]{20}`).FindString(h.lastApp())
+		pp["launch"] = map[string]any{"interface": "api", "service_id": "app", "port_name": "web", "path": "/", "argv": nil}
+		pp["grants"] = append(pp["grants"].([]any), map[string]any{"id": "g_net", "resource_id": "res_egress", "subject": app, "mode": "connect", "destination": "huggingface.co:443", "scope": "runtime"})
+		pp["steps"].([]any)[1].(map[string]any)["params"].(map[string]any)["network_grant_ids"] = []any{"g_net"}
+	})
+}
+
+// privateRoute provisions the first private endpoint the way the owner does:
+// an ordinary nonprivate install of a local model service, then the
+// deterministic make_private reconfiguration, then a local route to it.
+func (h *harness) privateRoute() routes.Route {
+	h.t.Helper()
+	prev := h.reply
+	h.reply = h.apiProposal
+	app := h.installApp("model-" + fmt.Sprint(time.Now().UnixNano()))
+	h.reply = prev
+	op := h.confirm(app, ActMakePrivate, "mp-"+app)
+	if op.State != Succeeded {
+		h.t.Fatalf("make private: %s %+v", op.State, op.Error)
+	}
+	eps, _ := h.m.Reg.List("endpoint")
+	var ep string
+	for _, e := range eps {
+		if e.Owner == app && e.Sensitivity == "private" {
+			ep = e.Location
+		}
+	}
+	if ep == "" {
+		h.t.Fatal("no private endpoint registered")
+	}
+	r, err := h.m.Routes.Create(routes.Local, "Private local", "local-model", "http://"+ep+"/v1")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.m.Routes.Record(r.ID, "functional_call", "pass", "ATL-READY", routes.Verified)
+	h.m.Routes.Approve(r.ID, "installer", true)
+	if r, err = h.m.Routes.Enable(r.ID, true); err != nil {
+		h.t.Fatal(err)
+	}
+	h.lastPrivateProvider = app
+	return r
 }

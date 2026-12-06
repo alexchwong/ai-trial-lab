@@ -91,6 +91,35 @@ the public docs but were not executed against a pinned image.
 | L7 | Legacy personal instance not recognised | Fixed: shown as created without being started; the card refreshes after creation. |
 | — | Spec §4 example wording ("qualified build inputs") | Not changed: v1.4 is frozen; recorded here for the next spec revision. |
 
+## Lifecycle and private parity amendment (spec `ATL_Lifecycle_and_Private_Parity_Spec_0.1.0`)
+
+Implemented on branch `atl-lifecycle-private-parity` from `93dd5de`. Evidence is offline behavioural
+tests (`internal/ops`, `internal/atl`, `internal/research`, `internal/transfer`, `internal/store`,
+`cmd/ailab-helper`) and the real-Docker suite (`integration/private_test.go`: private link relay,
+research gateway stdio relay, volume identity, image removal without force). The fake engine is
+orchestration evidence only.
+
+| Area | State |
+| --- | --- |
+| §2 Managed lifecycle | Implemented: inventory from records plus observed identity; preview/confirm bound to inventory digest; per-resource journal; Cleanup incomplete and Retry cleanup; exact reinstall via existing-volume path; logical vs measured reclaim. Live A1–A3 on a real app pending (needs a registry-reachable host). |
+| §3 Private boundary | Implemented: cloud release path and synthetic chat removed (explicit 422 for stale clients); private installer `privinstaller` over a private link; `make_private` first-endpoint reconfiguration; private consumers link only to eligible private providers (rechecked at create, start and drift); private-to-Cloud copies refused. |
+| §4 Original interfaces | Implemented: Open by launch kind; isolated display with bundled noVNC v1.6.0 and authenticated WebSocket bridged through engine exec. **Browser lock unqualified** (repository, env and bridge argv not executed under ATL's hardened profile); live display support per platform not recorded. |
+| §5 Web Research | Implemented: broker, approvals, no-redirect fetch, headings, MCP Streamable HTTP via per-app gateway, panel and import. **Search disabled**: no ATL-managed SearXNG instance or upstream profile is pinned in this build (profile digest binding and drift checks implemented and unit-tested). Named MCP client fixture not exercised. |
+| §6 Transition | Store migration v2 (additive, transactional, snapshot before). Legacy `removed` managed apps → `inspection_required` (no creation marker, so ownership/generation cannot be proven; resources preserved, no destructive action offered). Legacy installed apps capture a reinstall record at first uninstall from volumes attached to the verified runtime. Pending disclosure approvals discarded. |
+| §8 Qualification | Schema `atl.qualification/3`: `private_native_interface` (manual), `private_to_cloud_denied` (manual UI) plus `private_to_cloud_denied_service` (automated), `private_installer_local_only` (automated observation); lifecycle receipts per app and operation; optional paired fixture for A9. |
+
+Departures and notes for the owner:
+
+- The display browser image (`internal/atl/browser.lock.json`) is a candidate, unqualified and
+  resolved at owner-approved setup like the OpenClaw lock; live qualification must confirm it starts
+  under cap-drop ALL and a read-only root, or the lock must change.
+- SearXNG provisioning is deferred (five-step audit step 4: exercise a managed app before the
+  optional search provider). URL retrieval works without it.
+- Private link relays dial the provider's container name: on a real engine the provider alias
+  resolved to the relay itself (found by the integration test). Consumers are relinked when a
+  provider's runtime is replaced, or stopped if the link cannot be made.
+- Audit 6a39fbb C3 (release gate) is superseded by amendment §3: there is no release path.
+
 ## Outstanding owner decisions
 
 1. Create the archival tag for `ba78ced` (name to be chosen by the owner).
@@ -98,3 +127,5 @@ the public docs but were not executed against a pinned image.
 3. (Resolved by spec v1.4, 6 December 2026: decisions 1–4 of the general-purpose audit.)
 4. Local routes accept only ATL-managed endpoints; decide whether host-run servers should be supported.
 5. Configure the `release` environment (owner as required reviewer) before `publish.yml` is used.
+6. Qualify (or replace) the display browser lock on each claimed platform.
+7. Choose and pin the SearXNG image and the single upstream engine profile before enabling search.

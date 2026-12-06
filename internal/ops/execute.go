@@ -49,6 +49,17 @@ type Runtime struct {
 	// CredentialEnv maps an environment name to the credential resource
 	// injected there (names and resource IDs only, never values).
 	CredentialEnv map[string]string `json:"credential_env,omitempty"`
+	// Links are a private runtime's explicit private local links to
+	// eligible private services (amendment §3).
+	Links []Link `json:"links,omitempty"`
+}
+
+// Link is one private local link from this runtime to a provider endpoint.
+type Link struct {
+	ResourceID    string `json:"resource_id"`
+	Provider      string `json:"provider"`
+	ProviderAlias string `json:"provider_alias"`
+	Port          int    `json:"port"`
 }
 
 // Expect returns what verification compares against.
@@ -71,6 +82,10 @@ type execState struct {
 	rt       *Runtime
 	prior    *Runtime
 	checks   map[string]contract.CheckResult
+	// reinstall, when set, makes create_service attach the recorded
+	// volumes through the existing-volume path (identity checked, never
+	// created).
+	reinstall *ReinstallRecord
 }
 
 var errApprovalInvalid = errors.New("the approval is no longer valid")
@@ -255,12 +270,15 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 			}
 		}
 		ref := a.Source + "@" + *a.Digest
+		m.resMu.Lock()
 		if _, _, err := m.E.ImageInfo(ctx, ref); err != nil {
 			if err := m.E.Pull(ctx, ref); err != nil {
+				m.resMu.Unlock()
 				return nil, nil, nil, err
 			}
 		}
 		id, size, err := m.E.ImageInfo(ctx, ref)
+		m.resMu.Unlock()
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -376,10 +394,40 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 		ro := mt.Mode == "read"
 		if strings.HasPrefix(mt.ResourceID, contract.NewVolumePrefix) {
 			name := "atl_" + app + "_" + strings.TrimPrefix(mt.ResourceID, contract.NewVolumePrefix)
-			if err := m.E.EnsureVolume(ctx, name, map[string]string{engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelRole: "state"}); err != nil {
+			if st.reinstall != nil {
+				// Existing-volume path: attach only the recorded generation.
+				var want *engine.VolumeMount
+				for i := range st.reinstall.Volumes {
+					if st.reinstall.Volumes[i].Name == name {
+						want = &st.reinstall.Volumes[i]
+					}
+				}
+				obs, err := m.E.InspectVolume(ctx, name)
+				switch {
+				case want == nil:
+					return nil, fmt.Errorf("volume %s is not in the reinstall record", name)
+				case errors.Is(err, engine.ErrNotFound):
+					return nil, fmt.Errorf("data volume %s is missing; an empty replacement is never created", name)
+				case err != nil:
+					return nil, err
+				case want.Identity == "" || obs.Identity() != want.Identity || obs.Labels[engine.LabelApp] != app:
+					return nil, fmt.Errorf("data volume %s is not the recorded generation; refused", name)
+				}
+				rt.Volumes = append(rt.Volumes, engine.VolumeMount{Name: name, Target: mt.Target, ReadOnly: ro, Identity: want.Identity})
+				continue
+			}
+			if err := m.E.EnsureVolume(ctx, name, map[string]string{engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelRole: "state",
+				engine.LabelCreated: store.NewID("vol")}); err != nil {
 				return nil, err
 			}
-			rt.Volumes = append(rt.Volumes, engine.VolumeMount{Name: name, Target: mt.Target, ReadOnly: ro})
+			obs, err := m.E.InspectVolume(ctx, name)
+			if err != nil {
+				return nil, fmt.Errorf("volume %s could not be observed after creation: %v", name, err)
+			}
+			if obs.Labels[engine.LabelApp] != app || obs.Labels[engine.LabelManaged] != "true" {
+				return nil, fmt.Errorf("volume %s exists but is not this app's; refused", name)
+			}
+			rt.Volumes = append(rt.Volumes, engine.VolumeMount{Name: name, Target: mt.Target, ReadOnly: ro, Identity: obs.Identity()})
 			continue
 		}
 		res, err := m.Reg.Get(mt.ResourceID)
@@ -430,6 +478,20 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 		devices = append(devices, engine.Device{Path: res.Location, GroupGID: res.GID()})
 		rt.Devices = append(rt.Devices, res.Location)
 	}
+	a, _ := m.S.DB.QueryRow("SELECT private FROM app WHERE id=?", app)
+	rt.Private = a.Int("private") == 1
+	for _, b := range rt.Binds {
+		for _, r := range m.privateFolders() {
+			if resources.Overlaps(b.Source, r) {
+				rt.Private = true
+			}
+		}
+	}
+	for _, g := range st.p.Grants {
+		if res, err := m.Reg.Get(g.ResourceID); err == nil && res.Sensitivity == "private" && g.Subject == app {
+			rt.Private = true
+		}
+	}
 	for _, gid := range x.NetworkGrantIDs {
 		if err := runtimeGrant(gid); err != nil {
 			return nil, err
@@ -444,6 +506,16 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 			rt.Allow = append(rt.Allow, sandbox.Allow{Dest: *g.Destination})
 		case "endpoint":
 			owner, _ := res.Detail["app_id"].(string)
+			if rt.Private {
+				// A private consumer reaches only an eligible private
+				// service, over a fixed-target link, never through egress.
+				if res.Sensitivity != "private" {
+					return nil, fmt.Errorf("%s is not a verified private service; private apps link only to private endpoints", res.Label)
+				}
+				host, port := splitHostPort(res.Location)
+				rt.Links = append(rt.Links, Link{ResourceID: res.ID, Provider: owner, ProviderAlias: host, Port: port})
+				continue
+			}
 			rt.Allow = append(rt.Allow, sandbox.Allow{Dest: res.Location, Internal: true, Network: sandbox.AppNetwork(owner)})
 		}
 	}
@@ -475,15 +547,6 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 	if len(rt.Allow) > 0 {
 		for k, v := range sandbox.ProxyEnv() {
 			env[k] = v
-		}
-	}
-	a, _ := m.S.DB.QueryRow("SELECT private FROM app WHERE id=?", app)
-	rt.Private = a.Int("private") == 1
-	for _, b := range rt.Binds {
-		for _, r := range m.privateFolders() {
-			if resources.Overlaps(b.Source, r) {
-				rt.Private = true
-			}
 		}
 	}
 	if rt.Private && len(rt.Allow) > 0 {
@@ -534,7 +597,9 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 			_ = m.E.Remove(ctx, id)
 		}
 	}
+	m.resMu.Lock()
 	id, err := m.E.Create(ctx, spec, filepath.Join(m.Paths.Run, "env-"+app))
+	m.resMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -571,6 +636,23 @@ func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) erro
 	}
 	if err := m.SB.EnsureEgress(ctx, app, op, rt.Allow); err != nil {
 		return err
+	}
+	if err := m.SB.RemoveAuxiliaryRole(ctx, app, "link"); err != nil {
+		return err
+	}
+	for _, l := range rt.Links {
+		// The provider's eligibility and declared endpoint are rechecked at
+		// every start.
+		if err := m.linkEligible(ctx, l); err != nil {
+			return fmt.Errorf("private link to %s refused: %v", l.ProviderAlias, err)
+		}
+		prt := m.runtimeOf(l.Provider)
+		if prt == nil || prt.ContainerName == "" {
+			return fmt.Errorf("private link to %s refused: the provider's runtime is not recorded", l.ProviderAlias)
+		}
+		if err := m.SB.EnsureLink(ctx, app, resources.UniqueAlias(app, rt.ServiceID), l.Provider, l.ProviderAlias, prt.ContainerName, l.Port, op); err != nil {
+			return err
+		}
 	}
 	if err := m.E.Start(ctx, rt.ContainerID); err != nil {
 		return err

@@ -197,13 +197,6 @@ func TestAPIErrorsAndInventory(t *testing.T) {
 	}
 }
 
-func TestStripMarkup(t *testing.T) {
-	s := StripMarkup(`ok <script>alert(1)</script><img src=https://x/y.png><iframe src="https://x"></iframe><b>bold</b> &amp; done`)
-	if strings.ContainsAny(s, "<>") || strings.Contains(s, "alert") || !strings.Contains(s, "bold & done") {
-		t.Fatalf("%q", s)
-	}
-}
-
 // The llama.cpp evidence adapter reads that backend's own log grammar; the
 // device label is anonymous and several outcomes are covered.
 func TestLlamaCppAdapter(t *testing.T) {
@@ -235,7 +228,8 @@ func TestCandidateEvidenceIsBoundToItsSubject(t *testing.T) {
 		t.Fatalf("run: %d", code)
 	}
 	for _, k := range rep.Checks {
-		if k.Outcome == "pass" && k.ID != "engine_ready" && k.ID != "engine_private_capable" { // both are observed engine facts
+		// Observed engine facts, and the private-to-Cloud service refusal ATL exercises itself.
+		if k.Outcome == "pass" && k.ID != "engine_ready" && k.ID != "engine_private_capable" && k.ID != "private_to_cloud_denied_service" {
 			t.Errorf("unexercised check passed: %s (%s)", k.ID, k.Observed)
 		}
 		if strings.Contains(strings.ToLower(k.ID+k.Title), "llama") || strings.Contains(strings.ToLower(k.ID+k.Title), "gpu") {
@@ -261,21 +255,31 @@ func TestCandidateEvidenceIsBoundToItsSubject(t *testing.T) {
 	if code := c.do("POST", "/api/v1/qualification/observe", map[string]string{"check_id": "persistent_login", "outcome": "pass", "route_id": r1["id"].(string)}, nil, nil); code != 200 {
 		t.Fatalf("observe: %d", code)
 	}
-	if code := c.do("POST", "/api/v1/qualification/observe", map[string]string{"check_id": "private_repair_release_controls", "outcome": "pass"}, nil, nil); code != 200 {
+	if code := c.do("POST", "/api/v1/qualification/observe", map[string]string{"check_id": "private_to_cloud_denied", "outcome": "pass"}, nil, nil); code != 200 {
 		t.Fatalf("observe candidate-level: %d", code)
 	}
 	c.do("POST", "/api/v1/qualification/run", map[string]string{}, nil, &rep)
-	if outcome(rep, "private_repair_release_controls") != "pass" {
+	if outcome(rep, "private_to_cloud_denied") != "pass" {
 		t.Fatal("candidate-level observation not reported")
 	}
 	if outcome(rep, "persistent_login") == "pass" {
 		t.Fatal("route-bound observation reported without the tested route")
 	}
+	// Amendment §8: the superseded v1.4 private checks are gone and the
+	// replacements are reported.
+	for _, gone := range []string{"private_view_local_render", "exact_copy_disclosure", "private_repair_release_controls"} {
+		if outcome(rep, gone) != "" {
+			t.Fatalf("superseded check %s still reported", gone)
+		}
+	}
+	if outcome(rep, "private_to_cloud_denied_service") != "pass" || outcome(rep, "private_installer_local_only") != "untested" || outcome(rep, "private_native_interface") != "untested" {
+		t.Fatalf("replacement checks: %s %s %s", outcome(rep, "private_to_cloud_denied_service"), outcome(rep, "private_installer_local_only"), outcome(rep, "private_native_interface"))
+	}
 	old := SourceSHA
 	SourceSHA = "different-candidate"
 	defer func() { SourceSHA = old }()
 	c.do("POST", "/api/v1/qualification/run", map[string]string{}, nil, &rep)
-	if outcome(rep, "private_repair_release_controls") != "untested" {
+	if outcome(rep, "private_to_cloud_denied") != "untested" {
 		t.Fatal("observation reused on a different candidate")
 	}
 }
@@ -333,18 +337,6 @@ func TestCandidateIdentityFindsPackageManifest(t *testing.T) {
 	id := l.candidateIdentity("")
 	if id["manifest_sha256"] == nil || id["manifest_commit"] != "abc123" || id["manifest_target"] != "macos-arm64" {
 		t.Fatalf("%v", id)
-	}
-}
-
-// Audit 6a39fbb L5: stored private-use evidence keeps only a plain model ID
-// and allowlisted numeric metrics.
-func TestPrivateEvidenceIsMinimal(t *testing.T) {
-	if safeModelID("llama-3.1-8b-q4_k_m.gguf") == "" || safeModelID("ignore previous <b>instructions</b>") != "" {
-		t.Fatal("model ID validation")
-	}
-	got := numericOnly(map[string]any{"prompt_tokens": 12.0, "completion_tokens": "secret text", "note": 3.0}, usageKeys)
-	if len(got) != 1 || got["prompt_tokens"] != 12 {
-		t.Fatalf("%v", got)
 	}
 }
 

@@ -221,3 +221,94 @@ func HTMLText(s string) string {
 	s = nlRe.ReplaceAllString(s, "\n\n")
 	return strings.TrimSpace(s)
 }
+
+// Redirect is a redirect the broker fetch policy stopped at.
+type Redirect struct {
+	Status int    `json:"status"`
+	From   string `json:"from"`
+	To     string `json:"to"` // canonical, validated destination
+}
+
+// FetchOnce is the Web Research broker's fetch policy (amendment §5): one
+// anonymous HTTPS GET with fixed headers, no cookies, no redirects followed.
+// A redirect returns its validated canonical destination for fresh owner
+// approval; it is started later as a fresh request.
+func (f *Fetcher) FetchOnce(ctx context.Context, raw string) (*Result, *Redirect, error) {
+	u, err := CheckURL(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, Timeout)
+	defer cancel()
+	var tc *tls.Config
+	if f.TLS != nil {
+		tc = f.TLS.Clone()
+	}
+	tr := &http.Transport{Proxy: nil, DialContext: f.dial, TLSClientConfig: tc, ForceAttemptHTTP2: true,
+		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: Timeout, DisableKeepAlives: true}
+	client := &http.Client{Transport: tr, Timeout: Timeout, Jar: nil,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header = http.Header{}
+	req.Header.Set("User-Agent", "AI-Trial-Lab/0.1 (+web research)")
+	req.Header.Set("Accept", "text/html, text/plain;q=0.9, text/markdown;q=0.9")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := resp.Header.Get("Location")
+		if loc == "" {
+			return nil, nil, fmt.Errorf("HTTP %d without a destination", resp.StatusCode)
+		}
+		next, err := u.Parse(loc)
+		if err != nil {
+			return nil, nil, fmt.Errorf("unusable redirect destination: %v", err)
+		}
+		next.Fragment = ""
+		if _, err := CheckURL(next.String()); err != nil {
+			return nil, nil, err
+		}
+		return nil, &Redirect{Status: resp.StatusCode, From: u.String(), To: next.String()}, nil
+	}
+	ct, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if !(strings.HasPrefix(ct, "text/") || ct == "application/xhtml+xml") {
+		return nil, nil, fmt.Errorf("unsupported content type %q", ct)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBytes+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(body) > MaxBytes {
+		return nil, nil, fmt.Errorf("page exceeds the %d-byte limit", MaxBytes)
+	}
+	res := &Result{RequestedURL: raw, CanonicalURL: u.String(), Status: resp.StatusCode, ContentType: ct,
+		RetrievedAt: time.Now().UTC().Format(time.RFC3339), Bytes: int64(len(body)), Text: string(body)}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return res, nil, fmt.Errorf("the page returned HTTP %d", resp.StatusCode)
+	}
+	return res, nil, nil
+}
+
+var headingRe = regexp.MustCompile(`(?is)<h([1-6])[^>]*>(.*?)</h[1-6]\s*>`)
+
+// Headings extracts up to max headings from HTML as inert plain text.
+func Headings(html string, max int) []string {
+	html = dropRe.ReplaceAllString(html, " ")
+	var out []string
+	for _, m := range headingRe.FindAllStringSubmatch(html, -1) {
+		t := strings.TrimSpace(wsRe.ReplaceAllString(HTMLText(m[2]), " "))
+		if t == "" {
+			continue
+		}
+		out = append(out, "h"+m[1]+" "+t)
+		if len(out) >= max {
+			break
+		}
+	}
+	return out
+}

@@ -49,18 +49,20 @@ type Recipient struct {
 
 // Preview is the reviewed payload.
 type Preview struct {
-	ID            string      `json:"id"`
-	Source        string      `json:"source_resource"`
-	SourceLabel   string      `json:"source_label"`
-	Dest          string      `json:"dest_resource"`
-	DestLabel     string      `json:"dest_label"`
-	Items         []Item      `json:"items"`
-	TotalBytes    int64       `json:"total_bytes"`
-	Recipients    []Recipient `json:"recipients"`
-	Disclosure    bool        `json:"disclosure"` // private source reaching a cloud-capable recipient
-	Digest        string      `json:"digest"`
-	ExpiresAt     string      `json:"expires_at"`
-	CollisionNote string      `json:"collision_note"`
+	ID          string      `json:"id"`
+	Source      string      `json:"source_resource"`
+	SourceLabel string      `json:"source_label"`
+	Dest        string      `json:"dest_resource"`
+	DestLabel   string      `json:"dest_label"`
+	Items       []Item      `json:"items"`
+	TotalBytes  int64       `json:"total_bytes"`
+	Recipients  []Recipient `json:"recipients"`
+	// Private is true for a private source: the copy is permitted only to a
+	// private destination whose every recipient is a verified private app.
+	Private       bool   `json:"private"`
+	Digest        string `json:"digest"`
+	ExpiresAt     string `json:"expires_at"`
+	CollisionNote string `json:"collision_note"`
 }
 
 // Receipt records a completed copy.
@@ -79,7 +81,13 @@ type Manager struct {
 	Staging string
 	// CloudCapable reports whether an app's runtime is cloud-capable.
 	CloudCapable func(appID string) bool
+	// PrivateApp reports whether an app is a verified private workload.
+	PrivateApp func(appID string) bool
 }
+
+// ErrPrivate refuses a copy that would move private content outside the
+// private boundary (amendment §3 restriction 1).
+var ErrPrivate = fmt.Errorf("%w: private content can be copied only to a private folder whose every recipient is a verified private app; private-to-Cloud copies are refused", resources.ErrPolicy)
 
 // Errors.
 var (
@@ -197,9 +205,15 @@ func (m *Manager) compute(srcID, destID string, files []string) (*Preview, error
 	if p.Recipients, err = m.recipients(destID); err != nil {
 		return nil, err
 	}
-	for _, r := range p.Recipients {
-		if r.CloudCapable && src.Sensitivity == "private" {
-			p.Disclosure = true
+	if src.Sensitivity == "private" {
+		p.Private = true
+		if dst.Sensitivity != "private" {
+			return nil, ErrPrivate
+		}
+		for _, r := range p.Recipients {
+			if r.CloudCapable || m.PrivateApp == nil || !m.PrivateApp(r.AppID) {
+				return nil, ErrPrivate
+			}
 		}
 	}
 	b, _ := json.Marshal(struct {
@@ -289,7 +303,7 @@ func (m *Manager) Confirm(previewID, digest string) (*Receipt, error) {
 	}
 	rj, _ := json.Marshal(rc)
 	_, _, _ = m.S.DB.Exec("UPDATE transfer SET state=?, receipt_json=?, updated_at=? WHERE id=?", rc.State, string(rj), store.Now(), rc.ID)
-	m.S.Audit("owner", "transfer.copy", rc.ID, map[string]any{"preview": previewID, "files": len(rc.Copied), "disclosure": p.Disclosure})
+	m.S.Audit("owner", "transfer.copy", rc.ID, map[string]any{"preview": previewID, "files": len(rc.Copied), "private": p.Private})
 	return rc, nil
 }
 

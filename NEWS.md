@@ -9,15 +9,21 @@
 - Separate installer and optional personal OpenClaw instances with their own state, credentials and network.
 - Apps open at the launch target their plan declared and verification exercised.
 - Model routes: ChatGPT subscription, experimental Claude subscription, local model and capped OpenRouter; no fallback.
-- Start, Stop and Remove keeping data work without any model route.
+- Uninstall keeping data, then reinstall the same version with the same data under the same app.
+- Uninstall or delete retained data after reviewing exact targets; confirmation is single-use and bound to them.
+- Interrupted removals show Cleanup incomplete and one Retry cleanup; nothing is replayed or reported as success.
+- Start, Stop and lifecycle actions work without any model route.
 - Pay-per-use routes need a spend allowance covering the key's provider-enforced remaining cap.
-- Private workloads run through ATL's own text view with no internet or cloud credentials.
+- Private apps open their own interface; web apps through an isolated browser shown by ATL.
 - Copy files with Preview, Confirm and Copy, bound to exact contents and recipients.
 - Register existing apps and HTTPS shortcuts at their real management level.
-- Private views offer only actions the app's verification demonstrated.
+- Private planning uses a local-only private installer; private context never reaches a cloud installer.
+- Private apps reach approved private services only through fixed-target links.
 - Model files in any format can be registered read-only; GGUF metadata is read when present.
 - Run qualification collects evidence for a named app, bound to its runtime and route.
-- Private operations show you the exact content before it is sent to a cloud installer route.
+- Web Research: apps' MCP calls and the panel send nothing until you approve the exact text or URL.
+- Private content cannot be copied to Cloud apps or non-private folders.
+- ATL 0.1.0 is not fully private: approved research leaves the machine; see Limitations.
 - Command-line apps run their verified command from Open; API apps show their endpoint.
 - If no official source can be found, ATL asks you for the URL and continues.
 - New data location; 1.x state is left untouched.
