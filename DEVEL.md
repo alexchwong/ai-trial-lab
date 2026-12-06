@@ -43,6 +43,14 @@ python3 scripts/check_artifact.py dist/*.zip          # layout, manifest, checks
 
 UI changes must be checked in a real browser (headless Chrome is sufficient) at desktop and 375 px
 width for console errors, CSP violations and horizontal overflow; report if that was not possible.
+The development fixture serves the real UI and API with controlled data (fixture results are not live
+evidence):
+
+```bash
+ATL_UI_SCENARIO=lab ATL_UI_URLFILE=/tmp/fx.url ATL_UI_STOPFILE=/tmp/fx.stop \
+  go test -tags uifixture -run TestUIFixture -timeout 0 ./internal/atl &   # or setup, planned
+node scripts/ui-check.mjs /tmp/fx.url lab /tmp/ui-out; touch /tmp/fx.stop
+```
 
 ## Platform rules
 

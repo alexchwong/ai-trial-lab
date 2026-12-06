@@ -21,16 +21,16 @@ The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.
 
 ## Pages
 
-- **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair, update and remove apps; open the installer conversation, review and approve plans, follow progress and cancel. Stop and Remove work even when every model route is disabled. Private apps open in ATL's own view.
-- **Discover:** search suggestions or assess any app by name or URL. Register an existing app or an HTTPS shortcut.
-- **Workspace:** sandbox status, folder-by-app access (desired and observed), sizes, models, named folders and file copies (Preview → Confirm → Copy).
-- **Settings:** model routes, policy, the optional web-search route, diagnostics export and **Run qualification** (evidence for a named app on your configuration).
+- **My apps:** each app's state, AI provider and warnings, with the action that fits its state (Open, Run, Connection details, Start, Repair, Stop); Configure, Update, Remove and history under **More**. Review and approve plans, request changes, follow progress and cancel. Repair and Update reuse the app's saved checks, provider, folders and limits. Stop and Remove work even when every AI provider is off. Removed apps are listed separately. Private apps open in ATL's own view.
+- **Discover:** filter suggestions by category or use, or assess any app by name (website optional). Describe what you want and one everyday test; technical check settings are under Advanced. Add a website shortcut or register an existing app.
+- **Workspace:** free space, model and image sizes, folders (create new or use existing), model files (registered in place), which apps can use each folder (approved and observed) and file copies (files listed automatically, Preview → Copy).
+- **Settings:** connect an AI provider with guided steps; existing providers with billing, caps and status. Policy and research, diagnostics and **Run qualification** are under Advanced.
 
 ## Model routes and billing
 
 | Route | Notes |
 | --- | --- |
-| ChatGPT subscription | Sign in on the provider's page from inside OpenClaw. A successful reply does not by itself prove subscription billing. |
+| ChatGPT subscription | Guided setup: sign in, then one action allows the installation assistant, tests the connection and turns it on only if the test passes. Sign in on the provider's page from inside OpenClaw. A successful reply does not by itself prove subscription billing. |
 | Claude subscription | Experimental: billing basis unknown. Blocked when the policy requires known billing (the default). |
 | Local model | Must point at an endpoint served by an ATL-managed app (for example llama.cpp). |
 | OpenRouter | Needs a key with a provider-enforced spending cap, read back with the key itself, and a request spend allowance at least as large as the key's remaining cap (a shared key balance is never treated as a per-operation limit). |

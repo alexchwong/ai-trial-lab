@@ -1,7 +1,12 @@
 # AI Trial Lab 0.1.0 — User guide
 
-This guide walks through one complete trial: set up, connect a model, install an app you name,
-use it, share a file and remove it. Each step shows what the screen looks like.
+This guide walks through one complete trial: set up, connect an AI provider, install an app you name,
+use it, repair it, share a file and remove it. No terminal, Docker commands or technical test syntax
+are needed. Each step shows roughly what the screen looks like.
+
+Screenshots of these screens are in `docs/screenshots/` in the source repository. They were taken
+with controlled sample data (a test fixture), so they illustrate the screens; they are not evidence
+from a live installation.
 
 ## 1. Download and open
 
@@ -13,81 +18,148 @@ Your browser opens the lab at `lab.localhost`. Opening it again later reconnects
     |--------------------------------------------------------------|
     | Set up AI Trial Lab                                          |
     |  Container engine:  Docker Engine 29.x is ready              |
-    |  OpenClaw (installer and your personal assistant)            |
-    |  [Prepare download]                                          |
+    |  Installation assistant                                      |
+    |   No personal assistant is created during setup.             |
+    |  Nothing is downloaded until you approve it.                 |
+    |  [Review required download]                                  |
     +--------------------------------------------------------------+
 
-Press **Prepare download**. ATL shows the OpenClaw image, its digest, the download size and where
-state is kept. If the shipped lock is not yet qualified, a notice says so. Press
-**Approve download and start OpenClaw**. This starts the installer only; no model is contacted during
-setup. Your own personal OpenClaw assistant is optional: create it later from **My apps** if you want it.
+Opening this page only reads the setup status. Press **Review required download**: ATL shows the
+assistant (OpenClaw), the download size and, under *Technical details*, the exact image and where its
+state is kept. If this OpenClaw version is not yet qualified, a notice says so and you must tick the
+acknowledgement before **Approve download and start OpenClaw** becomes available. If preparing the
+download fails, the error is shown and **Try again** is up to you. No AI provider is contacted during setup.
 
-## 2. Connect a model route
+## 2. Connect an AI provider
 
-Open **Settings** and add a route:
+Open **Settings → Connect an AI provider** and choose one:
 
     +--------------------------------------------------------------+
-    | ChatGPT subscription   [disabled] [not_checked]              |
-    | Billing: ChatGPT subscription (plan usage limits)            |
-    | [Sign in with provider] [installer v] [Approve consumer]     |
-    | [Check connection] [Enable]                                  |
+    | Connect an AI provider                                       |
+    |  [ChatGPT       ] [Claude              ] [OpenRouter     ]   |
+    |  [Uses your plan] [Experimental; billing] [Pay per use   ]   |
+    |  [Local model: runs on this computer]                        |
+    |  Model: [____________]  (where to find the exact name)       |
+    |  [Add ChatGPT]                                               |
     +--------------------------------------------------------------+
 
-1. **Sign in with provider** (subscriptions) and follow the instructions on the provider's own page,
-   or for OpenRouter paste a key that has a spending cap.
-2. Choose `installer` and press **Approve consumer**.
-3. **Check connection** sends one harmless test message on exactly this route.
-4. **Enable**. Nothing is ever charged to another route; if this one fails, work stops and says why.
+Enter the model name exactly as the provider documents it (the hint says where to find it; ATL does
+not guess names) and press **Add**. The provider is added but stays off. Then follow the steps:
+
+1. **Sign in** (ChatGPT, Claude): press **Sign in with …**, follow the provider's instructions shown,
+   then press **I've completed sign-in: continue**. For OpenRouter, paste a key that has a spending
+   limit; ATL reads the provider-enforced cap and shows it. You do not enter the key again later.
+2. **Allow and test**: press **Allow the installation assistant to use this provider and test the
+   connection**. The test sends one short harmless message and may use your plan's quota (or, for
+   OpenRouter, money from the capped key, which you confirm first). For ChatGPT and local models this
+   also turns the provider on, but only if the test actually succeeds.
+3. **Turn on** (OpenRouter, Claude): a separate button, after a successful test. Claude is
+   experimental and its billing is unknown; your known-billing policy blocks it for the installation
+   assistant until you change that policy yourself.
+
+If a step fails, the screen says what was done and what stopped; nothing switches to another provider.
+If ATL could not confirm whether a provider was added, it lists matching providers so you can resume
+one instead of creating a duplicate. **More actions** on each provider keeps Check connection,
+Allow, Sign out and Turn off. Signing out does not confirm that the provider revoked access.
 
 ## 3. Install one app
 
-Open **Discover**, pick a suggestion or press **Assess any app** and enter a name or its official URL.
-Describe what you want to do and one concrete check, for example *GET /* → *HTTP 200 containing the
-app name*. Offer only the folders you want it to see.
-
-The installer reads the official page and replies in **My apps → Installer conversation**:
+Open **Discover**, filter by category or use, pick a suggestion and press **Assess and install…**, or
+press **Assess any app** and enter its name (the official website is optional). Being listed does not
+mean ATL can install it; the assessment finds out.
 
     +--------------------------------------------------------------+
-    | Plan revision 1 — awaiting your approval                     |
-    |  Installer route: ChatGPT — subscription                     |
-    |  Download / installed size: 45 MB / 120 MB                   |
-    |  Grants:  Inputs [folder] read · data volume read_write      |
-    |           Publish "web" on 127.0.0.1                         |
-    |  Test plan: [mandatory] echo: GET / → HTTP 200 ...           |
-    |  [x] I accept these disclosed unknowns                       |
-    |  [Approve revision 1]    Digest sha256:…                     |
+    | Install PdfChat                                              |
+    |  What would you like to do with it?                          |
+    |  [I want to ask questions about my PDF files.            ]   |
+    |  Check that it works                                         |
+    |   What should we try?  [Use a public sample PDF containing   |
+    |                         the words 'blue bicycle'         ]   |
+    |   What should happen?  [The app answers that the bicycle     |
+    |                         is blue                          ]   |
+    |  Installation assistant uses: [ChatGPT · gpt-5]              |
+    |  AI used by this app:         [None (no AI credentials)]     |
+    |  [ ] Keep this app's processing on this computer             |
+    |  Files and models it may use: [x] Inbox                      |
+    |  > Advanced limits and technical check settings              |
+    |  [Start assessment]                                          |
     +--------------------------------------------------------------+
 
-If the request involves a private folder or a private app and your installer route is a cloud
-subscription, nothing is sent until you have read the exact text and pressed **Release exactly this
-content**. To leave something out, send a revised message instead, or cancel.
+Describe the test in everyday words with public or sample material; the installation assistant turns
+it into an actual automated check. If you only want to open the app, press **My only goal is to open
+the app** for a starter check you can edit. Don't type passwords, keys or private file contents.
+Technical settings (feature name, check kind, memory, CPU, time and download limits, spend allowance)
+are under **Advanced**; the spend allowance moves out of Advanced when you pick a pay-per-use provider.
 
-Approve only if every grant makes sense. To change something, write a message and tick
-*This changes what I want*; you will get a new revision. **Cancel** stops everything at once.
+Progress appears in **My apps**. When the plan is ready:
 
-ATL then downloads, creates the container, checks the running container against what you approved
-and runs your check. The app is marked **ready** only if that check passes.
+    +--------------------------------------------------------------+
+    | Plan revision 1: waiting for your approval                   |
+    |  1. What this does       Your goal: ask questions about PDFs |
+    |  2. AI providers, costs  Estimated app charges: Unknown      |
+    |  3. Space and limits     Installed size (estimate): 2.4 GB   |
+    |  4. Access it gets       Inbox: Can read                     |
+    |                          Internet access to huggingface.co   |
+    |  5. Data and checks      Try: … Expected: the bicycle is blue|
+    |     > How it is checked  POST /api/ask · no body assertion!  |
+    |  [ ] I accept the unknowns listed above for this revision    |
+    |  [Approve revision 1] [Reject plan]                          |
+    |  Request changes: [________________] [Request changes]       |
+    +--------------------------------------------------------------+
+
+Read every item. *How it is checked* shows the actual test. If it says **No body assertion**, the
+test only checks that the app answered, not that it gave your expected result; use **Request
+changes** to ask for a proper check. Request changes withdraws this plan and a revised plan comes
+back for approval. **Cancel** stops everything at once.
+
+If private material is involved and your installation assistant uses a cloud provider, nothing is
+sent until you have read the exact text and pressed **Release exactly this content**. To leave
+something out, use **Send revised text** instead, or cancel.
+
+ATL then downloads, creates the container, checks it against what you approved and runs your test.
+The app is marked **Ready** only if that test passes; the app list refreshes on its own.
 
 ## 4. Use it
 
-Press **Open**. Web apps open on `127.0.0.1` only. API apps show their endpoint; command-line apps
-offer **Run**, which runs the command their verification exercised and shows its output. Private apps open in ATL's own view, which offers
-only the actions the app's verification demonstrated (for example a chat endpoint); the reply appears
-as plain text. If none was demonstrated, the view says so.
+Each app card shows the button that fits its state: **Open** for web apps (on `127.0.0.1` only),
+**Run** for command-line apps (runs exactly the verified command when you press it), **Connection
+details** for APIs, **Start** for stopped apps and **Repair…** for failed ones. **Stop** stays
+visible. Everything else (Configure, Update, Remove, last activity, version) is under **More**.
+Private apps open in ATL's own view, which offers only actions the app's verification demonstrated.
 
-## 5. Share a file
+## 5. Repair, update or change an app
 
-In **Workspace → Copy files between folders**, list the source files, tick the ones to copy and press
-**Preview copy**. The preview names every file, the destination, every app that can read it and any
-renamed file (existing files are never overwritten). Confirm to copy exactly those bytes.
+Press **Repair…** or **More → Update…** / **Configure…**. ATL fills in what the app was installed
+with: the saved checks, the installation assistant, the app's AI provider, the folders it currently
+uses and its exact limits. Its privacy mode is shown and cannot be changed here. For Configure,
+describe the change; if it changes what the app should do, tick the box and describe a test for it.
+If ATL cannot establish the saved settings, it says why and asks you to review every choice instead.
+A previous provider that is now off, or a folder that no longer exists, is never replaced silently.
 
-## 6. Stop or remove
+## 6. Share a file
 
-**Stop** and **Remove (keep data)** work even if every model route is disabled. Removal keeps the
-app's data and outputs; **Delete retained data** shows the exact volumes first.
+In **Workspace → Copy files between folders**, choose the source; its files are listed automatically.
+Tick files, choose the destination and press **Preview copy**. The preview names every file, the
+destination, every app that can read it and any renamed file (existing files are never overwritten,
+and the original is not deleted). Any change to your selection discards the preview. Press **Copy**
+to copy exactly those files.
+
+Folders: **Create a new folder** makes an empty one in ATL's data folder; **Use an existing folder**
+takes a full path copied from your file manager. *Private* folders are never given to apps that can
+reach the internet or a cloud AI provider. **Add existing model file (no copy)** registers a model
+read-only where it is; then **Install a local model server** finds a server to run it.
+
+## 7. Stop or remove
+
+**Stop** and **Remove (keep data)** work even if every AI provider is turned off. Removed apps move
+to *Removed apps*; **Delete retained data** shows the exact volumes first. Shortcuts and existing
+apps you registered are marked *Not managed by ATL*; removing them only unregisters them.
 
 ## If something goes wrong
 
-- The failing step and its redacted error appear in the operation's **Progress** section.
-- After a restart, interrupted work shows **Resume**, **Clean up** or **Retry** only when safe.
-- **Settings → Export redacted diagnostics** produces a report without credentials, prompts or private data.
+- The error appears at the top of the operation; the steps, conversation and verification report are
+  under expandable sections.
+- After a restart, interrupted work shows **Resume**, **Clean up** or **Try again** only when safe.
+- **Settings → Advanced: diagnostics** exports a report without credentials, prompts or private data.
+- ATL 0.1.0 is not fully private. The privacy option limits what the app can reach; it is not a
+  guarantee of confidentiality.
