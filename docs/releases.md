@@ -9,14 +9,16 @@ Owner-controlled. An agent never merges to `main`, tags or publishes.
    builds and verifies every installer ZIP (layout, manifest commit, checksums, no credentials),
    runs an installed-launch smoke check, rebuilds byte-identically and uploads the candidate ZIPs as
    workflow artifacts named by PR number and commit.
-3. **Candidate evidence.** A tester on each configuration for which support is claimed downloads the
-   candidate, completes the app lifecycle through the normal UI with a small CPU app, and collects
-   evidence in *Settings → Candidate evidence (testers)* (candidate builds only), naming the tested
-   app. Accelerator support is qualified separately per configuration with an app holding a device
-   grant and a supported evidence adapter; a missing accelerator result leaves only that claim
-   unqualified. Record results in `docs/STATUS.md`. *Note: specification v1.3 §9 Gate E still
-   names a single reference run; see the open decision in `docs/STATUS.md`.*
-4. **Merge.** The owner merges the qualified PR. `main-package.yml` rebuilds the final ZIPs from the
+3. **Candidate qualification (Gate E, spec v1.4 §9).** For each configuration (OS, CPU
+   architecture, engine) the release will claim, the owner or a tester runs the packaged candidate,
+   completes the CPU baseline lifecycle through the normal UI with a small CPU app, and collects
+   evidence in *Settings → Run qualification* naming that app, then downloads the report. Each
+   accelerator claim is qualified separately on its configuration with an app holding a device grant
+   and a supported evidence adapter. A missing or failed CPU baseline blocks that configuration's
+   claim; a missing accelerator result leaves only that accelerator claim unqualified. Record results
+   per configuration in `docs/STATUS.md`.
+4. **Merge.** The owner reviews the recorded evidence, decides which configurations and accelerator
+   claims the release states, and merges the qualified PR. `main-package.yml` rebuilds the final ZIPs from the
    event SHA, verifies them, checks byte-identical rebuilds and uploads them with version, manifest,
    provenance and SHA-256. It has no release-write permission and never publishes.
 5. **Compare.** Before publishing, compare the final payload with the qualified candidate (manifest

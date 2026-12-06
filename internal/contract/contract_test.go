@@ -40,7 +40,8 @@ func validProposal() map[string]any {
 "checks":[{"id":"c1","feature":"echo","mandatory":true,"kind":"http","fixture":"GET /","expected":"200 with Hostname",
   "http":{"method":"GET","port_name":"web","path":"/","content_type":null,"body":null,"expect_status":200,"expect_body_contains":"Hostname"},"cli":null}],
 "retention":{"keep_data_on_remove":true,"persistent_data":[{"volume":"data","target":"/data","purpose":"state"}]},
-"recovery":{"rollback":"remove_new","irreversible_migration":false,"backup_resource_id":null}}`), &p)
+"recovery":{"rollback":"remove_new","irreversible_migration":false,"backup_resource_id":null},
+"launch":{"interface":"web","service_id":"app","port_name":"web","path":"/","argv":null}}`), &p)
 	return p
 }
 
@@ -162,6 +163,17 @@ func TestProposalValidation(t *testing.T) {
 	}, "made optional")
 	check(t, func(p map[string]any) { params(p, 3)["check_id"] = "zz" }, "unknown check")
 	check(t, func(p map[string]any) { p["limits"].(map[string]any)["duration_max_seconds"] = 9999 }, "must keep the requested ceiling")
+	// v1.4 §4: declared launch target, exercised by a check.
+	check(t, func(p map[string]any) { delete(p, "launch") }, `missing required field "launch"`)
+	check(t, func(p map[string]any) { p["launch"].(map[string]any)["port_name"] = "admin" }, "not declared by the service")
+	check(t, func(p map[string]any) { p["launch"].(map[string]any)["path"] = "/ui" }, "no http check in the plan exercises")
+	check(t, func(p map[string]any) { p["launch"].(map[string]any)["service_id"] = "other" }, "must name the plan's service")
+	check(t, func(p map[string]any) {
+		p["launch"] = map[string]any{"interface": "cli", "service_id": "app", "port_name": nil, "path": nil, "argv": []any{"tool", "--help"}}
+	}, "no cli check in the plan runs the declared argv")
+	check(t, func(p map[string]any) {
+		p["launch"] = map[string]any{"interface": "api", "service_id": "app", "port_name": "web", "path": nil, "argv": nil}
+	}, "")
 	check(t, func(p map[string]any) { p["limits"].(map[string]any)["spend_max_micros"] = 5 }, "exceeds the authorised allowance")
 }
 

@@ -26,11 +26,11 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
-// Candidate evidence (spec §9). Collected only in candidate and development
-// builds, for the tester qualifying a configuration. It describes the app
-// the tester names, its requested features and observed results; nothing is
-// inferred from app names, and accelerator evidence applies only to an app
-// holding device grants, through an explicitly selected adapter.
+// Qualification evidence (spec v1.4 §9), for whoever qualifies a build on
+// their configuration. It describes the app the tester names, its requested
+// features and observed results; nothing is inferred from app names, and
+// accelerator evidence applies only to an app holding device grants,
+// through an explicitly selected adapter.
 
 // QualSchema is the report schema; stored observations from older schemas
 // are treated as stale.
@@ -96,16 +96,6 @@ var manualChecks = map[string]manualDef{
 // the CPU baseline.
 var adapters = map[string]func(logs string) (device string, offloaded, total int){
 	"llama.cpp": parseLlamaLogs,
-}
-
-// CandidateMode reports whether candidate evidence collection is available:
-// development and candidate builds, or explicitly enabled.
-func (l *Lab) CandidateMode() bool {
-	if os.Getenv("ATL_CANDIDATE_MODE") == "1" {
-		return true
-	}
-	kind, _ := l.candidateIdentity("")["manifest_kind"].(string)
-	return kind != "final"
 }
 
 type binding struct {
@@ -247,7 +237,9 @@ func (l *Lab) RunQualification(ctx context.Context, q QualRequest) (*QualReport,
 		add("openclaw_bootstrap", "OpenClaw bootstrapped from a tested lock", "pass", rec.Image+" "+rec.Version)
 	}
 	inst, pers := installer.InstanceFor(installer.Installer), installer.InstanceFor(installer.Personal)
-	if cs, err := l.Eng.Inspect(ctx, inst.Container, pers.Container); err == nil && len(cs) == 2 {
+	if created, _, _ := l.S.GetSetting("instance.personal.created"); created != "true" {
+		add("installer_personal_separation", "Distinct installer and personal state, identity and network", "not_applicable", "the optional personal instance has not been created")
+	} else if cs, err := l.Eng.Inspect(ctx, inst.Container, pers.Container); err == nil && len(cs) == 2 {
 		shared := false
 		for _, a := range cs[0].Mounts {
 			for _, b := range cs[1].Mounts {

@@ -279,22 +279,18 @@ func TestCandidateEvidenceIsBoundToItsSubject(t *testing.T) {
 	}
 }
 
-// Candidate evidence is not part of final builds.
-func TestCandidateEvidenceHiddenInFinalBuilds(t *testing.T) {
+// v1.4 §3: bootstrap never creates the personal instance; creating it
+// needs explicit approval.
+func TestPersonalInstanceIsOptIn(t *testing.T) {
 	c := newClient(t)
-	if !c.l.CandidateMode() {
-		t.Fatal("a source build should collect candidate evidence")
+	var st map[string]any
+	c.do("GET", "/api/v1/personal", nil, nil, &st)
+	if st["created"] != false {
+		t.Fatalf("personal instance reported as created: %v", st)
 	}
-	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "MANIFEST.json"), []byte(`{"kind":"final","source_commit":"x"}`), 0o644)
-	c.l.ManifestDir = dir
-	var sess map[string]any
-	c.do("GET", "/api/v1/session", nil, nil, &sess)
-	if sess["candidate_mode"] != false {
-		t.Fatal("final build reports candidate mode")
-	}
-	if code := c.do("POST", "/api/v1/qualification/run", map[string]string{}, nil, nil); code != 404 {
-		t.Fatalf("candidate evidence available in a final build: %d", code)
+	var e apiError
+	if code := c.do("POST", "/api/v1/personal/configure", map[string]any{"route_id": "route_x", "approve_create": false}, nil, &e); code != 409 || e.Code != "approval_required" {
+		t.Fatalf("created without approval: %d %+v", code, e)
 	}
 }
 

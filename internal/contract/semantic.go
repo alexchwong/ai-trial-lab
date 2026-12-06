@@ -435,6 +435,7 @@ func ValidateProposal(p *Proposal, c Context) error {
 			validateService(x, path+"/params", grants, grantKind, c.AppID, e)
 		}
 	}
+	validateLaunch(p, services, e)
 	if nService > 1 {
 		e.add("/steps", "0.1.0 installs exactly one app service; multi-service plans are deferred")
 	}
@@ -658,4 +659,65 @@ func lastSeg(s string) string {
 		return s[i+1:]
 	}
 	return s
+}
+
+// validateLaunch checks the declared launch target (spec v1.4 §4): it names
+// the plan's service, a declared port (web, api) or argv (cli), and a check
+// in the plan exercises it. Port names carry no meaning.
+func validateLaunch(p *Proposal, services map[string]*CreateService, e *ValidationError) {
+	l := p.Launch
+	svc := services[l.ServiceID]
+	if svc == nil {
+		e.add("/launch/service_id", "must name the plan's service")
+		return
+	}
+	switch l.Interface {
+	case "web", "api":
+		if l.PortName == nil || l.Argv != nil {
+			e.add("/launch", "a %s launch names a port and no argv", l.Interface)
+			return
+		}
+		found := false
+		for _, pt := range svc.Ports {
+			if pt.Name == *l.PortName {
+				found = true
+			}
+		}
+		if !found {
+			e.add("/launch/port_name", "port %q is not declared by the service", *l.PortName)
+		}
+		if l.Interface == "web" && l.Path == nil {
+			e.add("/launch/path", "a web launch declares the path to open")
+		}
+		if _, ok := LaunchCheck(p); !ok {
+			e.add("/launch", "no http check in the plan exercises the declared port")
+		}
+	case "cli":
+		if len(l.Argv) == 0 || l.PortName != nil || l.Path != nil {
+			e.add("/launch", "a cli launch declares argv and no port or path")
+			return
+		}
+		if _, ok := LaunchCheck(p); !ok {
+			e.add("/launch", "no cli check in the plan runs the declared argv")
+		}
+	}
+}
+
+// LaunchCheck returns the plan's check that exercises the declared launch
+// target: an http check on the launch port (and path, for web), or a cli
+// check running the launch argv.
+func LaunchCheck(p *Proposal) (Check, bool) {
+	l := p.Launch
+	for _, c := range p.Checks {
+		switch {
+		case (l.Interface == "web" || l.Interface == "api") && c.HTTP != nil && l.PortName != nil && c.HTTP.PortName == *l.PortName:
+			if l.Interface == "web" && l.Path != nil && c.HTTP.Path != *l.Path {
+				continue
+			}
+			return c, true
+		case l.Interface == "cli" && c.CLI != nil && strings.Join(c.CLI.Argv, "\x00") == strings.Join(l.Argv, "\x00"):
+			return c, true
+		}
+	}
+	return Check{}, false
 }

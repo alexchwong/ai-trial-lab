@@ -1,8 +1,8 @@
 # Development rules for AI Trial Lab (ATL) 0.1.x
 
 Read this file before changing the repository. It owns development rules, safety invariants and the
-one-command checks. The specification is `docs/ATL_Redo_Technical_Specification_v1.3.md.txt`; change
-it only on owner instruction. `AGENTS.md`, `CLAUDE.md` and `.clinerules` point here.
+one-command checks. The specification is `docs/ATL_Redo_Technical_Specification_v1.4.md.txt` (v1.3 is kept for
+history; `docs/spec_v1.4_from_v1.3.py` regenerates v1.4 from it); change it only on owner instruction. `AGENTS.md`, `CLAUDE.md` and `.clinerules` point here.
 
 ## Documents
 
@@ -20,7 +20,10 @@ Update the owning document in the same change as the behaviour it describes.
 ## Workflow
 
 - One writer on `devel`; otherwise use task branches. No history rewrite, force-push or destructive
-  cleanup. Identify work performed on behalf of alexchwong in commit messages.
+  cleanup. ATL is authored by Alex C H Wong: attribute his work, including work done with AI
+  assistants, to him (commit author `Alex C H Wong <80015046+alexchwong@users.noreply.github.com>`);
+  an assistant appears only in the co-author trailer its tool requires. Other contributors
+  attribute their own work truthfully.
 - Commit, push and open pull requests only as the owner authorises. Changes to `main`, tags,
   publication and version bumps need owner approval. `VERSION` is the single version source.
 - Make the smallest change that satisfies the specification. Report new dependencies, scope changes

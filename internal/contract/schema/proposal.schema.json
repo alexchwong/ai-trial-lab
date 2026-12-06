@@ -293,6 +293,61 @@
    },
    "type": "array"
   },
+  "launch": {
+   "additionalProperties": false,
+   "properties": {
+    "argv": {
+     "items": {
+      "type": "string"
+     },
+     "type": [
+      "array",
+      "null"
+     ]
+    },
+    "interface": {
+     "enum": [
+      "web",
+      "api",
+      "cli"
+     ]
+    },
+    "path": {
+     "pattern": "^/",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "port_name": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "maxLength": 128,
+       "minLength": 1,
+       "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+       "type": "string"
+      }
+     ]
+    },
+    "service_id": {
+     "maxLength": 128,
+     "minLength": 1,
+     "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+     "type": "string"
+    }
+   },
+   "required": [
+    "argv",
+    "interface",
+    "path",
+    "port_name",
+    "service_id"
+   ],
+   "type": "object"
+  },
   "limits": {
    "additionalProperties": false,
    "properties": {
@@ -537,6 +592,7 @@
   "estimates",
   "evidence",
   "grants",
+  "launch",
   "limits",
   "recovery",
   "request_id",

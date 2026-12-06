@@ -14,7 +14,7 @@ Prerequisites:
 
 1. Download the archive for your computer and extract it into a folder you will keep.
 2. Double-click **Start AI Lab**. Your browser opens the lab at `lab.localhost`. Opening it again reconnects to the running lab.
-3. On first launch ATL shows engine readiness, the OpenClaw download (image, digest, size) and where state is kept. Approve it to start two separate OpenClaw instances: the **installer** and your **personal** assistant.
+3. On first launch ATL shows engine readiness, the OpenClaw download (image, digest, size) and where state is kept. Approve it to start the OpenClaw **installer**. A separate **personal** OpenClaw assistant is optional; create it later from My apps if you want one.
 4. In **Settings**, add a model route, sign in or store a capped key, approve the consumer (installer or personal), run **Check connection**, then enable it.
 
 The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.txt).
@@ -24,7 +24,7 @@ The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.
 - **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair, update and remove apps; open the installer conversation, review and approve plans, follow progress and cancel. Stop and Remove work even when every model route is disabled. Private apps open in ATL's own view.
 - **Discover:** search suggestions or assess any app by name or URL. Register an existing app or an HTTPS shortcut.
 - **Workspace:** sandbox status, folder-by-app access (desired and observed), sizes, models, named folders and file copies (Preview → Confirm → Copy).
-- **Settings:** model routes, policy, the optional web-search route and diagnostics export. Candidate builds add a tester evidence section.
+- **Settings:** model routes, policy, the optional web-search route, diagnostics export and **Run qualification** (evidence for a named app on your configuration).
 
 ## Model routes and billing
 

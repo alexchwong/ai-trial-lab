@@ -197,21 +197,31 @@ type Recovery struct {
 	BackupResourceID      *string `json:"backup_resource_id"`
 }
 
+// ProposalLaunch is the declared launch target; verification must exercise it.
+type ProposalLaunch struct {
+	Interface string   `json:"interface"` // web, api, cli
+	ServiceID string   `json:"service_id"`
+	PortName  *string  `json:"port_name"`
+	Path      *string  `json:"path"`
+	Argv      []string `json:"argv"`
+}
+
 // Proposal is an installer plan revision. The supervisor stores its exact
 // serialised bytes and their SHA-256 digest; approval binds both.
 type Proposal struct {
-	SchemaVersion     string     `json:"schema_version"`
-	RequestID         string     `json:"request_id"`
-	Revision          int        `json:"revision"`
-	Evidence          []Evidence `json:"evidence"`
-	ResolvedArtifacts []Artifact `json:"resolved_artifacts"`
-	Steps             []Step     `json:"steps"`
-	Grants            []Grant    `json:"grants"`
-	Limits            Limits     `json:"limits"`
-	Estimates         Estimates  `json:"estimates"`
-	Checks            []Check    `json:"checks"`
-	Retention         Retention  `json:"retention"`
-	Recovery          Recovery   `json:"recovery"`
+	SchemaVersion     string         `json:"schema_version"`
+	RequestID         string         `json:"request_id"`
+	Revision          int            `json:"revision"`
+	Evidence          []Evidence     `json:"evidence"`
+	ResolvedArtifacts []Artifact     `json:"resolved_artifacts"`
+	Steps             []Step         `json:"steps"`
+	Grants            []Grant        `json:"grants"`
+	Limits            Limits         `json:"limits"`
+	Estimates         Estimates      `json:"estimates"`
+	Checks            []Check        `json:"checks"`
+	Retention         Retention      `json:"retention"`
+	Recovery          Recovery       `json:"recovery"`
+	Launch            ProposalLaunch `json:"launch"`
 }
 
 // Launch says how the owner opens the app.

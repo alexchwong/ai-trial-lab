@@ -84,8 +84,8 @@ func (l *Lab) PlanBootstrap(ctx context.Context) (*BootPlan, error) {
 	}
 	lk := l.OC.Lock
 	p := &BootPlan{Repository: lk.Image.Repository, Tag: lk.Image.Tag, Platform: "linux/" + pr.Arch, LockQualified: lk.Qualified, LockNote: lk.Note,
-		StateLocations: []string{"engine volume atl_installer_state", "engine volume atl_personal_state", l.Paths.Config},
-		Instances:      []string{"installer (research and proposals only)", "personal (your own OpenClaw)"}}
+		StateLocations: []string{"engine volume atl_installer_state", l.Paths.Config},
+		Instances:      []string{"installer (research and proposals only); your personal OpenClaw is created later, only if you choose to"}}
 	ref, err := registry.Parse(lk.Image.Repository + ":" + lk.Image.Tag)
 	if err != nil {
 		return nil, err
@@ -162,17 +162,16 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 			return errors.New("the pulled image could not be observed")
 		}
 		l.OC.Image = ref
-		for _, name := range []string{installer.Installer, installer.Personal} {
-			l.bootStep("starting " + name + " instance")
-			if err := l.OC.Ensure(ctx, installer.InstanceFor(name), nil, "bootstrap"); err != nil {
-				return fmt.Errorf("%s instance: %w", name, err)
-			}
+		// v1.4 §3: only the installer starts at bootstrap; the personal
+		// instance is opt-in and created on first explicit use.
+		l.bootStep("starting installer instance")
+		if err := l.OC.Ensure(ctx, installer.InstanceFor(installer.Installer), nil, "bootstrap"); err != nil {
+			return fmt.Errorf("installer instance: %w", err)
 		}
 		ver := l.OC.Version(ctx, installer.InstanceFor(installer.Installer))
 		rec := BootRecord{Image: ref, Digest: plan.Digest, Version: ver, LockQualified: plan.LockQualified, At: store.Now()}
 		b, _ := json.Marshal(rec)
 		_ = l.S.SetSetting("instance.installer.route", "", -1)
-		_ = l.S.SetSetting("instance.personal.route", "", -1)
 		return l.S.SetSetting("bootstrap", string(b), -1)
 	}()
 	l.mu.Lock()
@@ -317,9 +316,21 @@ func (l *Lab) DisableRoute(ctx context.Context, id string) (map[string]any, erro
 	return out, nil
 }
 
-// ConfigurePersonal (re)starts the personal OpenClaw with a route and
-// publishes its UI on loopback.
-func (l *Lab) ConfigurePersonal(ctx context.Context, routeID string) (string, error) {
+// PersonalStatus reports whether the opt-in personal instance exists.
+func (l *Lab) PersonalStatus() map[string]any {
+	v, _, _ := l.S.GetSetting("instance.personal.created")
+	route, _, _ := l.S.GetSetting("instance.personal.route")
+	return map[string]any{"created": v == "true", "route": strings.SplitN(route, "@", 2)[0],
+		"creates": []string{"engine volume atl_personal_state", "network atl_app_personal", "a loopback-only web UI"}}
+}
+
+// ConfigurePersonal creates (on first use, only with explicit approval) or
+// reconfigures the personal OpenClaw with a route and publishes its UI on
+// loopback.
+func (l *Lab) ConfigurePersonal(ctx context.Context, routeID string, approveCreate bool) (string, error) {
+	if v, _, _ := l.S.GetSetting("instance.personal.created"); v != "true" && !approveCreate {
+		return "", &apiError{Code: "approval_required", Reason: "creating your personal OpenClaw needs your approval: it adds its own state volume, network and a loopback-only web UI", HTTP: 409}
+	}
 	r, err := l.Routes.Get(routeID)
 	if err != nil {
 		return "", err
@@ -337,6 +348,9 @@ func (l *Lab) ConfigurePersonal(ctx context.Context, routeID string) (string, er
 		return "", err
 	}
 	_ = l.S.SetSetting("instance.personal.route", r.ID+"@"+fmt.Sprint(r.Version), -1)
+	if err := l.S.SetSetting("instance.personal.created", "true", -1); err != nil {
+		return "", err
+	}
 	return l.publishPersonal(ctx)
 }
 

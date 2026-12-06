@@ -93,7 +93,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	const p = "/api/v1"
 	h("GET "+p+"/session", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		s, _ := l.sessionFor(r)
-		return map[string]any{"csrf": s.csrf, "version": Version, "source_sha": SourceSHA, "platform": Platform(), "candidate_mode": l.CandidateMode()}, nil
+		return map[string]any{"csrf": s.csrf, "version": Version, "source_sha": SourceSHA, "platform": Platform()}, nil
 	})
 
 	// --- first launch and OpenClaw bootstrap ---
@@ -262,14 +262,16 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	})
 	h("POST "+p+"/personal/configure", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
-			RouteID string `json:"route_id"`
+			RouteID       string `json:"route_id"`
+			ApproveCreate bool   `json:"approve_create"`
 		}
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
-		u, err := l.ConfigurePersonal(r.Context(), b.RouteID)
+		u, err := l.ConfigurePersonal(r.Context(), b.RouteID, b.ApproveCreate)
 		return map[string]any{"url": u}, err
 	})
+	h("GET "+p+"/personal", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PersonalStatus(), nil })
 
 	// --- resources, folders, models ---
 	h("GET "+p+"/resources", func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -478,32 +480,24 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		w.Header().Set("Content-Disposition", `attachment; filename="atl-diagnostics.json"`)
 		return l.Diagnostics(r.Context()), nil
 	})
-	candidateOnly := func(fn func(w http.ResponseWriter, r *http.Request) (any, error)) func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return func(w http.ResponseWriter, r *http.Request) (any, error) {
-			if !l.CandidateMode() {
-				return nil, &apiError{Code: "not_found", Reason: "candidate evidence collection is available only in candidate builds", HTTP: 404}
-			}
-			return fn(w, r)
-		}
-	}
-	h("POST "+p+"/qualification/run", candidateOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
+	h("POST "+p+"/qualification/run", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var q QualRequest
 		if err := decode(r, &q); err != nil {
 			return nil, err
 		}
 		return l.RunQualification(r.Context(), q)
-	}))
-	h("POST "+p+"/qualification/observe", candidateOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
+	})
+	h("POST "+p+"/qualification/observe", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b QualObservation
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
 		return l.ObserveQualification(b)
-	}))
-	h("GET "+p+"/qualification/report", candidateOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
-		w.Header().Set("Content-Disposition", `attachment; filename="atl-candidate-evidence.json"`)
+	})
+	h("GET "+p+"/qualification/report", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		w.Header().Set("Content-Disposition", `attachment; filename="atl-qualification-report.json"`)
 		return l.QualificationReport()
-	}))
+	})
 }
 
 func safeName(s string) string {
@@ -680,14 +674,18 @@ func (l *Lab) launch(ctx context.Context, id string) (any, error) {
 		for _, pm := range rt.Ports {
 			if man.Launch.PortName != nil && pm.Name == *man.Launch.PortName {
 				if pm.HostPort > 0 {
-					return map[string]any{"kind": "url", "url": fmt.Sprintf("http://127.0.0.1:%d/", pm.HostPort), "exposure": "loopback only"}, nil
+					path := "/"
+					if man.Launch.Target != nil {
+						path = *man.Launch.Target
+					}
+					return map[string]any{"kind": "url", "url": fmt.Sprintf("http://127.0.0.1:%d%s", pm.HostPort, path), "exposure": "loopback only"}, nil
 				}
 				return map[string]any{"kind": "endpoint", "endpoint": fmt.Sprintf("%s:%d on the app's private network", rt.ServiceID, pm.ContainerPort),
 					"exposure": "not published; request loopback publication through a configure plan"}, nil
 			}
 		}
 	case "argv":
-		return map[string]any{"kind": "cli", "note": "Run commands through a configure plan (run_argv); output appears in the app panel."}, nil
+		return map[string]any{"kind": "cli", "argv": man.Launch.Argv, "note": "Declared command, verified at install. Run it through a configure plan (run_argv); output appears in the app panel."}, nil
 	}
 	return nil, &apiError{Code: "unsupported", Reason: "no launch target", HTTP: 422}
 }
