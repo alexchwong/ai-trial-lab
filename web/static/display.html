@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Trial Lab · private display</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="display.js"></script>
+</head>
+<body class="display">
+<header class="top">
+  <h1>Private display</h1>
+  <span id="state" class="muted" role="status" aria-live="polite">Connecting…</span>
+  <button type="button" id="close">Close display</button>
+</header>
+<p class="muted display-note">ATL 0.1.0 is not fully private. This window shows the app's own interface running in an isolated browser inside the app's private network. Only the picture and your keyboard and mouse cross into ATL; the app's pages never load in this browser. Clipboard, downloads and file transfer are not connected.</p>
+<main id="screen" tabindex="-1" aria-label="Private app display"></main>
+</body>
+</html>

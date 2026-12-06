@@ -203,6 +203,11 @@ func (m *Manager) recordedVolumes(appID string) map[string]engine.VolumeMount {
 	if rt := m.priorRuntimeOf(appID); rt != nil {
 		add(rt.Volumes)
 	}
+	// The isolated display browser's app-exclusive profile volume.
+	if v, _, _ := m.S.GetSetting("display.volume:" + appID); v != "" {
+		name, id, _ := strings.Cut(v, "|")
+		add([]engine.VolumeMount{{Name: name, Identity: id}})
+	}
 	return out
 }
 

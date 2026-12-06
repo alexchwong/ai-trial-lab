@@ -36,3 +36,6 @@ dialog { border:1px solid var(--line); border-radius:var(--radius); max-width:64
 dialog::backdrop { background:rgba(0,0,0,.35); }
 details > summary { cursor:pointer; font-weight:600; }
 @media (max-width:600px) { main { padding:10px; } .top { padding:8px; } nav button { padding:6px 8px; } }
+body.display { display: flex; flex-direction: column; height: 100vh; margin: 0; }
+body.display #screen { flex: 1; min-height: 0; background: #111; overflow: hidden; }
+.display-note { margin: 0.25rem 1rem; }

@@ -1,0 +1,10 @@
+noVNC client library, bundled unmodified for ATL's private display (amendment §4).
+
+Source:   https://github.com/novnc/noVNC
+Tag:      v1.6.0
+Commit:   a8dfd6a3ea3c74244f5ebdaa5a7f1023007a7820
+Included: core/ and vendor/pako/ (ES modules, served by ATL from its own origin)
+License:  MPL-2.0 for noVNC (LICENSE.txt); pako is MIT (vendor/pako/LICENSE)
+
+ATL loads only core/rfb.js and its relative imports. No other noVNC
+application files (vnc.html, app/) are shipped.

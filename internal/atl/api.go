@@ -91,6 +91,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		})
 	}
 	const p = "/api/v1"
+	l.researchRoutes(h)
 	h("GET "+p+"/session", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		s, _ := l.sessionFor(r)
 		return map[string]any{"csrf": s.csrf, "version": Version, "source_sha": SourceSHA, "platform": Platform()}, nil
@@ -238,7 +239,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		return map[string]any{"app_id": id}, err
 	})
 	h("POST "+p+"/apps/{id}/launch", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return l.launch(r.Context(), r.PathValue("id"))
+		return l.launch(r.Context(), r, r.PathValue("id"))
 	})
 	// Runs a CLI app's verified launch argv in its running runtime (bounded).
 	h("POST "+p+"/apps/{id}/run", func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -327,6 +328,31 @@ func (l *Lab) routes(mux *http.ServeMux) {
 			return nil, &apiError{Code: "unsupported_action", Reason: "the generic private chat was removed; open the app's own interface with Open", HTTP: 422}
 		})
 	}
+	// Private display (amendment §4).
+	h("GET "+p+"/display", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return map[string]any{"status": l.DisplayStatus(r.Context()), "instances": l.DisplayInstances()}, nil
+	})
+	h("POST "+p+"/display/plan", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PlanDisplay(r.Context()) })
+	h("POST "+p+"/display/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var b struct {
+			Digest                 string `json:"digest"`
+			AcknowledgeUnqualified bool   `json:"acknowledge_unqualified"`
+		}
+		if err := decode(r, &b); err != nil {
+			return nil, err
+		}
+		return l.ApproveDisplay(r.Context(), b.Digest, b.AcknowledgeUnqualified)
+	})
+	h("POST "+p+"/apps/{id}/display/close", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		l.CloseDisplays(r.PathValue("id"))
+		return map[string]any{"closed": true}, nil
+	})
+	h("POST "+p+"/session/end", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		if id, ok := l.sessionID(r); ok {
+			l.endSession(id)
+		}
+		return map[string]any{"ended": true}, nil
+	})
 	h("POST "+p+"/personal/configure", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
 			RouteID       string `json:"route_id"`
@@ -723,7 +749,7 @@ func appActions(kind, state string) []string {
 	return []string{}
 }
 
-func (l *Lab) launch(ctx context.Context, id string) (any, error) {
+func (l *Lab) launch(ctx context.Context, r *http.Request, id string) (any, error) {
 	a, err := l.S.DB.QueryRow("SELECT * FROM app WHERE id=?", id)
 	if err != nil {
 		return nil, &apiError{Code: "not_found", Reason: "app not found", HTTP: 404}
@@ -733,7 +759,9 @@ func (l *Lab) launch(ctx context.Context, id string) (any, error) {
 		return nil, &apiError{Code: "unsupported", Reason: "the app has no manifest", HTTP: 422}
 	}
 	if a.Int("private") == 1 {
-		return map[string]any{"kind": "private_view", "note": "Private workloads open in ATL's own view; no app-supplied page is opened."}, nil
+		var rt ops.Runtime
+		_ = json.Unmarshal([]byte(a.Str("runtime_json")), &rt)
+		return l.openPrivate(ctx, r, id, man, &rt)
 	}
 	switch man.Launch.Kind {
 	case "url":

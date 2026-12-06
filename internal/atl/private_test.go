@@ -1,0 +1,217 @@
+package atl
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/ops"
+	"github.com/alexchwong/ai-trial-lab/internal/store"
+	"github.com/alexchwong/ai-trial-lab/internal/testutil"
+)
+
+const browserRef = "docker.io/example/browser@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+
+// privateWebApp records a ready private web app with an observed runtime.
+func privateWebApp(t *testing.T, c *client) (string, *testutil.FakeEngine) {
+	t.Helper()
+	fe := c.l.Eng.R.(*testutil.FakeEngine)
+	app := "app_" + strings.Repeat("a", 20)
+	net := "atl_app_" + app
+	fe.Networks[net] = true
+	fe.Images["ghcr.io/example/web@sha256:"+strings.Repeat("1", 64)] = "sha256:img"
+	fe.Containers["c_app"] = &testutil.FakeContainer{ID: "c_app", Name: "atl_" + app + "_web", Image: "ghcr.io/example/web@sha256:" + strings.Repeat("1", 64),
+		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelRole: "app"}, Running: true, ReadOnly: true, Networks: []string{net}}
+	rt := ops.Runtime{ServiceID: "web", ContainerName: "atl_" + app + "_web", ContainerID: "c_app", ImageID: "sha256:img", Network: net, Private: true,
+		Ports: []ops.PortMap{{Name: "http", ContainerPort: 8080}}, Devices: []string{}}
+	rtb, _ := json.Marshal(rt)
+	man := `{"schema_version":"atl.manifest/1","app_id":"` + app + `","operation_id":null,"revision":1,"name":"web","observed_version":null,"management_kind":"managed",
+"interface_kind":"web","runtime_ids":["c_app"],"launch":{"kind":"service","service_id":"web","port_name":"http","argv":[],"target":"/"},"resources":[],
+"provider_route":{"route_id":null,"observed":"none"},"lifecycle_actions":["start","stop","remove_keep_data"],"health_checks":[],"persistent_data":[]}`
+	now := store.Now()
+	if _, _, err := c.l.S.DB.Exec(`INSERT INTO app(id,name,target_json,management_kind,interface_kind,state,private,manifest_json,runtime_json,created_at,updated_at)
+VALUES(?,?,'{}','managed','web','ready',1,?,?,?,?)`, app, "web", man, string(rtb), now, now); err != nil {
+		t.Fatal(err)
+	}
+	return app, fe
+}
+
+func wsDial(t *testing.T, c *client, path string, origin string) (net.Conn, *bufio.Reader, int) {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(c.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := make([]byte, 16)
+	rand.Read(key)
+	fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Protocol: binary\r\nOrigin: %s\r\nCookie: %s=%s\r\n\r\n",
+		path, MgmtHost, c.l.Port, base64.StdEncoding.EncodeToString(key), origin, sessionCookie, c.cookie.Value)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn, br, resp.StatusCode
+}
+
+func wsSend(conn net.Conn, b []byte) {
+	hdr := []byte{0x82, 0x80 | byte(len(b))}
+	mask := []byte{1, 2, 3, 4}
+	out := append(hdr, mask...)
+	for i, x := range b {
+		out = append(out, x^mask[i%4])
+	}
+	conn.Write(out)
+}
+
+func wsRecv(br *bufio.Reader) (byte, []byte, error) {
+	var h [2]byte
+	if _, err := io.ReadFull(br, h[:]); err != nil {
+		return 0, nil, err
+	}
+	n := int(h[1] & 0x7f)
+	if n == 126 {
+		var b [2]byte
+		io.ReadFull(br, b[:])
+		n = int(binary.BigEndian.Uint16(b[:]))
+	}
+	p := make([]byte, n)
+	_, err := io.ReadFull(br, p)
+	return h[0] & 0x0f, p, err
+}
+
+// A4/A7: without the pinned display browser, Open refuses with the precise
+// cause and never publishes the app as a fallback; the removed chat action
+// and cloud release return explicit unsupported responses.
+func TestPrivateOpenRefusesWithoutDisplayAndNoFallback(t *testing.T) {
+	c := newClient(t)
+	app, fe := privateWebApp(t, c)
+	var e map[string]any
+	if code := c.do("POST", "/api/v1/apps/"+app+"/launch", map[string]any{}, nil, &e); code != 409 || e["code"] != "display_unavailable" {
+		t.Fatalf("%d %v", code, e)
+	}
+	for _, x := range fe.Containers {
+		if x.Labels[engine.LabelRole] == "publish" || len(x.Ports) > 0 {
+			t.Fatal("app published as a fallback")
+		}
+	}
+	if code := c.do("POST", "/api/v1/apps/"+app+"/private/chat", map[string]any{"port_name": "http", "prompt": "hi"}, nil, &e); code != 422 || e["code"] != "unsupported_action" {
+		t.Fatalf("stale chat: %d %v", code, e)
+	}
+	if code := c.do("POST", "/api/v1/operations/op_x/release", map[string]any{"digest": "x"}, nil, &e); code != 422 {
+		t.Fatalf("release: %d", code)
+	}
+}
+
+// A4: Open starts an isolated browser on the app's internal network only;
+// the display stream needs the owner session, exact origin and a single-use
+// ticket; bytes flow only through the engine exec bridge; ending the
+// session closes an already-open stream and stops the browser.
+func TestPrivateDisplayStreamBoundToSession(t *testing.T) {
+	c := newClient(t)
+	app, fe := privateWebApp(t, c)
+	fe.Images[browserRef] = "sha256:browser"
+	c.l.S.SetSetting("display.image", browserRef, -1)
+	c.l.Ops.BrowserImage = browserRef
+	fe.Exec = func(_ *testutil.FakeContainer, argv []string, _ []byte) (string, int) { return "", 0 }
+	toBrowser, fromClient := io.Pipe()
+	toClient, fromBrowser := io.Pipe()
+	bridgedCh := make(chan []string, 1)
+	fe.StreamFn = func(args []string) (io.WriteCloser, io.ReadCloser, func() error, error) {
+		bridgedCh <- args
+		return fromClient, toClient, func() error { return nil }, nil
+	}
+	var o map[string]any
+	if code := c.do("POST", "/api/v1/apps/"+app+"/launch", map[string]any{}, nil, &o); code != 200 || o["kind"] != "display" {
+		t.Fatalf("open: %d %v", code, o)
+	}
+	var browser *testutil.FakeContainer
+	for _, x := range fe.Containers {
+		if x.Labels[engine.LabelRole] == "display" {
+			browser = x
+		}
+	}
+	if browser == nil || len(browser.Networks) != 1 || browser.Networks[0] != "atl_app_"+app || len(browser.Ports) != 0 || !browser.ReadOnly {
+		t.Fatalf("browser %+v", browser)
+	}
+	inst, ticket := o["instance"].(string), o["ticket"].(string)
+	path := "/api/v1/display/" + inst + "/ws?ticket=" + ticket
+	if _, _, code := wsDial(t, c, path, "http://evil.example"); code != 403 {
+		t.Fatalf("cross-origin display: %d", code)
+	}
+	conn, br, code := wsDial(t, c, path, c.l.Origin())
+	if code != 101 {
+		t.Fatalf("upgrade %d", code)
+	}
+	defer conn.Close()
+	if _, _, code := wsDial(t, c, path, c.l.Origin()); code != 403 {
+		t.Fatalf("ticket reused: %d", code)
+	}
+	var bridged []string
+	select {
+	case bridged = <-bridgedCh:
+	case <-time.After(3 * time.Second):
+	}
+	if len(bridged) < 3 || bridged[0] != "exec" || bridged[2] != browser.ID {
+		t.Fatalf("bridge %v", bridged)
+	}
+	go wsSend(conn, []byte("RFB 003.008\n"))
+	buf := make([]byte, 12)
+	if _, err := io.ReadFull(toBrowser, buf); err != nil || string(buf) != "RFB 003.008\n" {
+		t.Fatalf("client→browser %q %v", buf, err)
+	}
+	go fromBrowser.Write([]byte("server-bytes"))
+	op, payload, err := wsRecv(br)
+	if err != nil || op != 0x2 || string(payload) != "server-bytes" {
+		t.Fatalf("browser→client %x %q %v", op, payload, err)
+	}
+	c.do("POST", "/api/v1/session/end", map[string]any{}, nil, nil)
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		op, _, err := wsRecv(br)
+		if err != nil || op == 0x8 {
+			break
+		}
+	}
+	if fe.Containers[browser.ID] != nil {
+		t.Fatal("browser still running after the owner session ended")
+	}
+	if len(c.l.DisplayInstances()) != 0 {
+		t.Fatal("display instance survived")
+	}
+}
+
+// A6: the gateway's caller must be the app's observed runtime; a call from
+// another address is refused before the broker sees it.
+func TestGatewayCallerIsObservedRuntime(t *testing.T) {
+	c := newClient(t)
+	app, _ := privateWebApp(t, c)
+	cp := c.l.Research.Issue(app, "s")
+	ip, err := c.l.Eng.ContainerIP(context.Background(), "c_app", "atl_app_"+app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	hdr := map[string]string{"Authorization": "Bearer " + cp.Token}
+	if r := c.l.gatewayCall(context.Background(), app, "c_app", gwRequest{Method: "POST", Headers: hdr, Body: body, Remote: "10.9.9.9:5555"}); r.Status != 403 {
+		t.Fatalf("foreign caller: %d", r.Status)
+	}
+	if r := c.l.gatewayCall(context.Background(), app, "c_app", gwRequest{Method: "POST", Headers: hdr, Body: body, Remote: ip + ":5555"}); r.Status != 200 || !strings.Contains(r.Body, "web_headings") {
+		t.Fatalf("runtime caller: %d %s", r.Status, r.Body)
+	}
+	c.l.Ops.OnRevoke(app)
+	if r := c.l.gatewayCall(context.Background(), app, "c_app", gwRequest{Method: "POST", Headers: hdr, Body: body, Remote: ip + ":5555"}); r.Status != 401 {
+		t.Fatalf("revoked capability: %d", r.Status)
+	}
+}

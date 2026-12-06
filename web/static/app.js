@@ -2,7 +2,8 @@
 // text nodes (never innerHTML), so app- or model-supplied text cannot run.
 "use strict";
 
-const state = { csrf: "", page: "apps", poll: null, routes: [], resources: [], openOp: null };
+const state = { csrf: "", page: "apps", poll: null, routes: [], resources: [], openOp: null, research: [] };
+const PRIVACY = "ATL 0.1.0 is not fully private.";
 
 // ---------- DOM helpers ----------
 function el(tag, attrs, ...kids) {
@@ -106,6 +107,15 @@ async function boot() {
     return;
   }
   for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => go(b.dataset.page));
+  // Pending Web Research reviews are flagged on every page.
+  const flag = async () => {
+    const x = await api("GET", "/research").catch(() => null);
+    const n = x ? x.requests.filter(r => r.state === "pending").length : 0;
+    const b = document.querySelector('nav button[data-page="workspace"]');
+    if (b) b.textContent = n ? "Workspace (" + n + " to review)" : "Workspace";
+    setTimeout(flag, 3000);
+  };
+  flag();
   const bs = await api("GET", "/bootstrap").catch(() => null);
   if (!bs || bs.bootstrap.state !== "ready") { pageSetup(bs); return; }
   go("apps");
@@ -195,8 +205,10 @@ function personalCard(routes, personal) {
 }
 
 function stateBadge(s) {
-  const k = { ready: "ok", registered: "ok", failed: "bad", suspended: "bad", stopped: "warn", removed: "", assessing: "", installing: "", assessed: "warn" }[s];
-  return badge(s, k);
+  const k = { ready: "ok", registered: "ok", failed: "bad", suspended: "bad", stopped: "warn", removed: "", assessing: "", installing: "", assessed: "warn",
+    retained: "warn", cleanup_incomplete: "bad", inspection_required: "bad" }[s];
+  const label = { retained: "uninstalled · data retained", cleanup_incomplete: "cleanup incomplete", inspection_required: "needs inspection" }[s] || s;
+  return badge(label, k);
 }
 
 function appCard(a) {
@@ -209,8 +221,23 @@ function appCard(a) {
   if (a.drift) c.append(status("Action required: the observed boundary differs from what you approved — " + a.drift.join("; ") + ". Start is suspended; repair through a new plan.", "bad"));
   if (a.assessment) c.append(status("Assessment: " + a.assessment.reason + " (method " + a.assessment.method + (a.assessment.supported ? "" : ", not supported in this release") + ")", "warn"));
   if (a.management_kind !== "managed" && a.management_kind !== "pending") c.append(el("p", { class: "muted" }, "Registered " + a.management_kind + ": ATL does not isolate, uninstall or revoke provider access for it; it keeps its own credentials."));
+  if (a.private) c.append(el("p", { class: "muted" }, PRIVACY + " Private mode restricts where this app can send data and run inference; approved Web Research text or URLs leave this computer."));
+  if (a.state === "retained") c.append(el("p", { class: "muted" }, "Uninstalled. Its data, settings and verified version are kept so it can be reinstalled exactly; nothing runs."));
+  if (a.state === "inspection_required") c.append(status("This app was removed by an earlier ATL build that did not record volume identities. Its resources are preserved; ATL cannot prove which data is its own, so reinstall and deletion are not offered here.", "warn"));
+  if (a.state === "cleanup_incomplete" && a.cleanup && a.cleanup.result) {
+    const r = a.cleanup.result;
+    c.append(status("Cleanup incomplete: " + (r.completed || []).length + " item(s) removed, " + (r.outstanding || []).length + " outstanding. Start, update and reinstall are blocked until cleanup finishes.", "bad"),
+      el("ul", {}, (r.outstanding || []).map(i => el("li", {}, i.kind + " " + i.name + (i.reason ? " — " + i.reason : "")))));
+  }
   const row = el("div", { class: "row" });
   for (const action of a.actions || []) row.append(actionButton(a, action, c));
+  if (a.private && a.state === "ready") {
+    row.append(el("button", { type: "button", onclick: async () => {
+      const r = await act(c, () => api("POST", "/apps/" + a.id + "/research/enable"), "Web Research endpoint ready for this app.");
+      if (r) c.querySelector(".result").append(el("dl", {}, el("dt", {}, "MCP endpoint (inside the app's private network)"), el("dd", {}, r.endpoint),
+        el("dt", {}, "Authorization"), el("dd", {}, "Bearer " + r.capability), el("dt", {}, "Note"), el("dd", {}, r.note + " " + PRIVACY)));
+    } }, "Enable Web Research (MCP)"));
+  }
   if (a.latest_operation) {
     const op = a.latest_operation;
     row.append(el("button", { type: "button", onclick: () => showOperation(op.id) }, "Installer conversation (" + op.action + ": " + op.state + ")"));
@@ -220,26 +247,48 @@ function appCard(a) {
 }
 
 function actionButton(a, action, card) {
-  const labels = { launch: a.private ? "Open private view" : "Open", start: "Start", stop: "Stop", configure: "Configure", repair: "Repair", update: "Update", remove_keep_data: "Remove (keep data)", delete_data: "Delete retained data" };
-  const b = el("button", { type: "button", class: action === "delete_data" ? "danger" : "" }, labels[action] || action);
+  const labels = { launch: "Open", start: "Start", stop: "Stop", configure: "Configure", repair: "Repair", update: "Update", remove_keep_data: "Uninstall (keep data)",
+    uninstall: "Uninstall…", reinstall: "Reinstall…", delete_retained_data: "Delete retained data…", retry_cleanup: "Retry cleanup", inspect: "Inspect" };
+  const b = el("button", { type: "button", class: ["uninstall", "delete_retained_data"].includes(action) ? "danger" : "" }, labels[action] || action);
   b.addEventListener("click", async () => {
     if (action === "start" || action === "stop") {
       await act(card, () => api("POST", "/apps/" + a.id + "/lifecycle", { action }, { "Idempotency-Key": idem() }), action === "stop" ? "Stopping." : "Starting.");
       setTimeout(pageApps, 1500);
     } else if (action === "remove_keep_data") {
-      dialog("Remove " + a.name + "?", [el("p", {}, "Removes the app's containers, network and grants."), el("p", {}, "Kept: its data volumes, outputs, shared model files and named folders. Delete retained data separately later.")],
-        [{ label: "Remove", kind: "danger", run: async () => { await act(card, () => api("POST", "/apps/" + a.id + "/lifecycle", { action }, { "Idempotency-Key": idem() }), "Removing."); setTimeout(pageApps, 1500); } }]);
-    } else if (action === "delete_data") {
-      const p = await act(card, () => api("POST", "/apps/" + a.id + "/delete-data/preview"), "Preview ready.");
+      const p = await act(card, () => api("POST", "/apps/" + a.id + "/lifecycle/preview", { action }), "Review what is removed.");
       if (!p) return;
-      dialog("Delete retained data of " + a.name + "?", [el("p", {}, "These exact volumes will be deleted:"), el("ul", {}, p.volumes.length ? p.volumes.map(v => el("li", {}, v)) : el("li", {}, "none")), el("p", { class: "muted" }, p.note)],
-        [{ label: "Delete", kind: "danger", run: () => act(card, () => api("POST", "/apps/" + a.id + "/delete-data/confirm", { preview_id: p.id, digest: p.digest }), "Deleted.") }]);
+      api("POST", "/lifecycle/previews/" + p.id + "/cancel").catch(() => {});
+      dialog("Uninstall " + a.name + " and keep its data?", [inventoryView(p.inventory),
+        el("p", {}, "Kept: data volumes, settings, history, the verified version and digest, so you can reinstall exactly. Shared images, model files and named folders are never removed.")],
+        [{ label: "Uninstall (keep data)", kind: "danger", run: async () => { await act(card, () => api("POST", "/apps/" + a.id + "/lifecycle", { action }, { "Idempotency-Key": idem() }), "Uninstalling."); setTimeout(pageApps, 1500); } }]);
+    } else if (action === "uninstall" || action === "delete_retained_data") {
+      const p = await act(card, () => api("POST", "/apps/" + a.id + "/lifecycle/preview", { action }), "Review the exact targets.");
+      if (p) confirmDestructive(card, a, p, action === "uninstall" ? "Uninstall " + a.name + " and delete its data?" : "Delete the retained data of " + a.name + "?");
+    } else if (action === "retry_cleanup") {
+      const r = await act(card, () => api("POST", "/apps/" + a.id + "/retry-cleanup", undefined, { "Idempotency-Key": idem() }), "Cleanup reconciled.");
+      if (r && r.preview) confirmDestructive(card, a, r.preview, "Finish deleting the data of " + a.name + "?");
+      else setTimeout(pageApps, 1500);
+    } else if (action === "reinstall") {
+      const p = await act(card, () => api("POST", "/apps/" + a.id + "/lifecycle/preview", { action }), "Review the reinstall.");
+      if (!p) return;
+      const ri = p.reinstall;
+      const blocked = ri.blocked && ri.blocked.length;
+      dialog("Reinstall " + a.name + "?", [
+        el("dl", {}, el("dt", {}, "Version"), el("dd", {}, ri.version || "unknown"), el("dt", {}, "Image"), el("dd", {}, ri.image_ref),
+          el("dt", {}, "Download"), el("dd", {}, ri.download_required ? "Required: this exact digest is pulled from its recorded source (nothing newer is substituted)" : "Not needed: the verified image is on this computer"),
+          el("dt", {}, "Original data"), el("dd", {}, ri.volumes.map(v => v.name + " (" + v.status + ")").join("; ") || "none"),
+          el("dt", {}, "Grants (rechecked now)"), el("dd", {}, ri.grants.map(g => (g.label || g.resource_id) + " · " + g.mode + " · " + g.status).join("; ") || "none")),
+        blocked ? status("Blocked: " + ri.blocked.join("; "), "bad") : null],
+        blocked ? [] : [{ label: "Reinstall", kind: "primary", run: async () => { await act(card, () => api("POST", "/lifecycle/previews/" + p.id + "/confirm", { digest: p.digest }, { "Idempotency-Key": idem() }), "Reinstalling."); setTimeout(pageApps, 1500); } }]);
+    } else if (action === "inspect") {
+      const r = await act(card, () => api("GET", "/apps/" + a.id + "/lifecycle"), "Recorded inventory below.");
+      if (r) card.querySelector(".result").append(el("pre", {}, JSON.stringify(r, null, 2)));
     } else if (action === "launch") {
-      if (a.private) { privateView(a); return; }
       const r = await act(card, () => api("POST", "/apps/" + a.id + "/launch"), "Ready.");
       const res = card.querySelector(".result");
       if (!r) return;
-      if (r.kind === "url" && r.url) window.open(r.url, "_blank", "noopener");
+      if (r.kind === "display") window.open("/display.html#app=" + encodeURIComponent(a.id) + "&inst=" + encodeURIComponent(r.instance) + "&ticket=" + encodeURIComponent(r.ticket), "_blank", "noopener");
+      else if (r.kind === "url" && r.url) window.open(r.url, "_blank", "noopener");
       else if (r.kind === "api") res.replaceChildren(el("div", {}, el("p", {}, "API endpoint (not a web page):"), el("pre", {}, r.endpoint), el("p", { class: "muted" }, r.exposure)));
       else if (r.kind === "cli") {
         const out = el("pre", {}, "");
@@ -258,33 +307,28 @@ function actionButton(a, action, card) {
   return b;
 }
 
-// Private work: ATL-owned view and typed local calls. Only operations the
-// app's verification demonstrated are offered. Output is text only.
-async function privateView(a) {
-  let caps = [];
-  try { caps = await api("GET", "/apps/" + a.id + "/private/capabilities"); } catch (e) { caps = []; }
-  const intro = el("p", { class: "muted" }, "Runs through ATL's own view on the app's private network. No app page, script, frame or remote asset is loaded.");
-  if (!caps.length) {
-    dialog("Private view: " + a.name, [intro, status("No private action is available: this app's verification did not demonstrate a supported operation (for example an OpenAI-compatible chat endpoint).", "warn")], []);
-    return;
-  }
-  const cap = el("select", {}, caps.map((c, i) => el("option", { value: String(i) }, "Chat (" + c.port_name + " " + c.path + ")")));
-  const model = el("input", { type: "text", value: caps[0].model || "" });
-  cap.addEventListener("change", () => { model.value = caps[Number(cap.value)].model || ""; });
-  const prompt = el("textarea", {});
-  const out = el("div", { class: "private-output", "aria-live": "polite" });
-  const meta = el("div", { class: "muted" });
-  const run = el("button", { type: "button", class: "primary" }, "Run");
-  run.addEventListener("click", async () => {
-    const c = caps[Number(cap.value)];
-    out.textContent = "Running locally…";
-    try {
-      const r = await api("POST", "/apps/" + a.id + "/private/chat", { port_name: c.port_name, model: model.value, prompt: prompt.value, max_tokens: 256 });
-      out.textContent = r.text;
-      meta.textContent = "Model " + (r.model || "?") + " · " + r.elapsed_ms + " ms";
-    } catch (e) { out.textContent = "Error: " + e.message; }
-  });
-  dialog("Private view: " + a.name, [intro, field("Verified operation", cap), field("Model name sent to the server", model), field("Prompt", prompt), run, el("h3", {}, "Output"), out, meta], []);
+// Inventory of a lifecycle preview: exact targets, preserved items and the
+// reclaimable estimate.
+function inventoryView(inv) {
+  const li = i => el("li", {}, i.kind + " " + i.name + (i.bytes !== null && i.bytes !== undefined ? " (" + bytes(i.bytes) + ")" : "") + (i.reason ? " — " + i.reason : ""));
+  return el("div", {},
+    el("h3", {}, "Removed"), el("ul", {}, (inv.remove || []).length ? inv.remove.map(li) : el("li", {}, "nothing")),
+    el("h3", {}, "Preserved"), el("ul", {}, (inv.preserve || []).length ? inv.preserve.map(li) : el("li", {}, "nothing")),
+    (inv.unresolved || []).length ? el("div", {}, el("h3", {}, "Not ATL's to delete (reported, kept)"), el("ul", {}, inv.unresolved.map(li))) : null,
+    el("p", { class: "muted" }, "Estimated reclaimable: " + bytes(inv.estimated_reclaimable_bytes) + ((inv.estimate_unknown || []).length ? " plus unknown (" + inv.estimate_unknown.join(", ") + ")" : "")),
+    (inv.irreversible || []).map(x => status(x, "warn")));
+}
+
+// Permanent deletion: the owner types the app name; the single-use
+// confirmation is bound to the preview's inventory digest.
+function confirmDestructive(card, a, p, title) {
+  const typed = el("input", { type: "text", "aria-label": "Type the app name to confirm", autocomplete: "off" });
+  dialog(title, [inventoryView(p.inventory), field("Type " + a.name + " to confirm permanent deletion", typed, "Cancelling, waiting more than 15 minutes or any change to these resources makes this confirmation invalid.")],
+    [{ label: "Delete permanently", kind: "danger", run: async () => {
+      if (typed.value !== a.name) { typed.setAttribute("aria-invalid", "true"); announce("The name does not match."); return true; }
+      const r = await act(card, () => api("POST", "/lifecycle/previews/" + p.id + "/confirm", { digest: p.digest }, { "Idempotency-Key": idem() }), "Deleting the confirmed targets.");
+      if (r) { state.openOp = r.operation_id; setTimeout(pageApps, 1500); }
+    } }, { label: "Cancel preview", run: () => api("POST", "/lifecycle/previews/" + p.id + "/cancel").catch(() => {}) }]);
 }
 
 // ---------- operation panel ----------
@@ -307,13 +351,15 @@ async function showOperation(id) {
   sec.append(conv);
   if (v.sources && v.sources.length) sec.append(el("details", {}, el("summary", {}, "Evidence sources"), el("ul", {}, v.sources.map(s => el("li", {}, s.canonical_url + " (" + s.status + ", " + s.retrieved_at + ", " + bytes(s.bytes) + ")")))));
   const acts = v.permitted_actions || [];
-  if (acts.includes("release") && v.pending_release) {
-    const pr = v.pending_release;
-    const rel = el("button", { type: "button", class: "primary" }, "Release exactly this content");
-    rel.addEventListener("click", async () => { await act(sec, () => api("POST", "/operations/" + id + "/release", { digest: pr.digest }), "Released; sending in a fresh session."); showOperation(id); });
-    sec.append(el("div", { class: "card" }, el("h3", {}, "Review outbound content (private workload)"),
-      status("Nothing has been sent. This exact text would go to " + pr.recipient + ". Remove anything private by sending a revised message instead, or cancel.", "warn"),
-      el("details", { open: true }, el("summary", {}, "Exact outbound content (" + pr.payload.length + " characters, " + pr.digest + ")"), el("pre", {}, pr.payload)), rel));
+  if (v.effects && v.effects.length) {
+    const t = el("table", {}, el("tr", {}, el("th", {}, "#"), el("th", {}, "Resource"), el("th", {}, "Effect"), el("th", {}, "Outcome"), el("th", {}, "Detail")));
+    for (const e of v.effects) t.append(el("tr", {}, el("td", {}, e.seq), el("td", {}, e.kind + " " + e.name), el("td", {}, e.effect), el("td", {}, e.state), el("td", {}, e.detail || "")));
+    sec.append(el("details", { open: true }, el("summary", {}, "Resource journal"), el("div", { class: "table-wrap" }, t)));
+  }
+  if (op.recovery && op.recovery.measurement_source) {
+    const r = op.recovery;
+    sec.append(el("p", { class: "muted" }, "Logical bytes removed: " + bytes(r.logical_bytes_removed) + ((r.logical_unknown || []).length ? " plus unknown (" + r.logical_unknown.join(", ") + ")" : "") +
+      " · measured storage reclaimed: " + (r.measured_reclaimed_bytes === null || r.measured_reclaimed_bytes === undefined ? "unknown" : bytes(r.measured_reclaimed_bytes)) + " (" + r.measurement_source + ")"));
   }
   if (v.proposal && (op.state === "awaiting_approval" || op.approved_revision)) sec.append(approvalView(op, v));
   if (acts.includes("message")) {
@@ -424,7 +470,8 @@ async function requestForm(container, opts) {
   form.append(field("What do you want to do with it?", goal), field("Installer model route", instRoute, routes.some(r => r.enabled) ? "The route stays fixed for this operation and never falls back." : "No enabled route: set one up in Settings."),
     field("App's model route", appRoute, "Only the selected credential is injected, if the plan requests it."),
     el("fieldset", {}, el("legend", {}, "Resources you offer the app"), resBoxes.length ? resBoxes : el("p", { class: "muted" }, "No named folders or models yet (Workspace).")),
-    el("label", { class: "check" }, priv, "Private workload (no internet, no cloud credentials, results in ATL's own view)"),
+    el("label", { class: "check" }, priv, "Private workload (no internet, no cloud credentials, local inference only; planned by the local private installer)"),
+    el("p", { class: "muted" }, PRIVACY + " Private planning needs an eligible local model endpoint (Settings → Private installer)."),
     el("fieldset", {}, el("legend", {}, "Functional check (required evidence)"), field("Feature", feature), field("Check kind", kind), field("Input fixture", fixture), field("Expected observable result", expected)),
     el("details", {}, el("summary", {}, "Limits"), field("Memory ceiling (MiB)", mem), field("CPU ceiling (cores)", cpu, "Enforced by the container engine."), field("Operation duration (seconds)", dur), field("Download ceiling (MB)", dl),
       el("p", { class: "muted" }, "A hard writable-storage ceiling is not offered: this engine cannot enforce one on app volumes, so estimates are shown instead."),
@@ -506,13 +553,75 @@ async function pageWorkspace() {
   const mp = el("input", { type: "text", placeholder: "/path/to/model file" });
   mod.append(el("ul", {}, (w.models || []).map(x => el("li", {}, x.path + " · " + bytes(x.size_bytes) + " · " + (x.architecture || "") + " " + (x.quantisation || "")))), field("Register a local model file (read-only; GGUF metadata is read when present)", mp),
     el("button", { type: "button", onclick: async () => { if (await act(mod, () => api("POST", "/models/import", { path: mp.value, copy: false }), "Model registered.")) pageWorkspace(); } }, "Import"));
-  m.replaceChildren(el("h2", {}, "Workspace"),
+  m.replaceChildren(el("h2", {}, "Workspace"), await researchCard(),
     el("section", { class: "card" }, el("h3", {}, "Sandbox"), eng.reachable ? status("Docker Engine " + eng.server_version + " (" + eng.os + "/" + eng.arch + "), local", "ok") : status("Engine not reachable", "bad"),
       el("p", { class: "muted" }, "Free space: " + bytes(w.capacity && w.capacity.guest_free_bytes) + (w.capacity && w.capacity.host_note ? " " + w.capacity.host_note : "") + ". " + w.note)),
     el("section", { class: "card" }, el("h3", {}, "Folder-by-app access"), apps.length ? el("div", { class: "table-wrap" }, mt) : el("p", { class: "muted" }, "No managed apps.")),
     add, mod, transferCard(folders),
     el("section", { class: "card" }, el("h3", {}, "Images"), w.image_usage_error ? status(w.image_usage_error, "warn") : el("div", { class: "table-wrap" },
       el("table", {}, el("tr", {}, el("th", {}, "Image"), el("th", {}, "Size"), el("th", {}, "Shared"), el("th", {}, "Unique")), (w.image_usage || []).map(i => el("tr", {}, el("td", {}, i.repository + ":" + i.tag), el("td", {}, bytes(i.size)), el("td", {}, bytes(i.shared_size)), el("td", {}, bytes(i.unique_size))))))));
+}
+
+// Web Research (amendment §5): one approval path for MCP calls and this
+// panel. Nothing leaves this computer until you approve the exact text or
+// URL shown. Results are shown as plain text and imported only on request.
+async function researchCard() {
+  const c = el("section", { class: "card", id: "research" }, el("h3", {}, "Web Research"));
+  let v;
+  try { v = await api("GET", "/research"); } catch (e) { c.append(status(e.message, "bad")); return c; }
+  const st = v.status;
+  c.append(status(PRIVACY + " " + st.notice, "warn"),
+    st.search_enabled ? el("p", { class: "muted" }, "Search is enabled through ATL's search instance.") : el("p", { class: "muted" }, "Search is disabled: " + st.search_reason + ". Page retrieval and headings remain available."));
+  const apps = (await api("GET", "/apps").catch(() => [])).filter(a => a.private && a.state === "ready");
+  const folders = (await api("GET", "/resources?kind=folder").catch(() => [])).filter(f => f.sensitivity === "private");
+  const app = el("select", {}, apps.length ? apps.map(a => el("option", { value: a.id }, a.name)) : el("option", { value: "" }, "(no ready private app)"));
+  const tool = el("select", {}, [["web_fetch", "Retrieve page text"], ["web_headings", "Retrieve headings"], ["web_search", "Search"]].map(([v, t]) => el("option", { value: v, disabled: v === "web_search" && !st.search_enabled }, t)));
+  const val = el("textarea", { "aria-label": "Search text or https URLs, one per line" });
+  const propose = el("button", { type: "button" }, "Propose for review");
+  propose.addEventListener("click", async () => {
+    const batch = val.value.split("\n").map(x => x.trim()).filter(Boolean);
+    if (await act(c, () => api("POST", "/research/requests", { app_id: app.value, tool: tool.value, batch }), "Proposed. Nothing was sent; review below.")) { val.value = ""; refresh(); }
+  });
+  const list = el("div");
+  c.append(field("For private app", app), field("Tool", tool), field("Text or URLs (one per line). Never include confidential details.", val), propose, list);
+  async function refresh() {
+    const x = await api("GET", "/research").catch(() => null);
+    if (!x) return;
+    state.research = x.requests;
+    const pend = x.requests.filter(r => r.state === "pending");
+    const done = x.requests.filter(r => r.state !== "pending");
+    const boxes = [];
+    const pv = pend.map(r => {
+      const cb = el("input", { type: "checkbox" });
+      boxes.push([cb, r]);
+      const edit = el("input", { type: "text", value: r.value, "aria-label": "Edit before review" });
+      return el("div", { class: "card" }, el("div", { class: "row" }, el("label", { class: "check" }, cb, "Select"), badge(r.tool), badge(r.origin), el("span", { class: "muted" }, "app " + r.app_id)),
+        el("div", {}, "Recipients: " + r.recipients.join("; ")),
+        el("div", {}, "Exact outgoing " + (r.tool === "web_search" ? "text" : "URL") + ":"), el("pre", {}, r.value),
+        r.decoded && r.decoded !== r.value ? el("div", {}, "Decoded: ", el("pre", {}, r.decoded)) : null,
+        el("div", { class: "row" }, edit, el("button", { type: "button", onclick: async () => { if (await act(c, () => api("POST", "/research/requests/" + r.id + "/edit", { value: edit.value }), "Edited; review the new value.")) refresh(); } }, "Edit"),
+          el("button", { type: "button", class: "danger", onclick: async () => { if (await act(c, () => api("POST", "/research/requests/" + r.id + "/reject"), "Rejected; nothing was sent.")) refresh(); } }, "Reject")));
+    });
+    const approve = el("button", { type: "button", class: "primary" }, "Approve selected and send");
+    approve.addEventListener("click", async () => {
+      const items = boxes.filter(([cb]) => cb.checked).map(([, r]) => ({ id: r.id, digest: r.digest }));
+      if (!items.length) { announce("Select at least one request."); return; }
+      if (await act(c, () => api("POST", "/research/approve", { items }), "Sent the selected requests.")) refresh();
+    });
+    const fsel = () => el("select", { "aria-label": "Private folder" }, folders.map(f => el("option", { value: f.id }, f.label)));
+    const dv = done.slice(0, 20).map(r => {
+      const fs = fsel();
+      const body = r.result ? (r.result.error ? "Error: " + r.result.error : (r.result.headings && r.result.headings.length ? r.result.headings.join("\n") : r.result.text)) : "";
+      return el("details", {}, el("summary", {}, r.state + " · " + r.tool + " · " + r.value.slice(0, 80)), el("pre", {}, body || ""),
+        r.state === "done" && folders.length ? el("div", { class: "row" }, fs, el("button", { type: "button", onclick: () => act(c, () => api("POST", "/research/requests/" + r.id + "/import", { folder_id: fs.value }), "Imported into the selected app's private folder.") }, "Import into the app")) : null);
+    });
+    list.replaceChildren(el("h3", {}, "Awaiting your review (" + pend.length + ")"), pend.length ? el("div", {}, ...pv, approve) : el("p", { class: "muted" }, "Nothing to review."),
+      el("h3", {}, "Results"), done.length ? el("div", {}, ...dv) : el("p", { class: "muted" }, "No results yet."));
+  }
+  await refresh();
+  const tick = () => { if (state.page === "workspace" && document.body.contains(list)) { if (!list.contains(document.activeElement)) refresh(); setTimeout(tick, 2000); } };
+  setTimeout(tick, 2000);
+  return c;
 }
 
 function transferCard(folders) {
@@ -531,7 +640,7 @@ function transferCard(folders) {
     const p = await act(box, () => api("POST", "/transfers/preview", { source_resource: src.value, dest_resource: dst.value, files: sel }), "Review the copy.");
     if (!p) return;
     dialog("Copy " + p.items.length + " file(s) to " + p.dest_label + "?", [
-      p.disclosure ? status("Disclosure: the source is private and a recipient is cloud-capable. Only this exact copy is released.", "warn") : null,
+      p.private ? status("Private source: only private folders read by verified private apps can receive it.", "warn") : null,
       el("p", {}, "From " + p.source_label + " · " + bytes(p.total_bytes)),
       el("ul", {}, p.items.map(i => el("li", {}, i.source + " → " + i.dest + (i.renamed ? " (renamed; existing file preserved)" : "")))),
       el("p", {}, "Recipients: " + (p.recipients.length ? p.recipients.map(r => r.app_id + " (" + r.mode + (r.cloud_capable ? ", cloud-capable" : "") + ")").join(", ") : "none")),
@@ -549,7 +658,7 @@ async function pageSettings() {
   try { [routes, s] = await Promise.all([api("GET", "/routes"), api("GET", "/settings")]); } catch (e) { m.replaceChildren(status(e.message, "bad")); return; }
   m.replaceChildren(el("h2", {}, "Settings"), el("h3", {}, "Model routes"),
     el("p", { class: "muted" }, "Installer and app routes are configured separately. Nothing falls back to another route. Disabling a route blocks model work at once; local Stop and Remove keep working."),
-    ...routes.map(routeCard), await newRoute(), policyCard(s), await evidenceCard(routes));
+    ...routes.map(routeCard), await newRoute(), await privateSetupCard(), policyCard(s), await evidenceCard(routes));
 }
 
 function routeCard(r) {
@@ -597,6 +706,45 @@ async function newRoute() {
   return c;
 }
 
+// Private installer and display setup (amendment §3–§4).
+async function privateSetupCard() {
+  const c = el("section", { class: "card" }, el("h3", {}, "Private installer and display"),
+    el("p", {}, PRIVACY), el("p", { class: "muted" }, "Private planning runs only on the local private installer against an ATL-managed local model endpoint. Install a local model service through the ordinary install (public inputs only), then make it the private endpoint here; then add a Local route to it and use that route for private requests."));
+  const apps = (await api("GET", "/apps").catch(() => [])).filter(a => a.management_kind === "managed" && a.interface_kind === "api" && ["ready", "stopped"].includes(a.state));
+  const sel = el("select", {}, el("option", { value: "" }, apps.length ? "(choose an installed API service)" : "(no installed API service)"), apps.map(a => el("option", { value: a.id }, a.name + (a.private ? " · private" : ""))));
+  const mk = el("button", { type: "button" }, "Make private endpoint…");
+  mk.addEventListener("click", async () => {
+    if (!sel.value) return;
+    const p = await act(c, () => api("POST", "/apps/" + sel.value + "/lifecycle/preview", { action: "make_private" }), "Review the reconfiguration.");
+    if (!p) return;
+    const z = p.privatize;
+    dialog("Make " + z.name + " the private endpoint?", [el("p", {}, p.note),
+      el("dl", {}, el("dt", {}, "Endpoint"), el("dd", {}, z.endpoint || "none"),
+        el("dt", {}, "Revoked grants"), el("dd", {}, z.revoke_grants.map(g => g.resource_id + (g.destination ? " " + g.destination : "")).join("; ") || "none"),
+        el("dt", {}, "Consumers losing access"), el("dd", {}, z.revoke_consumers.join(", ") || "none"),
+        el("dt", {}, "State"), el("dd", {}, z.fresh_state ? "Fresh private state (earlier state was cloud-capable; it is kept untouched: " + z.retained_old_state.join(", ") + ")" : "Existing state reused")),
+      z.blocked.length ? status("Blocked: " + z.blocked.join("; "), "bad") : null],
+      z.blocked.length ? [] : [{ label: "Approve and reconfigure", kind: "primary", run: () => act(c, () => api("POST", "/lifecycle/previews/" + p.id + "/confirm", { digest: p.digest }, { "Idempotency-Key": idem() }), "Reconfiguring; check My apps.") }]);
+  });
+  const disp = await api("GET", "/display").catch(() => null);
+  const dbox = el("div");
+  const st = disp && disp.status;
+  dbox.append(el("h3", {}, "Isolated display browser"), st && st.installed ? status("Installed: " + st.image, "ok") : status("Not installed: private web apps cannot be opened until it is set up.", "warn"));
+  const plan = el("button", { type: "button" }, "Prepare display browser download");
+  plan.addEventListener("click", async () => {
+    const p = await act(dbox, () => api("POST", "/display/plan"), "Review the download.");
+    if (!p) return;
+    const ack = p.lock_qualified ? null : el("input", { type: "checkbox" });
+    dbox.append(el("dl", {}, el("dt", {}, "Image"), el("dd", {}, p.reference + "@" + p.digest), el("dt", {}, "Size"), el("dd", {}, bytes(p.download_bytes)),
+      el("dt", {}, "Source"), el("dd", {}, p.source), el("dt", {}, "Permissions"), el("dd", {}, p.permissions)),
+      p.lock_qualified ? null : status(p.lock_note, "warn"), ack ? el("label", { class: "check" }, ack, "I understand this display browser is not yet qualified") : null,
+      el("button", { type: "button", class: "primary", onclick: () => act(dbox, () => api("POST", "/display/approve", { digest: p.digest, acknowledge_unqualified: ack ? ack.checked : false }), "Display browser installed.") }, "Approve download"));
+  });
+  dbox.append(plan);
+  c.append(field("Local model service", sel), mk, dbox);
+  return c;
+}
+
 function policyCard(s) {
   const c = el("section", { class: "card" }, el("h3", {}, "Policy and research"));
   const sub = el("input", { type: "checkbox", checked: s["policy.subscription_only"] === "true" });
@@ -627,7 +775,7 @@ async function evidenceCard(routes) {
     out.replaceChildren(el("div", { class: "table-wrap" }, el("table", {}, el("tr", {}, el("th", {}, "Check"), el("th", {}, "Outcome"), el("th", {}, "Observed")),
       r.checks.map(k => el("tr", {}, el("td", {}, k.title + (k.manual ? " (manual)" : "")), el("td", {}, badge(k.outcome, { pass: "ok", fail: "bad", blocked: "warn" }[k.outcome] || "")), el("td", {}, k.observed || ""))))));
   });
-  const ids = [["app_feature_used", "app"], ["private_view_local_render", "app"], ["exact_copy_disclosure", "app"], ["accelerated_use_observed", "app"], ["persistent_login", "route"], ["private_repair_release_controls", ""]];
+  const ids = [["app_feature_used", "app"], ["private_native_interface", "app"], ["private_to_cloud_denied", ""], ["private_installer_local_only", ""], ["accelerated_use_observed", "app"], ["persistent_login", "route"]];
   const sel = el("select", {}, ids.map(([i]) => el("option", { value: i }, i)));
   const route = el("select", {}, routes.map(r => el("option", { value: r.id }, r.label)));
   const note = el("input", { type: "text", "aria-label": "Observation note" });
