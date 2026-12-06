@@ -257,5 +257,6 @@ func (m *Manager) runPrivatize(ctx context.Context, op *Op) {
 		return
 	}
 	_ = m.setState(op.ID, []string{Applying}, Succeeded, map[string]any{"current_step": nil})
+	m.relinkConsumers(ctx, op.AppID)
 	m.S.Audit("supervisor", "endpoint.made_private", op.AppID, map[string]any{"operation": op.ID, "fresh_state": plan.FreshState})
 }

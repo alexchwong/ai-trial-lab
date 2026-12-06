@@ -327,6 +327,7 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 			}
 		}
 	}
+	m.relinkConsumers(ctx, op.AppID)
 	m.S.Audit("supervisor", "lifecycle.reinstalled", op.AppID, map[string]any{"operation": op.ID, "runtime": rt.ContainerID, "image": rec.ImageID})
 }
 
