@@ -249,13 +249,16 @@ unqualified for model/provider paths.
   queries, returned text or secrets. Engine selection remains pending until native
   runner results are available. A standalone upstream HTTP response is insufficient.
 
-| v1.1 check | Evidence |
+| v1.1 check | Evidence (run 47930903963 on `bd3ce79` unless stated) |
 | --- | --- |
-| P1-01 | Offline baseline and preparatory checkout checks passed locally. Native Docker, packaging and the full exact Phase 1 run remain pending. |
-| P1-02 | Partly met: see *Supervisor plugin installation* below. SearXNG service, public search destinations in the plan, private installer inventory assertions on a created private installer, and the combined ready state are pending. |
-| P1-03–05 | Candidate probe compiles. Live runner results, authenticated gateway search, routing and negative cases are pending. |
-| P1-07–08 | Combined service lifecycle and setup UI remain pending. |
-| Phase 2 | Awaiting completed Phase 1, independent audit, and successful required CI on the exact pushed SHA. |
+| P1-01 | Pass. All seven jobs green, including native Docker integration, packaging and supervisor Quit/relaunch. |
+| P1-02 | Partial. The plan binds the OpenClaw image, plugin pins, search service image, engines, destination and config revision. Stale-plan refusal, offline plugin install, byte manifest, effective config and before/after inventory pass natively. Missing: packaged duplicate-approval and unqualified-acknowledgement refusals (unit-tested only), a created private installer's effective inventory, and real model-reference resolution (catalog counts are not resolution). |
+| P1-03 | Pass for the credential-free gateway path. Setup invokes the real `web_search` tool through the installer's authenticated loopback `/tools/invoke`: 5 usable results on each architecture. A same-profile SearXNG diagnostic showed Bing usable (7 amd64, 10 arm64). Bad token returned 401/403 and an unknown tool 404 natively; 503 mapping is unit-tested only. Relay CONNECT correlation per call is not recorded. |
+| P1-04 | Partial. SearXNG sits only on `atl_app_search`, non-root and read-only, with no ports. The relay sits only on the installer and search networks. The installer is not on the search network, and its `NO_PROXY` is exactly `atl-search`. A non-peer container on the installer network and an isolated container could not reach the service. Missing: unrelated app, private installer, private app and isolated-browser cases, IPv6, upstream deny paths, and DNS/address validation. |
+| P1-05 | Partial. Plugin drift blocks and a fresh approval repairs it. Opt-out removes the relay immediately, and re-enable passes the live search again. Missing: service outage with known-URL fallback, retry of only missing components, cloud route switch with proxy active, nil-route search after route disable, interrupted setup, and foreign-object preservation. |
+| P1-07 | Partial. Quit stopped the installer, relay and search service on both architectures. Relaunch resumed them to `ready` without duplicates or approval. Missing: a scan of diagnostics, logs and package for credentials. |
+| P1-08 | Not met. The setup fixture's version is fixed, and the plan shows the search service and its destination. A required CI browser check and degraded-state screenshots are absent. |
+| Phase 2 | Blocked: Phase 1 incomplete; no independent audit of the risky phase. |
 
 ### Native search candidate evidence
 
@@ -334,3 +337,19 @@ exemption, the authenticated `web_search` probe (P1-03), network negative tests
 new infrastructure (P1-07) and the setup UI browser check (P1-08). Search cannot
 succeed yet, and `search.enabled` keeps its existing default (off). Legacy setup
 records without the plugin keep working and report the plugin as not set up.
+
+### Search service, relay and live gateway search
+
+`bd3ce79` addresses audit 7b8f320 findings A1–A5. Setup now pulls the locked
+SearXNG image (Bing only), starts it on its own network behind the egress
+proxy, connects only the ordinary installer through a `search-link` relay, and
+completes only after the real gateway `web_search` returns usable results. With
+search off, setup completes as `degraded` and skips the probe. Status is `ready`
+only with the service and relay observed; otherwise `degraded`, and known
+official URLs keep working. Saved `search.destinations` values are inert. Name
+lookup searches through the gateway itself and accepts only candidates whose
+host is among the results. Quit stops consumers before the search service, and
+relaunch resumes existing approved components. Evidence is in
+[run 47930903963](https://github.com/alexchwong/ai-trial-lab/actions/runs/47930903963).
+Single-engine dependence remains a gate risk: if Bing refuses runner
+addresses, P1-03 fails until the lock is revised.

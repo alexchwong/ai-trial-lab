@@ -81,7 +81,14 @@ folder and installs it in the network-less configuration worker before configura
 file manifest and effective plugin set are verified there, before reusing a running installer, and
 on each `GET /bootstrap`; drift blocks the installer until an approved plan reinstalls it. Only the
 ordinary installer receives the plugin, and its search overlay applies only while `search.enabled`
-is `true`. `POST /bootstrap/approve` admits the worker first and returns the resulting status (never the
+is `true`. The plan also names the locked SearXNG image (`infrastructure.lock.json`), engines,
+public destinations and generated-config hash. Setup runs it as `atl_search_searxng` on `atl_app_search`
+only (non-root, read-only, secret via env file, egress proxy limited to the locked destinations),
+creates the `search-link` relay (`atl_installer_search-link_search`, peer = ordinary installer only,
+alias `atl-search`, the installer's only `NO_PROXY` entry), and requires a credential-free
+`/tools/invoke` `web_search` with usable results before saving. `GET /bootstrap` is `ready` only with
+service and relay observed, else `degraded`. Quit stops installer → relay → service; relaunch resumes
+existing approved components. `POST /bootstrap/approve` admits the worker first and returns the resulting status (never the
 pre-admission plan); `bootstrap_running` (409) means follow `GET /bootstrap`. `activity_conflict`
 (409) refuses an overlapping long action before any work.
 See `internal/atl/api.go` for the route table (operations, apps, lifecycle, transfers, resources,

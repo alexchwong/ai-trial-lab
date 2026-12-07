@@ -27,8 +27,11 @@ the download size (or Unknown), that no personal assistant is created, and the i
 under *Technical details*. The plan also lists the official OpenClaw SearXNG search plugin, its
 version and size; *Technical details* shows its exact package, integrity hash and the one
 capability it is allowed (providing web search). It is installed with networking turned off into the
-installation assistant only, and it searches only if search is turned on in **Settings**. ATL does
-not yet run its own search service, so searches still fail for now. If the shipped lock is not qualified, or the digest was resolved from the
+installation assistant only. The plan also shows ATL's own search service and the public search
+engine its searches reach (no search key or extra account). Search is on for a new setup unless you
+turned it off earlier in **Settings**, and setup finishes only after a real test search succeeds. If
+search is off or unavailable later, **My apps** says so and offers **Review setup**; installing from a
+known official URL still works. If the shipped lock is not qualified, or the digest was resolved from the
 registry now, a notice says so and you must tick the acknowledgement. Press
 **Approve download and start OpenClaw**; it is bound to the whole plan shown, so a changed or
 stale plan is refused and must be reviewed again. No AI provider is

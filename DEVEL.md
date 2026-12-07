@@ -128,6 +128,16 @@ pre-activation baseline measured on the same image. It then modifies one plugin
 file to confirm that ATL blocks the installer, and repairs it through a fresh plan
 with search turned off.
 
+The same packaged check covers the search service:
+- the plan pins and the setup's live gateway `web_search` result count;
+- the service, relay and installer network topology and the installer's exact `NO_PROXY`;
+- refusal of a non-peer and an isolated container, and gateway refusal of a bad token and an unknown tool;
+- immediate relay removal on opt-out, and re-enable;
+- Quit stopping installer, relay and service, and relaunch resuming them without duplicates.
+
+Public search engines can throttle runners. A failed live search fails the job; it is never replaced
+by a fixture.
+
 ## Platform rules
 
 - `cmd/ailab` runs on Linux, macOS and inside the lab's WSL distro. `cmd/ailab-win` stays on Windows,
