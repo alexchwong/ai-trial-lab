@@ -125,7 +125,8 @@ def main(platform, sha):
         result = subprocess.run([
             "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
             "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--memory=2g",
-            "--pids-limit=128", "--tmpfs=/tmp:rw,nosuid,nodev,size=33554432",
+            # The pinned CLI refuses plugin source capture with under 512 MiB free in /tmp.
+            "--pids-limit=128", "--tmpfs=/tmp:rw,nosuid,nodev,size=671088640",
             "--tmpfs=/home/node/.openclaw:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=67108864",
             "--env=HOME=/home/node", "--env=OPENCLAW_STATE_DIR=/home/node/.openclaw",
             "--env=XDG_CACHE_HOME=/home/node/.openclaw/.cache", "--env=npm_config_offline=true",

@@ -283,3 +283,10 @@ a local archive until its declared capabilities are accepted. The worker now
 passes `--accept-capabilities` only after the artifact check confirms that the
 verified manifest declares exactly `webSearchProviders: searxng` and no other
 capability surface. Networking stays disabled and the artifact stays pinned.
+[Run 47910391650](https://github.com/alexchwong/ai-trial-lab/actions/runs/47910391650)
+on `489f1dd` passed consent on both architectures and then hit a second refusal:
+the pinned CLI needs at least 512 MiB available in `/tmp` to capture plugin
+source, and the probe's tmpfs was 32 MiB. The probe's `/tmp` is now a 640 MiB
+memory-backed tmpfs under the existing 2 GiB memory cap. ATL's own offline
+worker currently gives `/tmp` exactly 512 MiB (`TmpfsBytes`), which leaves no
+margin for this check when the plugin install moves into the supervisor.
