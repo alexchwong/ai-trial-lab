@@ -48,9 +48,13 @@ type FakeEngine struct {
 	Images     map[string]string // ref → image ID
 	Containers map[string]*FakeContainer
 	Networks   map[string]bool
-	Volumes    map[string]map[string]string
-	VolumeAt   map[string]string // volume → CreatedAt
-	Version    string
+	// NetLabels records network labels and internal flags; a network set in
+	// Networks without an entry here is treated as ATL-owned (test fixtures).
+	NetLabels   map[string]map[string]string
+	NetInternal map[string]bool
+	Volumes     map[string]map[string]string
+	VolumeAt    map[string]string // volume → CreatedAt
+	Version     string
 	// Fail, when set, is consulted before every call; a non-nil error is
 	// returned as the engine's failure (for example a denied removal).
 	Fail func(args []string) error
@@ -193,11 +197,36 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 					}
 					return []byte(fmt.Sprintf("172.%d.%d.0/24 ", 16+h%15, h%250)), nil, nil
 				}
+				if strings.Contains(strings.Join(args, " "), ".Labels") {
+					n := args[len(args)-1]
+					l, ok := f.NetLabels[n]
+					internal := f.NetInternal[n]
+					if !ok {
+						l = map[string]string{"atl.managed": "true", "atl.app": strings.TrimPrefix(strings.TrimPrefix(n, "atl_app_"), "atl_")}
+						internal = strings.HasPrefix(n, "atl_app_")
+					}
+					b, _ := json.Marshal(l)
+					return []byte(fmt.Sprintf("%s|%t", b, internal)), nil, nil
+				}
 				return []byte(args[len(args)-1]), nil, nil
 			}
 			return nil, nil, errors.New("Error: No such network: " + args[len(args)-1])
 		case "create":
-			f.Networks[args[len(args)-1]] = true
+			n := args[len(args)-1]
+			f.Networks[n] = true
+			if f.NetLabels == nil {
+				f.NetLabels, f.NetInternal = map[string]map[string]string{}, map[string]bool{}
+			}
+			f.NetLabels[n] = map[string]string{}
+			for i, a := range args {
+				if a == "--label" && i+1 < len(args) {
+					k, v, _ := strings.Cut(args[i+1], "=")
+					f.NetLabels[n][k] = v
+				}
+				if a == "--internal" {
+					f.NetInternal[n] = true
+				}
+			}
 		case "rm":
 			n := args[len(args)-1]
 			if !f.Networks[n] {

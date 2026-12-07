@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/testutil"
@@ -198,6 +199,42 @@ func TestBootstrapInstallsApprovedSearchPluginOfflineAndDetectsDrift(t *testing.
 		t.Fatal("verified plugin not marked approved")
 	}
 
+	// Audit 3345a9a #4: ready needs a passed check for this config and a
+	// verified service; each failure below must degrade status.
+	setCheck := func(outcome string) {
+		rec := c.l.bootRecord()
+		rec.SearchService.Check.Outcome = outcome
+		b, _ := json.Marshal(rec)
+		c.l.S.SetSetting("bootstrap", string(b), -1)
+	}
+	setCheck("skipped_search_off")
+	if st := c.bootStatus().Bootstrap; st.State != "degraded" || !strings.Contains(st.Error, "live check") {
+		t.Fatalf("ready without a passed live search: %+v", st)
+	}
+	setCheck("passed")
+	cfgFile := filepath.Join(c.l.OC.Search.Dir, "settings.yml")
+	orig, _ := os.ReadFile(cfgFile)
+	os.Chmod(cfgFile, 0o644)
+	os.WriteFile(cfgFile, append(orig, []byte("\n# edited\n")...), 0o644)
+	c.l.mu.Lock()
+	c.l.healthAt = time.Time{}
+	c.l.mu.Unlock()
+	if st := c.bootStatus().Bootstrap; st.State != "degraded" {
+		t.Fatalf("ready with edited search configuration: %+v", st)
+	}
+	os.WriteFile(cfgFile, orig, 0o444)
+	for _, ct := range fe.Containers {
+		if ct.Name == "atl_search_egress" {
+			ct.Cmd = append(ct.Cmd, "--allow", "evil.example:443")
+		}
+	}
+	c.l.mu.Lock()
+	c.l.healthAt = time.Time{}
+	c.l.mu.Unlock()
+	if st := c.bootStatus().Bootstrap; st.State != "degraded" || !strings.Contains(st.Error, "evil.example") {
+		t.Fatalf("ready with a widened search egress allowlist: %+v", st)
+	}
+
 	mu.Lock()
 	tamper = true
 	mu.Unlock()
@@ -214,7 +251,7 @@ func TestSettingsKeepAppliedRouteAndRevokeSearchRelay(t *testing.T) {
 	if err := c.l.S.SetSetting("instance.installer.route", "r1@3|search=true", -1); err != nil {
 		t.Fatal(err)
 	}
-	fe.Containers["link"] = &testutil.FakeContainer{ID: "link", Name: "atl_installer_search-link_search", Running: true,
+	fe.Containers["link"] = &testutil.FakeContainer{ID: "link", Name: "atl_installer_search-link_search", Running: true, Networks: []string{"atl_app_installer"},
 		Labels: map[string]string{"atl.managed": "true", "atl.app": "installer", "atl.role": "search-link"}}
 	if code := c.do("POST", "/api/v1/settings", map[string]string{"search.enabled": "false"}, nil, nil); code != 200 {
 		t.Fatalf("settings: %d", code)
@@ -228,5 +265,76 @@ func TestSettingsKeepAppliedRouteAndRevokeSearchRelay(t *testing.T) {
 	var e apiError
 	if code := c.do("POST", "/api/v1/settings", map[string]string{"search.destinations": "evil.example:443"}, nil, &e); code != 400 {
 		t.Fatalf("retired search destinations accepted: %d", code)
+	}
+}
+
+// Audit 3345a9a #2: a failed first setup stops what it started, and Quit
+// stops leftover owned infrastructure even without a completion record,
+// while preserving a foreign container that only shares a name.
+func TestFailedSetupAndQuitLeaveNoInfrastructureRunning(t *testing.T) {
+	c, fe := plannedLab(t, Options{})
+	var data []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(data) }))
+	defer srv.Close()
+	c.l.pluginHTTP = srv.Client()
+	data, sp := fixturePlugin(t, srv.URL+"/p.tgz")
+	infra := *c.l.OC.Infra
+	infra.SearchPlugin = sp
+	c.l.OC.Infra = &infra
+	c.l.OC.Search.Infra = &infra
+	fe.Attached = func(init *testutil.FakeContainer) (string, int) {
+		if strings.Contains(strings.Join(init.Cmd, " "), "config set --batch-json") {
+			return "some unrecoverable configuration error", 1
+		}
+		return "{}", 0
+	}
+	fe.RunOnce = func(_ string, argv []string) (string, int) {
+		u := argv[slices.Index(argv, "--url")+1]
+		if strings.HasSuffix(u, "/config") {
+			return `{"status":200,"body":"{\"engines\":[{\"name\":\"bing\",\"enabled\":true}],\"autocomplete\":\"\"}"}`, 0
+		}
+		return `{"status":200,"body":"OK"}`, 0
+	}
+	c.l.mu.Lock()
+	plan := c.l.boot.Plan
+	c.l.completePlan(plan)
+	c.l.mu.Unlock()
+	body := approveBody(bootDigest)
+	body["plan_digest"] = plan.PlanDigest
+	if code := c.do("POST", "/api/v1/bootstrap/approve", body, nil, nil); code != 200 {
+		t.Fatalf("approve: %d", code)
+	}
+	got := c.waitBoot(func(v bootView) bool { return v.Bootstrap.State == "failed" })
+	if got.Record != nil {
+		t.Fatal("failed setup saved a record")
+	}
+	running := func(name string) bool {
+		for _, ct := range fe.Containers {
+			if ct.Name == name && ct.Running {
+				return true
+			}
+		}
+		return false
+	}
+	if running(installer.SearchContainer()) {
+		t.Fatal("the failed setup left the search service running")
+	}
+	if v, _, _ := c.l.S.GetSetting("bootstrap.attempt"); v != "" {
+		t.Fatal("the attempt journal was not cleared after cleanup")
+	}
+
+	// Quit without a completion record: owned leftovers stop, foreign stays.
+	fe.Containers["left"] = &testutil.FakeContainer{ID: "left", Name: installer.SearchContainer(), Running: true, Networks: []string{"atl_app_search"},
+		Labels: map[string]string{"atl.managed": "true", "atl.app": "search", "atl.role": "searxng"}}
+	fe.Containers["foreign"] = &testutil.FakeContainer{ID: "foreign", Name: "atl_installer_openclaw", Running: true, Networks: []string{"bridge"},
+		Labels: map[string]string{"owner": "someone-else"}}
+	c.l.mu.Lock()
+	c.l.probe.Reachable = true
+	c.l.mu.Unlock()
+	if err := c.l.stopInfrastructure(); err != nil {
+		t.Fatal(err)
+	}
+	if fe.Containers["left"].Running || !fe.Containers["foreign"].Running {
+		t.Fatal("Quit did not stop owned infrastructure or touched a foreign container")
 	}
 }

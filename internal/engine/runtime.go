@@ -378,7 +378,20 @@ func (e Engine) EnsureNetwork(ctx context.Context, name string, internal bool, l
 	if !strings.HasPrefix(name, "atl_") {
 		return fmt.Errorf("network %q is not an ATL network", name)
 	}
-	if _, _, err := e.R.Run(ctx, nil, "network", "inspect", "--format", "{{.Name}}", name); err == nil {
+	// An existing network is reused only if ATL created it with these
+	// labels and the same isolation; a foreign same-name network is preserved.
+	if out, _, err := e.R.Run(ctx, nil, "network", "inspect", "--format", "{{json .Labels}}|{{.Internal}}", name); err == nil {
+		raw, isInternal, _ := strings.Cut(strings.TrimSpace(string(out)), "|")
+		var got map[string]string
+		_ = json.Unmarshal([]byte(raw), &got)
+		for k, v := range labels {
+			if got[k] != v {
+				return fmt.Errorf("network %s exists but is not owned by AI Trial Lab. It was preserved", name)
+			}
+		}
+		if isInternal != strconv.FormatBool(internal) {
+			return fmt.Errorf("network %s exists with different isolation. It was preserved", name)
+		}
 		return nil
 	}
 	a := []string{"network", "create", "--driver", "bridge"}
@@ -390,6 +403,15 @@ func (e Engine) EnsureNetwork(ctx context.Context, name string, internal bool, l
 	}
 	_, _, err := e.R.Run(ctx, nil, append(a, name)...)
 	return err
+}
+
+// NetworkID returns an ATL network's engine ID.
+func (e Engine) NetworkID(ctx context.Context, name string) (string, error) {
+	if !strings.HasPrefix(name, "atl_") {
+		return "", fmt.Errorf("network %q is not an ATL network", name)
+	}
+	out, _, err := e.R.Run(ctx, nil, "network", "inspect", "--format", "{{.Id}}", name)
+	return strings.TrimSpace(string(out)), err
 }
 
 // RemoveNetwork removes an ATL network.

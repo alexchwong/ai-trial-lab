@@ -86,8 +86,11 @@ type Lab struct {
 	noHelper   bool
 	startedAt  time.Time
 
-	mu       sync.RWMutex
-	probe    engine.Probe
+	mu    sync.RWMutex
+	probe engine.Probe
+	// healthID/healthAt cache the last successful search health check.
+	healthID string
+	healthAt time.Time
 	boot     bootState
 	bootGen  uint64 // incremented when a bootstrap approval is admitted
 	actStore *activityStore

@@ -17,8 +17,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
 
 func TestInfraLockScopesSearchPolicyToOrdinaryInstaller(t *testing.T) {
@@ -322,5 +324,35 @@ func TestSearchServiceConfigIsLockedAndSecretFree(t *testing.T) {
 	}
 	if spec.Network != "atl_app_search" || len(spec.ExtraNetworks) != 0 {
 		t.Fatal("the search service must be on its own network only")
+	}
+}
+
+func TestOfflineStepRetriesOnlyStateMaintenance(t *testing.T) {
+	old := maintenanceRetry
+	maintenanceRetry = 10 * time.Millisecond
+	defer func() { maintenanceRetry = old }()
+	lock, _ := LoadLock()
+	fe := testutil.NewFakeEngine()
+	calls := 0
+	fe.Attached = func(*testutil.FakeContainer) (string, int) {
+		calls++
+		if calls == 1 {
+			return "OpenClaw state at /home/node/.openclaw/state/openclaw.sqlite is undergoing offline maintenance by sqlite-maintenance process 60, started x; retry when it finishes.", 1
+		}
+		return "{}", 0
+	}
+	img := "img@sha256:" + strings.Repeat("0", 64)
+	fe.Images[img] = "sha256:img"
+	a := &Adapter{E: engine.Engine{R: fe}, Lock: lock, Image: img, EnvDir: t.TempDir()}
+	if err := a.configureOffline(context.Background(), InstanceFor(PrivateInstaller), map[string]string{}, lock.PrivateInstallerConfig, false, ""); err != nil {
+		t.Fatalf("maintenance refusal was not retried: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("offline calls = %d, want apply twice then validate", calls)
+	}
+	calls = 0
+	fe.Attached = func(*testutil.FakeContainer) (string, int) { calls++; return "some other failure", 1 }
+	if err := a.configureOffline(context.Background(), InstanceFor(PrivateInstaller), map[string]string{}, lock.PrivateInstallerConfig, false, ""); err == nil || calls != 1 {
+		t.Fatalf("a non-maintenance failure was retried or accepted: %v (%d calls)", err, calls)
 	}
 }

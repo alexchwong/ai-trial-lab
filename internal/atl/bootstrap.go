@@ -68,13 +68,19 @@ type PlanService struct {
 	ConfigHash     string   `json:"config_hash"`
 	ConfigLocation string   `json:"config_location"`
 	Disclosure     string   `json:"disclosure"`
+	// DownloadBytes is the compressed image size when the registry reports
+	// it; nil is shown as Unknown. Disk use after unpacking is not estimated.
+	DownloadBytes *int64 `json:"download_bytes"`
 }
 
 // ServiceRecord is the search service identity and live check saved with a setup.
 type ServiceRecord struct {
-	Image      string       `json:"image"`
-	ConfigHash string       `json:"config_hash"`
-	Check      *SearchCheck `json:"check,omitempty"`
+	Image       string       `json:"image"`
+	ConfigHash  string       `json:"config_hash"`
+	ContainerID string       `json:"container_id"`
+	NetworkID   string       `json:"network_id"`
+	SizeBytes   *int64       `json:"size_bytes"`
+	Check       *SearchCheck `json:"check,omitempty"`
 }
 
 // SearchCheck is the content-free outcome of the setup's live search.
@@ -117,6 +123,7 @@ type BootRecord struct {
 	At            string `json:"at"`
 	// Fields below are absent from legacy records, which therefore do not
 	// evidence the foundational search setup.
+	SizeBytes      *int64         `json:"size_bytes,omitempty"`
 	SearchPlugin   *PluginRecord  `json:"search_plugin,omitempty"`
 	SearchService  *ServiceRecord `json:"search_service,omitempty"`
 	ConfigRevision string         `json:"config_revision,omitempty"`
@@ -156,7 +163,7 @@ func (l *Lab) BootStatus() map[string]any {
 	l.mu.RUnlock()
 	rec := l.bootRecord()
 	if rec != nil && (st.State == "" || st.State == "ready" || st.State == "degraded") {
-		ctx, cancel := context.WithTimeout(l.ctx, 5*time.Second)
+		ctx, cancel := context.WithTimeout(l.ctx, 20*time.Second)
 		st.State, st.Error = l.observeBootstrap(ctx, rec)
 		cancel()
 	}
@@ -181,7 +188,7 @@ func (l *Lab) searchPluginStatus(rec *BootRecord) map[string]any {
 	on, _, _ := l.S.GetSetting("search.enabled")
 	activation := "inactive: search is turned off in Settings"
 	if on == "true" {
-		activation = "active for the ordinary installer; the search service is not installed yet, so searches fail"
+		activation = "active for the ordinary installer only"
 	}
 	return map[string]any{"state": "installed", "version": rec.SearchPlugin.Version, "manifest_digest": rec.SearchPlugin.ManifestDigest, "activation": activation}
 }
@@ -225,7 +232,44 @@ func (l *Lab) observeBootstrap(ctx context.Context, rec *BootRecord) (state, rea
 	if err := l.OC.SearchLinkReady(ctx); err != nil {
 		return "degraded", "The installation assistant is not connected to ATL's search service yet. It reconnects the next time it is used, or review setup."
 	}
+	// Ready only after a passed live search for exactly this approved
+	// service, configuration and identity, with its health re-verified.
+	svc := rec.SearchService
+	switch {
+	case svc.Check == nil || svc.Check.Outcome != "passed":
+		return "degraded", "Search has not passed a live check since it was turned on. Review setup to run the check."
+	case svc.ConfigHash != l.OC.Search.ConfigHash() || svc.Image != l.OC.SearchImage:
+		return "degraded", "ATL's search service differs from the approved version. Review setup to repair it."
+	}
+	sc, err := l.Eng.ContainerState(ctx, installer.SearchContainer())
+	if err != nil || sc.ID != svc.ContainerID {
+		return "degraded", "ATL's search service is not the one recorded by setup. Review setup to repair it."
+	}
+	if netID, err := l.Eng.NetworkID(ctx, sandbox.AppNetwork(installer.SearchSubject)); err != nil || netID != svc.NetworkID {
+		return "degraded", "ATL's search network is not the one recorded by setup. Review setup to repair it."
+	}
+	if err := l.searchHealth(ctx, sc.ID); err != nil {
+		return "degraded", "ATL's search service failed its health or policy check (" + clip(err.Error(), 160) + "). Review setup to repair it."
+	}
 	return "ready", ""
+}
+
+// searchHealth re-verifies the search service, caching a success for 30 s
+// per container so status reads stay cheap. Failures are never cached.
+func (l *Lab) searchHealth(ctx context.Context, id string) error {
+	l.mu.RLock()
+	fresh := l.healthID == id && time.Since(l.healthAt) < 30*time.Second
+	l.mu.RUnlock()
+	if fresh {
+		return nil
+	}
+	if err := l.OC.Search.Verify(ctx); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	l.healthID, l.healthAt = id, time.Now()
+	l.mu.Unlock()
+	return nil
 }
 
 // PlanBootstrap resolves the pinned OpenClaw image for the owner to approve.
@@ -294,13 +338,21 @@ func (l *Lab) completePlan(p *BootPlan) {
 		p.SearchPlugin = &PlanPlugin{Package: sp.Package, ID: sp.ID, Version: sp.Version, Tarball: sp.Tarball, Integrity: sp.Integrity,
 			ArchiveBytes: sp.ArchiveBytes, ManifestDigest: sp.ExpectedManifestDigest(), AcceptedSurface: sp.DeclaredSurface,
 			StageLocation: l.pluginStage(),
-			Activation:    "installed offline into the ordinary installer only; searching stays off unless search is turned on in Settings"}
+			Activation:    "installed offline into the ordinary installer only; search is on for a new setup unless you turned it off earlier in Settings"}
 		p.StateLocations = append(p.StateLocations, l.pluginStage())
 		if img, err := l.OC.Search.Image(p.Platform); err == nil {
 			x := inf.SearXNG
 			p.SearchService = &PlanService{Image: img, Tag: x.Tag, IndexDigest: x.IndexDigest, Engines: x.Engines,
 				Destinations: x.Destinations, ConfigHash: l.OC.Search.ConfigHash(), ConfigLocation: l.OC.Search.Dir,
 				Disclosure: "Search queries from the installation assistant go to these public search engines. No private data, files or credentials are sent, and no search API key is needed."}
+			if ref, err := registry.Parse(img); err == nil {
+				rctx, cancel := context.WithTimeout(l.ctx, 20*time.Second)
+				if res, err := l.Ops.Registry.Resolve(rctx, ref, "linux", strings.TrimPrefix(p.Platform, "linux/")); err == nil && res.CompressedBytes > 0 {
+					n := res.CompressedBytes
+					p.SearchService.DownloadBytes = &n
+				}
+				cancel()
+			}
 			p.StateLocations = append(p.StateLocations, "engine network atl_app_search", l.OC.Search.Dir)
 		}
 		p.ConfigRevision = l.OC.ConfigRevision()
@@ -380,6 +432,7 @@ func (l *Lab) bootStep(stage string, detail ...string) {
 func (l *Lab) runBootstrap(plan *BootPlan) {
 	ctx, cancel := context.WithTimeout(l.ctx, 30*time.Minute)
 	defer cancel()
+	before := l.beginAttempt(ctx)
 	err := func() error {
 		ref := plan.Repository + "@" + plan.Digest
 		l.bootStep("checking for the approved image", ref)
@@ -438,6 +491,17 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 				return fmt.Errorf("search service: %w", err)
 			}
 			svc = &ServiceRecord{Image: ps.Image, ConfigHash: ps.ConfigHash}
+			c, err := l.Eng.ContainerState(ctx, installer.SearchContainer())
+			if err != nil {
+				return fmt.Errorf("search service: %w", err)
+			}
+			svc.ContainerID = c.ID
+			if svc.NetworkID, err = l.Eng.NetworkID(ctx, sandbox.AppNetwork(installer.SearchSubject)); err != nil {
+				return fmt.Errorf("search service network: %w", err)
+			}
+			if _, size, err := l.Eng.ImageInfo(ctx, ps.Image); err == nil && size > 0 {
+				svc.SizeBytes = &size
+			}
 		}
 		// v1.4 §3: only the installer starts at bootstrap; the personal
 		// instance is opt-in and created on first explicit use.
@@ -467,6 +531,9 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 				ManifestDigest: sp.ManifestDigest, InstalledAt: store.Now()}
 		}
 		rec.SearchService = svc
+		if _, size, err := l.Eng.ImageInfo(ctx, ref); err == nil && size > 0 {
+			rec.SizeBytes = &size
+		}
 		b, _ := json.Marshal(rec)
 		_ = l.S.SetSetting("instance.installer.route", "", -1)
 		if err := l.S.SetSetting("bootstrap", string(b), -1); err != nil {
@@ -475,6 +542,10 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 		l.OC.SetSearchApproved(rec.SearchPlugin != nil)
 		return nil
 	}()
+	if err != nil {
+		l.bootStep("stopping what this failed attempt started")
+	}
+	l.endAttempt(before, err != nil)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.boot.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)

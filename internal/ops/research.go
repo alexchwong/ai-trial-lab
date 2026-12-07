@@ -401,8 +401,8 @@ func (m *Manager) officialURL(op *Op) (string, string) {
 // searchCandidates looks up a public app name through ATL's own search
 // service: the supervisor invokes the installer's web_search tool directly
 // (no model, no credential), then asks the model to choose official
-// identities only among the returned results. A candidate whose host is not
-// in the results is discarded, so a model narrative is never a search result.
+// identities only among the returned results. A candidate URL that the
+// search did not return is discarded, so a model narrative is never a result.
 // It never enables a route, uses a paid fallback or sends private data.
 func (m *Manager) searchCandidates(ctx context.Context, op *Op, route routes.Route) ([]installer.Candidate, error) {
 	if m.privateOperation(op) {
@@ -435,11 +435,10 @@ func (m *Manager) searchCandidates(ctx context.Context, op *Op, route routes.Rou
 	}); err != nil {
 		return nil, fmt.Errorf("the search did not complete: %v.", err)
 	}
-	hosts := map[string]bool{}
+	observed := map[string]bool{}
 	var b strings.Builder
 	for i, r := range results {
-		u, _ := url.Parse(r.URL)
-		hosts[strings.ToLower(u.Hostname())] = true
+		observed[canonicalResultURL(r.URL)] = true
 		fmt.Fprintf(&b, "%d. %s\n   %s\n   %s\n", i+1, r.URL, clip(r.Title, 160), clip(r.Snippet, 240))
 	}
 	msg := fmt.Sprintf(`Identify the official project page of the AI application named %q, using only these web search results.
@@ -458,8 +457,8 @@ List at most three plausible official identities (project site or official sourc
 	}
 	var out []installer.Candidate
 	for _, c := range r.Candidates {
-		u, err := url.Parse(c.URL)
-		if contract.CheckHTTPSURL(c.URL) == nil && err == nil && hosts[strings.ToLower(u.Hostname())] {
+		// Only a URL the search actually returned may become a candidate.
+		if contract.CheckHTTPSURL(c.URL) == nil && observed[canonicalResultURL(c.URL)] {
 			out = append(out, c)
 		}
 	}
@@ -836,6 +835,21 @@ func splitHostPort(hp string) (string, int) {
 	n := 0
 	fmt.Sscan(hp[i+1:], &n)
 	return hp[:i], n
+}
+
+// canonicalResultURL compares result URLs exactly, ignoring only host case
+// and an empty path versus "/". Anything unparsable never matches.
+func canonicalResultURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return "\x00invalid"
+	}
+	u.Host = strings.ToLower(u.Host)
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	u.Fragment = ""
+	return u.String()
 }
 
 func clip(s string, n int) string {

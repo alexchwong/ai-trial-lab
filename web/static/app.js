@@ -622,7 +622,7 @@ function planReview(p, g) {
     el("dt", {}, "Download size"), el("dd", {}, bytes(p.download_bytes)),
     el("dt", {}, "Personal assistant"), el("dd", {}, "Not created. You can create one later, only if you choose to."),
     p.search_service ? el("dt", {}, "Search service") : null,
-    p.search_service ? el("dd", {}, "ATL's own SearXNG search service. The installation assistant's searches go to: " + (p.search_service.destinations || []).join(", ") + ". " + p.search_service.disclosure) : null,
+    p.search_service ? el("dd", {}, "ATL's own SearXNG search service (download " + bytes(p.search_service.download_bytes) + "; disk use after unpacking: Unknown). The installation assistant's searches go to: " + (p.search_service.destinations || []).join(", ") + ". " + p.search_service.disclosure) : null,
     p.search_plugin ? el("dt", {}, "Search plugin") : null,
     p.search_plugin ? el("dd", {}, "Official OpenClaw SearXNG plugin " + p.search_plugin.version + " (" + bytes(p.search_plugin.archive_bytes) + "), installed with networking turned off. " + p.search_plugin.activation + ".") : null),
     details("plan-tech", "Technical details", false, el("dl", {},
@@ -2195,7 +2195,7 @@ async function pageSettings() {
   eps = state.resources.filter(r => r.kind === "endpoint");
   const resume = state.resumeRoute; state.resumeRoute = null;
   const connect = connectProvider(routes, eps, s, resume);
-  const rest = [await privateSetupCard(), policyCard(s), diagnosticsCard(), await evidenceCard(routes)];
+  const rest = [await privateSetupCard(), await infrastructureCard(), policyCard(s), diagnosticsCard(), await evidenceCard(routes)];
   if (!alive(g)) return;
   setKids(m, el("h2", {}, "Settings"), el("h3", {}, "AI providers"),
     el("p", { class: "muted" }, "The installation assistant and each app use providers you connect here. Nothing falls back to another provider. Turning a provider off blocks its AI work at once; Start, Stop and Uninstall keep working."),
@@ -2559,6 +2559,25 @@ async function privateSetupCard() {
   }, "", null, "display");
   dbox.append(el("p", { class: "muted" }, "Nothing is downloaded when you open this page; prepare and approve the download explicitly. A started download cannot be cancelled in ATL."), plan, planOut);
   c.append(field("Local model service", sel), mk, dbox);
+  return c;
+}
+
+// Mandatory infrastructure: shown in Settings, never as an app card.
+async function infrastructureCard() {
+  const bs = await api("GET", "/bootstrap").catch(() => null);
+  const c = details("infrastructure", "Installation assistant and search service", false);
+  c.className = "card";
+  if (!bs || !bs.record) { c.append(el("p", { class: "muted" }, "Not set up yet. Setup installs these.")); return c; }
+  const r = bs.record, st = bs.bootstrap || {}, sp = r.search_plugin, svc = r.search_service, chk = svc && svc.check;
+  const stateText = { ready: "Ready", degraded: "Working, but finding apps by name is unavailable", stopped: "Stopped", failed: "Blocked", unknown: "Unknown" };
+  c.append(status((stateText[st.state] || st.state) + (st.error ? ". " + st.error : ""), st.state === "ready" ? "ok" : "warn"),
+    el("dl", {},
+      el("dt", {}, "Installation assistant"), el("dd", {}, (r.version || "Unknown") + " · " + bytes(r.size_bytes) + " image"),
+      el("dt", {}, "Search plugin"), el("dd", {}, sp ? sp.package + " " + sp.version + " · " + ((bs.search_plugin || {}).activation || (bs.search_plugin || {}).state || "") : "Not set up"),
+      el("dt", {}, "Search service"), el("dd", {}, svc ? svc.image.split("@")[0] + " · " + bytes(svc.size_bytes) + " image" : "Not set up"),
+      el("dt", {}, "Last search check"), el("dd", {}, chk ? (chk.outcome === "passed" ? "Passed, " + chk.results + " results" : "Not run (search was off)") + " · " + chk.at : "None"),
+      el("dt", {}, "Disk use"), el("dd", {}, "Unknown beyond the image sizes above; their data stays in engine volumes and " + (bs.data_location || "the data folder") + ".")),
+    button("Review setup", async () => { state.reviewSetup = true; showSetup(bs); }));
   return c;
 }
 

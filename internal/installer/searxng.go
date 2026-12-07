@@ -332,6 +332,35 @@ func (s *SearchService) EngineDiagnostics(ctx context.Context) (*EngineReport, e
 	return r, nil
 }
 
+// Verify checks the running service beyond its labels: the mounted
+// configuration bytes on the host, an egress proxy that allows exactly the
+// locked destinations, and the live JSON service with the locked engines.
+func (s *SearchService) Verify(ctx context.Context) error {
+	got, err := os.ReadFile(filepath.Join(s.Dir, "settings.yml"))
+	if err != nil || string(got) != string(s.Settings()) {
+		return ErrSearchDrift
+	}
+	eg, err := s.E.ContainerState(ctx, sandbox.ContainerName(SearchSubject, "egress"))
+	if err != nil || !eg.Running || eg.Labels[engine.LabelManaged] != "true" || eg.Labels[engine.LabelApp] != SearchSubject {
+		return errors.New("the search service's egress proxy is missing")
+	}
+	var allowed []string
+	for i, a := range eg.Args {
+		switch a {
+		case "--allow":
+			if i+1 < len(eg.Args) {
+				allowed = append(allowed, eg.Args[i+1])
+			}
+		case "--allow-internal":
+			return ErrSearchDrift
+		}
+	}
+	if !sameSet(allowed, s.Infra.SearXNG.Destinations) {
+		return fmt.Errorf("%w: the egress proxy allows [%s]", ErrSearchDrift, strings.Join(allowed, ", "))
+	}
+	return s.Check(ctx)
+}
+
 // Stop stops the service and removes its egress proxy. Consumers' links
 // must be revoked first.
 func (s *SearchService) Stop(ctx context.Context) error {

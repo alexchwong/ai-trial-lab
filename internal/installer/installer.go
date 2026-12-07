@@ -489,9 +489,7 @@ func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[s
 		if s.stage {
 			spec.Binds = []engine.Bind{{Source: stage, Target: a.Infra.SearchPlugin.StageTarget, ReadOnly: true}}
 		}
-		configCtx, cancel := context.WithTimeout(ctx, s.timeout)
-		output, code, err := a.E.RunOfflineOnce(configCtx, spec, a.EnvDir+"/"+inst.Name+"-config.env")
-		cancel()
+		output, code, err := a.runOfflineStep(ctx, spec, inst, s.timeout)
 		if err != nil {
 			return fmt.Errorf("could not %s the %s configuration in an offline container", s.name, inst.Name)
 		}
@@ -512,6 +510,42 @@ func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[s
 	}
 	return nil
 }
+
+// maintenanceWait bounds recovery from the pinned CLI's state maintenance
+// lock. A maintenance process from an exited offline container cannot be
+// seen across PID namespaces; OpenClaw 2026.12.4 treats its lock as stale
+// once its heartbeat is older than 90 s.
+const maintenanceWait = 150 * time.Second
+
+// maintenanceBusy reports the verified refusal text of OpenClaw 2026.12.4
+// while another process holds its state database for SQLite maintenance.
+func maintenanceBusy(out []byte) bool {
+	s := string(out)
+	return strings.Contains(s, "is undergoing offline maintenance by sqlite-maintenance process") ||
+		strings.Contains(s, `"reason":"state maintenance in progress"`)
+}
+
+// runOfflineStep runs one network-less step, retrying only while the CLI
+// reports state maintenance by another process. The state volume is kept.
+func (a *Adapter) runOfflineStep(ctx context.Context, spec *engine.Spec, inst Instance, timeout time.Duration) ([]byte, int, error) {
+	deadline := time.Now().Add(maintenanceWait)
+	for {
+		stepCtx, cancel := context.WithTimeout(ctx, timeout)
+		out, code, err := a.E.RunOfflineOnce(stepCtx, spec, a.EnvDir+"/"+inst.Name+"-config.env")
+		cancel()
+		if err != nil || !maintenanceBusy(out) || time.Now().After(deadline) {
+			return out, code, err
+		}
+		select {
+		case <-ctx.Done():
+			return out, code, ctx.Err()
+		case <-time.After(maintenanceRetry):
+		}
+	}
+}
+
+// maintenanceRetry is the pause between retries (shortened in tests).
+var maintenanceRetry = 10 * time.Second
 
 // lastLine is a bounded, redacted diagnostic from offline CLI output.
 func lastLine(out []byte) string {

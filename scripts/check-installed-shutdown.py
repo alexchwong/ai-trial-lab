@@ -260,8 +260,10 @@ def openclaw_bootstrap(url, headers, env, lock):
     assert target == env["ATL_EXPECT_PLATFORM"], f"unexpected Docker platform {target}"
     print(f"Docker {probe['server_version']} on {target}", flush=True)
 
-    # The owner opts in to search before setup, so activation is exercised.
-    api("", {"search.enabled": "true"}, prefix="/api/v1/settings")
+    # Fresh default: search is reported on before the first setup, and setup
+    # must activate it and pass a live search without any opt-in.
+    code, _, body = request(url, "GET", "/api/v1/settings", headers, timeout=12)
+    assert code == 200 and json.loads(body)["search.enabled"] == "true", "search is not on by default for a fresh setup"
     plan = api("/plan", {})
     digest = plan["digest"]
     repository = plan["repository"]
@@ -321,8 +323,10 @@ def openclaw_bootstrap(url, headers, env, lock):
     check_installer(False, baseline)
     assert SEARCH_LINK not in docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()
     print("PASS: turning search off removed the relay at once and a repaired setup kept it off", flush=True)
-    # Re-enable through the same approval flow; the live search must pass again.
+    # Re-enable: without a new live check the setup must not report ready.
     api("", {"search.enabled": "true"}, prefix="/api/v1/settings")
+    reenabled = api()["bootstrap"]
+    assert reenabled["state"] == "degraded", f"search re-enabled without a passed live check reports {reenabled['state']}"
     run_setup(api("/plan", {}))
     assert api()["bootstrap"]["state"] == "ready"
     print(f"PASS: packaged ATL downloaded {image}, installed {pp['package']}@{pp['version']} offline, "

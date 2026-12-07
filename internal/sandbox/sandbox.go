@@ -12,6 +12,7 @@ package sandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -54,6 +55,23 @@ func (s *Sandbox) EnsureAppNetwork(ctx context.Context, subject string) error {
 	return s.E.EnsureNetwork(ctx, AppNetwork(subject), true, map[string]string{engine.LabelManaged: "true", engine.LabelApp: subject})
 }
 
+// replaceOwned removes the named helper only when its labels show ATL owns
+// it for this subject and role; a foreign same-name container is preserved
+// and the operation refused (spec v1.1 §3.5: names are not ownership).
+func (s *Sandbox) replaceOwned(ctx context.Context, name, subject, role string) error {
+	c, err := s.E.ContainerState(ctx, name)
+	if errors.Is(err, engine.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if c.Labels[engine.LabelManaged] != "true" || c.Labels[engine.LabelApp] != subject || c.Labels[engine.LabelRole] != role {
+		return fmt.Errorf("a container named %s is not owned by AI Trial Lab for this role. It was preserved", name)
+	}
+	return s.E.Remove(ctx, c.ID)
+}
+
 // ProxyEnv is the environment a container needs to use its egress proxy.
 func ProxyEnv() map[string]string {
 	p := "http://" + EgressAlias + ":" + strconv.Itoa(EgressPort)
@@ -73,7 +91,9 @@ type Allow struct {
 // With no entries the proxy is removed and the runtime has no egress.
 func (s *Sandbox) EnsureEgress(ctx context.Context, subject, op string, allow []Allow) error {
 	name := ContainerName(subject, "egress")
-	_ = s.E.Remove(ctx, name)
+	if err := s.replaceOwned(ctx, name, subject, "egress"); err != nil {
+		return err
+	}
 	if len(allow) == 0 {
 		return nil
 	}
@@ -114,7 +134,9 @@ func (s *Sandbox) EnsureEgress(ctx context.Context, subject, op string, allow []
 // network. It never binds beyond loopback.
 func (s *Sandbox) EnsurePublish(ctx context.Context, subject, op, portName, service string, port, hostPort int) error {
 	name := ContainerName(subject, "pub_"+portName)
-	_ = s.E.Remove(ctx, name)
+	if err := s.replaceOwned(ctx, name, subject, "publish"); err != nil {
+		return err
+	}
 	if err := s.E.EnsureNetwork(ctx, EdgeNetwork, false, map[string]string{engine.LabelManaged: "true", engine.LabelApp: "atl"}); err != nil {
 		return err
 	}
@@ -154,7 +176,9 @@ func (s *Sandbox) EnsureLinkRole(ctx context.Context, role, consumer, consumerAl
 		return fmt.Errorf("unsupported link role %q", role)
 	}
 	name := ContainerName(consumer, role+"_"+provider)
-	_ = s.E.Remove(ctx, name)
+	if err := s.replaceOwned(ctx, name, consumer, role); err != nil {
+		return err
+	}
 	if err := s.EnsureAppNetwork(ctx, consumer); err != nil {
 		return err
 	}

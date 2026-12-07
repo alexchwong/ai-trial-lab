@@ -46,7 +46,10 @@ if (mode === "full") {
   const listed = spawnSync(process.execPath, ["dist/index.js", "plugins", "list", "--json"], {
     encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 60000,
   });
-  if (listed.status !== 0) fail("inventory", "plugins list exited " + listed.status);
+  if (listed.status !== 0) {
+    if (/is undergoing offline maintenance by sqlite-maintenance process/.test(listed.stderr || "")) fail("inventory", "state maintenance in progress");
+    fail("inventory", "plugins list exited " + listed.status);
+  }
   let inventory;
   try { inventory = JSON.parse(listed.stdout); } catch { fail("inventory", "plugins list returned no JSON"); }
   if (!Array.isArray(inventory.plugins)) fail("inventory", "unexpected plugin inventory schema");
@@ -58,22 +61,22 @@ if (mode === "full") {
   if (listedRoot !== root) fail("inventory", "inventory loads " + id + " from an unexpected directory");
   result.enabled = inventory.plugins.filter(p => p && p.enabled === true).map(p => String(p.id)).sort();
   result.discovered = inventory.plugins.length;
-  if (expectedJSON) {
-    let expected;
-    try { expected = JSON.parse(expectedJSON); } catch { fail("config", "expected policy unreadable"); }
-    let cfg = null;
-    try { cfg = JSON.parse(fs.readFileSync(path.join(state, "openclaw.json"), "utf8")); } catch { cfg = null; }
-    const get = p => {
-      if (cfg) return p.split(".").reduce((o, k) => (o && typeof o === "object" && k in o ? o[k] : undefined), cfg);
-      const r = spawnSync(process.execPath, ["dist/index.js", "config", "get", p, "--json"], { encoding: "utf8", timeout: 30000 });
-      if (r.status !== 0) return undefined;
-      try { return JSON.parse(r.stdout); } catch { return undefined; }
-    };
-    const canon = v => JSON.stringify(v === undefined ? null : v);
-    for (const e of expected) {
-      if (canon(get(e.path)) !== canon(e.value)) fail("config", "effective " + e.path + " differs from the approved search policy");
-    }
-    result.config_checked = expected.length;
+}
+if (expectedJSON) {
+  let expected;
+  try { expected = JSON.parse(expectedJSON); } catch { fail("config", "expected policy unreadable"); }
+  let cfg = null;
+  try { cfg = JSON.parse(fs.readFileSync(path.join(state, "openclaw.json"), "utf8")); } catch { cfg = null; }
+  const get = p => {
+    if (cfg) return p.split(".").reduce((o, k) => (o && typeof o === "object" && k in o ? o[k] : undefined), cfg);
+    const r = spawnSync(process.execPath, ["dist/index.js", "config", "get", p, "--json"], { encoding: "utf8", timeout: 30000 });
+    if (r.status !== 0) return undefined;
+    try { return JSON.parse(r.stdout); } catch { return undefined; }
+  };
+  const canon = v => JSON.stringify(v === undefined ? null : v);
+  for (const e of expected) {
+    if (canon(get(e.path)) !== canon(e.value)) fail("config", "effective " + e.path + " differs from the approved search policy");
   }
+  result.config_checked = expected.length;
 }
 done(result);

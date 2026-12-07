@@ -345,7 +345,7 @@ var ErrPluginDrift = errors.New("the search plugin differs from its approved ver
 
 func (p *SearchPlugin) verifyArgv(mode string, policy []ConfigEntry) []string {
 	argv := []string{"node", "-e", pluginVerifyJS, mode, p.ID, p.Version, p.InstalledRoot}
-	if mode == "full" && len(policy) > 0 {
+	if len(policy) > 0 {
 		b, _ := json.Marshal(policy)
 		argv = append(argv, string(b))
 	}
