@@ -290,3 +290,10 @@ source, and the probe's tmpfs was 32 MiB. The probe's `/tmp` is now a 640 MiB
 memory-backed tmpfs under the existing 2 GiB memory cap. ATL's own offline
 worker currently gives `/tmp` exactly 512 MiB (`TmpfsBytes`), which leaves no
 margin for this check when the plugin install moves into the supervisor.
+[Run 47911047235](https://github.com/alexchwong/ai-trial-lab/actions/runs/47911047235)
+on `ebe7665` installed and listed the plugin on both architectures. The probe's
+own manifest walk then stopped at a non-file entry: the CLI links the plugin's
+optional `openclaw` peer to the image's own `/app`. The manifest now records
+links by resolved target without following them. It accepts only
+`node_modules/openclaw -> /app` beside the exact archive file digests, and it
+names any other entry type.

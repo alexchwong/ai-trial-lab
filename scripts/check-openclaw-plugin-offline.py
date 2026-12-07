@@ -46,27 +46,34 @@ const matching = inventory.plugins.filter(p => p.id === "searxng" && p.version =
 const state = fs.realpathSync(process.env.OPENCLAW_STATE_DIR) + path.sep;
 const installed = matching.map(p => p.rootDir).filter(p => typeof p === "string")
   .map(p => fs.realpathSync(p)).filter(p => p.startsWith(state));
-if (installed.length !== 1) throw Error("expected one state-owned SearXNG installation");
+if (installed.length !== 1) fail("plugins list", "expected one state-owned SearXNG installation", listed);
 const files = {};
+const links = {};
 let bytes = 0;
 function inspect(root, rel = "") {
   for (const entry of fs.readdirSync(path.join(root, rel), {withFileTypes: true})) {
     const key = path.join(rel, entry.name);
     const file = path.join(root, key);
     if (entry.isDirectory()) { inspect(root, key); continue; }
-    if (!entry.isFile()) throw Error("unexpected installed archive entry");
-    bytes += fs.statSync(file).size;
-    if (Object.keys(files).length >= 64 || bytes > 1024 * 1024) {
-      throw Error("installed plugin exceeds reviewed file limits");
+    if (Object.keys(files).length + Object.keys(links).length >= 64) {
+      fail("manifest", "installed plugin exceeds reviewed file limits");
     }
+    // Links are recorded by resolved target, never followed; Python accepts only the reviewed set.
+    if (entry.isSymbolicLink()) { links[key] = fs.realpathSync(file); continue; }
+    if (!entry.isFile()) fail("manifest", "unexpected installed entry type at " + key);
+    bytes += fs.statSync(file).size;
+    if (bytes > 1024 * 1024) fail("manifest", "installed plugin exceeds reviewed file limits");
     files[key] = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
   }
 }
 inspect(installed[0]);
-console.log(JSON.stringify({id: "searxng", version: "2026.12.4", files}));
+console.log(JSON.stringify({id: "searxng", version: "2026.12.4", files, links}));
 """
 
 
+# The pinned CLI links the plugin's optional `openclaw` peer to the image's own
+# OpenClaw at /app. That is the only non-archive entry the installation may hold.
+EXPECTED_LINKS = {"node_modules/openclaw": "/app"}
 REPORT_LINES = 30
 REPORT_CHARS = 2000
 SECRET_PATTERNS = (
@@ -141,16 +148,23 @@ def main(platform, sha):
         raise RuntimeError(
             f"offline plugin probe failed (exit {result.returncode}): {report['step']}: {report['reason']}")
     observed = json.loads(result.stdout)
-    if (observed["id"], observed["version"], observed["files"]) != (
-        expected["id"], expected["version"], expected["archive_files_sha256"]
+    want, got = expected["archive_files_sha256"], observed["files"]
+    if (observed["id"], observed["version"], got, observed["links"]) != (
+        expected["id"], expected["version"], want, EXPECTED_LINKS
     ):
-        raise RuntimeError("offline installation differs from the verified archive file manifest")
+        differences = {
+            "missing": sorted(set(want) - set(got))[:10], "extra": sorted(set(got) - set(want))[:10],
+            "changed": sorted(k for k in set(want) & set(got) if want[k] != got[k])[:10],
+            "links": dict(sorted(observed["links"].items())[:10]),
+        }
+        raise RuntimeError("offline installation differs from the verified archive file manifest: "
+                           + json.dumps(differences, sort_keys=True))
     print(json.dumps({
         "check": "openclaw_plugin_offline_install",
         "source_commit": sha, "platform": platform, "image": image,
         "plugin": observed["id"], "version": observed["version"], "integrity": expected["integrity"],
         "accepted_surface": expected["declared_surface"],
-        "files": observed["files"],
+        "files": observed["files"], "links": observed["links"],
     }, sort_keys=True))
 
 
