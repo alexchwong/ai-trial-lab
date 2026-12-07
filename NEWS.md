@@ -2,6 +2,10 @@
 
 ## 0.1.0
 
+- Setup now installs the official OpenClaw SearXNG search plugin, verified and offline, into the
+  installation assistant only. Approval covers the whole plan, and changed plugin files block the
+  assistant until setup is approved again. ATL's own search service is not included yet.
+
 - Quit AI Trial Lab from the header. Reopen it with Start AI Lab.
 - Setup reports an exited gateway promptly with bounded, redacted diagnostic details.
 

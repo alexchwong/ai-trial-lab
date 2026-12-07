@@ -15,7 +15,7 @@ Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt` as amended by
 | Contracts | `internal/contract`, `internal/contract/schema/*.json` | v1 Request, Proposal, Manifest, Verification report and step params; strict decoders, canonical encoder, SHA-256 digests. |
 | Operations | `internal/ops` | Intake with idempotency, research, revisions, atomic approval, journalled execution, verification, cancellation, reconcile/resume/cleanup/retry, lifecycle, registration. |
 | Managed lifecycle | `internal/ops/inventory.go`, `removal.go`, `reinstall.go`, `privatize.go` | Inventory from the recorded runtime, reinstall record and operations plus observed identity; single-use previews bound to the inventory digest; per-resource effect journal; Cleanup incomplete and Retry cleanup; exact reinstall through the existing-volume path; `make_private` reconfiguration of the first local endpoint. |
-| Installer | `internal/installer` | OpenClaw lock, instance setup (Cloud installer, local-only private installer `privinstaller`, optional personal), agent CLI adapter (`--json` envelope), structured replies. |
+| Installer | `internal/installer` | OpenClaw lock, fixed infrastructure lock (`infrastructure.lock.json`: official SearXNG plugin pins and the ordinary installer's search policy), instance setup (Cloud installer, local-only private installer `privinstaller`, optional personal), offline plugin installation and verification (`plugin.go`, `plugin_verify.js`), agent CLI adapter (`--json` envelope), structured replies. |
 | Sandbox | `internal/sandbox`, `cmd/ailab-helper` | Per-app internal networks, egress proxy, loopback forwarder, private link relays (`relay`), research gateway (`mcp-gateway`), typed in-network HTTP calls and probes. |
 | Engine | `internal/engine` | Docker CLI with fixed argv; typed hardened `Spec`; independent inspection and `Verify`. |
 | Resources | `internal/resources` | Registry (folders, models, devices, endpoints, credentials, egress, loopback) and grants (proposed → provisional → committed → revoked); privacy rules. |
@@ -73,7 +73,15 @@ Owner sessions can request Quit through authenticated `POST /api/v1/quit` with t
 
 All endpoints are under `/api/v1`, same-origin, session cookie plus `X-CSRF-Token` for mutations.
 Errors: `{code, reason, retryable, operation_id, activity_id}` with 400/401/403/404/409/422/429.
-`POST /bootstrap/approve` admits the worker first and returns the resulting status (never the
+`POST /bootstrap/plan` returns the image, the search plugin pins, the configuration revision and a
+`plan_digest`; `POST /bootstrap/approve` must present that `plan_digest` (`plan_mismatch`, 409,
+otherwise). The supervisor downloads the exact plugin tarball (no redirects, SHA-512, members,
+search-only capability surface and per-file digests checked), stages it read-only under the data
+folder and installs it in the network-less configuration worker before configuration. The installed
+file manifest and effective plugin set are verified there, before reusing a running installer, and
+on each `GET /bootstrap`; drift blocks the installer until an approved plan reinstalls it. Only the
+ordinary installer receives the plugin, and its search overlay applies only while `search.enabled`
+is `true`. `POST /bootstrap/approve` admits the worker first and returns the resulting status (never the
 pre-admission plan); `bootstrap_running` (409) means follow `GET /bootstrap`. `activity_conflict`
 (409) refuses an overlapping long action before any work.
 See `internal/atl/api.go` for the route table (operations, apps, lifecycle, transfers, resources,

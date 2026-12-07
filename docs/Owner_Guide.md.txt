@@ -24,9 +24,14 @@ add ATL to the applications menu, run `./ailab install-desktop-entry` once in th
 
 Opening this page downloads nothing. Press **Review required download**: ATL shows the assistant,
 the download size (or Unknown), that no personal assistant is created, and the image and digest
-under *Technical details*. If the shipped lock is not qualified, or the digest was resolved from the
+under *Technical details*. The plan also lists the official OpenClaw SearXNG search plugin, its
+version and size; *Technical details* shows its exact package, integrity hash and the one
+capability it is allowed (providing web search). It is installed with networking turned off into the
+installation assistant only, and it searches only if search is turned on in **Settings**. ATL does
+not yet run its own search service, so searches still fail for now. If the shipped lock is not qualified, or the digest was resolved from the
 registry now, a notice says so and you must tick the acknowledgement. Press
-**Approve download and start OpenClaw**; it is bound to the digest shown. No AI provider is
+**Approve download and start OpenClaw**; it is bound to the whole plan shown, so a changed or
+stale plan is refused and must be reviewed again. No AI provider is
 contacted during setup. The approval is replaced at once by a status row (*Setting up the
 installation assistant · downloading the approved OpenClaw image · 0:42*) that updates by itself
 through checking the image, downloading or reusing it, starting the assistant, checking its version
@@ -34,7 +39,8 @@ and saving the result. You can switch pages meanwhile; reloading the page shows 
 Setup cannot be cancelled in ATL and stops by itself after 30 minutes at most. If setup fails, the
 error and steps stay on screen and **Try again with the same download** asks you to approve the same
 digest again. When setup is ready, ATL opens **My apps** if you are still on the setup page;
-reopening the lab later does not repeat setup.
+reopening the lab later does not repeat setup. If the search plugin's files are later changed,
+setup shows that the assistant is blocked; review and approve setup again to repair it.
 
 **Activity** in the header shows what is running and what needs you on every page
 (*2 running · 1 needs you*, or *Idle*). Open it to see current stages, elapsed time and recent

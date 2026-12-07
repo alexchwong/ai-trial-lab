@@ -252,7 +252,7 @@ unqualified for model/provider paths.
 | v1.1 check | Evidence |
 | --- | --- |
 | P1-01 | Offline baseline and preparatory checkout checks passed locally. Native Docker, packaging and the full exact Phase 1 run remain pending. |
-| P1-02 | Registry identities and archive contents verified. Combined setup, offline plugin installation, and provider inventory are pending. |
+| P1-02 | Partly met: see *Supervisor plugin installation* below. SearXNG service, public search destinations in the plan, private installer inventory assertions on a created private installer, and the combined ready state are pending. |
 | P1-03–05 | Candidate probe compiles. Live runner results, authenticated gateway search, routing and negative cases are pending. |
 | P1-07–08 | Combined service lifecycle and setup UI remain pending. |
 | Phase 2 | Awaiting completed Phase 1, independent audit, and successful required CI on the exact pushed SHA. |
@@ -297,3 +297,40 @@ optional `openclaw` peer to the image's own `/app`. The manifest now records
 links by resolved target without following them. It accepts only
 `node_modules/openclaw -> /app` beside the exact archive file digests, and it
 names any other entry type.
+
+### Supervisor plugin installation
+
+`f18e0df` moved the proven offline install into ATL itself, and `c5a110f`
+completed it. [Run 47925197765](https://github.com/alexchwong/ai-trial-lab/actions/runs/47925197765)
+on `c5a110f` passed both native packaged jobs (linux/amd64 and linux/arm64):
+
+- The setup plan lists the plugin package, version, tarball, SHA-512 integrity,
+  size, expected installed-manifest digest, accepted surface and configuration
+  revision. A wrong `plan_digest` is refused with `plan_mismatch`.
+- The supervisor downloads and verifies the exact archive and stages it read-only.
+  The network-less worker installs it, then applies, validates and verifies the
+  configuration. The installed manifest digest was `sha256:cba14c5be2b5…` on both
+  architectures. An independent in-container walk matched every locked file and
+  the single `node_modules/openclaw -> /app` link.
+- With search turned on, the enabled plugins went from none (pre-activation
+  baseline, same image) to exactly `searxng`. With search off, none. Discovered
+  plugins went from 81 to 82. The credential-free route catalog was identical
+  before and after: 0 matches for ChatGPT, Claude, OpenRouter and local prefixes.
+  Every provider route therefore remains unqualified, as before this change.
+- The first attempt (`f18e0df`, run 47924689654) was refused by ATL's own
+  verifier. Enabling plugins also activated bundled `memory-core` through its
+  default memory slot, which `plugins.allow` does not restrict. Both search
+  overlays now set `plugins.slots.memory` to `none`.
+- Appending one byte to an installed plugin file made `GET /bootstrap` report a
+  blocking failure. A fresh approved plan with search off reinstalled the plugin
+  and passed the same checks.
+- No private installer or personal instance was created. Unit tests cover refusing
+  the plugin for both, and the private and personal configurations carry no search
+  policy.
+
+Not covered by this slice: the SearXNG service, its relay link and `NO_PROXY`
+exemption, the authenticated `web_search` probe (P1-03), network negative tests
+(P1-04), route-switch, outage and retry behaviour (P1-05), Quit/relaunch of the
+new infrastructure (P1-07) and the setup UI browser check (P1-08). Search cannot
+succeed yet, and `search.enabled` keeps its existing default (off). Legacy setup
+records without the plugin keep working and report the plugin as not set up.

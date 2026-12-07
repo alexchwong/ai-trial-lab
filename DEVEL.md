@@ -119,6 +119,15 @@ python3 scripts/check-openclaw-plugin-offline.py "linux/$(go env GOARCH)" "$(git
 Archive installation and catalog visibility are pre-activation evidence. Phase 1
 acceptance still requires the combined setup and the authenticated search tool.
 
+Plugin pins live only in `internal/installer/infrastructure.lock.json`; both scripts
+above read them from there. The packaged check (`check-installed-shutdown.py` with
+`--openclaw-platform`) now also approves the search plugin through the setup plan,
+checks stale-plan refusal, the installed file manifest, the effective ordinary
+installer configuration, and the enabled plugin set and route catalog against a
+pre-activation baseline measured on the same image. It then modifies one plugin
+file to confirm that ATL blocks the installer, and repairs it through a fresh plan
+with search turned off.
+
 ## Platform rules
 
 - `cmd/ailab` runs on Linux, macOS and inside the lab's WSL distro. `cmd/ailab-win` stays on Windows,
