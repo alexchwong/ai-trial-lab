@@ -157,20 +157,27 @@ function dialog(title, content, actions) {
   const bar = document.getElementById("dialog-actions");
   setKids(bar);
   const btns = [];
+  const close = el("button", { type: "button", onclick: () => d.close() }, actions.length ? "Cancel" : "Close");
+  const preventCancel = event => { if (close.disabled) event.preventDefault(); };
+  d.addEventListener("cancel", preventCancel);
   for (const a of actions) {
     const b = el("button", { type: "button", class: a.kind || "" }, a.label);
     b.addEventListener("click", async () => {
       if (b.dataset.busy) return;
       for (const x of btns) { x.dataset.busy = "1"; x.disabled = true; }
+      if (a.lockPending) close.disabled = true;
       let keep = false;
-      try { if (a.run) keep = (await a.run()) === true; } finally { for (const x of btns) { delete x.dataset.busy; x.disabled = false; if (x._sync) x._sync(); } }
+      try { if (a.run) keep = (await a.run()) === true; } finally {
+        close.disabled = false;
+        for (const x of btns) { delete x.dataset.busy; x.disabled = false; if (x._sync) x._sync(); }
+      }
       if (!keep) d.close();
     });
     if (a.sync) { b._sync = () => { b.disabled = !a.sync(); }; b._sync(); }
     btns.push(b); bar.append(b);
   }
-  bar.append(el("button", { type: "button", onclick: () => d.close() }, actions.length ? "Cancel" : "Close"));
-  d.addEventListener("close", () => { if (opener && opener.focus) opener.focus(); }, { once: true });
+  bar.append(close);
+  d.addEventListener("close", () => { d.removeEventListener("cancel", preventCancel); if (opener && opener.focus) opener.focus(); }, { once: true });
   d.showModal();
   return { resync: () => btns.forEach(b => b._sync && b._sync()) };
 }
@@ -180,12 +187,12 @@ function stopPolling() {
   if (state.poll) { clearTimeout(state.poll); state.poll = null; }
   if (state.opPoll) { clearTimeout(state.opPoll); state.opPoll = null; }
 }
-function go(page) {
+function go(page, options) {
   state.page = page;
   state.gen++;
   stopPolling();
   for (const b of document.querySelectorAll("nav button")) b.setAttribute("aria-current", b.dataset.page === page ? "page" : "false");
-  ({ apps: pageApps, discover: pageDiscover, workspace: pageWorkspace, settings: pageSettings })[page]();
+  ({ apps: pageApps, discover: pageDiscover, workspace: pageWorkspace, settings: pageSettings })[page](options);
   main().focus();
 }
 
@@ -332,7 +339,7 @@ function installerProblems(r, ctx) {
 function installerReady(routes) { return routes.some(r => r.enabled && r.connection === "verified" && (r.consumers || []).includes("installer")); }
 
 // ---------- My apps ----------
-async function pageApps() {
+async function pageApps(options) {
   const g = state.gen;
   const m = main();
   setKids(m, el("h2", {}, "My apps"), status("Loading…"));
@@ -348,8 +355,21 @@ async function pageApps() {
   const connect = installerReady(routes) ? null : el("section", { class: "card" }, el("h3", {}, "Connect an AI provider"),
     el("p", {}, "The installation assistant needs an AI provider before it can research and plan installs."),
     button("Connect AI", async () => { state.focusConnect = true; go("settings"); }, "primary"));
-  setKids(m, el("h2", {}, "My apps"), connect, personalCard(routes, personal), list, el("div", { id: "op-panel" }));
+  setKids(m, el("h2", {}, "My apps"), connect, list, personalCard(routes, personal), el("div", { id: "op-panel" }));
   renderAppList(list, apps);
+  const target = options && apps.find(a => a.id === options.configure && a.state === "ready" && (a.actions || []).includes("configure"));
+  if (target) {
+    state.openOp = null;
+    const slot = [...list.querySelectorAll("[data-key]")].find(c => c.dataset.key === target.id)?.querySelector(".form-slot");
+    if (!slot) return;
+    await requestForm(slot, { action: "configure", app: target, showAccess: true });
+    if (alive(g) && slot.isConnected) {
+      const access = slot.querySelector(".request-access");
+      (access || slot).scrollIntoView({ block: "start" });
+      (access || slot.querySelector("textarea"))?.focus({ preventScroll: true });
+    }
+  } else if (options?.configure) list.prepend(status("This app no longer offers Configure. Refresh Workspace to review its current access.", "warn"));
+  if (!alive(g)) return;
   if (state.openOp) showOperation(state.openOp);
 }
 
@@ -829,26 +849,93 @@ function probeView(c) {
 }
 
 function personalCard(routes, personal) {
-  const c = el("section", { class: "card" }, el("h3", {}, "Personal OpenClaw (optional)"),
-    el("p", { class: "muted" }, "Your own assistant, separate from the installer: its own state, credentials and network. Its conversations cannot use installer authority."));
+  const c = el("section", { class: personal.created ? "card" : "row" });
   const enabled = routes.filter(r => r.enabled);
-  if (!enabled.length) { c.append(el("p", {}, "Enable a model route in Settings to use it.")); return c; }
-  const sel = el("select", {}, enabled.map(r => el("option", { value: r.id }, r.label + " — " + r.billing_basis)));
-  const start = async approveCreate => {
-    const r = await act(c, () => api("POST", "/personal/configure", { route_id: sel.value, approve_create: approveCreate }), "Personal OpenClaw is running on this computer only.");
-    if (r) { window.open(r.url, "_blank", "noopener"); if (approveCreate) pageApps(); }
-  };
-  if (personal && personal.created) {
-    c.append(el("div", { class: "row" }, field("Model route", sel, "Approve the route for consumer \"personal\" in Settings first."),
-      el("button", { type: "button", class: "primary", onclick: () => start(false) }, "Start and open")));
-  } else {
-    const create = el("button", { type: "button" }, "Create personal OpenClaw…");
-    create.addEventListener("click", () => dialog("Create your personal OpenClaw?", [
-      el("p", {}, "This is optional. ATL will create:"), el("ul", {}, (personal ? personal.creates : []).map(x => el("li", {}, x))),
-      field("Model route", sel, "Approve the route for consumer \"personal\" in Settings first.")],
-      [{ label: "Create and open", kind: "primary", run: () => start(true) }]));
-    c.append(el("p", {}, "Not created. Nothing runs for it until you choose to create it."), create);
+  const description = "Your own OpenClaw, with separate state, credentials and network, and a web interface available on this computer only.";
+  const picker = () => el("select", {}, el("option", { value: "" }, "Choose an enabled AI provider"),
+    enabled.map(r => el("option", { value: r.id }, r.label + " — " + r.billing_basis)));
+  if (personal.created) {
+    const sel = picker();
+    sel.value = enabled.some(r => r.id === personal.route) ? personal.route : "";
+    const start = button("Start and open", async () => {
+      const routeID = sel.value;
+      if (!routeID) return;
+      sel.disabled = true;
+      try {
+        const r = await act(c, () => api("POST", "/personal/configure", { route_id: routeID, approve_create: false }), "Personal OpenClaw is running on this computer only.");
+        if (r && c.isConnected) window.open(r.url, "_blank", "noopener");
+      } finally { sel.disabled = false; }
+    }, "primary");
+    start._sync = () => { start.disabled = !sel.value; };
+    sel.addEventListener("change", start._sync);
+    start._sync();
+    c.append(el("h3", {}, "Personal assistant"), el("p", {}, description),
+      field("AI provider", sel, "Allow this provider for the personal assistant in Settings before using it."),
+      !sel.value && personal.route ? status("The recorded provider is unavailable. Enable it or explicitly choose another provider.", "warn") : null, start);
+    return c;
   }
+  c.append(button("Add personal assistant", async () => {
+    if (!enabled.length) {
+      dialog("Add personal assistant", [el("p", {}, description), el("p", {}, "Enable an AI provider in Settings first.")],
+        [{ label: "Open Settings", run: () => go("settings") }]);
+      return;
+    }
+    const sel = picker(), review = el("div"), out = el("div");
+    const acknowledge = el("input", { type: "checkbox" });
+    const selected = () => enabled.find(r => r.id === sel.value);
+    const ready = r => !!r && (!isPaid(r) || acknowledge.checked);
+    const dlg = dialog("Add personal assistant", [el("p", {}, description),
+      el("ul", {}, (personal.creates || []).map(x => el("li", {}, x))), field("AI provider", sel), review, out],
+    [{ label: "Allow selected provider and create", kind: "primary", lockPending: true, sync: () => !sel.disabled && ready(selected()), run: async () => {
+      const r = selected();
+      if (!ready(r)) return true;
+      sel.disabled = acknowledge.disabled = true;
+      let stage = "Checking the selected provider";
+      const result = await act(out, async () => {
+        const current = (await api("GET", "/routes")).find(x => x.id === r.id);
+        if (!current?.enabled || current.billing_basis !== r.billing_basis || current.model !== r.model || current.kind !== r.kind ||
+            (isPaid(r) && capText(current) !== capText(r))) {
+          throw new Error("The selected provider changed or is unavailable. Close this dialog and refresh My apps before reviewing it again.");
+        }
+        if (!(current.consumers || []).includes("personal")) {
+          stage = "Allowing the personal assistant to use " + r.label;
+          setKids(out.querySelector(".result"), status(stage + "…"));
+          await api("POST", "/routes/" + encodeURIComponent(r.id) + "/consumers", { consumer: "personal", approve: true });
+        }
+        stage = "Creating and opening the personal assistant";
+        setKids(out.querySelector(".result"), status(stage + "…"));
+        return api("POST", "/personal/configure", { route_id: r.id, approve_create: true });
+      }, "Personal assistant is running.");
+      if (result) {
+        if (c.isConnected) { window.open(result.url, "_blank", "noopener"); go("apps"); }
+        return false;
+      }
+      const [current, instance] = await Promise.all([
+        api("GET", "/routes").then(rs => rs.find(x => x.id === r.id)).catch(() => null),
+        api("GET", "/personal").catch(() => null),
+      ]);
+      out.append(el("p", {}, stage + " did not complete. Provider access for the personal assistant: " +
+        (current ? ((current.consumers || []).includes("personal") ? "allowed" : "not allowed") : "unknown") +
+        ". Personal assistant: " + (instance ? (instance.created ? "created" : "not created") : "unknown") + "."));
+      if (instance?.created || !instance) {
+        out.append(button("Refresh My apps", async () => { document.getElementById("dialog").close(); go("apps"); }));
+      } else {
+        sel.disabled = acknowledge.disabled = false;
+        acknowledge.checked = false;
+      }
+      return true;
+    }}]);
+    sel.addEventListener("change", () => {
+      const r = selected();
+      acknowledge.checked = false;
+      setKids(out);
+      setKids(review, r ? el("p", {}, "Billing: " + r.billing_basis + " · Model: " + r.model) : null,
+        isPaid(r) ? el("p", {}, capText(r) + ". The provider cap applies to the key across uses.") : null,
+        isPaid(r) ? el("label", { class: "check" }, acknowledge, "I agree to usage charges on this OpenRouter key.") : null);
+      dlg.resync();
+    });
+    acknowledge.addEventListener("change", dlg.resync);
+  }));
   return c;
 }
 
@@ -1023,7 +1110,7 @@ async function requestForm(container, opts) {
   if (install) form.append(el("label", { class: "check" }, priv, "Keep this app's processing on this computer (limitations apply)"));
   else form.append(el("p", {}, "Current privacy mode: " + (a.private ? "Private" : "Not private") + " (informational)."));
   form.append(privHint);
-  form.append(el("fieldset", {}, el("legend", {}, "Files and models it may use"),
+  form.append(el("fieldset", { class: "request-access", tabindex: opts.showAccess ? "-1" : null }, el("legend", {}, "Files and models it may use"),
     resBoxes.length ? resBoxes : el("p", { class: "muted" }, "No folders or models registered yet (Workspace)."),
     missing.length ? status("Not offered automatically: " + missing.join("; ") + ". Select a resource again only if you want to offer it.", "warn") : null,
     el("p", { class: "muted" }, "Nothing is granted until you approve a plan that asks for it.")));
@@ -1227,73 +1314,233 @@ async function requestForm(container, opts) {
 }
 
 // ---------- Discover ----------
-async function pageDiscover() {
+async function pageDiscover(options) {
   const g = state.gen;
   const m = main();
   const q = el("input", { type: "search", "aria-label": "Search suggestions", placeholder: "Search suggestions" });
-  const results = el("div", { class: "grid" });
+  const category = el("select", {}, el("option", { value: "" }, "All categories"));
+  const use = el("select", {}, el("option", { value: "" }, "All use cases"));
+  const results = el("div", { class: "grid" }, status("Loading suggestions…"));
   const formSlot = el("div");
   setKids(m, el("h2", {}, "Discover"), el("p", { class: "muted" }, "Suggestions are a starting point, not a promise that an app can be installed. Any app can be assessed by name or official address."),
-    el("div", { class: "row" }, q, button("Assess any app", async () => requestForm(formSlot, {}))), formSlot, results, registerForm());
-  let seq = 0;
-  async function search() {
-    const mine = ++seq;
-    const r = await api("GET", "/catalogue?q=" + encodeURIComponent(q.value)).catch(e => ({ error: e.message }));
-    if (!alive(g) || mine !== seq) return;
-    if (r.error) { setKids(results, status("Could not load suggestions: " + r.error, "bad")); return; }
-    setKids(results, ...r.entries.map(e => el("div", { class: "card" }, el("h3", {}, e.name), el("div", { class: "muted" }, e.category), el("p", {}, e.description),
-      el("div", { class: "muted" }, "Use cases: " + e.use_cases.join(", ")), el("div", { class: "muted" }, e.official_url + (e.link_verified ? "" : " (link not yet verified)")),
-      button("Assess", async () => { await requestForm(formSlot, { name: e.name, url: e.official_url, verified: e.link_verified }); formSlot.scrollIntoView && formSlot.scrollIntoView({ block: "start" }); }))));
+    el("div", { class: "row" }, q, field("Category", category), field("Use case", use), button("Assess any app", async () => requestForm(formSlot, {}))),
+    formSlot, results, el("div", { class: "grid" }, registerForm("shortcut"), registerForm("external")));
+  let entries;
+  try { ({ entries } = await api("GET", "/catalogue")); } catch (e) {
+    if (alive(g)) setKids(results, status("Could not load suggestions: " + e.message, "bad"), button("Retry", async () => pageDiscover(options)));
+    return;
   }
-  q.addEventListener("input", () => { clearTimeout(q._t); q._t = setTimeout(search, 200); });
-  search();
+  if (!alive(g)) return;
+  function addOptions(select, values) {
+    select.append(...[...new Set(values)].sort((a, b) => a.localeCompare(b)).map(v => el("option", { value: v }, v)));
+  }
+  addOptions(category, entries.map(e => e.category));
+  addOptions(use, entries.flatMap(e => e.use_cases));
+  if (options?.category && entries.some(e => e.category === options.category)) category.value = options.category;
+  function render() {
+    const search = q.value.trim().toLowerCase();
+    const matches = entries.filter(e => (!category.value || e.category === category.value) &&
+      (!use.value || e.use_cases.includes(use.value)) &&
+      [e.name, e.category, e.description, ...e.use_cases].join(" ").toLowerCase().includes(search));
+    setKids(results, ...matches.map(e => el("div", { class: "card" }, el("h3", {}, e.name), el("div", { class: "muted" }, e.category), el("p", {}, e.description),
+      el("div", { class: "muted" }, "Use cases: " + e.use_cases.join(", ")), el("div", { class: "muted" }, e.official_url + (e.link_verified ? " (link verified)" : " (link not yet verified)")),
+      button("Assess", async () => { await requestForm(formSlot, { name: e.name, url: e.official_url, verified: e.link_verified }); if (alive(g)) formSlot.scrollIntoView({ block: "start" }); }))),
+    matches.length ? null : el("p", { class: "muted" }, "No suggestions match. Change the filters or assess an app by name or official address."));
+  }
+  q.addEventListener("input", render);
+  category.addEventListener("change", render);
+  use.addEventListener("change", render);
+  render();
 }
-function registerForm() {
-  const box = el("details", { class: "card" }, el("summary", {}, "Register an existing app or a shortcut"));
-  const kind = el("select", {}, el("option", { value: "shortcut" }, "HTTPS shortcut (opens your browser)"), el("option", { value: "external" }, "Existing external app"));
+
+function pathLabel(value) {
+  return value.trim().split(/[\\/]+/).filter(Boolean).at(-1) || "";
+}
+
+function suggestLabel(label, input, derive) {
+  let last = "";
+  input.addEventListener("input", () => {
+    if (label.value && label.value !== last) return;
+    last = derive(input.value);
+    label.value = last;
+  });
+}
+
+function registerForm(kind) {
+  const shortcut = kind === "shortcut";
+  const box = el("details", { class: "card", id: "register-" + kind }, el("summary", {}, shortcut ? "Add website shortcut" : "Register existing app"));
+  const form = el("form", {});
   const name = el("input", { type: "text" });
-  const url = el("input", { type: "url", placeholder: "https:// or http://127.0.0.1:port" });
-  const launcher = el("input", { type: "text", placeholder: "/path/to/existing/launcher (external only)" });
-  const b = el("button", { type: "button" }, "Register");
-  b.addEventListener("click", () => act(box, () => api("POST", "/apps/register", { kind: kind.value, name: name.value, url: url.value, launcher: launcher.value }), "Registered. It appears in My apps with its actual management level."));
-  box.append(el("p", { class: "muted" }, "Registrations get no managed isolation, uninstall or provider-revocation claims."), field("Kind", kind), field("Name", name), field("URL or endpoint", url), field("Launcher", launcher), b);
+  const target = el("input", { type: shortcut ? "url" : "text", required: true, placeholder: shortcut ? "https://" : "/path/to/existing/launcher" });
+  const mode = el("select", {}, el("option", { value: "launcher" }, "Existing launcher"), el("option", { value: "url" }, "Web address or local endpoint"));
+  const targetField = field(shortcut ? "Website URL" : "Absolute launcher path", target);
+  const draft = { launcher: { target: "", label: "" }, url: { target: "", label: "" } };
+  let previous = mode.value;
+  const isURL = () => shortcut || mode.value === "url";
+  const derive = value => {
+    if (!isURL()) return pathLabel(value);
+    try { return new URL(value.trim()).hostname; } catch (_) { return ""; }
+  };
+  suggestLabel(name, target, derive);
+  mode.addEventListener("change", () => {
+    draft[previous] = { target: target.value, label: name.value };
+    previous = mode.value;
+    target.type = isURL() ? "url" : "text";
+    target.placeholder = isURL() ? "https:// or http://127.0.0.1:port" : "/path/to/existing/launcher";
+    targetField.querySelector("label").textContent = isURL() ? "Web address or local endpoint" : "Absolute launcher path";
+    target.value = draft[previous].target;
+    name.value = draft[previous].label;
+    if (!name.value) target.dispatchEvent(new Event("input"));
+  });
+  const submit = el("button", { type: "submit" }, shortcut ? "Add shortcut" : "Register app");
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    withBusy(submit, async () => {
+      const value = target.value.trim();
+      const url = isURL() ? value : "";
+      const launcher = isURL() ? "" : value;
+      const body = { kind, name: name.value.trim() || derive(value), url, launcher };
+      const r = await act(form, () => api("POST", "/apps/register", body), "Added to My apps.");
+      if (r && target.value.trim() === value && name.value.trim() === body.name) { name.value = ""; target.value = ""; }
+    });
+  });
+  box.append(el("p", { class: "muted" }, shortcut ? "Opens the website in your browser. Unregistering removes the shortcut from My apps." :
+    "Keeps the app and its existing credentials where they are. ATL cannot verify its privacy or uninstall it. Unregistering removes it from My apps."),
+  form);
+  if (!shortcut) form.append(field("How do you open it?", mode));
+  form.append(targetField, field("Label", name), submit);
   return box;
 }
 
 // ---------- Workspace ----------
 async function pageWorkspace() {
   const m = main();
+  const g = state.gen;
   setKids(m, el("h2", {}, "Workspace"), status("Loading…"));
-  let w;
-  try { w = await api("GET", "/workspace"); } catch (e) { setKids(m, status(e.message, "bad")); return; }
-  state.resources = w.resources;
-  const eng = w.engine || {};
-  const folders = w.resources.filter(r => r.kind === "folder");
-  const apps = Object.keys(w.matrix);
-  const mt = el("table", {}, el("tr", {}, el("th", {}, "Folder / model"), apps.map(a => el("th", {}, a))));
-  for (const r of w.resources.filter(r => r.kind === "folder" || r.kind === "model")) {
-    mt.append(el("tr", {}, el("td", {}, r.label + " [" + r.sensitivity + "]"), apps.map(a => {
-      const c = w.matrix[a][r.id];
-      if (!c) return el("td", {}, "none");
-      return el("td", {}, "desired " + c.desired + " / observed " + c.observed, c.drift ? badge("drift", "bad") : null, c.observed === "unknown" ? badge("unknown", "warn") : null);
-    })));
+  let w, apps, research;
+  try {
+    [w, apps, research] = await Promise.all([api("GET", "/workspace"), api("GET", "/apps").catch(() => []), researchCard()]);
+  } catch (e) {
+    if (alive(g)) setKids(m, el("h2", {}, "Workspace"), status(e.message, "bad"), button("Retry", pageWorkspace));
+    return;
   }
-  const add = el("div", { class: "card" }, el("h3", {}, "Add a named folder"));
-  const lab = el("input", { type: "text" }), path = el("input", { type: "text", placeholder: "absolute path, or empty to create one under ATL's data folder" });
-  const sens = el("select", {}, ["normal", "private", "public"].map(s => el("option", { value: s }, s)));
-  add.append(field("Label", lab), field("Path", path), field("Sensitivity", sens, "Private folders are never reachable by cloud-capable apps; use a reviewed copy instead."),
-    el("button", { type: "button", onclick: async () => { if (await act(add, () => api("POST", "/resources/folders", { label: lab.value, path: path.value, sensitivity: sens.value }), "Folder added.")) pageWorkspace(); } }, "Add folder"));
-  const mod = el("div", { class: "card" }, el("h3", {}, "Models"));
-  const mp = el("input", { type: "text", placeholder: "/path/to/model file" });
-  mod.append(el("ul", {}, (w.models || []).map(x => el("li", {}, x.path + " · " + bytes(x.size_bytes) + " · " + (x.architecture || "") + " " + (x.quantisation || "")))), field("Register a local model file (read-only; GGUF metadata is read when present)", mp),
-    el("button", { type: "button", onclick: async () => { if (await act(mod, () => api("POST", "/models/import", { path: mp.value, copy: false }), "Model registered.")) pageWorkspace(); } }, "Import"));
-  setKids(m, el("h2", {}, "Workspace"), await researchCard(),
-    el("section", { class: "card" }, el("h3", {}, "Sandbox"), eng.reachable ? status("Docker Engine " + eng.server_version + " (" + eng.os + "/" + eng.arch + "), local", "ok") : status("Engine not reachable", "bad"),
-      el("p", { class: "muted" }, "Free space: " + bytes(w.capacity && w.capacity.guest_free_bytes) + (w.capacity && w.capacity.host_note ? " " + w.capacity.host_note : "") + ". " + w.note)),
-    el("section", { class: "card" }, el("h3", {}, "Folder-by-app access"), apps.length ? el("div", { class: "table-wrap" }, mt) : el("p", { class: "muted" }, "No managed apps.")),
-    add, mod, transferCard(folders),
-    el("section", { class: "card" }, el("h3", {}, "Images"), w.image_usage_error ? status(w.image_usage_error, "warn") : el("div", { class: "table-wrap" },
-      el("table", {}, el("tr", {}, el("th", {}, "Image"), el("th", {}, "Size"), el("th", {}, "Shared"), el("th", {}, "Unique")), (w.image_usage || []).map(i => el("tr", {}, el("td", {}, i.repository + ":" + i.tag), el("td", {}, bytes(i.size)), el("td", {}, bytes(i.shared_size)), el("td", {}, bytes(i.unique_size))))))));
+  if (!alive(g)) return;
+  state.resources = w.resources;
+  const folders = w.resources.filter(r => r.kind === "folder");
+  setKids(m, el("h2", {}, "Workspace"), research, storageCard(w), accessCard(w, apps),
+    folderCard(), modelCard(), transferCard(folders));
+}
+
+function accessCard(w, apps) {
+  const card = el("section", { class: "card", id: "app-access" }, el("h3", {}, "Folder-by-app access"),
+    el("p", { class: "muted" }, "Shows managed apps. ATL does not inspect what external apps or shortcuts can access."));
+  const ids = Object.keys(w.matrix);
+  if (!ids.length) { card.append(el("p", {}, "No managed apps.")); return card; }
+  const byID = new Map(apps.map(a => [a.id, a]));
+  const headers = ids.map(id => {
+    const a = byID.get(id);
+    return el("th", { scope: "col" }, a?.name || id,
+      a?.state === "ready" && (a.actions || []).includes("configure") ?
+        el("div", {}, button("Change access", async () => go("apps", { configure: id }), "linkish", { "aria-label": "Change access for " + a.name })) : null);
+  });
+  const label = value => MODE_TEXT[value] || ({ none: "None", unknown: "Unknown" }[value]) || "Unknown";
+  const rows = w.resources.filter(r => r.kind === "folder" || r.kind === "model").map(r =>
+    el("tr", {}, el("th", { scope: "row" }, r.label + " [" + r.sensitivity + "]"), ids.map(id => {
+      const c = w.matrix[id][r.id];
+      const desired = c?.desired || "none", observed = c?.observed || "unknown";
+      if (desired === observed && observed !== "unknown" && !c?.drift) return el("td", {}, label(desired));
+      return el("td", {}, el("div", {}, "Desired: " + label(desired)), el("div", {}, "Observed: " + label(observed)),
+        badge(observed === "unknown" ? "Access unverified" : "Access differs", observed === "unknown" ? "warn" : "bad"));
+    })));
+  card.append(el("div", { class: "table-wrap" }, el("table", {},
+    el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Folder / model"), headers)), el("tbody", {}, rows))));
+  return card;
+}
+
+function folderCard() {
+  const card = el("section", { class: "card" }, el("h3", {}, "Add a folder"));
+  const form = el("form", {});
+  const mode = el("select", {}, el("option", { value: "create" }, "Create a new folder"), el("option", { value: "existing" }, "Use an existing folder"));
+  const label = el("input", { type: "text", required: true });
+  const path = el("input", { type: "text", placeholder: "/absolute/path/to/folder" });
+  const pathField = field("Absolute folder path", path, "Open the folder in your file manager, then copy its full path from the address bar or folder properties.");
+  pathField.hidden = true;
+  const sensitivity = el("select", {}, el("option", { value: "normal" }, "Normal"), el("option", { value: "private" }, "Private"),
+    el("option", { value: "public" }, "Public"));
+  let previous = mode.value;
+  const labels = { create: "", existing: "" };
+  mode.addEventListener("change", () => {
+    labels[previous] = label.value;
+    previous = mode.value;
+    const existing = mode.value === "existing";
+    pathField.hidden = !existing;
+    path.required = existing;
+    label.value = labels[previous];
+    if (existing && !label.value) path.dispatchEvent(new Event("input"));
+  });
+  suggestLabel(label, path, pathLabel);
+  const submit = el("button", { type: "submit" }, "Add folder");
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    withBusy(submit, async () => {
+      const existing = mode.value === "existing";
+      const location = existing ? path.value.trim() : "";
+      const name = label.value.trim();
+      if (!name || (existing && !location)) {
+        await act(form, () => { throw new Error("Enter a label and, for an existing folder, its full path."); });
+        return;
+      }
+      const r = await act(form, () => api("POST", "/resources/folders", { label: name, path: location, sensitivity: sensitivity.value }), "Folder added.");
+      if (r && card.isConnected) await pageWorkspace();
+    });
+  });
+  form.append(field("Folder option", mode), pathField, field("Label", label),
+    field("Classification", sensitivity, "Normal and Public use regular app access rules. Use Public for public material. Private folders are restricted to eligible private access, including when copied."), submit);
+  card.append(form);
+  return card;
+}
+
+function modelCard() {
+  const card = el("section", { class: "card" }, el("h3", {}, "Models"));
+  const form = el("form", {});
+  const path = el("input", { type: "text", placeholder: "/absolute/path/to/model", required: true });
+  const submit = el("button", { type: "submit" }, "Add existing model file (no copy)");
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    withBusy(submit, async () => {
+      const r = await act(form, () => api("POST", "/models/import", { path: path.value.trim(), copy: false }), "Model registered.");
+      if (r && card.isConnected) await pageWorkspace();
+    });
+  });
+  form.append(field("Absolute model file path", path, "Copy the file's full path from your file manager. ATL registers the existing file read-only and shows GGUF metadata when available."), submit);
+  card.append(form, button("Install a local model server", async () => go("discover", { category: "Local inference" }), "linkish"),
+    el("p", { class: "muted" }, "When ATL has verified the server's API, select it in Settings to connect a Local AI provider."));
+  return card;
+}
+
+function storageCard(w) {
+  const eng = w.engine || {}, capacity = w.capacity || {};
+  const images = w.image_usage || [], models = w.models || [];
+  const measured = n => bytes(Number.isFinite(n) && n >= 0 ? n : null);
+  const imgName = i => i.repository && i.repository !== "<none>" ? i.repository + (i.tag && i.tag !== "<none>" ? ":" + i.tag : "") : i.id || "Unnamed image";
+  const engine = eng.reachable ? status("Docker Engine " + eng.server_version + " (" + eng.os + "/" + eng.arch + "), " + (eng.local ? "local" : "remote"), "ok")
+    : status("Engine not reachable", "bad");
+  const layerTable = el("div", { class: "table-wrap" }, el("table", {},
+    el("tr", {}, ["Image", "Size", "Shared", "Unique"].map(h => el("th", { scope: "col" }, h))),
+    images.map(i => el("tr", {}, el("td", {}, imgName(i)), el("td", {}, measured(i.size)), el("td", {}, measured(i.shared_size)), el("td", {}, measured(i.unique_size))))));
+  return el("section", { class: "card" }, el("h3", {}, "Storage"),
+    el("p", {}, "Free space on the ATL data filesystem (inside the guest on WSL): ", el("strong", {}, measured(capacity.guest_total_bytes > 0 ? capacity.guest_free_bytes : null))),
+    el("div", { class: "grid" },
+      el("div", {}, el("h4", {}, "Model files"), el("ul", {}, models.map(m =>
+        el("li", {}, m.path, " · " + measured(m.size_bytes), m.architecture ? " · " + m.architecture : "", m.quantisation ? " · " + m.quantisation : ""))),
+      models.length ? null : el("p", { class: "muted" }, "No measured model files.")),
+      el("div", {}, el("h4", {}, "Container images"), w.image_usage_error ? status(w.image_usage_error, "warn") : null,
+        images.length ? el("ul", {}, images.map(i => el("li", {}, imgName(i) + " · " + measured(i.size))))
+          : el("p", { class: "muted" }, w.image_usage_error || !eng.reachable ? "Unknown" : "No images reported."))),
+    images.length ? details("image-layers", "Shared and unique image layers", false, layerTable) : null,
+    details("storage-engine", "Engine and capacity details", false, engine,
+      el("p", {}, "Total ATL data filesystem: " + measured(capacity.guest_total_bytes > 0 ? capacity.guest_total_bytes : null)),
+      capacity.host_note ? el("p", {}, "Windows drive free space: " + measured(capacity.host_free_bytes > 0 ? capacity.host_free_bytes : null) + ". " + capacity.host_note) : null, el("p", {}, w.note)));
 }
 // Web Research (amendment §5): one approval path for MCP calls and this
 // panel. Nothing leaves this computer until you approve the exact text or
@@ -1358,29 +1605,91 @@ async function researchCard() {
 }
 
 function transferCard(folders) {
-  const box = el("section", { class: "card" }, el("h3", {}, "Copy files between folders"));
-  const opt = () => folders.map(f => el("option", { value: f.id }, f.label + " [" + f.sensitivity + "]"));
-  const src = el("select", {}, opt()), dst = el("select", {}, opt());
-  const files = el("div");
-  const load = el("button", { type: "button" }, "List files");
-  load.addEventListener("click", async () => {
-    const fs = await act(box, () => api("GET", "/folders/" + src.value + "/files"), "Files listed.");
-    if (fs) setKids(files, ...fs.map(f => el("label", { class: "check" }, el("input", { type: "checkbox", value: f.path }), f.path + " (" + bytes(f.bytes) + ")")));
-  });
-  const prev = el("button", { type: "button", class: "primary" }, "Preview copy");
-  prev.addEventListener("click", async () => {
-    const sel = [...files.querySelectorAll("input:checked")].map(c => c.value);
-    const p = await act(box, () => api("POST", "/transfers/preview", { source_resource: src.value, dest_resource: dst.value, files: sel }), "Review the copy.");
-    if (!p) return;
-    dialog("Copy " + p.items.length + " file(s) to " + p.dest_label + "?", [
+  const box = el("section", { class: "card", id: "file-copy" }, el("h3", {}, "Copy files between folders"));
+  const picker = text => el("select", {}, el("option", { value: "" }, text),
+    folders.map(f => el("option", { value: f.id }, f.label + " [" + f.sensitivity + "]")));
+  const src = picker("Choose source folder"), dst = picker("Choose destination folder");
+  const files = el("div"), review = el("div", { "aria-live": "polite" });
+  let listVersion = 0, selectionVersion = 0, copying = false;
+  const filesSelected = () => [...files.querySelectorAll("input:checked")].map(c => c.value);
+  const current = token => box.isConnected && token === selectionVersion;
+  const valid = () => src.value && dst.value && src.value !== dst.value && filesSelected().length > 0;
+  function invalidate() {
+    selectionVersion++;
+    setKids(review);
+    prev._sync();
+  }
+  async function listFiles() {
+    const mine = ++listVersion;
+    const id = src.value;
+    setKids(files, id ? status("Listing files…") : null);
+    invalidate();
+    load._sync();
+    if (!id) return;
+    try {
+      const fs = await api("GET", "/folders/" + encodeURIComponent(id) + "/files");
+      if (!box.isConnected || mine !== listVersion) return;
+      setKids(files, ...(fs || []).map(f => el("label", { class: "check" },
+        el("input", { type: "checkbox", value: f.path }), f.path + " (" + bytes(f.bytes) + ")")),
+      fs?.length ? null : el("p", {}, "No files in this folder."));
+    } catch (e) {
+      if (box.isConnected && mine === listVersion) setKids(files, status("Could not list files: " + e.message + " Use Refresh list to try again.", "bad"));
+    }
+  }
+  const load = button("Refresh list", listFiles);
+  load._sync = () => { load.disabled = !!load.dataset.busy || !src.value || copying; };
+
+  const prev = button("Preview", async () => {
+    if (!valid() || copying) return;
+    const token = ++selectionVersion;
+    const body = { source_resource: src.value, dest_resource: dst.value, files: filesSelected() };
+    setKids(review, status("Preparing preview…"));
+    try {
+      const p = await api("POST", "/transfers/preview", body);
+      if (!current(token)) return;
+      showPreview(p, token);
+    } catch (e) {
+      if (current(token)) setKids(review, status(e.message + " Review your selections and choose Preview to try again.", "bad"));
+    }
+  }, "primary");
+  prev._sync = () => { prev.disabled = !!prev.dataset.busy || copying || !valid(); };
+
+  function showPreview(p, token) {
+    const copy = button("Copy", async () => {
+      if (!current(token) || copying) return;
+      copying = true;
+      const controls = [src, dst, ...files.querySelectorAll("input")];
+      controls.forEach(control => { control.disabled = true; });
+      prev._sync();
+      load._sync();
+      setKids(review, status("Copying the reviewed files…"));
+      try {
+        await api("POST", "/transfers/" + encodeURIComponent(p.id) + "/confirm", { digest: p.digest });
+        if (current(token)) setKids(review, status("Copied.", "ok"));
+      } catch (e) {
+        if (current(token)) setKids(review, status(e.message + " Choose Preview again before copying.", "bad"));
+      } finally {
+        copying = false;
+        controls.forEach(control => { control.disabled = false; });
+        prev._sync();
+        load._sync();
+      }
+    }, "primary");
+    setKids(review, el("section", { class: "transfer-review" }, el("h4", {}, "Review file copy"),
       p.private ? status("Private source: only private folders read by verified private apps can receive it.", "warn") : null,
-      el("p", {}, "From " + p.source_label + " · " + bytes(p.total_bytes)),
+      el("p", {}, "From " + p.source_label + " to " + p.dest_label + " · " + bytes(p.total_bytes)),
       el("ul", {}, p.items.map(i => el("li", {}, i.source + " → " + i.dest + (i.renamed ? " (renamed; existing file preserved)" : "")))),
-      el("p", {}, "Recipients: " + (p.recipients.length ? p.recipients.map(r => r.app_id + " (" + r.mode + (r.cloud_capable ? ", cloud-capable" : "") + ")").join(", ") : "none")),
-      el("p", { class: "muted" }, "Expires " + p.expires_at + ". Changed files or recipients require a fresh preview.")],
-      [{ label: "Copy", kind: "primary", run: () => act(box, () => api("POST", "/transfers/" + p.id + "/confirm", { digest: p.digest }), "Copied.") }]);
-  });
-  box.append(field("From", src), load, files, field("To", dst), prev);
+      el("p", {}, "Recipients: " + ((p.recipients || []).map(r => r.app_id + " (" + r.mode + (r.cloud_capable ? ", cloud-capable" : "") + ")").join(", ") || "none")),
+      p.collision_note ? el("p", {}, p.collision_note) : null,
+      el("p", { class: "muted" }, "Expires " + p.expires_at + ". Changed files or recipients require a fresh preview."),
+      el("div", { class: "row" }, copy, button("Cancel preview", async () => { invalidate(); prev.focus(); }))));
+  }
+  src.addEventListener("change", listFiles);
+  dst.addEventListener("change", invalidate);
+  files.addEventListener("change", invalidate);
+  load._sync();
+  prev._sync();
+  box.append(field("From", src), load, files, field("To", dst), prev, review);
   return box;
 }
 
@@ -1399,7 +1708,7 @@ async function pageSettings() {
   eps = state.resources.filter(r => r.kind === "endpoint");
   const resume = state.resumeRoute; state.resumeRoute = null;
   const connect = connectProvider(routes, eps, s, resume);
-  const rest = [await privateSetupCard(), policyCard(s), await evidenceCard(routes)];
+  const rest = [await privateSetupCard(), policyCard(s), diagnosticsCard(), await evidenceCard(routes)];
   if (!alive(g)) return;
   setKids(m, el("h2", {}, "Settings"), el("h3", {}, "AI providers"),
     el("p", { class: "muted" }, "The installation assistant and each app use providers you connect here. Nothing falls back to another provider. Turning a provider off blocks its AI work at once; Start, Stop and Uninstall keep working."),
@@ -1670,15 +1979,23 @@ async function privateSetupCard() {
 }
 
 function policyCard(s) {
-  const c = el("section", { class: "card" }, el("h3", {}, "Policy and research"));
+  const c = details("policy-research", "Policy and research", false, el("p", { class: "muted" },
+    "Optional technical settings for the installation assistant's app lookup. Private Web Research has its own review in Workspace."));
+  c.className = "card";
   const sub = el("input", { type: "checkbox", checked: s["policy.subscription_only"] === "true" });
   const search = el("input", { type: "checkbox", checked: s["search.enabled"] === "true" });
   const dest = el("input", { type: "text", value: s["search.destinations"] || "", placeholder: "host:443 of the search provider used by OpenClaw" });
   const note = el("input", { type: "text", value: s["search.billing_note"] || "", placeholder: "Search provider and billing" });
   c.append(el("label", { class: "check" }, sub, "Require known billing for the installer (blocks indeterminate subscription billing)"),
     el("label", { class: "check" }, search, "Enable the single OpenClaw web-search route for name-only lookup"), field("Search destinations", dest), field("Search provider and billing (shown to you)", note),
-    el("button", { type: "button", onclick: () => act(c, () => api("POST", "/settings", { "policy.subscription_only": String(sub.checked), "search.enabled": String(search.checked), "search.destinations": dest.value, "search.billing_note": note.value }), "Saved.") }, "Save"),
-    el("button", { type: "button", onclick: () => window.open("/api/v1/diagnostics", "_blank", "noopener") }, "Export redacted diagnostics"));
+    button("Save", () => act(c, () => api("POST", "/settings", { "policy.subscription_only": String(sub.checked), "search.enabled": String(search.checked), "search.destinations": dest.value, "search.billing_note": note.value }), "Saved.")));
+  return c;
+}
+
+function diagnosticsCard() {
+  const c = details("diagnostics", "Diagnostics", false,
+    button("Export redacted diagnostics", async () => window.open("/api/v1/diagnostics", "_blank", "noopener")));
+  c.className = "card";
   return c;
 }
 
@@ -1686,19 +2003,19 @@ function policyCard(s) {
 // configuration (spec v1.4 §9): checks describe the named app.
 async function evidenceCard(routes) {
   const apps = (await api("GET", "/apps").catch(() => [])).filter(a => a.management_kind === "managed" && a.state === "ready");
-  const c = el("section", { class: "card" }, el("h3", {}, "Run qualification"),
+  const c = details("qualification", "Qualification", false,
     el("p", { class: "muted" }, "Name the app you tested. Checks describe that app's requested features and observed results; accelerator checks apply only if it holds a device grant. Observations are bound to the app's runtime or route and to this candidate."));
+  c.className = "card";
   const app = el("select", {}, el("option", { value: "" }, "(no app tested yet)"), apps.map(a => el("option", { value: a.id }, a.name + " · " + a.id)));
   const adapter = el("select", {}, el("option", { value: "" }, "None (acceleration unverified)"), el("option", { value: "llama.cpp" }, "llama.cpp server log"));
   const archive = el("input", { type: "text", placeholder: "optional: path to the downloaded archive" });
   const out = el("div");
-  const run = el("button", { type: "button", class: "primary" }, "Collect evidence");
-  run.addEventListener("click", async () => {
+  const run = button("Run qualification", async () => {
     const r = await act(c, () => api("POST", "/qualification/run", { app_id: app.value, accelerator_adapter: adapter.value, archive_path: archive.value }), "Evidence updated.");
     if (!r) return;
     setKids(out, el("div", { class: "table-wrap" }, el("table", {}, el("tr", {}, el("th", {}, "Check"), el("th", {}, "Outcome"), el("th", {}, "Observed")),
       r.checks.map(k => el("tr", {}, el("td", {}, k.title + (k.manual ? " (manual)" : "")), el("td", {}, badge(k.outcome, { pass: "ok", fail: "bad", blocked: "warn" }[k.outcome] || "")), el("td", {}, k.observed || ""))))));
-  });
+  }, "primary");
   const ids = [["app_feature_used", "app"], ["private_native_interface", "app"], ["private_to_cloud_denied", ""], ["private_installer_local_only", ""], ["accelerated_use_observed", "app"], ["persistent_login", "route"]];
   const sel = el("select", {}, ids.map(([i]) => el("option", { value: i }, i)));
   const route = el("select", {}, routes.map(r => el("option", { value: r.id }, r.label)));
@@ -1707,7 +2024,7 @@ async function evidenceCard(routes) {
   c.append(field("Tested app", app), field("Accelerator evidence adapter", adapter), field("Archive", archive), el("div", { class: "row" }, run,
     el("button", { type: "button", onclick: () => window.open("/api/v1/qualification/report", "_blank", "noopener") }, "Download report")),
     el("h3", {}, "Record a manual observation"), el("div", { class: "row" }, sel, field("Route (for sign-in checks)", route), note,
-      el("button", { type: "button", onclick: () => obs("pass") }, "Passed"), el("button", { type: "button", class: "danger", onclick: () => obs("fail") }, "Failed")), out);
+      button("Passed", () => obs("pass")), button("Failed", () => obs("fail"), "danger")), out);
   return c;
 }
 

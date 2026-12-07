@@ -51,7 +51,7 @@ Development-only browser checks (fixture data; illustrations, not live evidence)
 
 ```bash
 ATL_UI_SCENARIO=lab ATL_UI_URLFILE=/tmp/ui.url ATL_UI_STOPFILE=/tmp/ui.stop \
-  go test -tags uifixture -run TestUIFixture -timeout 0 ./internal/atl &   # scenarios: lab, setup, planned, down
+  go test -tags uifixture -run TestUIFixture -timeout 0 ./internal/atl &   # scenarios: lab, followup, setup, planned, down
 node scripts/ui-check.mjs /tmp/ui.url lab /tmp/ui-shots              # same scenario name; touch /tmp/ui.stop to end
 ```
 

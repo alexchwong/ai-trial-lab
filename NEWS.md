@@ -33,3 +33,7 @@
 - Plan review shows authorised spend, exact access, each check's probe and any private-mode switch.
 - First launch prepares the OpenClaw download only when you press Review required download.
 - App cards show state-sensitive actions; progress follows actual server state and refreshes the list.
+- Discover adds category and use-case filters, with separate shortcut and existing-app registration.
+- Workspace simplifies folder and model registration, shows measured storage and links access review to Configure.
+- File copies list sources automatically and clear the review when selections change.
+- My apps guides personal assistant creation; Settings groups policy and research, diagnostics and qualification.

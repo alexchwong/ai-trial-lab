@@ -5,8 +5,8 @@
 //   node scripts/ui-check.mjs <sign-in-url-file> <scenario> <out-dir>
 //
 // Scenarios run against the uifixture server (internal/atl/uifixture_test.go):
-//   lab (seeded lab), setup (fresh, not started), planned (stored unqualified plan), down (engine unreachable).
-// Adapted from PR #3 for UX spec v1.3 Pass 1; check names carry the acceptance IDs.
+//   lab (seeded lab), followup (seeded lab with Pass 2 checks), setup (fresh, not started), planned (stored unqualified plan), down (engine unreachable).
+// Adapted from PR #3 for UX spec v1.3; check names carry the acceptance IDs or sections.
 // Screenshots are fixture-backed illustrations, not live evidence.
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
@@ -454,7 +454,7 @@ async function runLab() {
   await sleep(300);
   check("A23 B1 Cancel sends zero test requests", (await posts(`/check$/`)).length === 0);
   check("A03 Claude: experimental and known-billing warning kept", (await evaluate(`document.querySelector("main").textContent`)).includes("Your known-billing policy blocks this provider"));
-  check("A18 policy, diagnostics and qualification controls reachable", await evaluate(`["Export redacted diagnostics", "Collect evidence", "Save"].every(t => [...document.querySelectorAll("button")].some(b => b.textContent === t))`));
+  check("A18 policy, diagnostics and qualification controls reachable", await evaluate(`["Export redacted diagnostics", "Run qualification", "Save"].every(t => [...document.querySelectorAll("button")].some(b => b.textContent === t))`));
   check("A21 display setup: nothing prepared on navigation", (await calls(`/display\\/plan|bootstrap\\/plan/.test(c.u)`)).length === 0);
 
   // A12 Stop follows actual state; deterministic lifecycle with every provider off.
@@ -493,26 +493,148 @@ async function runLab() {
   await waitFor(`document.getElementById("dialog").open`);
   check("A13/A17 Unregister affects only the registration", (await evaluate(`document.getElementById("dialog").textContent`)).includes("removes only this registration"));
   await evaluate(`document.getElementById("dialog").close()`);
-  check("A17 personal assistant controls preserved", (await evaluate(`document.querySelector("main").textContent`)).includes("Create personal OpenClaw"));
+  check("A17 personal assistant controls preserved", (await evaluate(`document.querySelector("main").textContent`)).includes("Add personal assistant"));
 
   // A14, A15, A22 Workspace preservation.
   await nav("Workspace");
-  await waitFor(`document.body.textContent.includes("Copy files between folders")`);
+  await waitFor(`!!document.getElementById("file-copy")`);
   const ws = await evaluate(`document.querySelector("main").textContent`);
-  check("A14 folder/model registration and access matrix present", ws.includes("Add a named folder") && ws.includes("Folder-by-app access") && ws.includes("Models"));
+  check("A14 folder/model registration and access matrix present", ws.includes("Add a folder") && ws.includes("Folder-by-app access") && ws.includes("Models"));
   check("A22 Web Research: search disabled shows its reason; nothing selected by default", ws.includes("Search is disabled"));
-  const tsel = `[...document.querySelectorAll("main section")].find(s => s.textContent.includes("Copy files between folders"))`;
-  await evaluate(`window.__calls = []; (() => { const s = ${tsel}.querySelectorAll("select"); s[0].value = s[0].options[0].value; s[1].value = s[1].options[1].value; })()`);
-  await evaluate(`[...${tsel}.querySelectorAll("button")].find(b => b.textContent === "List files").click()`);
+  const tsel = 'document.getElementById("file-copy")';
+  await evaluate(`window.__calls = []; (() => { const s = ${tsel}.querySelectorAll("select"); s[0].value = s[0].options[1].value; s[1].value = s[1].options[2].value; s[0].dispatchEvent(new Event("change")); })()`);
   await waitFor(`${tsel}.querySelectorAll("input[type=checkbox]").length > 0`);
-  await evaluate(`${tsel}.querySelector("input[type=checkbox]").click(); [...${tsel}.querySelectorAll("button")].find(b => b.textContent === "Preview copy").click()`);
-  await waitFor(`document.getElementById("dialog").open`);
-  check("A15 explicit preview shows files and recipients before any copy", (await posts(`/confirm$/`)).length === 0 && (await evaluate(`document.getElementById("dialog").textContent`)).includes("Recipients"));
-  await evaluate(`[...document.querySelectorAll("#dialog-actions button")].find(b => b.textContent === "Copy").click()`);
+  await evaluate(`${tsel}.querySelector("input[type=checkbox]").click()`);
+  await click("Preview", "#file-copy");
+  await waitFor(`!!${tsel}.querySelector(".transfer-review")`);
+  check("A15 explicit preview shows files and recipients before any copy", (await posts(`/confirm$/`)).length === 0 && (await evaluate(`${tsel}.querySelector(".transfer-review")?.textContent`)).includes("Recipients"));
+  await click("Copy", "#file-copy");
   await waitFor(`${tsel}.textContent.includes("Copied.")`);
   const cf = (await posts(`/confirm$/`))[0];
   check("A15 Copy binds the preview ID and digest", cf && /transfers\/[^/]+\/confirm$/.test(cf.u) && JSON.parse(cf.b).digest, cf);
   await viewport(375); await overflow("Workspace end 375"); await viewport(1280);
+}
+
+async function runFollowup() {
+  await signIn();
+  const fieldFor = (label, within = "main") => `[...document.querySelectorAll(${JSON.stringify(within + " label[for]")})].find(l => l.textContent === ${JSON.stringify(label)}).control`;
+  const change = (field, value) => evaluate(`(() => { const e = ${field}; e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event("input", { bubbles: true })); e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+  const pickFolder = (label, name) => evaluate(`(() => { const e = ${fieldFor(label, "#file-copy")}; const o = [...e.options].find(o => o.textContent.startsWith(${JSON.stringify(name + " [")})); e.value = o.value; e.dispatchEvent(new Event("change", { bubbles: true })); return o.value; })()`);
+  const pickFile = name => evaluate(`document.querySelector(${JSON.stringify('#file-copy input[value="' + name + '"]')}).click()`);
+  const preview = () => click("Preview", "#file-copy");
+  const review = 'document.querySelector("#file-copy .transfer-review")';
+  const select = name => evaluate(`(() => { const e = document.querySelector("#dialog select"); e.value = [...e.options].find(o => o.textContent.startsWith(${JSON.stringify(name + " —")})).value; e.dispatchEvent(new Event("change")); })()`);
+
+  await nav("Discover");
+  const category = fieldFor("Category"), use = fieldFor("Use case");
+  await waitFor(`${category}.options.length > 1`);
+  await change(category, "Local inference");
+  const entries = await evaluate(`[...document.querySelectorAll(".grid h3")].map(e => e.parentNode.textContent)`);
+  check("§5.1 category filter shows only matching suggestions and keeps verification status", entries.length > 0 && entries.every(t => t.includes("Local inference") && /link (verified|not yet verified)/.test(t)));
+  const useCase = await evaluate(`[...document.querySelectorAll(".grid .card > .muted")].find(e => e.textContent.startsWith("Use cases:")).textContent.slice(11).split(", ")[0]`);
+  await change(use, useCase);
+  check("§5.1 use-case filter combines with the category", await evaluate(`[...document.querySelectorAll(".grid h3")].length > 0 && [...document.querySelectorAll(".grid h3")].every(e => e.parentNode.textContent.includes(${JSON.stringify(useCase)}))`));
+  await type('input[type="search"]', "zzz no such fixture entry");
+  check("§5.1 search combines with the filters", await evaluate(`document.querySelector("main").textContent.includes("No suggestions match")`));
+  await click("Add website shortcut");
+  await type('#register-shortcut input[type="url"]', "https://example.com/guide");
+  check("§5.5 shortcut derives the hostname and hides launcher fields", await evaluate(`${fieldFor("Label", "#register-shortcut")}.value === "example.com" && !document.querySelector('#register-shortcut select')`));
+  await click("Add shortcut");
+  const shortcut = (await posts(/\/apps\/register$/)).at(-1);
+  check("§5.5 shortcut uses the existing registration API", shortcut && JSON.parse(shortcut.b).kind === "shortcut" && JSON.parse(shortcut.b).launcher === "");
+  await click("Register existing app");
+  await change(fieldFor("Absolute launcher path"), "/example/FixtureLauncher");
+  check("§5.5 external app derives the launcher label", await evaluate(`${fieldFor("Label", "#register-external")}.value === "FixtureLauncher"`));
+  await change(fieldFor("How do you open it?"), "url");
+  check("§5.5 external endpoint mode replaces the launcher field", await evaluate(`!!${fieldFor("Web address or local endpoint")}`));
+  await shot("pass2-discover");
+
+  await nav("Workspace");
+  await waitFor(`!!document.getElementById("file-copy")`);
+  const folderMode = fieldFor("Folder option"), folderPath = fieldFor("Absolute folder path");
+  await change(folderMode, "existing");
+  await change(folderPath, "/example/Reviewed folder/");
+  check("§5.1 existing path supplies an editable folder label", await evaluate(`${fieldFor("Label")}.value === "Reviewed folder"`));
+  await change(fieldFor("Classification"), "private");
+  await change(folderMode, "create");
+  await change(fieldFor("Label"), "Pass 2 disposable folder");
+  await click("Add folder");
+  const folder = (await posts(/\/resources\/folders$/)).at(-1);
+  const folderBody = folder && JSON.parse(folder.b);
+  check("§5.1 create sends empty path and preserves explicit private classification", folderBody?.path === "" && folderBody?.sensitivity === "private");
+  await waitFor(`!!document.getElementById("file-copy")`);
+  check("§5.4 storage lists measurements and keeps layer details expandable", await evaluate(`document.querySelector("main").textContent.includes("Free space on the ATL data filesystem") && document.querySelector("main").textContent.includes("Container images")`));
+  check("§5.2 matrix keeps unknown observation distinct from none", await evaluate(`(() => {
+    const c = accessCard({ matrix: { a: {}, b: { f: { desired: "read", observed: "read" } } }, resources: [{ id: "f", kind: "folder", label: "Sample" }] }, []);
+    return c.querySelector("td").textContent.includes("Observed: Unknown") && c.querySelectorAll("td")[1].textContent === "read only";
+  })()`));
+  await click("Change access", '#app-access th:has(button[aria-label="Change access for Whoami"])');
+  check("§5.2 Change access opens Configure with committed access preselected and no mutation", await waitFor(`[...document.querySelectorAll(".request-access input:checked")].some(e => e.parentElement.textContent.includes("Inbox"))`) &&
+    (await posts(/\/operations$/)).length === 0);
+  await nav("Workspace");
+  await click("Install a local model server");
+  check("§5.1 local server shortcut opens the Local inference filter", await waitFor(`${category}.value === "Local inference"`));
+
+  await nav("Workspace");
+  await waitFor(`!!document.getElementById("file-copy")`);
+  await evaluate(`window.__calls = []`);
+  check("§5.3 no preview or listing on arrival", (await calls(/folders|transfers/.toString() + ".test(c.u)")).length === 0);
+  await pickFolder("From", "Inbox");
+  await pickFolder("To", "Outbox");
+  check("§5.3 source selection automatically lists files; refresh remains available", await waitFor(`!!document.querySelector('#file-copy input[value="sample.pdf"]')`) &&
+    (await evaluate(`document.querySelector("#file-copy").textContent`)).includes("Refresh list"));
+  await pickFile("sample.pdf");
+  await preview();
+  check("§5.3 preview discloses recipients and does not copy", await waitFor(`!!${review}`) &&
+    (await evaluate(`${review}.textContent`)).includes("Recipients") && (await posts(/\/confirm$/)).length === 0);
+  await viewport(375); await overflow("Workspace with inline review at 375"); await shot("pass2-transfer-375");
+  await viewport(1280);
+  await pickFolder("To", "Private notes");
+  check("§5.3 destination change immediately discards the review", await evaluate(`!${review}`));
+  await pickFolder("To", "Outbox");
+  await evaluate(`window.__fake = { m: "POST", u: "/transfers/preview$", delay: 650, once: true }; [...document.querySelectorAll("#file-copy button")].find(b => b.textContent === "Preview").click()`);
+  await pickFolder("To", "Private notes");
+  await pickFolder("To", "Outbox");
+  await sleep(850);
+  check("§5.3 delayed review is discarded even after returning to the same selection", await evaluate(`!${review}`));
+  await preview();
+  await waitFor(`!!${review}`);
+  await click("Copy", "#file-copy");
+  const confirm = (await posts(/\/transfers\/[^/]+\/confirm$/)).at(-1);
+  check("§5.3 confirmation sends only the reviewed ID and digest", !!confirm && typeof JSON.parse(confirm.b).digest === "string" &&
+    Object.keys(JSON.parse(confirm.b)).length === 1 && await waitFor(`document.querySelector("#file-copy").textContent.includes("Copied.")`));
+  await pickFolder("From", "Private notes");
+  await waitFor(`!!document.querySelector('#file-copy input[value="secret.txt"]')`);
+  await pickFile("secret.txt");
+  await preview();
+  check("§5.3 private-to-normal refusal exposes the error and offers no Copy", await waitFor(`!!document.querySelector("#file-copy [role=alert]")`) && await evaluate(`!${review}`));
+
+  await nav("Settings");
+  await click("Policy and research");
+  await click("Diagnostics");
+  await click("Qualification");
+  check("§5.4 technical settings and qualification controls remain reachable",
+    await evaluate(`["Save", "Export redacted diagnostics", "Run qualification", "Download report"].every(t => [...document.querySelectorAll("button")].some(b => b.offsetParent !== null && b.textContent === t))`));
+  await viewport(375); await overflow("Settings with secondary sections open at 375"); await viewport(1280);
+  await shot("pass2-settings");
+
+  const paidRoutes = (await apiJSON("GET", "/routes")).body.map(r => r.kind === "openrouter" ? { ...r, enabled: true } : r);
+  await evaluate(`window.__fake = { m: "GET", u: "/routes$", status: 200, body: ${JSON.stringify(JSON.stringify(paidRoutes))}, once: true }`);
+  await nav("My apps");
+  await click("Add personal assistant");
+  check("§5.5 assistant creation requires an explicit provider selection", await evaluate(`!document.querySelector("#dialog select").value && document.querySelector("#dialog-actions button").disabled`));
+  await select("OpenRouter");
+  check("§5.5 paid personal provider requires separate acknowledgement and shows its cap", await evaluate(`document.querySelector("#dialog input[type=checkbox]") && document.querySelector("#dialog-actions button").disabled && document.getElementById("dialog").textContent.includes("Provider cap")`));
+  await select("ChatGPT");
+  await evaluate(`window.__calls = []; window.__fake = { m: "POST", u: "/personal/configure$", status: 500, body: '{"reason":"simulated personal setup failure"}', once: true }`);
+  await click("Allow selected provider and create", "#dialog");
+  const ps = await posts(/\/consumers$|\/personal\/configure$/);
+  check("§5.5 scoped grant precedes creation and the dialog reports partial failure", ps.length === 2 && JSON.parse(ps[0].b).consumer === "personal" &&
+    JSON.parse(ps[1].b).approve_create === true && await waitFor(`document.getElementById("dialog").textContent.includes("personal assistant: allowed")`));
+  await shot("pass2-personal-partial");
+  await click("Cancel", "#dialog");
+  check("§5.5 closing partial setup does not retry", (await posts(/\/personal\/configure$/)).length === 1);
+  await viewport(375); await overflow("My apps at 375"); await viewport(1280);
 }
 
 async function runSetup() {
@@ -573,7 +695,9 @@ async function runSetup() {
 try {
   await connect();
   await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable");
-  if (scenario === "lab") await runLab(); else await runSetup();
+  if (scenario === "lab") await runLab();
+  else if (scenario === "followup") await runFollowup();
+  else await runSetup();
 } catch (e) {
   check("scenario completed", false, e.stack);
   try { await shot("error"); } catch (_) { /* ignore */ }

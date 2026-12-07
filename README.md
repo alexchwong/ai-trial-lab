@@ -23,9 +23,9 @@ The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.
 ## Pages
 
 - **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair and update apps; **Uninstall (keep data)**, **Uninstall** (also deletes the app's data), **Reinstall** and **Delete retained data**; open the installer conversation, review and approve plans, follow progress and cancel. These lifecycle actions work even when every model route is disabled. Private apps open in their own interface (see Private mode).
-- **Discover:** search suggestions or assess any app by name or URL. Register an existing app or an HTTPS shortcut.
-- **Workspace:** **Web Research** review panel, sandbox status, folder-by-app access (desired and observed), sizes, models, named folders and file copies (Preview → Confirm → Copy).
-- **Settings:** model routes, the **private installer** and isolated display setup, policy, the optional web-search route for name lookup, diagnostics export and **Run qualification** (evidence for a named app on your configuration).
+- **Discover:** search and filter suggestions by category and use case, or assess any app by name or URL. Use **Add website shortcut** or **Register existing app** for an app you already have.
+- **Workspace:** review **Web Research**, see storage measurements, add folders or register an existing model file. **Change access** opens Configure for a ready managed app. For file copies, choose the folders and files, then **Preview** and **Copy**.
+- **Settings:** model routes, the **private installer** and isolated display setup. Open **Policy and research** for optional name lookup, **Diagnostics** to export a redacted report, or **Qualification** to collect evidence for a named app.
 
 ## Uninstall, reinstall and delete
 

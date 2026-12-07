@@ -21,7 +21,7 @@ Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt` as amended by
 | Resources | `internal/resources` | Registry (folders, models, devices, endpoints, credentials, egress, loopback) and grants (proposed → provisional → committed → revoked); privacy rules. |
 | Routes | `internal/routes` | Four route kinds, preflight, evidence, caps and quota states, charges. |
 | Fetch | `internal/fetch` | Public HTTPS research fetch with address revalidation and limits. |
-| Transfers | `internal/transfer` | Preview → Confirm → Copy bound to content and recipient digests. |
+| Transfers | `internal/transfer`, Workspace in `web/static/app.js` | Source selection lists files. Any selection change clears the inline preview and discards late responses. Copy confirms the reviewed ID and digest; the service revalidates file contents and recipients. |
 | Reused 1.x | `sqlite`, `secrets`, `redact`, `registry`, `storage`, `models`, `host`, `hostact`, `config` | See `docs/STATUS.md` for provenance. |
 
 ## Operation states

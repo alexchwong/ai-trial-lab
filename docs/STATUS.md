@@ -140,5 +140,14 @@ build-tagged fixture (`internal/atl/uifixture_test.go`, `scripts/ui-check.mjs`):
 presentation and submitted request shape only, not provider, sandbox or engine behaviour. Live owner
 walkthrough (spec §6.2) and Gate A remain outstanding. No existing action lets the owner reach a
 candidate before it is ready, so mandatory interactive checks are always withheld from approval and a
-pending observation can only be recorded as not confirmed. The routine follow-up (spec §5) is not
-started.
+pending observation can only be recorded as not confirmed.
+
+## UX simplification v1.3, Pass 2 (7 December 2026)
+
+Based on `devel` at `800e097`. The §5 follow-up adds Discover filters, separate registration paths,
+Workspace folder/model onboarding, the Configure shortcut from the access matrix, measured storage,
+inline file-copy review, secondary Settings sections and guided personal assistant creation.
+The existing API, privacy limitations and qualification schema still apply. The development-only
+browser driver adds a `followup` scenario. JavaScript syntax, diff whitespace and synthetic UI logic
+checks passed. The Go gate and browser fixture runs were blocked in the implementation environment.
+Actual engine behavior, live provider use and Gate A remain open.

@@ -168,9 +168,44 @@ Results are plain text; **Import into the app** writes one into a private folder
 
 ## 5. Share a file
 
-In **Workspace → Copy files between folders**, list the source files, tick the ones to copy and press
-**Preview copy**. The preview names every file, the destination, every app that can read it and any
-renamed file (existing files are never overwritten). Confirm to copy exactly those bytes.
+In **Workspace → Copy files between folders**, choose **From** and ATL lists files in that folder.
+Use **Refresh list** to read the folder again. Tick the files, choose a different **To** folder
+and press **Preview**. Review the file names, any collision renames, destination, recipients
+and expiry, then press **Copy**. Changing a selection clears the review and requires a fresh
+preview. Existing files stay in place. A private source requires an eligible private destination
+and recipients. If access or the files change after review, ATL refuses the copy.
+
+## Folders, models and storage
+
+- **Workspace → Add a folder** offers **Create a new folder** in ATL's data area or **Use an existing
+  folder**. For an existing folder, copy the absolute path from your file manager and check the
+  editable suggested label and classification.
+- **Folder-by-app access** shows the permission once when desired and observed access agree.
+  If they differ or observation is unavailable, review both values. **Change access** opens the
+  existing Configure form for that managed app with its committed access selected. Submit and
+  review a plan to approve any changes.
+- **Models → Add existing model file (no copy)** registers the file read-only. **Storage** shows
+  measured free space, model and image sizes, and any available GGUF metadata. Open **Shared and
+  unique image layers** for the image breakdown. **Install a local model server** opens Discover's
+  **Local inference** category. Once ATL verifies the installed server's API, you can select it in
+  Settings when connecting a Local provider.
+
+## Discover filters, shortcuts and external apps
+
+Use **Category**, **Use case** and the search field together to narrow suggestions. Each card
+shows its official address and whether that link has been verified. A suggestion still needs assessment.
+Use **Add website shortcut** for an HTTPS page or **Register existing app** for an existing launcher
+or endpoint. Review the suggested label and edit it if needed. **Unregister…** only removes the
+entry from My apps. ATL does not manage the external app's runtime, credentials or privacy.
+
+## Personal assistant
+
+In **My apps → Add personal assistant**, choose an enabled AI provider. Review its billing and the
+separate OpenClaw state, network and loopback-only web interface. OpenRouter requires an extra billing
+acknowledgement. When you proceed, ATL allows the chosen provider for this assistant if needed and
+attempts creation. A failed attempt reports whether provider access was granted or creation was
+observed. After creation, the separate **Personal assistant** card shows its recorded provider when
+available and offers **Start and open**.
 
 ## Configure, repair and update
 
@@ -208,4 +243,6 @@ incomplete** with the remaining items; press **Retry cleanup**.
 
 - The failing step and its redacted error appear in the operation panel (**Execution steps**).
 - After a restart, interrupted work shows **Resume**, **Clean up** or **Retry** only when safe.
-- **Settings → Export redacted diagnostics** produces a report without credentials, prompts or private data.
+- **Settings → Diagnostics → Export redacted diagnostics** produces a report without credentials, prompts or private data.
+- Open **Settings → Qualification** to run qualification and record observations. **Policy and research**
+  holds the optional technical app-lookup settings. Private Web Research review is in Workspace.

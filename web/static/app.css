@@ -53,3 +53,6 @@ button.linkish { border:none; background:none; color:var(--accent); text-decorat
 dl { display:grid; grid-template-columns:minmax(120px,max-content) 1fr; gap:2px 12px; margin:6px 0; } dt { font-weight:600; grid-column:1; } dd { margin:0; min-width:0; overflow-wrap:anywhere; grid-column:2; }
 @media (max-width:600px) { dl { grid-template-columns:1fr; } dd { margin-bottom:6px; grid-column:1; } }
 details[data-k] > summary { margin:6px 0; }
+.row > .field, .grid > * { min-width:0; }
+.card, .transfer-review { overflow-wrap:anywhere; }
+.transfer-review { border:1px solid var(--line); border-radius:var(--radius); margin-top:12px; padding:10px; }
