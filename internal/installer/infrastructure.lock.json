@@ -35,6 +35,7 @@
   "installer_search_config": [
     {"path": "plugins.enabled", "value": true},
     {"path": "plugins.allow", "value": ["searxng"]},
+    {"path": "plugins.slots.memory", "value": "none"},
     {"path": "plugins.entries.searxng.enabled", "value": true},
     {"path": "plugins.entries.searxng.config.webSearch.baseUrl", "value": "http://atl-search:8080"},
     {"path": "tools.web.search.enabled", "value": true},
@@ -47,6 +48,7 @@
   "installer_search_off_config": [
     {"path": "plugins.enabled", "value": false},
     {"path": "plugins.allow", "value": []},
+    {"path": "plugins.slots.memory", "value": "none"},
     {"path": "plugins.entries.searxng.enabled", "value": false},
     {"path": "tools.web.search.enabled", "value": false},
     {"path": "tools.alsoAllow", "value": []}
