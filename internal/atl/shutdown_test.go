@@ -3,6 +3,7 @@ package atl
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -144,10 +145,14 @@ func TestServeDrainsQuitAndSignal(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("server did not drain")
 			}
+			// A closed listener refuses Accept. Dialing the freed port instead
+			// races with other tests that may be given the same port.
 			for _, listener := range []net.Listener{ln, ctl} {
-				if conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second); err == nil {
-					conn.Close()
-					t.Fatal("listener still reachable after shutdown")
+				if conn, err := listener.Accept(); !errors.Is(err, net.ErrClosed) {
+					if conn != nil {
+						conn.Close()
+					}
+					t.Fatalf("listener still open after shutdown: %v", err)
 				}
 			}
 		})

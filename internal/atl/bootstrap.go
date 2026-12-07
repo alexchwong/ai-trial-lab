@@ -212,6 +212,9 @@ func (l *Lab) observeBootstrap(ctx context.Context, rec *BootRecord) (state, rea
 			return "failed", "The approved search plugin differs from the version this build ships. Review setup to update it."
 		}
 		if _, err := l.OC.VerifySearchPlugin(ctx, c.ID, false); err != nil {
+			if errors.Is(err, installer.ErrSearchPolicyPending) {
+				return "degraded", "The new search setting is applied the next time the installation assistant is used, or review setup."
+			}
 			if errors.Is(err, installer.ErrPluginDrift) {
 				return "failed", "The search plugin's files differ from the approved version, so the installation assistant is blocked. Review setup to repair it."
 			}

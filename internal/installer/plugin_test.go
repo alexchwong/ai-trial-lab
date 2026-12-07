@@ -356,3 +356,35 @@ func TestOfflineStepRetriesOnlyStateMaintenance(t *testing.T) {
 		t.Fatalf("a non-maintenance failure was retried or accepted: %v (%d calls)", err, calls)
 	}
 }
+
+func TestStatusSeparatesPendingSearchSettingFromDrift(t *testing.T) {
+	lock, _ := LoadLock()
+	infra, _ := LoadInfraLock()
+	fe := testutil.NewFakeEngine()
+	on := true
+	applied := "off" // the installer was last configured with search off
+	report := func(ok bool) string {
+		r := map[string]any{"atl_plugin_verify": 1, "ok": ok, "files": infra.SearchPlugin.ArchiveFiles, "links": infra.SearchPlugin.InstalledLinks}
+		if !ok {
+			r["step"], r["reason"] = "config", "effective tools.web.search.enabled differs"
+		}
+		b, _ := json.Marshal(r)
+		return string(b)
+	}
+	fe.Exec = func(_ *testutil.FakeContainer, argv []string, _ []byte) (string, int) {
+		policy := argv[len(argv)-1]
+		offPolicy := strings.Contains(policy, `"tools.web.search.enabled","value":false`)
+		return report((applied == "off") == offPolicy), 0
+	}
+	fe.Containers["c"] = &testutil.FakeContainer{ID: "c", Name: "x", Running: true, Networks: []string{"atl_app_installer"}}
+	a := &Adapter{E: engine.Engine{R: fe}, Lock: lock, Infra: infra, SearchEnabled: func() bool { return on }}
+	a.SetSearchApproved(true)
+	if _, err := a.VerifySearchPlugin(context.Background(), "c", false); !errors.Is(err, ErrSearchPolicyPending) {
+		t.Fatalf("pending setting reported as %v", err)
+	}
+	applied = "neither"
+	fe.Exec = func(_ *testutil.FakeContainer, _ []string, _ []byte) (string, int) { return report(false), 0 }
+	if _, err := a.VerifySearchPlugin(context.Background(), "c", false); !errors.Is(err, ErrPluginDrift) {
+		t.Fatalf("policy matching neither approved state reported as %v", err)
+	}
+}

@@ -276,8 +276,26 @@ func (a *Adapter) VerifySearchPlugin(ctx context.Context, containerID string, fu
 	if err != nil || code != 0 {
 		return nil, errors.New("the search plugin could not be verified in the installation assistant")
 	}
-	return p.checkReport(out, want)
+	r, err := p.checkReport(out, want)
+	if err != nil && !full && r != nil && r.Step == "config" {
+		// The owner changed the search setting after the installer was last
+		// configured: the other approved policy is pending, not drift.
+		other := a.Infra.InstallerSearchConfig
+		if a.searchActive() {
+			other = a.Infra.InstallerSearchOffConfig
+		}
+		if out2, code2, err2 := a.E.Exec(cctx, containerID, p.verifyArgv(mode, other), nil); err2 == nil && code2 == 0 {
+			if _, err3 := p.checkReport(out2, nil); err3 == nil {
+				return r, ErrSearchPolicyPending
+			}
+		}
+	}
+	return r, err
 }
+
+// ErrSearchPolicyPending marks an installer still configured for the other
+// approved search state; it is reconfigured on its next use.
+var ErrSearchPolicyPending = errors.New("the installation assistant applies the new search setting on its next use")
 
 // ModelID returns the provider/model identifier for a route.
 func (a *Adapter) ModelID(kind, model string) string {
