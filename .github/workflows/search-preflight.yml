@@ -1,0 +1,40 @@
+name: SearXNG candidate preflight
+
+# Independent of the packaged OpenClaw and Phase 1 acceptance checks.
+on:
+  push:
+    branches: [devel]
+    paths:
+      - '.github/workflows/search-preflight.yml'
+      - 'integration/search_preflight_test.go'
+      - 'scripts/check-search-artifacts.py'
+
+permissions:
+  contents: read
+
+jobs:
+  candidate-probe:
+    name: SearXNG candidates (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Run the live candidate probe
+        env:
+          ATL_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(go env GOOS)/$(go env GOARCH)" = "linux/$ATL_ARCH"
+          go test -tags 'integration searchpreflight' -run '^TestSearchEngineCandidates$' -count=1 -v ./integration
