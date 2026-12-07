@@ -8,15 +8,18 @@
 package installer
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
@@ -361,6 +364,78 @@ func (a *Adapter) Interactive(ctx context.Context, inst Instance, argv []string)
 	defer cancel()
 	out, code, err := a.E.Exec(cctx, inst.Container, append(append([]string{}, a.Lock.CLIArgv...), argv...), nil)
 	return redact.String(string(out)), code, err
+}
+
+// InteractiveStream runs a sign-in argv like Interactive, but delivers each
+// output line (stdout and stderr, both drained, raw and unredacted) to
+// onLine while the command runs, so instructions can be shown before it
+// finishes. The caller must sanitise lines before showing or keeping them.
+// Without a streaming runner it falls back to Interactive (lines then
+// arrive only at the end). The returned text is redacted and bounded.
+func (a *Adapter) InteractiveStream(ctx context.Context, inst Instance, argv []string, onLine func(line string)) (string, int, error) {
+	if len(argv) == 0 {
+		return "", -1, errors.New("this route has no supported sign-in command in the pinned OpenClaw lock")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	stdout, stderr, wait, err := a.E.ExecOutput(cctx, inst.Container, append(append([]string{}, a.Lock.CLIArgv...), argv...))
+	if errors.Is(err, engine.ErrNoOutputStream) {
+		text, code, err := a.Interactive(ctx, inst, argv)
+		for _, ln := range strings.Split(text, "\n") {
+			onLine(ln)
+		}
+		return text, code, err
+	}
+	if err != nil {
+		return "", -1, err
+	}
+	var mu sync.Mutex
+	var kept strings.Builder
+	var wg sync.WaitGroup
+	for _, r := range []io.Reader{stdout, stderr} {
+		wg.Add(1)
+		go func(r io.Reader) {
+			defer wg.Done()
+			drainLines(r, 4096, func(line string) {
+				mu.Lock()
+				if kept.Len() < 64<<10 {
+					kept.WriteString(line + "\n")
+				}
+				mu.Unlock()
+				onLine(line)
+			})
+		}(r)
+	}
+	wg.Wait()
+	code, werr := wait()
+	return redact.String(kept.String()), code, werr
+}
+
+// drainLines reads r to EOF, calling fn for each line (lines longer than max
+// bytes are truncated, never left unread).
+func drainLines(r io.Reader, max int, fn func(string)) {
+	br := bufio.NewReaderSize(r, max)
+	var cur []byte
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if len(cur) < max {
+			room := max - len(cur)
+			if len(chunk) < room {
+				room = len(chunk)
+			}
+			cur = append(cur, chunk[:room]...)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if len(cur) > 0 || err == nil {
+			fn(strings.TrimRight(string(cur), "\r\n"))
+		}
+		cur = cur[:0]
+		if err != nil {
+			return
+		}
+	}
 }
 
 // Reply is the installer's structured answer.

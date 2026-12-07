@@ -31,7 +31,10 @@ type apiError struct {
 	Reason      string `json:"reason"`
 	Retryable   bool   `json:"retryable"`
 	OperationID string `json:"operation_id,omitempty"`
-	HTTP        int    `json:"-"`
+	// ActivityID identifies the existing in-progress action a conflict
+	// refers to, when the requesting session can see it.
+	ActivityID string `json:"activity_id,omitempty"`
+	HTTP       int    `json:"-"`
 }
 
 func (e *apiError) Error() string { return e.Code + ": " + e.Reason }
@@ -98,6 +101,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	})
 
 	// --- first launch and OpenClaw bootstrap ---
+	h("GET "+p+"/activity", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.activityView(r) })
 	h("GET "+p+"/bootstrap", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.BootStatus(), nil })
 	h("POST "+p+"/bootstrap/plan", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PlanBootstrap(r.Context()) })
 	h("POST "+p+"/bootstrap/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -108,7 +112,12 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
-		return l.BootStatus(), l.ApproveBootstrap(b.Digest, b.AcknowledgeUnqualified)
+		// Admit first, then report the state the admission produced (never
+		// the pre-admission plan).
+		if err := l.ApproveBootstrap(b.Digest, b.AcknowledgeUnqualified); err != nil {
+			return nil, err
+		}
+		return l.BootStatus(), nil
 	})
 
 	// --- operations (spec §4 API) ---
@@ -239,15 +248,26 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		return map[string]any{"app_id": id}, err
 	})
 	h("POST "+p+"/apps/{id}/launch", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return l.launch(r.Context(), r, r.PathValue("id"))
+		id := r.PathValue("id")
+		return l.track(r, actSpec{Kind: "open", Subject: id, Label: "Open an app", Stage: "opening", Page: "apps", Key: "open:" + id, SafeReason: true},
+			func(ctx context.Context) (any, error) { return l.launch(ctx, r, id) })
 	})
 	// Runs a CLI app's verified launch argv in its running runtime (bounded).
 	h("POST "+p+"/apps/{id}/run", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		out, code, trunc, err := l.Ops.RunLaunch(r.Context(), r.PathValue("id"))
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"exit": code, "output": redact.String(out), "truncated": trunc}, nil
+		id := r.PathValue("id")
+		return l.track(r, actSpec{Kind: "cli_run", Subject: id, Label: "Run an app's verified command", Stage: "running the verified command", Page: "apps", Key: "cli:" + id},
+			func(ctx context.Context) (any, error) {
+				out, code, trunc, err := l.Ops.RunLaunch(ctx, id)
+				if err != nil {
+					return nil, err
+				}
+				if code != 0 {
+					// A completed command with a nonzero exit is a failed run,
+					// not a successful action; the response is unchanged.
+					settleAs(ctx, "failed", fmt.Sprintf("exited with status %d", code))
+				}
+				return map[string]any{"exit": code, "output": redact.String(out), "truncated": trunc}, nil
+			})
 	})
 	// Managed lifecycle (amendment §2): single-use previews bound to the
 	// inventory digest; confirmation admits the mutation and consumes the
@@ -332,7 +352,10 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	h("GET "+p+"/display", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return map[string]any{"status": l.DisplayStatus(r.Context()), "instances": l.DisplayInstances()}, nil
 	})
-	h("POST "+p+"/display/plan", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PlanDisplay(r.Context()) })
+	h("POST "+p+"/display/plan", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return l.track(r, actSpec{Kind: "display_download", Label: "Prepare the display browser download", Stage: "preparing download details", Page: "settings", Key: "display", SafeReason: true},
+			func(ctx context.Context) (any, error) { return l.PlanDisplay(ctx) })
+	})
 	h("POST "+p+"/display/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
 			Digest                 string `json:"digest"`
@@ -341,7 +364,10 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
-		return l.ApproveDisplay(r.Context(), b.Digest, b.AcknowledgeUnqualified)
+		return l.track(r, actSpec{Kind: "display_download", Label: "Download the display browser", Stage: "checking the approved digest", Page: "settings", Key: "display", SafeReason: true},
+			func(ctx context.Context) (any, error) {
+				return l.ApproveDisplay(ctx, b.Digest, b.AcknowledgeUnqualified)
+			})
 	})
 	h("POST "+p+"/apps/{id}/display/close", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		l.CloseDisplays(r.PathValue("id"))
@@ -361,8 +387,18 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
-		u, err := l.ConfigurePersonal(r.Context(), b.RouteID, b.ApproveCreate)
-		return map[string]any{"url": u}, err
+		label := "Start the personal assistant"
+		if b.ApproveCreate {
+			label = "Create the personal assistant"
+		}
+		return l.track(r, actSpec{Kind: "personal", Label: label, Stage: "checking the provider", Page: "apps", Key: "personal", SafeReason: true},
+			func(ctx context.Context) (any, error) {
+				u, err := l.ConfigurePersonal(ctx, b.RouteID, b.ApproveCreate)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"url": u}, nil
+			})
 	})
 	h("GET "+p+"/personal", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PersonalStatus(r.Context()), nil })
 
@@ -459,7 +495,15 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
-		return l.Transfers.Confirm(r.PathValue("id"), b.Digest)
+		pid := r.PathValue("id")
+		return l.track(r, actSpec{Kind: "transfer", Subject: pid, Label: "Copy reviewed files", Stage: "checking the reviewed files", Page: "workspace", Key: "transfer:" + pid, SafeReason: true},
+			func(ctx context.Context) (any, error) {
+				return l.Transfers.ConfirmWith(pid, b.Digest, func(st string, committed, total int) {
+					stage(ctx, st)
+					t := total
+					units(ctx, committed, &t, "files")
+				})
+			})
 	})
 	h("GET "+p+"/folders/{id}/files", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.folderFiles(r.PathValue("id")) })
 
@@ -488,37 +532,62 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		if rt.Kind != routes.OpenRouter || strings.TrimSpace(b.Key) == "" {
 			return nil, &apiError{Code: "malformed", Reason: "only OpenRouter routes take a key", HTTP: 400}
 		}
-		c, err := l.Routes.CheckOpenRouterKey(r.Context(), strings.TrimSpace(b.Key))
-		if err != nil {
-			return nil, &apiError{Code: "key_check_failed", Reason: err.Error(), HTTP: 403}
-		}
-		if !c.Verified {
-			return nil, &apiError{Code: "uncapped", Reason: routes.ErrUncapped.Error(), HTTP: 403}
-		}
-		if err := l.Secrets.Set(rt.SecretName, strings.TrimSpace(b.Key)); err != nil {
-			return nil, err
-		}
-		if _, err := l.Reg.RegisterCredential(rt.ID, rt.SecretName); err != nil {
-			return nil, err
-		}
-		return l.Routes.SetCap(rt.ID, c)
+		// The key itself never enters progress state.
+		return l.track(r, actSpec{Kind: "route_key", Subject: rt.ID, Label: "Store the OpenRouter key", Stage: "reading the provider-enforced spending cap", Page: "settings", Key: "route:" + rt.ID},
+			func(ctx context.Context) (any, error) {
+				c, err := l.Routes.CheckOpenRouterKey(ctx, strings.TrimSpace(b.Key))
+				if err != nil {
+					return nil, &apiError{Code: "key_check_failed", Reason: err.Error(), HTTP: 403}
+				}
+				if !c.Verified {
+					return nil, &apiError{Code: "uncapped", Reason: routes.ErrUncapped.Error(), HTTP: 403}
+				}
+				stage(ctx, "storing the key")
+				if err := l.Secrets.Set(rt.SecretName, strings.TrimSpace(b.Key)); err != nil {
+					return nil, err
+				}
+				if _, err := l.Reg.RegisterCredential(rt.ID, rt.SecretName); err != nil {
+					return nil, err
+				}
+				return l.Routes.SetCap(rt.ID, c)
+			})
 	})
 	h("POST "+p+"/routes/{id}/check", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return l.CheckRoute(r.Context(), r.PathValue("id"))
+		id := r.PathValue("id")
+		return l.track(r, actSpec{Kind: "route_check", Subject: id, Label: "Check a provider connection", Stage: "checking the provider", Page: "settings", Key: "route:" + id, SafeReason: true},
+			func(ctx context.Context) (any, error) { return l.CheckRoute(ctx, id) })
 	})
+	// Sign-in stays pending until the login command ends; its owner
+	// instructions are offered meanwhile through sign-in/status (initiating
+	// session only), never through the activity feed.
 	h("POST "+p+"/routes/{id}/sign-in", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		out, err := l.SignIn(r.Context(), r.PathValue("id"), false)
-		return map[string]any{"output": out}, err
+		id := r.PathValue("id")
+		sid, _ := l.sessionID(r)
+		return l.track(r, actSpec{Kind: "route_sign_in", Subject: id, Label: "Sign in to a provider", Stage: "waiting for the shared installation assistant", Page: "settings", Key: "route:" + id},
+			func(ctx context.Context) (any, error) {
+				out, err := l.signInLive(ctx, sid, id)
+				return map[string]any{"output": out}, err
+			})
+	})
+	h("GET "+p+"/routes/{id}/sign-in/status", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return l.signInStatus(r, r.PathValue("id"))
 	})
 	h("POST "+p+"/routes/{id}/sign-out", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		out, err := l.SignIn(r.Context(), r.PathValue("id"), true)
-		return map[string]any{"output": out}, err
+		id := r.PathValue("id")
+		return l.track(r, actSpec{Kind: "route_sign_out", Subject: id, Label: "Sign out of a provider", Stage: "waiting for the shared installation assistant", Page: "settings", Key: "route:" + id, SafeReason: true},
+			func(ctx context.Context) (any, error) {
+				out, err := l.SignIn(ctx, id, true)
+				return map[string]any{"output": out}, err
+			})
 	})
 	h("POST "+p+"/routes/{id}/enable", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return l.Routes.Enable(r.PathValue("id"), true)
 	})
 	h("POST "+p+"/routes/{id}/disable", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return l.DisableRoute(r.Context(), r.PathValue("id"))
+		// Turning a provider off is never blocked by another action on it.
+		id := r.PathValue("id")
+		return l.track(r, actSpec{Kind: "route_disable", Subject: id, Label: "Turn off a provider", Stage: "blocking model work on this provider", Page: "settings", SafeReason: true},
+			func(ctx context.Context) (any, error) { return l.DisableRoute(ctx, id) })
 	})
 	h("POST "+p+"/routes/{id}/consumers", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
@@ -578,7 +647,8 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		if err := decode(r, &q); err != nil {
 			return nil, err
 		}
-		return l.RunQualification(r.Context(), q)
+		return l.track(r, actSpec{Kind: "qualification", Label: "Run qualification", Stage: "collecting evidence", Page: "settings", Key: "qualification", SafeReason: true},
+			func(ctx context.Context) (any, error) { return l.RunQualification(ctx, q) })
 	})
 	h("POST "+p+"/qualification/observe", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b QualObservation
@@ -717,6 +787,12 @@ func (l *Lab) appsView() (any, error) {
 			v["ports"] = rt.Ports
 		}
 		v["actions"] = appActions(a.Str("management_kind"), a.Str("state"))
+		// An active operation owns the app: conflicting mutations are not
+		// offered as executable (the backend refuses them regardless).
+		if act := l.activeOpFor(id); act != "" {
+			v["actions"] = conflictFree(v["actions"].([]string))
+			v["active_operation"] = act
+		}
 		if a.Str("state") == ops.AppCleanupIncomplete {
 			v["cleanup"] = l.Ops.CleanupState(id)
 		}

@@ -256,6 +256,10 @@ func (l *Lab) RunQualification(ctx context.Context, q QualRequest) (*QualReport,
 		"engine_local": pr.Local, "device_resources": deviceList(l.Reg)}
 	add := func(id, title, outcome, observed string) {
 		rep.Checks = append(rep.Checks, QualCheck{ID: id, Title: title, Outcome: outcome, Observed: redact.String(clip(observed, 800)), At: now()})
+		// The total is not known up front (checks depend on what is found),
+		// so only the completed count and the last completed check are shown.
+		stage(ctx, "completed: "+title)
+		units(ctx, len(rep.Checks), nil, "checks")
 	}
 
 	// --- baseline: engine and OpenClaw ---

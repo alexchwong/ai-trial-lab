@@ -184,8 +184,30 @@ func installDesktopEntry() error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	entry := fmt.Sprintf("[Desktop Entry]\nType=Application\nName=AI Trial Lab\nComment=Try AI applications safely\nExec=%q start\nTerminal=false\nCategories=Utility;\n", exe)
-	return os.WriteFile(filepath.Join(dir, "ai-trial-lab-0.1.desktop"), []byte(entry), 0o755)
+	if strings.ContainsAny(exe, "\n\r") {
+		return errors.New("the executable path contains a line break and cannot be written to a desktop entry")
+	}
+	return os.WriteFile(filepath.Join(dir, "ai-trial-lab-0.1.desktop"), []byte(desktopEntry(exe)), 0o755)
+}
+
+// desktopEntry is the app-menu entry running exe with the argument start.
+// The program is sh with a fixed script and exe is passed as a quoted data
+// argument: desktop environments (GLib) check the program before expanding
+// %%, so an executable path containing % would otherwise be rejected.
+func desktopEntry(exe string) string {
+	return "[Desktop Entry]\nType=Application\nName=AI Trial Lab\nComment=Try AI applications safely\nExec=sh -c " +
+		desktopExecArg(`exec "$1" start`) + " atl-launch " + desktopExecArg(exe) + "\nTerminal=false\nCategories=Utility;\n"
+}
+
+// desktopExecArg quotes one Exec argument by the Desktop Entry
+// Specification (not shell or Go quoting): inside double quotes, ", `, $ and
+// \ are backslash-escaped; the string-value escape rule then doubles every
+// backslash (readers apply it first); a literal % is written %%.
+func desktopExecArg(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "`", "\\`", `$`, `\$`)
+	s = r.Replace(s)
+	s = strings.NewReplacer(`\`, `\\`, `%`, `%%`).Replace(s)
+	return `"` + s + `"`
 }
 
 func notify(msg string) {

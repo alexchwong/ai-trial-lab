@@ -44,6 +44,11 @@ type bootState struct {
 	Plan  *BootPlan `json:"plan,omitempty"`
 	Error string    `json:"error,omitempty"`
 	Steps []string  `json:"steps"`
+	// Stage is the step the worker most recently entered; StartedAt and
+	// FinishedAt bound the latest admitted attempt (in memory only).
+	Stage      string `json:"stage,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
 }
 
 func (l *Lab) bootRecord() *BootRecord {
@@ -62,6 +67,7 @@ func (l *Lab) bootRecord() *BootRecord {
 func (l *Lab) BootStatus() map[string]any {
 	l.mu.RLock()
 	st := l.boot
+	st.Steps = append([]string{}, l.boot.Steps...)
 	l.mu.RUnlock()
 	rec := l.bootRecord()
 	if rec != nil && st.State != "running" {
@@ -74,7 +80,18 @@ func (l *Lab) BootStatus() map[string]any {
 }
 
 // PlanBootstrap resolves the pinned OpenClaw image for the owner to approve.
+//
+// It is refused while a bootstrap runs, and a plan resolved while an
+// approval was admitted (or a worker ran) is discarded rather than replacing
+// the admitted plan or its outcome.
 func (l *Lab) PlanBootstrap(ctx context.Context) (*BootPlan, error) {
+	l.mu.Lock()
+	if l.boot.State == "running" {
+		l.mu.Unlock()
+		return nil, errBootRunning()
+	}
+	gen := l.bootGen
+	l.mu.Unlock()
 	pr := l.Eng.Probe(ctx)
 	l.mu.Lock()
 	l.probe = pr
@@ -109,8 +126,14 @@ func (l *Lab) PlanBootstrap(ctx context.Context) (*BootPlan, error) {
 		return nil, fmt.Errorf("could not resolve %s:%s from the registry: %v", lk.Image.Repository, lk.Image.Tag, rerr)
 	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.boot.State == "running" {
+		return nil, errBootRunning()
+	}
+	if l.bootGen != gen {
+		return nil, &apiError{Code: "conflict", Reason: "setup was approved while this download was being prepared; its status is shown instead", Retryable: true, HTTP: 409}
+	}
 	l.boot = bootState{State: "planned", Plan: p}
-	l.mu.Unlock()
 	return p, nil
 }
 
@@ -130,18 +153,33 @@ func (l *Lab) ApproveBootstrap(digest string, acknowledgeUnqualified bool) error
 	}
 	if l.boot.State == "running" {
 		l.mu.Unlock()
-		return &apiError{Code: "conflict", Reason: "bootstrap is already running", HTTP: 409}
+		return errBootRunning()
 	}
-	l.boot.State, l.boot.Error, l.boot.Steps = "running", "", nil
+	l.bootGen++
+	l.boot.State, l.boot.Error, l.boot.Steps, l.boot.Stage = "running", "", nil, "starting setup"
+	l.boot.StartedAt, l.boot.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano), ""
 	l.mu.Unlock()
 	l.S.Audit("owner", "bootstrap.approve", digest, nil)
 	go l.runBootstrap(plan)
 	return nil
 }
 
-func (l *Lab) bootStep(s string) {
+// errBootRunning is returned when a bootstrap is already running; clients
+// follow its status (GET /bootstrap) rather than submitting again.
+func errBootRunning() error {
+	return &apiError{Code: "bootstrap_running", Reason: "setup is already running; its progress is shown", HTTP: 409}
+}
+
+// bootStep records the stage the worker is entering. detail (optional) is
+// appended to the step journal only.
+func (l *Lab) bootStep(stage string, detail ...string) {
+	line := stage
+	if len(detail) > 0 && detail[0] != "" {
+		line += ": " + detail[0]
+	}
 	l.mu.Lock()
-	l.boot.Steps = append(l.boot.Steps, time.Now().UTC().Format(time.RFC3339)+" "+s)
+	l.boot.Stage = stage
+	l.boot.Steps = append(l.boot.Steps, time.Now().UTC().Format(time.RFC3339)+" "+line)
 	l.mu.Unlock()
 }
 
@@ -150,13 +188,14 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 	defer cancel()
 	err := func() error {
 		ref := plan.Repository + "@" + plan.Digest
+		l.bootStep("checking for the approved image", ref)
 		if _, _, err := l.Eng.ImageInfo(ctx, ref); err != nil {
-			l.bootStep("pulling " + ref)
+			l.bootStep("downloading the approved OpenClaw image", ref)
 			if err := l.Eng.Pull(ctx, ref); err != nil {
 				return err
 			}
 		} else {
-			l.bootStep("image already present: " + ref)
+			l.bootStep("reusing the approved image already present", ref)
 		}
 		if _, _, err := l.Eng.ImageInfo(ctx, ref); err != nil {
 			return errors.New("the pulled image could not be observed")
@@ -164,11 +203,13 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 		l.OC.Image = ref
 		// v1.4 §3: only the installer starts at bootstrap; the personal
 		// instance is opt-in and created on first explicit use.
-		l.bootStep("starting installer instance")
+		l.bootStep("starting the installation assistant")
 		if err := l.OC.Ensure(ctx, installer.InstanceFor(installer.Installer), nil, "bootstrap"); err != nil {
 			return fmt.Errorf("installer instance: %w", err)
 		}
+		l.bootStep("checking the installation assistant's version")
 		ver := l.OC.Version(ctx, installer.InstanceFor(installer.Installer))
+		l.bootStep("saving the setup result")
 		rec := BootRecord{Image: ref, Digest: plan.Digest, Version: ver, LockQualified: plan.LockQualified, At: store.Now()}
 		b, _ := json.Marshal(rec)
 		_ = l.S.SetSetting("instance.installer.route", "", -1)
@@ -176,11 +217,12 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 	}()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.boot.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	if err != nil {
 		l.boot.State, l.boot.Error = "failed", redact.String(err.Error())
 		return
 	}
-	l.boot.State = "ready"
+	l.boot.State, l.boot.Stage = "ready", "completed"
 }
 
 // CheckRoute runs the route preflight then an authorised minimal functional
@@ -199,6 +241,7 @@ func (l *Lab) CheckRoute(ctx context.Context, id string) (routes.Route, error) {
 		return r, &apiError{Code: "route_blocked", Reason: strings.Join(pf.Reasons, "; "), HTTP: 403}
 	}
 	if r.Kind == routes.OpenRouter {
+		stage(ctx, "checking the spending cap")
 		key, ok, _ := l.Secrets.Get(r.SecretName)
 		if !ok {
 			return r, &apiError{Code: "missing_key", Reason: "store the OpenRouter key first", HTTP: 409}
@@ -217,13 +260,16 @@ func (l *Lab) CheckRoute(ctx context.Context, id string) (routes.Route, error) {
 	var res *installer.TurnResult
 	var turnErr error
 	inst := l.Ops.InstallerForRoute(r)
+	stage(ctx, "waiting for and configuring the shared installation assistant")
 	if err := l.Ops.WithInstallerFor(ctx, inst, r, "route-check", func() error {
+		stage(ctx, "sending the approved test message")
 		res, turnErr = l.OC.Turn(ctx, installer.InstanceFor(inst), "atl-route-check-"+id, l.OC.ModelID(r.Kind, r.Model), 120*time.Second, l.OC.Lock.TestTurn)
 		return nil
 	}); err != nil {
 		l.Routes.Record(id, "config", "fail", err.Error(), routes.Failed)
 		return l.Routes.Get(id)
 	}
+	stage(ctx, "reading the result")
 	err = turnErr
 	if err != nil {
 		state := routes.Failed
@@ -296,6 +342,7 @@ func (l *Lab) DisableRoute(ctx context.Context, id string) (map[string]any, erro
 		return nil, err
 	}
 	out := map[string]any{"route": r}
+	stage(ctx, "removing this provider's access from the assistants")
 	for _, name := range []string{installer.Installer, installer.PrivateInstaller, installer.Personal} {
 		cur, _, _ := l.S.GetSetting("instance." + name + ".route")
 		if strings.HasPrefix(cur, id+"@") {
@@ -306,6 +353,7 @@ func (l *Lab) DisableRoute(ctx context.Context, id string) (map[string]any, erro
 			out[name+"_local_access_removed"] = err == nil
 		}
 	}
+	stage(ctx, "stopping apps that use this provider")
 	affected := []string{}
 	apps, _ := l.S.DB.Query("SELECT id FROM app WHERE management_kind='managed' AND state='ready'")
 	for _, a := range apps {
@@ -367,6 +415,7 @@ func (l *Lab) ConfigurePersonal(ctx context.Context, routeID string, approveCrea
 	if err != nil {
 		return "", err
 	}
+	stage(ctx, "preparing and starting your OpenClaw")
 	inst := installer.InstanceFor(installer.Personal)
 	if err := l.OC.Ensure(ctx, inst, rc, "personal"); err != nil {
 		return "", err
@@ -375,6 +424,7 @@ func (l *Lab) ConfigurePersonal(ctx context.Context, routeID string, approveCrea
 	if err := l.S.SetSetting("instance.personal.created", "true", -1); err != nil {
 		return "", err
 	}
+	stage(ctx, "publishing its address on this computer")
 	return l.publishPersonal(ctx)
 }
 

@@ -2,6 +2,13 @@
 
 ## 0.1.0
 
+- Approving setup shows live progress immediately; approval no longer reappears or needs a second click.
+- Header Activity shows running work, what needs you and recent outcomes on every page.
+- Long actions show their current stage and elapsed time; copies and checks show observed counts.
+- Subscription sign-in instructions appear while the login waits, only in the session that started it.
+- Actions in progress lock conflicting controls; lost responses show outcome unknown and are never resent.
+- The Linux launcher works from folders with spaces or special characters; the menu entry is quoted correctly.
+
 - Clean redo: assess any app by name or official URL; OpenClaw researches and proposes a plan.
 - Approve an exact plan revision showing downloads, folders, network, devices, costs, retained data and tests.
 - Apps run in one hardened container on a private network, with allowlisted egress through a proxy.

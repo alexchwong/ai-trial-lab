@@ -53,3 +53,14 @@ func TestParseReply(t *testing.T) {
 		}
 	}
 }
+
+// drainLines must read to EOF even past overlong lines (never leaving a
+// stream undrained, which would deadlock the child), truncating them.
+func TestDrainLinesTruncatesAndDrains(t *testing.T) {
+	in := strings.Repeat("x", 10000) + "\nshort\r\nlast"
+	var got []string
+	drainLines(strings.NewReader(in), 64, func(s string) { got = append(got, s) })
+	if len(got) != 3 || len(got[0]) != 64 || got[1] != "short" || got[2] != "last" {
+		t.Fatalf("%d lines: %q", len(got), got)
+	}
+}

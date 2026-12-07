@@ -2,7 +2,8 @@
 Type=Application
 Name=Start AI Lab
 Comment=Open the AI Trial Lab
-# %k is this file's own path, so the launcher works from the extracted release folder.
-Exec=sh -c 'cd "$(dirname "%k")" && exec ./ailab start'
+# Exec is Desktop Entry syntax, not shell syntax. It runs: sh -c <fixed script> atl-launch <this file's path>.
+# The script takes the path (%k) as data in "$1" and starts the sibling ailab binary; nothing is interpolated into it.
+Exec=sh -c "p=\\$1; case \\$p in file://*) case \\$p in *%%*) echo \\"atl-launch: unsupported launcher location: \\$p\\" >&2; exit 64;; esac; p=\\${p#file://};; esac; case \\$p in /*) ;; *) echo \\"atl-launch: the launcher location is unknown or not a local file\\" >&2; exit 64;; esac; d=\\$(dirname -- \\"\\$p\\") || exit 1; exec \\"\\$d/ailab\\" start" atl-launch %k
 Terminal=false
 Categories=Utility;

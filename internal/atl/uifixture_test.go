@@ -17,6 +17,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -82,12 +83,60 @@ func TestUIFixture(t *testing.T) {
 	switch scenario {
 	case "setup", "down":
 	case "planned":
+		// The approved pull is held until the browser check creates
+		// <urlfile>.release, so the real POST → running → ready transition
+		// is observable (progress spec A01/A03).
+		fe.Exec = func(*testutil.FakeContainer, []string, []byte) (string, int) { return "{}", 0 }
+		release := os.Getenv("ATL_UI_URLFILE") + ".release"
+		fe.Before = func(args []string) {
+			if args[0] == "pull" {
+				for {
+					if _, err := os.Stat(release); err == nil {
+						return
+					}
+					if _, err := os.Stat(os.Getenv("ATL_UI_STOPFILE")); err == nil {
+						return
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			}
+		}
 		dl := int64(312_000_000)
 		l.boot = bootState{State: "planned", Plan: &BootPlan{Repository: "ghcr.io/openclaw/openclaw", Tag: "latest", Digest: fxDigest, DigestSource: "resolved_at_bootstrap",
 			Platform: "linux/amd64", DownloadBytes: &dl, LockQualified: false, LockNote: "Unqualified lock (fixture).", StateLocations: []string{"engine volume atl_installer_state", l.Paths.Config},
 			Instances: []string{"installer (research and proposals only); your personal OpenClaw is created later, only if you choose to"}}}
 	default:
 		seedLab(t, l, fe, base)
+		// A sign-in command that prints a device instruction, waits 3 s
+		// and succeeds (fixture only; not the real provider flow).
+		fe.OutputFn = func(args []string) (io.ReadCloser, io.ReadCloser, func() error, error) {
+			or, ow := io.Pipe()
+			er, ew := io.Pipe()
+			go func() {
+				fmt.Fprintln(ew, "Open https://auth.openai.com/codex/device and enter code FIX-1234")
+				time.Sleep(3 * time.Second)
+				ow.Close()
+				ew.Close()
+			}()
+			return or, er, func() error { return nil }, nil
+		}
+		// Container starts are held while <urlfile>.hold exists, so a
+		// lifecycle operation stays active while the browser navigates.
+		hold := os.Getenv("ATL_UI_URLFILE") + ".hold"
+		stopFile := os.Getenv("ATL_UI_STOPFILE")
+		fe.Before = func(args []string) {
+			if args[0] == "start" {
+				for {
+					if _, err := os.Stat(hold); err != nil {
+						return
+					}
+					if _, err := os.Stat(stopFile); err == nil {
+						return
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			}
+		}
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:4321")
 	if err != nil {

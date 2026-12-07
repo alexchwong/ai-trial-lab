@@ -82,6 +82,62 @@ func (c CLI) Stream(ctx context.Context, args ...string) (io.WriteCloser, io.Rea
 	return in, out, cmd.Wait, nil
 }
 
+// OutputStreamer is implemented by runners that can run a fixed argv with
+// stdin closed and expose its stdout and stderr as streams while it runs.
+type OutputStreamer interface {
+	StreamOutput(ctx context.Context, args ...string) (stdout, stderr io.ReadCloser, wait func() error, err error)
+}
+
+// StreamOutput starts docker with a fixed argv, no stdin (EOF) and both
+// output streams piped. The caller must drain both streams before wait.
+func (c CLI) StreamOutput(ctx context.Context, args ...string) (io.ReadCloser, io.ReadCloser, func() error, error) {
+	bin := c.Binary
+	if bin == "" {
+		bin = "docker"
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = append(os.Environ(), c.Env...)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	errp, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, nil, err
+	}
+	return out, errp, cmd.Wait, nil
+}
+
+// ErrNoOutputStream reports a runner without live output streaming.
+var ErrNoOutputStream = errors.New("the engine runner cannot stream output")
+
+// ExecOutput runs argv inside a running container (no shell, stdin closed)
+// and returns its live stdout and stderr. wait reports the real exit status
+// (-1 with an error when the command could not be run or was ended).
+func (e Engine) ExecOutput(ctx context.Context, id string, argv []string) (io.ReadCloser, io.ReadCloser, func() (int, error), error) {
+	s, ok := e.R.(OutputStreamer)
+	if !ok {
+		return nil, nil, nil, ErrNoOutputStream
+	}
+	out, errp, wait, err := s.StreamOutput(ctx, append([]string{"exec", id}, argv...)...)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return out, errp, func() (int, error) {
+		err := wait()
+		if err == nil {
+			return 0, nil
+		}
+		if c := exitCode(err); c != 0 && ctx.Err() == nil {
+			return c, nil
+		}
+		return -1, err
+	}, nil
+}
+
 // ExecStream attaches to argv run inside a running container with stdin
 // open (no TTY, no shell): the byte stream of the display bridge.
 func (e Engine) ExecStream(ctx context.Context, id string, argv []string) (io.WriteCloser, io.ReadCloser, func() error, error) {

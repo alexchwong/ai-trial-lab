@@ -252,11 +252,26 @@ func (l *Lab) researchRoutes(h func(string, func(http.ResponseWriter, *http.Requ
 		if err := decode(r, &b); err != nil {
 			return nil, err
 		}
-		out, err := l.Research.Approve(r.Context(), sess(r), b.Items)
-		if err != nil {
-			return nil, &apiError{Code: "refused", Reason: err.Error(), HTTP: 409}
-		}
-		return out, nil
+		sid := sess(r)
+		return l.track(r, actSpec{Kind: "research", Label: "Send approved Web Research requests", Stage: "retrieving approved requests", Page: "workspace"},
+			func(ctx context.Context) (any, error) {
+				// Settled count is read from the broker's own request states.
+				total := len(b.Items)
+				l.trackUnits(ctx, func() (*int, *int) {
+					n := 0
+					for _, it := range b.Items {
+						if q, err := l.Research.Get(it.ID, sid); err == nil && q.State != research.Pending && q.State != research.Dispatched {
+							n++
+						}
+					}
+					return &n, &total
+				}, "requests")
+				out, err := l.Research.Approve(ctx, sid, b.Items)
+				if err != nil {
+					return nil, &apiError{Code: "refused", Reason: err.Error(), HTTP: 409}
+				}
+				return out, nil
+			})
 	})
 	h("POST "+p+"/research/requests/{id}/reject", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err := l.Research.Reject(r.PathValue("id"), sess(r)); err != nil {

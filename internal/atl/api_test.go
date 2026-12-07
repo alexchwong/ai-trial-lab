@@ -27,9 +27,16 @@ type client struct {
 
 func newClient(t *testing.T) *client {
 	t.Helper()
+	return newClientWith(t, Options{Engine: testutil.NewFakeEngine()})
+}
+
+// newClientWith starts a supervisor with the given engine and HTTP client
+// and signs in one owner session.
+func newClientWith(t *testing.T, opt Options) *client {
+	t.Helper()
 	t.Setenv("AILAB_HOME", t.TempDir())
-	fe := testutil.NewFakeEngine()
-	l, err := New(Options{Engine: fe, NoHelperImage: true, Devices: []resources.Device{}, Port: 4321})
+	opt.NoHelperImage, opt.Devices, opt.Port = true, []resources.Device{}, 4321
+	l, err := New(opt)
 	if err != nil {
 		t.Fatal(err)
 	}

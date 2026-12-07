@@ -602,7 +602,7 @@ async function runFollowup() {
   await click("Copy", "#file-copy");
   const confirm = (await posts(/\/transfers\/[^/]+\/confirm$/)).at(-1);
   check("§5.3 confirmation sends only the reviewed ID and digest", !!confirm && typeof JSON.parse(confirm.b).digest === "string" &&
-    Object.keys(JSON.parse(confirm.b)).length === 1 && await waitFor(`document.querySelector("#file-copy").textContent.includes("Copied.")`));
+    Object.keys(JSON.parse(confirm.b)).length === 1 && await waitFor(`document.querySelector("#file-copy").textContent.includes("Copied 1 of 1 files.")`));
   await pickFolder("From", "Private notes");
   await waitFor(`!!document.querySelector('#file-copy input[value="secret.txt"]')`);
   await pickFile("secret.txt");
@@ -658,10 +658,41 @@ async function runSetup() {
     check("A01 stored plan opens for review; approval disabled until acknowledgement", await evaluate(`!!${ap} && ${ap}.disabled`) && (await evaluate(`document.querySelector("main").textContent`)).includes("not a tested (qualified) lock"));
     await evaluate(`document.querySelector("main input[type=checkbox]").click()`);
     check("A01 acknowledgement enables approval of the displayed digest", await evaluate(`!${ap}.disabled`));
-    await evaluate(`window.__calls = []; ${ap}.click()`);
+    // Progress spec A01: one click; the real handler admits the worker and
+    // the page follows it (the fixture holds the pull until released).
+    await evaluate(`window.__calls = []; ${ap}.click(); ${ap}.click()`);
     await waitFor(`(window.__calls||[]).some(c => /bootstrap\\/approve/.test(c.u))`);
     const b = JSON.parse((await calls(`/bootstrap\\/approve/.test(c.u)`))[0].b);
     check("A01 approval binds the displayed digest with the acknowledgement", b.digest === "sha256:" + "1".repeat(64) && b.acknowledge_unqualified === true, b);
+    const mainText = () => evaluate(`document.querySelector("main").textContent`);
+    check("A01 status replaces the approval at once: acknowledgement and approval removed",
+      await waitFor(`document.querySelector("main").textContent.includes("Setting up the installation assistant") && !document.querySelector("main input[type=checkbox]") && !${ap}`, 4000), await mainText());
+    check("A01 exactly one approval POST for a double click", (await calls(`c.m === "POST" && /bootstrap\\/approve/.test(c.u)`)).length === 1);
+    check("A01 poll shows the backend's real stage while the pull runs", await waitFor(`document.querySelector("main").textContent.includes("downloading the approved OpenClaw image")`, 8000), await mainText());
+    check("A01 header activity reports the running setup", await waitFor(`/1 running/.test(document.getElementById("activity-btn").textContent)`, 6000), await evaluate(`document.getElementById("activity-btn").textContent`));
+    await shot("progress-setup-running");
+    await viewport(375); await overflow("Setup running 375"); await shot("progress-setup-running-375"); await viewport(1280);
+    // A03: status reads fail, then recover; the approval is never restored.
+    await evaluate(`window.__fake = { m: "GET", u: "/bootstrap$", status: 503, body: "{}" }`);
+    check("A03 unavailable status is shown as stale, without the approval form", await waitFor(`document.querySelector("main").textContent.includes("Status unavailable")`, 8000) &&
+      await evaluate(`!${ap} && document.querySelector("main").textContent.includes("downloading the approved OpenClaw image")`));
+    await evaluate(`window.__fake = null`);
+    check("A03 polling resumes after the status read recovers", await waitFor(`!document.querySelector("main").textContent.includes("Status unavailable")`, 12000));
+    // A03: a browser reload during setup restores progress from GET only.
+    await send("Page.reload");
+    await waitFor("document.readyState === 'complete'");
+    await evaluate(installRecorder);
+    check("A03 reload during setup restores the running progress", await waitFor(`document.querySelector("main").textContent.includes("Setting up the installation assistant")`, 8000));
+    check("A03 reload sends no approval or plan", (await calls(`c.m === "POST"`)).length === 0);
+    writeFileSync(urlFile + ".release", "go");
+    check("A01 success moves to My apps without a manual refresh", await waitFor(`document.querySelector("main h2") && document.querySelector("main h2").textContent === "My apps"`, 15000), await mainText());
+    await nav("My apps");
+    await evaluate(`document.getElementById("activity-btn").click()`);
+    check("A01 the setup outcome is listed under recent outcomes", await waitFor(`document.getElementById("activity-panel").textContent.includes("Completed: Set up the installation assistant")`, 6000),
+      await evaluate(`document.getElementById("activity-panel").textContent`));
+    await viewport(375); await overflow("Activity panel 375"); await shot("progress-activity-panel-375"); await viewport(1280);
+    await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))`);
+    check("A10 Escape closes the activity panel", await evaluate(`document.getElementById("activity-panel").hidden`));
     return;
   }
   // Fresh setup: one explicit plan request.
@@ -692,10 +723,74 @@ async function runSetup() {
   check("A01 no plan POST from rendering states", (await calls(`/bootstrap\\/plan/.test(c.u)`)).length === 0);
 }
 
+// Progress spec A04/A10 on the seeded lab: a held lifecycle operation stays
+// discoverable from every page, the app card follows it without a refresh,
+// one activity poll loop survives navigation, and stale status is shown.
+async function runProgress() {
+  try { await progressChecks(); } finally { rmSync(urlFile + ".hold", { force: true }); }
+}
+async function progressChecks() {
+  await nav("My apps");
+  writeFileSync(urlFile + ".hold", "hold");
+  // A03: the Start response is lost after the server admitted it.
+  await evaluate(`window.__calls = []; window.__lose = { m: "POST", u: "/lifecycle$" }`);
+  await cardAction("Toolbox", "Start");
+  check("A03 lost response shows outcome unknown, not success", await waitFor(`${cardOf("Toolbox")}.textContent.includes("Outcome unknown") || /1 running/.test(document.getElementById("activity-btn").textContent)`, 6000));
+  check("A04 Start shows a named progress row at once", await waitFor(`!!${cardOf("Toolbox")}.querySelector(".progress")`, 3000));
+  check("A04 header counts the running operation", await waitFor(`/1 running/.test(document.getElementById("activity-btn").textContent)`, 6000), await evaluate(`document.getElementById("activity-btn").textContent`));
+  check("A04 the card offers Show progress and withholds conflicting actions", await waitFor(`(() => { const c = ${cardOf("Toolbox")}; const t = [...c.querySelectorAll("button")].map(b => b.textContent);
+    return t.includes("Show progress") && !t.some(x => /^(Repair|Update|Uninstall)/.test(x)); })()`, 6000));
+  check("A03 the admitted operation is rediscovered without a second submission", (await calls(`c.m === "POST" && /lifecycle$/.test(c.u)`)).length === 1);
+  // A03: reloading the browser during the operation restores it from GET only.
+  await send("Page.reload");
+  await waitFor("document.readyState === 'complete' && !!document.getElementById('app-list')", 10000);
+  await evaluate(installRecorder);
+  check("A03 reload during an operation: still listed and discoverable from My apps", await waitFor(`/1 running/.test(document.getElementById("activity-btn").textContent) &&
+    [...${cardOf("Toolbox")}.querySelectorAll("button")].some(b => b.textContent === "Show progress")`, 8000));
+  check("A03 reload sends no mutation", (await calls(`c.m === "POST"`)).length === 0);
+  await nav("Workspace");
+  await nav("Settings");
+  check("A04 progress stays visible on other pages", /1 running/.test(await evaluate(`document.getElementById("activity-btn").textContent`)));
+  await evaluate(`window.__calls = []`);
+  await sleep(6500);
+  const polls = (await calls(`c.u.endsWith("/activity")`)).length;
+  check("A10 one activity poll loop across navigation (1 s while running)", polls >= 4 && polls <= 8, polls);
+  await evaluate(`document.getElementById("activity-btn").click()`);
+  await waitFor(`!!document.querySelector("#activity-panel [data-aid]")`);
+  await evaluate(`[...document.querySelectorAll("#activity-panel li")].find(li => li.textContent.includes("Toolbox")).querySelector("button").click()`);
+  check("A04 Show opens the existing operation panel from another page", await waitFor(`!!document.querySelector("#op-panel section.op") && document.querySelector("main h2").textContent === "My apps"`, 6000));
+  await viewport(375); await overflow("Operation in progress 375"); await shot("progress-operation-375"); await viewport(1280);
+  await evaluate(`document.querySelector("#op-panel button:last-of-type") && [...document.querySelectorAll("#op-panel button")].find(b => b.textContent === "Close").click()`);
+  // A05/A10: a form the owner is typing in survives background refreshes.
+  await openForm("Whoami", "Configure…");
+  await evaluate(`(() => { const t = document.querySelector("form.request textarea"); t.focus(); t.value = "DRAFT-KEPT"; t.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  rmSync(urlFile + ".hold", { force: true });
+  check("A10 an open form and its draft survive the operation settling", await evaluate(`!!document.querySelector("form.request") && document.querySelector("form.request textarea").value === "DRAFT-KEPT"`));
+  await closeForms();
+  await evaluate(`document.activeElement && document.activeElement.blur()`);
+  check("A04 the card settles to the real state without a refresh", await waitFor(`(() => { const c = ${cardOf("Toolbox")}; return c && [...c.querySelectorAll("button")].some(b => b.textContent === "Stop"); })()`, 12000));
+  check("A04 header no longer counts it as running", await waitFor(`!/running/.test(document.getElementById("activity-btn").textContent)`, 8000), await evaluate(`document.getElementById("activity-btn").textContent`));
+  // A07 in the browser: instructions appear while the login still waits,
+  // only verified provider links are clickable, and success is not called
+  // a verified connection.
+  await nav("Settings");
+  const chat = `[...document.querySelectorAll("main section.card[data-key]")].find(c => c.querySelector("h3") && c.querySelector("h3").textContent === "ChatGPT")`;
+  await evaluate(`(() => { const c = ${chat}; c.querySelector("details").open = true; [...c.querySelectorAll("button")].find(b => b.textContent === "Sign in with provider").click(); })()`);
+  check("A07 sign-in instructions appear before the command finishes", await waitFor(`${chat}.textContent.includes("FIX-1234") && ${chat}.textContent.includes("Needs you")`, 4000), await evaluate(`${chat}.textContent`));
+  check("A07 only the verified provider address is a link", await evaluate(`[...${chat}.querySelectorAll(".signin a")].map(a => a.href).join() === "https://auth.openai.com/codex/device"`));
+  check("A07 the activity summary carries no instructions", !(await evaluate(`JSON.stringify(state.activity)`)).includes("FIX-1234"));
+  check("A07 finished sign-in asks for a connection check instead of claiming verification", await waitFor(`${chat}.textContent.includes("Check the connection to verify")`, 8000));
+  await viewport(375); await overflow("Sign-in 375"); await shot("progress-signin-375"); await viewport(1280);
+  await evaluate(`window.__fake = { m: "GET", u: "/activity$", status: 503, body: "{}" }`);
+  check("A10 activity failure is shown as stale with the last check time", await waitFor(`/Status unavailable — last checked/.test(document.getElementById("activity-btn").textContent)`, 8000));
+  await evaluate(`window.__fake = null`);
+  check("A10 the activity control recovers", await waitFor(`!/unavailable/.test(document.getElementById("activity-btn").textContent)`, 15000), await evaluate(`document.getElementById("activity-btn").textContent`));
+}
+
 try {
   await connect();
   await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable");
-  if (scenario === "lab") await runLab();
+  if (scenario === "lab") { await runLab(); await runProgress(); }
   else if (scenario === "followup") await runFollowup();
   else await runSetup();
 } catch (e) {

@@ -151,14 +151,17 @@ func (l *Lab) ApproveDisplay(ctx context.Context, digest string, acknowledgeUnqu
 		return nil, &apiError{Code: "lock_unqualified", Reason: "the display browser lock is unqualified; acknowledge it explicitly to continue", HTTP: 409}
 	}
 	ref := p.Reference + "@" + p.Digest
+	stage(ctx, "downloading the approved display browser image")
 	if err := l.Eng.Pull(ctx, ref); err != nil {
 		return nil, err
 	}
+	stage(ctx, "recording the installed image")
 	if err := l.S.SetSetting("display.image", ref, -1); err != nil {
 		return nil, err
 	}
 	l.Ops.BrowserImage = ref
 	l.S.Audit("owner", "display.image_approved", ref, map[string]any{"qualified": p.LockQualified})
+	stage(ctx, "reading back the installed image")
 	return l.DisplayStatus(ctx), nil
 }
 

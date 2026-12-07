@@ -56,3 +56,26 @@ details[data-k] > summary { margin:6px 0; }
 .row > .field, .grid > * { min-width:0; }
 .card, .transfer-review { overflow-wrap:anywhere; }
 .transfer-review { border:1px solid var(--line); border-radius:var(--radius); margin-top:12px; padding:10px; }
+/* Progress and activity (progress spec v1.0 §3) */
+.progress { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; margin:6px 0; padding:6px 10px; border-left:4px solid var(--accent); background:#eef3fb; min-width:0; }
+.progress .ptext { flex:1 1 220px; min-width:0; overflow-wrap:anywhere; }
+.progress .elapsed { font-variant-numeric:tabular-nums; white-space:nowrap; }
+.progress .preason { flex-basis:100%; overflow-wrap:anywhere; }
+.progress.waiting { border-color:var(--warn); background:#fbf4e6; }
+.progress.succeeded { border-color:var(--ok); background:#eef8f1; }
+.progress.failed, .progress.interrupted { border-color:var(--bad); background:#fbeeee; }
+.progress.unknown, .progress.blocked, .progress.cancelled { border-color:var(--warn); background:#fbf4e6; }
+.spin { display:inline-block; width:.9em; height:.9em; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite; flex:none; vertical-align:-.1em; margin-right:4px; }
+@keyframes spin { to { transform:rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation:none; border-top-color:var(--accent); border-right-color:var(--accent); } }
+.activity { position:relative; min-width:0; }
+#activity-btn { white-space:normal; text-align:left; max-width:100%; }
+#activity-btn.busy { border-color:var(--accent); color:var(--accent); }
+#activity-btn.stale { border-color:var(--warn); color:var(--warn); }
+.activity-panel { position:absolute; z-index:20; top:calc(100% + 4px); left:0; width:min(520px, calc(100vw - 24px)); max-height:70vh; overflow:auto; background:#fff; border:1px solid var(--line); border-radius:var(--radius); padding:8px 12px; box-shadow:0 4px 14px rgba(0,0,0,.12); }
+.activity-h { font-size:.95rem; margin:8px 0 4px; }
+.activity-list { list-style:none; padding:0; margin:0; }
+.activity-list li { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; }
+.activity-list li > .progress { flex:1 1 300px; margin:4px 0; }
+.signin a { overflow-wrap:anywhere; }
+@media (max-width:600px) { .activity { flex-basis:100%; } .activity-panel { position:fixed; left:12px; right:12px; top:auto; width:auto; } }

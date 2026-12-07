@@ -241,6 +241,17 @@ func (m *Manager) NewPreview(srcID, destID string, files []string) (*Preview, er
 
 // Confirm copies exactly the reviewed payload if nothing changed.
 func (m *Manager) Confirm(previewID, digest string) (*Receipt, error) {
+	return m.ConfirmWith(previewID, digest, nil)
+}
+
+// ConfirmWith is Confirm with progress reporting: progress (optional) is
+// told the phase entered and the number of files actually published so far
+// out of the reviewed total. Staged bytes never count as published.
+func (m *Manager) ConfirmWith(previewID, digest string, progress func(stage string, committed, total int)) (*Receipt, error) {
+	report := func(string, int, int) {}
+	if progress != nil {
+		report = progress
+	}
 	var p Preview
 	if err := m.S.DB.Tx(func(tx *sqlite.Tx) error {
 		r, err := tx.QueryRow("SELECT * FROM transfer_preview WHERE id=?", previewID)
@@ -262,6 +273,7 @@ func (m *Manager) Confirm(previewID, digest string) (*Receipt, error) {
 	for i, it := range p.Items {
 		files[i] = it.Source
 	}
+	report("checking the reviewed files", 0, len(p.Items))
 	cur, err := m.compute(p.Source, p.Dest, files)
 	if err != nil || cur.Digest != p.Digest {
 		return nil, ErrChanged
@@ -279,6 +291,7 @@ func (m *Manager) Confirm(previewID, digest string) (*Receipt, error) {
 	}
 	defer os.RemoveAll(stage)
 	for i, it := range p.Items {
+		report("copying and publishing files", len(rc.Copied), len(p.Items))
 		sp, _ := SafeJoin(src.Location, it.Source)
 		tmp := filepath.Join(stage, fmt.Sprintf("%d", i))
 		_, _, _ = m.S.DB.Exec("INSERT INTO transfer_item(transfer_id,seq,dest,sha256,staging,state) VALUES(?,?,?,?,?,'pending')", rc.ID, i, it.Dest, it.SHA256, tmp)
@@ -301,6 +314,7 @@ func (m *Manager) Confirm(previewID, digest string) (*Receipt, error) {
 		m.itemState(rc.ID, i, "complete", "")
 		rc.Copied = append(rc.Copied, it.Dest)
 	}
+	report("recording the receipt", len(rc.Copied), len(p.Items))
 	rj, _ := json.Marshal(rc)
 	_, _, _ = m.S.DB.Exec("UPDATE transfer SET state=?, receipt_json=?, updated_at=? WHERE id=?", rc.State, string(rj), store.Now(), rc.ID)
 	m.S.Audit("owner", "transfer.copy", rc.ID, map[string]any{"preview": previewID, "files": len(rc.Copied), "private": p.Private})

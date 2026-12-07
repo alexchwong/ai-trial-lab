@@ -13,6 +13,10 @@ const state = {
   // Last seen state per operation, to refresh the app list on settlement.
   opSeen: new Map(),
   focusConnect: false, resumeRoute: null,
+  // Logical subjects (not DOM nodes) with a side-effecting action pending.
+  locks: new Set(),
+  // Latest activity summary (GET /activity) and the server clock offset.
+  activity: null, skew: 0,
 };
 const PRIVACY = "ATL 0.1.0 is not fully private.";
 const ACTIVE = ["researching", "awaiting_approval", "applying", "verifying", "interrupted"];
@@ -119,33 +123,126 @@ async function idemCall(slot, method, path, body) {
     throw e;
   }
 }
-async function act(target, fn, okMsg) {
+// ---------- progress (progress spec v1.0 §3) ----------
+const LIVE = ["queued", "running", "waiting"];
+const STATE_WORDS = { queued: "Queued", waiting: "Needs you", succeeded: "Completed", failed: "Failed", blocked: "Blocked", cancelled: "Cancelled",
+  interrupted: "Interrupted — recovery needed", unknown: "Outcome unknown" };
+const nowISO = () => new Date(Date.now() + state.skew).toISOString();
+function fmtElapsed(ms) {
+  const t = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = t % 60;
+  return (h ? h + ":" + String(m).padStart(2, "0") : String(m)) + ":" + String(s).padStart(2, "0");
+}
+function clockText(d) { return (d || new Date()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
+// Elapsed time from the actual start; stops at settlement. Not an estimate.
+function tickElapsed(e) {
+  const start = Date.parse(e.dataset.start);
+  if (isNaN(start)) { e.textContent = ""; return; }
+  const end = e.dataset.end ? Date.parse(e.dataset.end) : Date.now() + state.skew;
+  e.textContent = fmtElapsed(end - start);
+}
+setInterval(() => { for (const e of document.querySelectorAll(".elapsed[data-start]")) tickElapsed(e); }, 1000);
+function unitsText(p) {
+  const n = p.completed_units;
+  if (n === null || n === undefined) return "";
+  const u = p.unit || "items";
+  return p.total_units === null || p.total_units === undefined ? n + " " + u + " completed" : n + " of " + p.total_units + " " + u;
+}
+// One status row: activity name · current stage · counts · elapsed, with an
+// indeterminate indicator only while work runs (never for waiting states).
+function progressText(p) {
+  const st = p.state || "running";
+  const head = st === "running" ? p.label : (STATE_WORDS[st] || st) + ": " + p.label;
+  return [head, st === "succeeded" && p.stage === "completed" ? "" : p.stage, unitsText(p)].filter(Boolean).join(" · ");
+}
+function progressRow(p) {
+  const st = p.state || "running";
+  const row = el("div", { class: "progress " + st });
+  if (st === "running" || st === "queued") row.append(el("span", { class: "spin", "aria-hidden": "true" }));
+  row.append(el("span", { class: "ptext", role: st === "failed" ? "alert" : "status" }, progressText(p)));
+  if (p.started) {
+    const e = el("span", { class: "elapsed muted", "data-start": p.started, "data-end": p.finished || "", title: "Elapsed time" });
+    tickElapsed(e);
+    row.append(e);
+  }
+  if (p.reason && !LIVE.includes(st)) row.append(el("div", { class: "preason" }, p.reason));
+  return row;
+}
+// Updates a row's text in place (keeps focus; unchanged text is not re-announced).
+function updateRow(row, p) {
+  const t = row.querySelector(".ptext"), txt = progressText(p);
+  if (t && t.textContent !== txt) t.textContent = txt;
+}
+function loadingRow(label) { return progressRow({ label, stage: "", started: nowISO() }); }
+
+async function act(target, fn, okMsg, opts) {
+  opts = opts || {};
   const slot = target.querySelector(":scope > .result") || target.appendChild(el("div", { class: "result" }));
-  setKids(slot, status("Working…"));
+  const p = { label: opts.label || "Working", stage: opts.stage || "sending the request", state: "running", started: nowISO() };
+  const row = progressRow(p);
+  setKids(slot, row);
+  const setStage = s => { p.stage = s; updateRow(row, p); };
+  // The server's actual stage and counts for this attempt come from the
+  // shared activity summary (one poller; no extra timers).
+  const stop = opts.kind ? watchActivity(opts.kind, opts.subject, p.started, a => {
+    if (!LIVE.includes(a.state)) return;
+    Object.assign(p, { stage: a.stage, state: a.state, completed_units: a.completed_units, total_units: a.total_units, unit: a.unit });
+    updateRow(row, p);
+  }) : null;
+  kickActivity();
   try {
-    const r = await fn();
+    const r = await fn(setStage);
     setKids(slot, status(okMsg || "Done.", "ok"));
     announce(okMsg || "Done.");
     return r;
   } catch (e) {
-    setKids(slot, status(e.message + (e.op ? " (operation " + e.op + ")" : ""), "bad"));
+    setKids(slot, errorView(e));
     announce("Error: " + e.message);
     return null;
+  } finally {
+    if (stop) stop();
+    kickActivity();
   }
 }
-// Disables a control while its action is pending, so duplicate clicks send nothing.
-async function withBusy(b, fn) {
-  if (b.dataset.busy) return null;
+// An error, offering the existing work it conflicts with instead of
+// another submission.
+function errorView(e) {
+  const box = el("div", {}, status(e.message + (e.op ? " (operation " + e.op + ")" : ""), "bad"));
+  if (e.op) box.append(button("Show its progress", async () => openOperation(e.op)));
+  else if (e.code === "activity_conflict" || e.code === "bootstrap_running") box.append(button("Show activity", async () => openActivity()));
+  if (e.uncertain) box.append(el("p", { class: "muted" }, "Outcome unknown: check the current state shown here before trying again; nothing is sent again automatically."));
+  return box;
+}
+// Disables a control while its action is pending, so duplicate clicks send
+// nothing. subject (optional) locks the logical action across re-rendered
+// controls. A consumed control (for example a used approval) stays disabled
+// until fresh state replaces it.
+async function withBusy(b, fn, subject) {
+  if (b.dataset.busy || b.dataset.consumed) return null;
+  if (subject && state.locks.has(subject)) { announce("This is already in progress."); return null; }
+  if (subject) state.locks.add(subject);
   b.dataset.busy = "1"; b.disabled = true; b.setAttribute("aria-busy", "true");
   try { return await fn(); } finally {
-    delete b.dataset.busy; b.removeAttribute("aria-busy"); b.disabled = false;
+    if (subject) state.locks.delete(subject);
+    delete b.dataset.busy; b.removeAttribute("aria-busy");
+    b.disabled = !!b.dataset.consumed;
     if (b._sync) b._sync();
   }
 }
-function button(label, handler, cls, attrs) {
+function consume(b) { b.dataset.consumed = "1"; b.disabled = true; }
+// Enables b only when pred holds and it is neither pending nor consumed.
+function setSync(b, pred) { b._sync = () => { b.disabled = !!b.dataset.busy || !!b.dataset.consumed || !pred(); }; b._sync(); }
+function button(label, handler, cls, attrs, subject) {
   const b = el("button", Object.assign({ type: "button", class: cls || "" }, attrs || {}), label);
-  b.addEventListener("click", () => withBusy(b, handler));
+  b.addEventListener("click", () => withBusy(b, handler, subject));
   return b;
+}
+// Opens url in a new tab; if the browser blocks it, offers the returned
+// link instead (never repeating the action). "noopener" would make
+// window.open return null even on success, so the opener is severed by hand.
+function openOrLink(url, slot, text) {
+  const w = window.open("", "_blank");
+  if (w) { w.opener = null; w.location.href = url; return; }
+  if (slot) slot.append(el("p", {}, "Your browser blocked the new tab. ", el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, text || "Open it here")));
 }
 
 // ---------- dialog ----------
@@ -173,7 +270,7 @@ function dialog(title, content, actions) {
       }
       if (!keep) d.close();
     });
-    if (a.sync) { b._sync = () => { b.disabled = !a.sync(); }; b._sync(); }
+    if (a.sync) setSync(b, a.sync);
     btns.push(b); bar.append(b);
   }
   bar.append(close);
@@ -206,18 +303,149 @@ async function boot() {
     return;
   }
   for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => go(b.dataset.page));
-  // Pending Web Research reviews are flagged on every page.
-  const flag = async () => {
-    const x = await api("GET", "/research").catch(() => null);
-    const n = x ? x.requests.filter(r => r.state === "pending").length : 0;
-    const b = document.querySelector('nav button[data-page="workspace"]');
-    if (b) b.textContent = n ? "Workspace (" + n + " to review)" : "Workspace";
-    setTimeout(flag, 3000);
-  };
-  flag();
+  // One activity poller for every page (also flags pending Web Research reviews).
+  startActivity();
   const bs = await api("GET", "/bootstrap").catch(() => null);
   if (!bs || bs.bootstrap.state !== "ready") { showSetup(bs); return; }
   go("apps");
+}
+
+// ---------- activity summary (progress spec v1.0 §4.2) ----------
+// One read-only poller while signed in: 1 s while work runs or just after a
+// submission, 3 s otherwise; on failure 1, 2, 4, then at most 10 s. It never
+// mutates, approves or retries anything, and keeps running across pages.
+const poller = { timer: null, inflight: false, again: false, failures: 0, kickUntil: 0, seq: 0, applied: 0, lastOK: null, listeners: new Set(), ops: new Map(), live: new Map() };
+function startActivity() {
+  const host = document.getElementById("activity");
+  if (host) {
+    const btn = el("button", { type: "button", id: "activity-btn", "aria-expanded": "false", "aria-controls": "activity-panel" }, "Activity");
+    const panel = el("div", { id: "activity-panel", class: "activity-panel", hidden: true });
+    btn.addEventListener("click", () => toggleActivity());
+    host.replaceChildren(btn, panel);
+  }
+  window.addEventListener("focus", () => kickActivity());
+  window.addEventListener("online", () => kickActivity());
+  document.addEventListener("keydown", ev => { if (ev.key === "Escape" && !document.getElementById("activity-panel")?.hidden) toggleActivity(false); });
+  pollActivity();
+}
+function kickActivity() { poller.kickUntil = Date.now() + 5000; if (!poller.inflight) { clearTimeout(poller.timer); poller.timer = setTimeout(pollActivity, 0); } else poller.again = true; }
+async function pollActivity() {
+  if (poller.inflight) { poller.again = true; return; }
+  poller.inflight = true;
+  const mine = ++poller.seq;
+  try {
+    const v = await api("GET", "/activity");
+    // A response older than one already applied never replaces newer state.
+    if (mine > poller.applied) { poller.applied = mine; poller.failures = 0; poller.lastOK = new Date(); applyActivity(v); }
+  } catch (_) {
+    poller.failures++;
+    renderActivityControl();
+  } finally { poller.inflight = false; }
+  const items = (state.activity && state.activity.items) || [];
+  const busy = items.some(a => a.state === "running" || a.state === "queued") || Date.now() < poller.kickUntil;
+  const delay = poller.failures ? Math.min(10000, 1000 * 2 ** (poller.failures - 1)) : busy ? 1000 : 3000;
+  clearTimeout(poller.timer);
+  poller.timer = setTimeout(pollActivity, poller.again ? 0 : delay);
+  poller.again = false;
+}
+// Calls fn with this attempt's summary (matched by kind, subject and start).
+function watchActivity(kind, subject, startedISO, fn) {
+  const since = Date.parse(startedISO) - 2000;
+  const w = items => {
+    const a = items.find(x => x.kind === kind && (!subject || x.subject_id === subject) && Date.parse(x.started_at) >= since);
+    if (a) fn(a);
+  };
+  poller.listeners.add(w);
+  return () => poller.listeners.delete(w);
+}
+function applyActivity(v) {
+  state.activity = v;
+  const st = Date.parse(v.server_time);
+  if (!isNaN(st)) state.skew = st - Date.now();
+  const items = v.items || [];
+  const wb = document.querySelector('nav button[data-page="workspace"]');
+  if (wb) wb.textContent = v.research_pending ? "Workspace (" + v.research_pending + " to review)" : "Workspace";
+  // Durable operations: refresh affected app cards (and the open panel)
+  // whenever one is admitted, moves, or settles, even with its panel closed.
+  const ops = new Map(items.filter(a => a.kind === "operation").map(a => [a.operation_id, { sig: a.state + "/" + a.stage, app: a.subject_id }]));
+  const affected = new Set();
+  for (const [id, o] of ops) {
+    const was = poller.ops.get(id);
+    if (!was || was.sig !== o.sig) { affected.add(o.app); if (was && state.openOp === id && state.page === "apps") showOperation(id, { poll: true }); }
+  }
+  for (const [id, o] of poller.ops) if (!ops.has(id)) affected.add(o.app);
+  const first = poller.first === undefined;
+  poller.first = false;
+  poller.ops = ops;
+  if (!first && state.page === "apps" && (affected.size || document.querySelector("#app-list [data-stale]"))) refreshApps(affected);
+  // Announce meaningful transitions only (not every poll or second).
+  const live = new Map(items.map(a => [a.id, a.state]));
+  for (const a of items) {
+    const was = poller.live.get(a.id);
+    if (was && was !== a.state && (!LIVE.includes(a.state) || a.state === "waiting")) announce(a.label + ": " + (STATE_WORDS[a.state] || a.state) + ".");
+  }
+  poller.live = live;
+  for (const fn of poller.listeners) fn(items);
+  renderActivityControl();
+}
+function activityCounts(items) {
+  return { running: items.filter(a => a.state === "running" || a.state === "queued").length,
+    needs: items.filter(a => a.state === "waiting" || a.state === "interrupted" || a.state === "unknown").length };
+}
+function renderActivityControl() {
+  const btn = document.getElementById("activity-btn");
+  if (!btn) return;
+  const items = (state.activity && state.activity.items) || [];
+  const c = activityCounts(items);
+  const parts = [];
+  if (c.running) parts.push(c.running + " running");
+  if (c.needs) parts.push(c.needs + " needs you");
+  let text = parts.length ? parts.join(" · ") : "Idle";
+  if (poller.failures) text = "Status unavailable — last checked " + (poller.lastOK ? clockText(poller.lastOK) : "never");
+  btn.textContent = "Activity: " + text;
+  btn.classList.toggle("busy", c.running > 0);
+  btn.classList.toggle("stale", poller.failures > 0);
+  const panel = document.getElementById("activity-panel");
+  if (panel && !panel.hidden) renderActivityPanel(panel, items);
+}
+function toggleActivity(open) {
+  const btn = document.getElementById("activity-btn"), panel = document.getElementById("activity-panel");
+  if (!btn || !panel) return;
+  const show = open === undefined ? panel.hidden : open;
+  panel.hidden = !show;
+  btn.setAttribute("aria-expanded", String(show));
+  if (show) { renderActivityPanel(panel, (state.activity && state.activity.items) || []); kickActivity(); }
+}
+function openActivity() { toggleActivity(true); document.getElementById("activity-btn")?.focus(); }
+// Lists active work and recent outcomes, each linking to its existing page
+// or panel. It approves, retries, cancels or discloses nothing itself.
+function renderActivityPanel(panel, items) {
+  const keep = panel.contains(document.activeElement) ? document.activeElement.dataset.aid : null;
+  const live = items.filter(a => LIVE.includes(a.state) || a.state === "interrupted" || a.state === "unknown");
+  const done = items.filter(a => !live.includes(a));
+  const row = a => {
+    const r = el("li", {}, progressRow({ label: a.label, stage: a.kind === "operation" ? opStepText(a) : a.stage, state: a.state, started: a.started_at,
+      finished: a.finished_at, reason: a.reason, completed_units: a.completed_units, total_units: a.total_units, unit: a.unit }));
+    const b = el("button", { type: "button", class: "linkish", "data-aid": a.id }, "Show");
+    b.addEventListener("click", () => { toggleActivity(false); showActivityItem(a); });
+    r.append(b);
+    return r;
+  };
+  setKids(panel, poller.failures ? status("Status unavailable — last checked " + (poller.lastOK ? clockText(poller.lastOK) : "never") + ". Retrying; the list below may be out of date.", "warn") : null,
+    el("h2", { class: "activity-h" }, "In progress"), live.length ? el("ul", { class: "activity-list" }, live.map(row)) : el("p", { class: "muted" }, "Nothing is running."),
+    done.length ? el("h2", { class: "activity-h" }, "Recent outcomes") : null, done.length ? el("ul", { class: "activity-list" }, done.map(row)) : null);
+  if (keep) panel.querySelector('[data-aid="' + CSS.escape(keep) + '"]')?.focus();
+}
+function opStepText(a) { return opStateText({ state: a.op_state, current_step: a.stage, action: a.op_action }); }
+function showActivityItem(a) {
+  if (a.kind === "operation") { openOperation(a.operation_id); return; }
+  if (a.kind === "bootstrap") { api("GET", "/bootstrap").then(s => showSetup(s)).catch(() => showSetup(null)); return; }
+  if (state.page !== a.page && ["apps", "discover", "workspace", "settings"].includes(a.page)) go(a.page);
+}
+// Opens a durable operation's existing detail panel from any page.
+function openOperation(id) {
+  if (state.page !== "apps") { state.openOp = id; if (!state.opSeen.has(id)) state.opSeen.set(id, "new/"); go("apps"); return; }
+  follow(id);
 }
 
 // ---------- first launch (spec §4.2) ----------
@@ -230,23 +458,40 @@ function showSetup(bs) {
   for (const b of document.querySelectorAll("nav button")) b.setAttribute("aria-current", "false");
   renderSetup(bs, state.gen);
 }
+// Re-reads setup status. A failed read keeps the last known state (marked
+// stale) and retries with backoff; it never restores the approval form and
+// never repeats a POST.
 function setupRefresh(g, delay) {
+  if (state.poll) clearTimeout(state.poll);
   state.poll = setTimeout(async () => {
+    state.poll = null;
     if (!alive(g)) return;
-    const s = await api("GET", "/bootstrap").catch(() => null);
-    if (alive(g)) renderSetup(s, g);
+    let s = null;
+    try { s = await api("GET", "/bootstrap"); } catch (_) { s = null; }
+    if (!alive(g)) return;
+    if (s) { state.setupFail = 0; state.setupLastOK = new Date(); renderSetup(s, g); return; }
+    state.setupFail = (state.setupFail || 0) + 1;
+    const card = main().querySelector("section.card");
+    let slot = main().querySelector(".setup-stale");
+    if (!slot && card) { slot = el("div", { class: "setup-stale" }); card.prepend(slot); }
+    if (slot) setKids(slot, status("Status unavailable — last checked " + (state.setupLastOK ? clockText(state.setupLastOK) : "never") + ". The last known state is shown; ATL keeps checking.", "warn"));
+    setupRefresh(g, Math.min(10000, 1000 * 2 ** (state.setupFail - 1)));
   }, delay);
 }
 function renderSetup(bs, g) {
   const m = main();
   const box = el("section", { class: "card" });
-  setKids(m, el("h2", {}, "Set up AI Trial Lab"), box);
   if (!bs) {
+    setKids(m, el("h2", {}, "Set up AI Trial Lab"), box);
     box.append(status("Could not read the setup status.", "bad"), button("Refresh", async () => { const s = await api("GET", "/bootstrap").catch(() => null); if (alive(g)) renderSetup(s, g); }));
     return;
   }
   const st = bs.bootstrap || {};
-  if (st.state === "ready") { go("apps"); return; }
+  // Leave Setup only while the owner is still on it; elsewhere the activity
+  // summary reports the outcome without moving them.
+  if (st.state === "ready") { if (state.page === "setup" && alive(g)) go("apps"); return; }
+  const keepSteps = m.querySelector('details[data-k="setup-progress-steps"]')?.open;
+  setKids(m, el("h2", {}, "Set up AI Trial Lab"), box);
   const eng = bs.engine;
   const engineOK = !!(eng && eng.reachable && eng.local);
   box.append(el("h3", {}, "Container engine"),
@@ -256,12 +501,18 @@ function renderSetup(bs, g) {
   const planBox = el("div");
   box.append(el("h3", {}, "Installation assistant (OpenClaw)"), planBox);
   if (st.state === "running") {
-    planBox.append(status("Setting up… this page updates by itself."), el("pre", {}, (st.steps || []).join("\n")));
+    planBox.append(progressRow({ label: "Setting up the installation assistant", stage: st.stage, state: "running", started: st.started_at }),
+      el("p", { class: "muted" }, "This page updates by itself. You can use other pages meanwhile; Activity shows the progress. Setup cannot be cancelled in ATL; it stops by itself after 30 minutes at most."),
+      details("setup-progress-steps", "Steps so far", !!keepSteps, el("pre", {}, (st.steps || []).join("\n") || "Starting…")));
     setupRefresh(g, 1000);
     return;
   }
   if (st.state === "failed") {
-    planBox.append(status("Setup failed: " + st.error, "bad"), details("setup-steps", "What happened", true, el("pre", {}, (st.steps || []).join("\n") || "No steps recorded.")));
+    planBox.append(progressRow({ label: "Setting up the installation assistant", stage: st.stage, state: "failed", started: st.started_at, finished: st.finished_at, reason: st.error }),
+      details("setup-steps", "What happened", true, el("pre", {}, (st.steps || []).join("\n") || "No steps recorded.")));
+  }
+  if (st.state === "not_started" && !bs.record) {
+    planBox.append(el("p", { class: "muted" }, "Setup is not complete. If ATL was restarted during an earlier setup, anything it already downloaded or created is detected and reused when you approve again."));
   }
   if (!engineOK) {
     planBox.append(el("p", { class: "muted" }, "Preparation is available once a local Docker Engine is reachable."));
@@ -274,11 +525,17 @@ function renderSetup(bs, g) {
     return;
   }
   const prep = button("Review required download", async () => {
-    const p = await act(planBox, () => api("POST", "/bootstrap/plan"), "Review the download below.");
-    if (!p || !alive(g)) return;
+    const p = await act(planBox, () => api("POST", "/bootstrap/plan"), "Review the download below.", { label: "Preparing the download details", stage: "reading the registry" });
+    if (!alive(g)) return;
+    if (!p) {
+      // A conflict means setup is already running: follow it.
+      const s = await api("GET", "/bootstrap").catch(() => null);
+      if (s && alive(g) && s.bootstrap.state !== "not_started" && s.bootstrap.state !== "failed") renderSetup(s, g);
+      return;
+    }
     prep.remove();
     planBox.append(planReview(p, g));
-  }, "primary");
+  }, "primary", null, "bootstrap");
   planBox.append(el("p", {}, "ATL needs to download its installation assistant once. Nothing is downloaded until you approve."), prep);
 }
 function planReview(p, g) {
@@ -298,12 +555,38 @@ function planReview(p, g) {
     el("p", { class: "muted" }, "No AI provider is contacted during setup, and no paid provider is turned on."));
   const ack = unqualified ? el("input", { type: "checkbox" }) : null;
   const ap = button("Approve download and start OpenClaw", async () => {
-    const r = await act(box, () => api("POST", "/bootstrap/approve", { digest: p.digest, acknowledge_unqualified: ack ? ack.checked : false }), "Setup started.");
-    if (r && alive(g)) renderSetup(r, g);
-  }, "primary");
-  ap._sync = () => { ap.disabled = !!ack && !ack.checked; };
-  if (ack) { ack.addEventListener("change", ap._sync); box.append(el("label", { class: "check" }, ack, "I understand this OpenClaw version is not the tested lock and qualification cannot pass until it is")); }
-  ap._sync();
+    // Named pending state immediately, before the response; the approval
+    // and its acknowledgement are locked from this moment.
+    if (ack) ack.disabled = true;
+    const slot = box.querySelector(":scope > .result") || box.appendChild(el("div", { class: "result" }));
+    setKids(slot, progressRow({ label: "Starting setup", stage: "sending your approval", state: "running", started: nowISO() }));
+    kickActivity();
+    try {
+      const r = await api("POST", "/bootstrap/approve", { digest: p.digest, acknowledge_unqualified: ack ? ack.checked : false });
+      consume(ap);
+      announce("Setup started.");
+      if (alive(g)) renderSetup(r, g);
+    } catch (e) {
+      if (e.code === "bootstrap_running" || e.uncertain) {
+        // Accepted earlier, or the response was lost: follow the current
+        // status instead of submitting again.
+        consume(ap);
+        setKids(slot, status(e.code === "bootstrap_running" ? "Setup is already running; following it." : "The response was lost; checking whether setup started…", "warn"));
+        const s = await api("GET", "/bootstrap").catch(() => null);
+        if (!alive(g)) return;
+        if (s && s.bootstrap.state !== "planned") renderSetup(s, g);
+        else if (s) { delete ap.dataset.consumed; ap._sync(); if (ack) ack.disabled = false; setKids(slot, status("Setup did not start. Review the download and approve it again if you still want it.", "warn")); }
+        else { setKids(slot, status("Setup status unknown: the approval may have been accepted. ATL keeps checking and does not send it again.", "warn")); setupRefresh(g, 1000); }
+        return;
+      }
+      // A definite refusal (for example a changed digest): nothing started.
+      setKids(slot, errorView(e));
+      if (ack) ack.disabled = false;
+    }
+  }, "primary", null, "bootstrap");
+  if (ack) box.append(el("label", { class: "check" }, ack, "I understand this OpenClaw version is not the tested lock and qualification cannot pass until it is"));
+  setSync(ap, () => !ack || ack.checked);
+  if (ack) ack.addEventListener("change", ap._sync);
   box.append(ap);
   return box;
 }
@@ -342,7 +625,7 @@ function installerReady(routes) { return routes.some(r => r.enabled && r.connect
 async function pageApps(options) {
   const g = state.gen;
   const m = main();
-  setKids(m, el("h2", {}, "My apps"), status("Loading…"));
+  setKids(m, el("h2", {}, "My apps"), loadingRow("Loading your apps"));
   let apps, routes, personal;
   try { [apps, routes, state.resources, personal] = await Promise.all([api("GET", "/apps"), api("GET", "/routes"), api("GET", "/resources"), api("GET", "/personal")]); } catch (e) {
     if (!alive(g)) return;
@@ -373,18 +656,36 @@ async function pageApps(options) {
   if (state.openOp) showOperation(state.openOp);
 }
 
-// Re-reads the app list from the server without touching the operation panel.
-async function refreshApps() {
+// Re-reads the app list from the server without touching the operation
+// panel. Only affected cards are replaced (ids, when given), and a card with
+// an open form or keyboard focus is left as it is until it is free, so
+// polling never discards owner input or moves focus.
+async function refreshApps(ids) {
   const list = document.getElementById("app-list");
   const g = state.gen;
   let apps;
   try { apps = await api("GET", "/apps"); } catch (e) {
-    if (alive(g) && list) list.prepend(status("Could not refresh the app list: " + e.message, "bad"), button("Refresh", refreshApps));
+    if (alive(g) && list && !list.querySelector(":scope > .refresh-failed")) list.prepend(el("div", { class: "refresh-failed" }, status("Could not refresh the app list: " + e.message, "bad"), button("Refresh", async () => { list.querySelector(":scope > .refresh-failed")?.remove(); refreshApps(); })));
     return null;
   }
   if (!alive(g)) return null;
   state.apps = apps;
-  if (list && document.body.contains(list)) keepOpen(list, () => renderAppList(list, apps));
+  if (!list || !document.body.contains(list)) return apps;
+  list.querySelector(":scope > .refresh-failed")?.remove();
+  const cards = new Map([...list.querySelectorAll(":scope > [data-key]")].map(c => [c.dataset.key, c]));
+  const inUse = c => c.contains(document.activeElement) || !!c.querySelector(".form-slot")?.children.length || !!c.querySelector(":scope > .result .progress.running");
+  const shown = apps.filter(a => a.state !== "removed");
+  const group = a => a.state === "retained" ? "r" : "a";
+  const structural = shown.length !== cards.size || shown.some(a => !cards.has(a.id) || cards.get(a.id).dataset.group !== group(a));
+  if (structural && ![...cards.values()].some(inUse)) { keepOpen(list, () => renderAppList(list, apps)); return apps; }
+  for (const a of shown) {
+    const c = cards.get(a.id);
+    if (!c || (ids && !ids.has(a.id) && !c.dataset.stale)) continue;
+    if (inUse(c)) { c.dataset.stale = "1"; continue; }
+    const n = appCard(a);
+    for (const d of n.querySelectorAll("details[data-k]")) { const o = c.querySelector('details[data-k="' + CSS.escape(d.dataset.k) + '"]'); if (o) d.open = o.open; }
+    c.replaceWith(n);
+  }
   return apps;
 }
 
@@ -417,7 +718,7 @@ function primaryActions(a) {
 }
 
 function appCard(a) {
-  const c = el("section", { class: "card", "data-key": a.id });
+  const c = el("section", { class: "card", "data-key": a.id, "data-group": a.state === "retained" ? "r" : "a" });
   const man = a.manifest || {};
   const external = a.management_kind === "external" || a.management_kind === "shortcut";
   const prov = man.provider_route ? man.provider_route.route_id : null;
@@ -437,11 +738,15 @@ function appCard(a) {
       el("ul", {}, (r.outstanding || []).map(i => el("li", {}, i.kind + " " + i.name + (i.reason ? " — " + i.reason : "")))));
   }
   const op = a.latest_operation;
-  const busy = op && ACTIVE.includes(op.state);
-  if (busy) c.append(status((OP_LABELS[op.action] || op.action) + " in progress: " + opStateText(op) + ".", "warn"));
+  // The server names the app's active operation; conflicting actions are
+  // already withheld from a.actions while it runs.
+  const activeID = a.active_operation || (op && ACTIVE.includes(op.state) ? op.id : null);
+  const busy = !!activeID;
+  if (busy && op && op.id === activeID) c.append(progressRow({ label: OP_LABELS[op.action] || op.action, stage: opStateText(op), state: opPresentation(op), started: op.created_at }));
+  else if (busy) c.append(status("An operation is in progress for this app.", "warn"));
   const row = el("div", { class: "row" });
   const more = el("div", { class: "row" });
-  if (busy) row.append(button("Show progress", async () => follow(op.id), "primary"));
+  if (busy) row.append(button("Show progress", async () => follow(activeID), "primary"));
   const prim = primaryActions(a);
   for (const action of a.actions || []) (prim.includes(action) ? row : more).append(actionButton(a, action, c, !busy && action === prim[0]));
   if (a.private && a.state === "ready") {
@@ -451,7 +756,7 @@ function appCard(a) {
         el("dt", {}, "Authorization"), el("dd", {}, "Bearer " + r.capability), el("dt", {}, "Note"), el("dd", {}, r.note + " " + PRIVACY)));
     }));
   }
-  if (op && !busy) more.append(button("History: " + (OP_LABELS[op.action] || op.action) + " · " + opStateText(op), async () => follow(op.id)));
+  if (op && op.id !== activeID) more.append(button("History: " + (OP_LABELS[op.action] || op.action) + " · " + opStateText(op), async () => follow(op.id)));
   c.append(row);
   if (more.children.length) c.append(details("more-" + a.id, "More actions", false, more));
   c.append(el("div", { class: "form-slot" }));
@@ -475,7 +780,8 @@ function actionButton(a, action, card, primary) {
   const danger = ["uninstall", "delete_retained_data"].includes(action);
   return button(label, async () => {
     if (action === "start" || action === "stop") {
-      const r = await act(card, () => idemCall("lc:" + a.id + ":" + action, "POST", "/apps/" + a.id + "/lifecycle", { action }), action === "stop" ? "Stopping…" : "Starting…");
+      const r = await act(card, () => idemCall("lc:" + a.id + ":" + action, "POST", "/apps/" + a.id + "/lifecycle", { action }), action === "stop" ? "Stop requested; progress below." : "Start requested; progress below.",
+        { label: (action === "stop" ? "Stopping " : "Starting ") + a.name });
       if (r) follow(r.operation_id);
     } else if (action === "remove_keep_data" && external) {
       dialog("Unregister " + a.name + "?", [el("p", {}, "ATL removes only this registration. The app itself, its data and its credentials are not touched, and no space is reclaimed.")],
@@ -516,31 +822,45 @@ function actionButton(a, action, card, primary) {
       setKids(slot);
       await requestForm(slot, { action, app: a });
     }
-  }, danger ? "danger" : primary ? "primary" : "");
+  }, danger ? "danger" : primary ? "primary" : "", null, action === "stop" || action === "launch" || action === "inspect" ? undefined : "app:" + a.id);
 }
 
 // Launch dispatches on the verified result. Private web apps open only in
 // ATL's isolated display page; there is never a host-browser fallback.
 async function launchApp(a, card) {
-  const r = await act(card, () => api("POST", "/apps/" + a.id + "/launch"), "Ready.");
+  const r = await act(card, () => api("POST", "/apps/" + a.id + "/launch"), "Open requested.", { label: "Opening " + a.name, kind: "open", subject: a.id });
   const res = card.querySelector(":scope > .result");
   if (!r) {
     if (a.private) res.append(el("p", {}, "Private web apps open only in the isolated display browser. Set it up under Settings → Private installer and display."),
       button("Open Settings", async () => go("settings")));
     return;
   }
-  if (r.kind === "display") window.open("/display.html#app=" + encodeURIComponent(a.id) + "&inst=" + encodeURIComponent(r.instance) + "&ticket=" + encodeURIComponent(r.ticket), "_blank", "noopener");
-  else if (r.kind === "url" && r.url) window.open(r.url, "_blank", "noopener");
-  else if (r.kind === "launcher") setKids(res, status(r.launched ? "Asked your computer to start the app's launcher." : "The launcher could not be started.", r.launched ? "ok" : "bad"));
+  if (r.kind === "display") {
+    // The single-use ticket opens the isolated display once; the fallback
+    // link reuses it and never repeats the launch.
+    setKids(res, status("Opening " + a.name + " in ATL's isolated display. The display page reports its own connection state.", "ok"));
+    openOrLink("/display.html#app=" + encodeURIComponent(a.id) + "&inst=" + encodeURIComponent(r.instance) + "&ticket=" + encodeURIComponent(r.ticket), res, "Open the isolated display");
+  } else if (r.kind === "url" && r.url) {
+    setKids(res, status("Opened " + a.name + " in a new tab.", "ok"));
+    openOrLink(r.url, res, "Open " + a.name);
+  } else if (r.kind === "launcher") setKids(res, status(r.launched ? "Asked your computer to start the app's launcher. ATL cannot confirm that the app opened; check your desktop." : "The launcher could not be started.", r.launched ? "ok" : "bad"));
   else if (r.kind === "api") setKids(res, el("div", {}, el("p", {}, "API endpoint (not a web page):"), el("pre", {}, r.endpoint), el("p", { class: "muted" }, r.exposure)));
   else if (r.kind === "cli") {
-    // Explicit Run: the click itself runs the verified command once.
-    const out = el("pre", {}, "Running " + r.argv.join(" ") + " …");
-    setKids(res, el("div", {}, el("p", { class: "muted" }, r.note), out));
+    // Explicit Run: the click itself runs the verified command once
+    // (bounded to 2 minutes and 64 KiB of output).
+    const started = nowISO();
+    const row = progressRow({ label: "Running " + r.argv.join(" "), stage: "running the verified command", state: "running", started });
+    const out = el("div");
+    setKids(res, el("div", {}, el("p", { class: "muted" }, r.note), row, out));
+    const stop = watchActivity("cli_run", a.id, started, x => { if (LIVE.includes(x.state)) updateRow(row, { label: "Running " + r.argv.join(" "), stage: x.stage, state: "running" }); });
+    kickActivity();
     try {
       const x = await api("POST", "/apps/" + a.id + "/run");
-      out.textContent = "$ " + r.argv.join(" ") + "\nexit " + x.exit + (x.truncated ? " (output truncated)" : "") + "\n" + x.output;
-    } catch (e) { out.replaceWith(status(e.message, "bad")); }
+      const ok = x.exit === 0;
+      row.replaceWith(progressRow({ label: r.argv.join(" "), stage: "exit " + x.exit + (x.truncated ? " (output truncated)" : ""), state: ok ? "succeeded" : "failed", started, finished: nowISO() }));
+      setKids(out, el("pre", {}, "$ " + r.argv.join(" ") + "\nexit " + x.exit + (x.truncated ? " (output truncated)" : "") + "\n" + x.output));
+      announce(ok ? "Command finished." : "Command failed with exit " + x.exit + ".");
+    } catch (e) { row.replaceWith(errorView(e)); } finally { stop(); kickActivity(); }
   } else setKids(res, status(r.note || r.endpoint || "No browser launch for this app.", "warn"));
 }
 
@@ -572,6 +892,17 @@ function confirmDestructive(card, a, p, title) {
 }
 
 // ---------- operation panel (spec §4.7–§4.8) ----------
+// Shared presentation state of a durable operation (the server's own
+// state and step stay shown in Technical details).
+function opPresentation(op) {
+  switch (op.state) {
+    case "researching": return op.current_step === "awaiting_owner" ? "waiting" : "running";
+    case "awaiting_approval": return "waiting";
+    case "applying": return op.current_step === "queued" ? "queued" : op.current_step === "paused_for_revision" ? "waiting" : "running";
+    case "verifying": return op.current_step === "awaiting_owner_observation" ? "waiting" : "running";
+  }
+  return op.state;
+}
 function opStateText(op) {
   const planned = ["install", "configure", "repair", "update"].includes(op.action);
   switch (op.state) {
@@ -602,11 +933,22 @@ async function showOperation(id, opts) {
   let v;
   try { v = await api("GET", "/operations/" + id); } catch (e) {
     if (!alive(g) || state.openOp !== id) return;
-    setKids(panel, el("section", { class: "card op" }, status("Could not read the operation: " + e.message, "bad"), button("Refresh", async () => showOperation(id)),
-      el("button", { type: "button", onclick: () => { state.openOp = null; setKids(panel); } }, "Close")));
+    state.opFail = (state.opFail || 0) + 1;
+    const shown = panel.querySelector("section.op[data-op]");
+    if (shown && shown.dataset.op === id) {
+      // Keep the last known panel, marked stale; keep retrying the read.
+      let note = shown.querySelector(":scope > .op-stale");
+      if (!note) { note = el("div", { class: "op-stale" }); shown.prepend(note); }
+      setKids(note, status("Status unavailable — last checked " + (state.opLastOK ? clockText(state.opLastOK) : "never") + ". The state below may be out of date; ATL keeps checking.", "warn"));
+    } else {
+      setKids(panel, el("section", { class: "card op", "data-op": id }, status("Could not read the operation: " + e.message + ". ATL keeps checking.", "bad"), button("Refresh", async () => showOperation(id)),
+        el("button", { type: "button", onclick: () => { state.openOp = null; setKids(panel); } }, "Close")));
+    }
+    schedulePoll(id, Math.min(10000, 1000 * 2 ** (state.opFail - 1)));
     return;
   }
   if (!alive(g) || state.openOp !== id) return;
+  state.opFail = 0; state.opLastOK = new Date();
   const op = v.operation;
   const prev = state.opSeen.get(id);
   state.opSeen.set(id, op.state + "/" + (op.current_step || ""));
@@ -631,10 +973,14 @@ function renderOperation(v, refreshFailed) {
   const id = op.id;
   const app = state.apps.find(a => a.id === op.app_id);
   const acts = v.permitted_actions || [];
-  const sec = el("section", { class: "card op", "aria-labelledby": "op-h" });
+  const sec = el("section", { class: "card op", "aria-labelledby": "op-h", "data-op": id });
   const kind = { succeeded: "ok", failed: "bad", blocked: "warn", cancelled: "", interrupted: "bad" }[op.state] || "";
   sec.append(el("div", { class: "row" }, el("h3", { id: "op-h" }, (OP_LABELS[op.action] || op.action) + (app ? " " + app.name : "")), badge(opStateText(op), kind),
     el("button", { type: "button", onclick: () => { state.openOp = null; stopPolling(); document.getElementById("op-panel").replaceChildren(); } }, "Close")));
+  // The current step, prominently (closing the panel never cancels work).
+  const pres = opPresentation(op);
+  sec.append(progressRow({ label: opStateText(op), stage: op.state === "cancelling" ? "cancelling" : "", state: pres, started: op.created_at,
+    finished: LIVE.includes(pres) ? null : op.updated_at }));
   const goal = op.request && op.request.goal;
   if (goal) sec.append(el("p", {}, "You asked: " + goal));
   if (op.error) sec.append(status(op.error.reason, op.state === "blocked" ? "warn" : "bad"));
@@ -814,18 +1160,22 @@ function approvalView(op, v) {
   const interactive = p.checks.filter(c => c.mandatory && c.kind === "interactive");
   if (interactive.length) blockReason = "A required check (" + interactive.map(c => c.feature).join(", ") + ") needs you to try the app before it is ready, and ATL has no supported way to do that for this candidate. Request changes so the plan uses an automatic check.";
   const ackKey = k => op.id + "|" + op.revision + "|" + op.digest + "|" + k;
-  const mk = k => { const cb = el("input", { type: "checkbox" }); cb.checked = !!state.acks.get(ackKey(k)); cb.addEventListener("change", () => { state.acks.set(ackKey(k), cb.checked); sync(); }); return cb; };
+  const mk = k => { const cb = el("input", { type: "checkbox" }); cb.checked = !!state.acks.get(ackKey(k)); cb.addEventListener("change", () => { state.acks.set(ackKey(k), cb.checked); ap._sync(); }); return cb; };
   const ackU = unknowns.length ? mk("unknowns") : null;
   const ackC = conversion ? mk("conversion") : null;
   if (ackU) box.append(el("label", { class: "check" }, ackU, "I accept these disclosed unknowns for revision " + p.revision));
   if (ackC) box.append(el("label", { class: "check" }, ackC, "I understand this plan makes the app private: no internet access and no cloud AI"));
   if (blockReason) box.append(status(blockReason, "bad"), button("Refresh", async () => showOperation(op.id)));
   const ap = button("Approve revision " + p.revision, async () => {
-    const r = await act(box, () => api("POST", "/operations/" + op.id + "/approve", { revision: op.revision, digest: op.digest, acknowledge_unknowns: ackU ? ackU.checked : false }), "Approved; applying.");
-    if (r) showOperation(op.id);
-  }, blockReason ? "" : "primary");
-  const sync = () => { ap.disabled = !!blockReason || (ackU && !ackU.checked) || (ackC && !ackC.checked); };
-  ap._sync = sync; sync();
+    for (const cb of [ackU, ackC]) if (cb) cb.disabled = true;
+    const r = await act(box, () => api("POST", "/operations/" + op.id + "/approve", { revision: op.revision, digest: op.digest, acknowledge_unknowns: ackU ? ackU.checked : false }), "Approved; applying.",
+      { label: "Approving revision " + p.revision });
+    // A consumed approval is never offered again for this revision.
+    if (r) { consume(ap); showOperation(op.id); return; }
+    for (const cb of [ackU, ackC]) if (cb) cb.disabled = false;
+    showOperation(op.id);
+  }, blockReason ? "" : "primary", null, "op-approve:" + op.id);
+  setSync(ap, () => !blockReason && (!ackU || ackU.checked) && (!ackC || ackC.checked));
   box.append(el("div", { class: "row" }, ap, el("span", { class: "muted" }, blockReason ? "Approval withheld." : "Request changes or Reject below if this is not what you want.")),
     details("digest-" + op.id, "Plan digest", false, el("p", { class: "muted" }, op.digest)));
   if (blockReason) { box.dataset.blocked = "1"; box.append(el("p", {}, "Use Request changes below.")); }
@@ -862,13 +1212,17 @@ function personalCard(routes, personal) {
       if (!routeID) return;
       sel.disabled = true;
       try {
-        const r = await act(c, () => api("POST", "/personal/configure", { route_id: routeID, approve_create: false }), "Personal OpenClaw is running on this computer only.");
-        if (r && c.isConnected) window.open(r.url, "_blank", "noopener");
+        const r = await act(c, () => api("POST", "/personal/configure", { route_id: routeID, approve_create: false }), "Personal OpenClaw is started on this computer only.",
+          { label: "Starting the personal assistant", kind: "personal", stage: "checking the provider" });
+        const res = c.querySelector(":scope > .result");
+        if (r && c.isConnected) openOrLink(r.url, res, "Open the personal assistant");
+        // Re-read the instance on every outcome: created is not running or reachable.
+        const now = await api("GET", "/personal").catch(() => null);
+        if (res && c.isConnected) res.append(el("p", { class: "muted" }, "Personal assistant: " + (now ? (now.created ? "created" : "not created") : "unknown") + (r ? "; its web interface was published at " + r.url + "." : ".")));
       } finally { sel.disabled = false; }
-    }, "primary");
-    start._sync = () => { start.disabled = !sel.value; };
+    }, "primary", null, "personal");
+    setSync(start, () => !!sel.value);
     sel.addEventListener("change", start._sync);
-    start._sync();
     c.append(el("h3", {}, "Personal assistant"), el("p", {}, description),
       field("AI provider", sel, "Allow this provider for the personal assistant in Settings before using it."),
       !sel.value && personal.route ? status("The recorded provider is unavailable. Enable it or explicitly choose another provider.", "warn") : null, start);
@@ -891,7 +1245,7 @@ function personalCard(routes, personal) {
       if (!ready(r)) return true;
       sel.disabled = acknowledge.disabled = true;
       let stage = "Checking the selected provider";
-      const result = await act(out, async () => {
+      const result = await act(out, async setStage => {
         const current = (await api("GET", "/routes")).find(x => x.id === r.id);
         if (!current?.enabled || current.billing_basis !== r.billing_basis || current.model !== r.model || current.kind !== r.kind ||
             (isPaid(r) && capText(current) !== capText(r))) {
@@ -899,16 +1253,20 @@ function personalCard(routes, personal) {
         }
         if (!(current.consumers || []).includes("personal")) {
           stage = "Allowing the personal assistant to use " + r.label;
-          setKids(out.querySelector(".result"), status(stage + "…"));
+          setStage("granting access: " + r.label);
           await api("POST", "/routes/" + encodeURIComponent(r.id) + "/consumers", { consumer: "personal", approve: true });
         }
         stage = "Creating and opening the personal assistant";
-        setKids(out.querySelector(".result"), status(stage + "…"));
+        setStage("preparing and starting your OpenClaw");
         return api("POST", "/personal/configure", { route_id: r.id, approve_create: true });
-      }, "Personal assistant is running.");
+      }, "Personal assistant is created and started.", { label: "Creating the personal assistant", kind: "personal", stage: "checking the selected provider" });
       if (result) {
-        if (c.isConnected) { window.open(result.url, "_blank", "noopener"); go("apps"); }
-        return false;
+        if (c.isConnected) {
+          const res = out.querySelector(".result");
+          openOrLink(result.url, res, "Open the personal assistant");
+          res.append(button("Done", async () => { document.getElementById("dialog").close(); go("apps"); }, "primary"));
+        }
+        return true;
       }
       const [current, instance] = await Promise.all([
         api("GET", "/routes").then(rs => rs.find(x => x.id === r.id)).catch(() => null),
@@ -996,7 +1354,7 @@ async function requestForm(container, opts) {
   const action = opts.action || "install";
   const install = action === "install";
   const a = opts.app;
-  setKids(container, status("Loading…"));
+  setKids(container, loadingRow("Loading the request form"));
   let routes, res, settings, pre = null;
   try {
     [routes, res, settings] = await Promise.all([api("GET", "/routes"), api("GET", "/resources"), api("GET", "/settings")]);
@@ -1320,7 +1678,7 @@ async function pageDiscover(options) {
   const q = el("input", { type: "search", "aria-label": "Search suggestions", placeholder: "Search suggestions" });
   const category = el("select", {}, el("option", { value: "" }, "All categories"));
   const use = el("select", {}, el("option", { value: "" }, "All use cases"));
-  const results = el("div", { class: "grid" }, status("Loading suggestions…"));
+  const results = el("div", { class: "grid" }, loadingRow("Loading suggestions"));
   const formSlot = el("div");
   setKids(m, el("h2", {}, "Discover"), el("p", { class: "muted" }, "Suggestions are a starting point, not a promise that an app can be installed. Any app can be assessed by name or official address."),
     el("div", { class: "row" }, q, field("Category", category), field("Use case", use), button("Assess any app", async () => requestForm(formSlot, {}))),
@@ -1416,7 +1774,7 @@ function registerForm(kind) {
 async function pageWorkspace() {
   const m = main();
   const g = state.gen;
-  setKids(m, el("h2", {}, "Workspace"), status("Loading…"));
+  setKids(m, el("h2", {}, "Workspace"), loadingRow("Loading folders, models and access"));
   let w, apps, research;
   try {
     [w, apps, research] = await Promise.all([api("GET", "/workspace"), api("GET", "/apps").catch(() => []), researchCard()]);
@@ -1557,46 +1915,70 @@ async function researchCard() {
   const app = el("select", {}, apps.length ? apps.map(a => el("option", { value: a.id }, a.name)) : el("option", { value: "" }, "(no ready private app)"));
   const tool = el("select", {}, [["web_fetch", "Retrieve page text"], ["web_headings", "Retrieve headings"], ["web_search", "Search"]].map(([v, t]) => el("option", { value: v, disabled: v === "web_search" && !st.search_enabled }, t)));
   const val = el("textarea", { "aria-label": "Search text or https URLs, one per line" });
-  const propose = el("button", { type: "button" }, "Propose for review");
-  propose.addEventListener("click", async () => {
+  const propose = button("Propose for review", async () => {
     const batch = val.value.split("\n").map(x => x.trim()).filter(Boolean);
-    if (await act(c, () => api("POST", "/research/requests", { app_id: app.value, tool: tool.value, batch }), "Proposed. Nothing was sent; review below.")) { val.value = ""; refresh(); }
-  });
+    if (await act(c, () => api("POST", "/research/requests", { app_id: app.value, tool: tool.value, batch }), "Proposed. Nothing was sent; review below.", { label: "Proposing for review" })) { val.value = ""; refresh(); }
+  }, "", null, "research-propose");
   const list = el("div");
   c.append(field("For private app", app), field("Tool", tool), field("Text or URLs (one per line). Never include confidential details.", val), propose, list);
+  // Selections and edits survive polls only for the same request at the
+  // same reviewed digest; a changed value invalidates them.
+  const kept = new Map();
+  let sending = null; // the exact items of an approval being sent
+  const RSTATE = { dispatched: "retrieving", done: "done", failed: "failed", rejected: "rejected", expired: "expired", redirected: "stopped at a redirect (needs a fresh approval)", cancelled: "cancelled" };
   async function refresh() {
+    if (sending) return; // the reviewed selection stays locked until the send settles
+    for (const [cb, edit, r] of list._rows || []) kept.set(r.id, { digest: r.digest, checked: cb.checked, edit: edit.value });
     const x = await api("GET", "/research").catch(() => null);
-    if (!x) return;
+    if (!x) { list.prepend(status("Research status unavailable — last checked " + clockText() + ". Retrying.", "warn")); return; }
+    if (sending) return;
     state.research = x.requests;
     const pend = x.requests.filter(r => r.state === "pending");
     const done = x.requests.filter(r => r.state !== "pending");
-    const boxes = [];
+    const rows = [];
+    for (const id of [...kept.keys()]) if (!pend.some(r => r.id === id && r.digest === kept.get(id).digest)) kept.delete(id);
     const pv = pend.map(r => {
-      const cb = el("input", { type: "checkbox" });
-      boxes.push([cb, r]);
-      const edit = el("input", { type: "text", value: r.value, "aria-label": "Edit before review" });
+      const k = kept.get(r.id);
+      const cb = el("input", { type: "checkbox", checked: !!(k && k.checked) });
+      const edit = el("input", { type: "text", value: k ? k.edit : r.value, "aria-label": "Edit before review" });
+      rows.push([cb, edit, r]);
       return el("div", { class: "card" }, el("div", { class: "row" }, el("label", { class: "check" }, cb, "Select"), badge(r.tool), badge(r.origin), el("span", { class: "muted" }, "app " + r.app_id)),
         el("div", {}, "Recipients: " + r.recipients.join("; ")),
         el("div", {}, "Exact outgoing " + (r.tool === "web_search" ? "text" : "URL") + ":"), el("pre", {}, r.value),
         r.decoded && r.decoded !== r.value ? el("div", {}, "Decoded: ", el("pre", {}, r.decoded)) : null,
-        el("div", { class: "row" }, edit, el("button", { type: "button", onclick: async () => { if (await act(c, () => api("POST", "/research/requests/" + r.id + "/edit", { value: edit.value }), "Edited; review the new value.")) refresh(); } }, "Edit"),
-          el("button", { type: "button", class: "danger", onclick: async () => { if (await act(c, () => api("POST", "/research/requests/" + r.id + "/reject"), "Rejected; nothing was sent.")) refresh(); } }, "Reject")));
+        el("div", { class: "row" }, edit,
+          button("Edit", async () => { if (await act(c, () => api("POST", "/research/requests/" + r.id + "/edit", { value: edit.value }), "Edited; review the new value.", { label: "Saving the edit" })) { kept.delete(r.id); refresh(); } }, "", null, "research:" + r.id),
+          button("Reject", async () => { if (await act(c, () => api("POST", "/research/requests/" + r.id + "/reject"), "Rejected; nothing was sent.", { label: "Rejecting" })) { kept.delete(r.id); refresh(); } }, "danger", null, "research:" + r.id)));
     });
-    const approve = el("button", { type: "button", class: "primary" }, "Approve selected and send");
-    approve.addEventListener("click", async () => {
-      const items = boxes.filter(([cb]) => cb.checked).map(([, r]) => ({ id: r.id, digest: r.digest }));
-      if (!items.length) { announce("Select at least one request."); return; }
-      if (await act(c, () => api("POST", "/research/approve", { items }), "Sent the selected requests.")) refresh();
-    });
+    list._rows = rows;
+    const approve = button("Approve selected and send", async () => {
+      const chosen = rows.filter(([cb]) => cb.checked);
+      if (!chosen.length) { announce("Select at least one request."); return; }
+      // Lock exactly the reviewed items (and their edits and rejections).
+      const items = chosen.map(([, , r]) => ({ id: r.id, digest: r.digest }));
+      sending = items;
+      for (const [cb, edit, r] of rows) { cb.disabled = true; edit.disabled = true; }
+      for (const b of list.querySelectorAll("button")) b.disabled = true;
+      try {
+        const out = await act(c, () => api("POST", "/research/approve", { items }), "The approved requests were sent; their results are below.",
+          { label: "Sending " + items.length + " approved request" + (items.length === 1 ? "" : "s"), kind: "research", stage: "retrieving approved requests" });
+        if (out) {
+          const bad = out.filter(q => q.state !== "done");
+          if (bad.length) c.querySelector(":scope > .result").append(status(bad.length + " of " + out.length + " did not complete: " + bad.map(q => RSTATE[q.state] || q.state).join(", ") + ". A retry needs a fresh request and approval.", "warn"));
+        }
+      } finally { sending = null; for (const [, , r] of rows) kept.delete(r.id); refresh(); }
+    }, "primary", null, "research-approve");
     const fsel = () => el("select", { "aria-label": "Private folder" }, folders.map(f => el("option", { value: f.id }, f.label)));
     const dv = done.slice(0, 20).map(r => {
       const fs = fsel();
       const body = r.result ? (r.result.error ? "Error: " + r.result.error : (r.result.headings && r.result.headings.length ? r.result.headings.join("\n") : r.result.text)) : "";
-      return el("details", {}, el("summary", {}, r.state + " · " + r.tool + " · " + r.value.slice(0, 80)), el("pre", {}, body || ""),
-        r.state === "done" && folders.length ? el("div", { class: "row" }, fs, el("button", { type: "button", onclick: () => act(c, () => api("POST", "/research/requests/" + r.id + "/import", { folder_id: fs.value }), "Imported into the selected app's private folder.") }, "Import into the app")) : null);
+      const word = RSTATE[r.state] || r.state;
+      return el("details", {}, el("summary", {}, (r.state === "dispatched" ? el("span", { class: "spin", "aria-hidden": "true" }) : null), word + " · " + r.tool + " · " + r.value.slice(0, 80)),
+        r.state === "dispatched" ? el("p", { class: "muted" }, "Retrieving; not finished yet.") : el("pre", {}, body || ""),
+        r.state === "done" && folders.length ? el("div", { class: "row" }, fs, button("Import into the app", async () => act(c, () => api("POST", "/research/requests/" + r.id + "/import", { folder_id: fs.value }), "Imported into the selected app's private folder.", { label: "Importing" }), "", null, "research-import:" + r.id)) : null);
     });
-    setKids(list, el("h3", {}, "Awaiting your review (" + pend.length + ")"), pend.length ? el("div", {}, ...pv, approve) : el("p", { class: "muted" }, "Nothing to review."),
-      el("h3", {}, "Results"), done.length ? el("div", {}, ...dv) : el("p", { class: "muted" }, "No results yet."));
+    keepOpen(list, () => setKids(list, el("h3", {}, "Awaiting your review (" + pend.length + ")"), pend.length ? el("div", {}, ...pv, approve) : el("p", { class: "muted" }, "Nothing to review."),
+      el("h3", {}, "Results"), done.length ? el("div", {}, ...dv) : el("p", { class: "muted" }, "No results yet.")));
   }
   await refresh();
   const tick = () => { if (state.page === "workspace" && document.body.contains(list)) { if (!list.contains(document.activeElement)) refresh(); setTimeout(tick, 2000); } };
@@ -1622,7 +2004,7 @@ function transferCard(folders) {
   async function listFiles() {
     const mine = ++listVersion;
     const id = src.value;
-    setKids(files, id ? status("Listing files…") : null);
+    setKids(files, id ? loadingRow("Listing files") : null);
     invalidate();
     load._sync();
     if (!id) return;
@@ -1643,7 +2025,7 @@ function transferCard(folders) {
     if (!valid() || copying) return;
     const token = ++selectionVersion;
     const body = { source_resource: src.value, dest_resource: dst.value, files: filesSelected() };
-    setKids(review, status("Preparing preview…"));
+    setKids(review, loadingRow("Preparing the preview"));
     try {
       const p = await api("POST", "/transfers/preview", body);
       if (!current(token)) return;
@@ -1662,13 +2044,25 @@ function transferCard(folders) {
       controls.forEach(control => { control.disabled = true; });
       prev._sync();
       load._sync();
-      setKids(review, status("Copying the reviewed files…"));
+      const started = nowISO(), total = p.items.length;
+      const prog = { label: "Copying " + total + " reviewed file" + (total === 1 ? "" : "s"), stage: "checking the reviewed files", state: "running", started };
+      const row = progressRow(prog);
+      setKids(review, row);
+      const stop = watchActivity("transfer", p.id, started, a => { if (LIVE.includes(a.state)) { Object.assign(prog, { stage: a.stage, completed_units: a.completed_units, total_units: a.total_units, unit: a.unit }); updateRow(row, prog); } });
+      kickActivity();
       try {
-        await api("POST", "/transfers/" + encodeURIComponent(p.id) + "/confirm", { digest: p.digest });
-        if (current(token)) setKids(review, status("Copied.", "ok"));
+        const rc = await api("POST", "/transfers/" + encodeURIComponent(p.id) + "/confirm", { digest: p.digest });
+        const n = (rc.copied || []).length;
+        // Only files actually published count; a partial copy is not success.
+        if (current(token)) setKids(review, rc.state === "complete"
+          ? status("Copied " + n + " of " + total + " files.", "ok")
+          : el("div", {}, status("Partly copied: " + n + " of " + total + " files were published; the rest were not. Existing files were not overwritten. Receipt " + rc.id + ".", "bad"),
+            n ? el("ul", {}, rc.copied.map(f => el("li", {}, f))) : null, el("p", {}, "Choose Preview again for a fresh review before copying the rest.")));
       } catch (e) {
-        if (current(token)) setKids(review, status(e.message + " Choose Preview again before copying.", "bad"));
+        if (current(token)) setKids(review, status(e.message + (e.uncertain ? " Some files may have been copied; check the destination folder." : "") + " Choose Preview again before copying.", "bad"));
       } finally {
+        stop();
+        kickActivity();
         copying = false;
         controls.forEach(control => { control.disabled = false; });
         prev._sync();
@@ -1697,7 +2091,7 @@ function transferCard(folders) {
 async function pageSettings() {
   const g = state.gen;
   const m = main();
-  setKids(m, el("h2", {}, "Settings"), status("Loading…"));
+  setKids(m, el("h2", {}, "Settings"), loadingRow("Loading settings"));
   let routes, s, eps;
   try { [routes, s, state.resources] = await Promise.all([api("GET", "/routes"), api("GET", "/settings"), api("GET", "/resources")]); } catch (e) {
     if (alive(g)) setKids(m, el("h2", {}, "Settings"), status(e.message, "bad"), button("Refresh", async () => go("settings")));
@@ -1743,9 +2137,33 @@ function consentToTest(r, title) {
   });
 }
 
+const ROUTE_ACTS = { "/key": ["Storing the OpenRouter key", "route_key"], "/check": ["Checking the connection", "route_check"], "/sign-out": ["Signing out", "route_sign_out"],
+  "/disable": ["Turning off the provider", "route_disable"], "/enable": ["Turning on the provider", ""], "/consumers": ["Allowing use", ""] };
+// Re-reads routes after any provider action and replaces just this card,
+// keeping focus on the same control; it never navigates.
+async function rereadRouteCard(c, id, s) {
+  const g = state.gen;
+  const list = await api("GET", "/routes").catch(() => null);
+  if (!list || !alive(g) || !c.isConnected) return;
+  state.routes = list;
+  const r = list.find(x => x.id === id);
+  if (!r) return;
+  const focused = c.contains(document.activeElement) ? document.activeElement.textContent : null;
+  const result = c.querySelector(":scope > .result");
+  const n = routeCard(r, s);
+  for (const d of n.querySelectorAll("details[data-k]")) { const o = c.querySelector('details[data-k="' + CSS.escape(d.dataset.k) + '"]'); if (o) d.open = o.open; }
+  if (result) n.append(result);
+  c.replaceWith(n);
+  if (focused) [...n.querySelectorAll("button")].find(b => b.textContent === focused)?.focus({ preventScroll: true });
+}
 function routeCard(r, s) {
   const c = el("section", { class: "card", "data-key": r.id });
-  const call = (path, msg, body) => act(c, () => api("POST", "/routes/" + r.id + path, body), msg).then(x => { if (x) setTimeout(() => go("settings"), 400); return x; });
+  const call = async (path, msg, body) => {
+    const [label, kind] = ROUTE_ACTS[path] || ["Working", ""];
+    const x = await act(c, () => api("POST", "/routes/" + r.id + path, body), msg, { label: label + ": " + r.label, kind, subject: r.id });
+    await rereadRouteCard(c, r.id, s);
+    return x;
+  };
   c.append(el("div", { class: "row" }, el("h3", {}, r.label), badge(KIND_NAMES[r.kind] || r.kind), badge(r.enabled ? "on" : "off", r.enabled ? "ok" : ""),
     badge(CHECK_TEXT[r.connection] || r.connection, r.connection === "verified" ? "ok" : "warn"), r.experimental ? badge("experimental", "warn") : null),
     el("div", {}, "Model " + r.model + (r.endpoint ? " · endpoint " + r.endpoint : "")), el("div", { class: "muted" }, "Billing: " + r.billing_basis),
@@ -1761,10 +2179,8 @@ function routeCard(r, s) {
     more.append(k, button("Store new key and read cap", async () => { const v = k.value; k.value = ""; await call("/key", "Key stored; cap read from OpenRouter.", { key: v }); }));
   }
   if (r.kind === "chatgpt_subscription" || r.kind === "claude_subscription") {
-    more.append(button("Sign in with provider", async () => {
-      const x = await act(c, () => api("POST", "/routes/" + r.id + "/sign-in"), "Follow the provider's instructions below.");
-      if (x) c.querySelector(":scope > .result").append(el("pre", {}, x.output));
-    }), button("Sign out", async () => call("/sign-out", "Signed out in ATL. Revocation at the provider is not confirmed; check your account there.")));
+    more.append(button("Sign in with provider", async () => { await signInFlow(r, c); await rereadRouteCard(c, r.id, s); }, "", null, "route:" + r.id),
+      button("Sign out", async () => call("/sign-out", "Signed out in ATL. Revocation at the provider is not confirmed; check your account there."), "", null, "route:" + r.id));
   }
   const cons = el("select", { "aria-label": "Allow for" }, el("option", { value: "installer" }, "installation assistant"), el("option", { value: "personal" }, "personal assistant"));
   more.append(cons, button("Allow", async () => call("/consumers", "Allowed.", { consumer: cons.value, approve: true })));
@@ -1774,6 +2190,53 @@ function routeCard(r, s) {
   c.append(details("route-more-" + r.id, "More actions", false, more));
   if (r.evidence.length) c.append(details("route-ev-" + r.id, "Evidence history", false, el("ul", {}, r.evidence.slice(-10).reverse().map(e => el("li", {}, e.at + " " + e.kind + ": " + e.result + " " + e.detail)))));
   return c;
+}
+
+// Sign-in (progress spec v1.0 §4.5): the request stays pending while the
+// provider's own login runs; its sanitised instructions are read from the
+// session-only status view and shown as soon as they appear. Links are
+// offered only for verified provider sign-in destinations. Nothing is
+// retried automatically; success is not a verified connection.
+async function signInFlow(r, target) {
+  const slot = target.querySelector(":scope > .result") || target.appendChild(el("div", { class: "result" }));
+  const started = nowISO();
+  const head = { label: "Signing in to " + r.label, stage: "waiting for the shared installation assistant", state: "running", started };
+  const row = progressRow(head);
+  const instr = el("div", { class: "signin", "aria-live": "polite" });
+  setKids(slot, row, instr);
+  let shown = "", done = false, timer = null;
+  const render = st => {
+    if (!st) return;
+    head.stage = st.stage; head.state = st.state === "waiting" ? "waiting" : "running";
+    updateRow(row, head);
+    const lines = st.instructions || [];
+    const key = JSON.stringify(lines);
+    if (key === shown || !lines.length) return;
+    shown = key;
+    setKids(instr, el("p", { class: "strong" }, "Do this to sign in:"), el("ul", { class: "checks" }, lines.map(l => el("li", {},
+      l.url && /^https:\/\//.test(l.url) ? [l.text.split(l.url)[0], el("a", { href: l.url, target: "_blank", rel: "noopener noreferrer" }, l.url), l.text.split(l.url).slice(1).join(l.url)] : l.text))),
+      el("p", { class: "muted" }, "Keep this page open until the provider confirms. ATL waits up to 10 minutes and never retries by itself."));
+  };
+  const poll = async () => {
+    if (done) return;
+    const st = await api("GET", "/routes/" + r.id + "/sign-in/status").catch(() => null);
+    if (done) return;
+    render(st);
+    timer = setTimeout(poll, 1000);
+  };
+  kickActivity();
+  timer = setTimeout(poll, 300);
+  let err = null;
+  try { await api("POST", "/routes/" + r.id + "/sign-in"); } catch (e) { err = e; }
+  done = true; clearTimeout(timer);
+  const fin = await api("GET", "/routes/" + r.id + "/sign-in/status").catch(() => null);
+  const st = fin ? fin.state : "unknown";
+  row.replaceWith(progressRow({ label: "Signing in to " + r.label, stage: fin ? fin.stage : "", state: st === "succeeded" ? "succeeded" : st === "unsupported" ? "blocked" : st === "unknown" ? "unknown" : "failed",
+    started, finished: (fin && fin.finished_at) || nowISO(), reason: fin && fin.reason }));
+  setKids(instr, st === "succeeded" ? status("Sign-in finished. Check the connection to verify that this provider works; sign-in alone does not verify it.", "ok")
+    : err && !fin ? errorView(err) : null);
+  kickActivity();
+  return st === "succeeded";
 }
 
 // Guided provider connection (spec §4.3): the existing create, sign-in/key,
@@ -1868,14 +2331,15 @@ function connectProvider(routes, eps, s, resumeID) {
       parts.push(r.kind === "claude_subscription" && s["policy.subscription_only"] === "true" ? status("Your known-billing policy blocks Claude for the installation assistant even when it is on.", "warn") : null,
         r.experimental ? status("Experimental: the billing basis is unknown; a test reply does not establish it.", "warn") : null,
         el("p", {}, "The connection is verified. Turning it on lets the installation assistant use it."),
-        button("Turn on " + r.label, async () => { const x = await act(body, () => api("POST", "/routes/" + r.id + "/enable"), "Turned on."); if (x) nextStep(await reread()); }, "primary"), res);
+        button("Turn on " + r.label, async () => { const x = await act(body, () => api("POST", "/routes/" + r.id + "/enable"), "Turned on.", { label: "Turning on " + r.label }); if (x) nextStep(await reread()); }, "primary", null, "route:" + r.id), res);
       setKids(body, ...parts);
       return;
     }
     if (r.kind === "chatgpt_subscription" || r.kind === "claude_subscription") {
       const out = el("pre", { hidden: true });
-      parts.push(el("h4", {}, "1. Sign in"), el("p", {}, "Sign in with your " + KIND_NAMES[r.kind] + " account. ATL shows the provider's own instructions; complete them in your browser, then continue."),
-        button("Sign in with " + KIND_NAMES[r.kind], async () => { const x = await act(body, () => api("POST", "/routes/" + r.id + "/sign-in"), "Follow the instructions below."); if (x) { out.hidden = false; out.textContent = x.output; } }), out);
+      const signSlot = el("div");
+      parts.push(el("h4", {}, "1. Sign in"), el("p", {}, "Sign in with your " + KIND_NAMES[r.kind] + " account. ATL shows the provider's own instructions as soon as they appear; complete them in your browser, then continue."),
+        button("Sign in with " + KIND_NAMES[r.kind], async () => { await signInFlow(r, signSlot); }, "", null, "route:" + r.id), signSlot, out);
     }
     if (r.kind === "openrouter") {
       const k = el("input", { type: "password", "aria-label": "OpenRouter key", autocomplete: "off" });
@@ -1883,24 +2347,24 @@ function connectProvider(routes, eps, s, resumeID) {
         el("div", { class: "strong" }, capText(r)),
         el("div", { class: "row" }, k, button(r.cap && r.cap.verified ? "Replace key" : "Store key and read cap", async () => {
           const v = k.value; k.value = "";
-          const x = await act(body, () => api("POST", "/routes/" + r.id + "/key", { key: v }), "Key stored; cap read from OpenRouter.");
+          const x = await act(body, () => api("POST", "/routes/" + r.id + "/key", { key: v }), "Key stored; cap read from OpenRouter.", { label: "Storing the key", kind: "route_key", subject: r.id });
           if (x) nextStep(await reread());
-        })), el("p", { class: "muted" }, "The cap is enforced by OpenRouter for the whole key; it is not a per-operation budget."));
+        }, "", null, "route:" + r.id)), el("p", { class: "muted" }, "The cap is enforced by OpenRouter for the whole key; it is not a per-operation budget."));
     }
     const step2 = r.kind === "local" ? "1" : "2";
     if (r.kind === "chatgpt_subscription" || r.kind === "local") {
       parts.push(el("h4", {}, step2 + ". Allow, test and turn on"),
         el("p", {}, "This allows the installation assistant to use " + r.label + ", sends one short harmless test message to it (which may use quota), and turns the provider on only if the test passes."),
-        button("Allow the installation assistant to use this provider and test the connection", async () => combined(r, true, res), "primary"));
+        button("Allow the installation assistant to use this provider and test the connection", async () => combined(r, true, res), "primary", null, "route:" + r.id));
     } else if (r.kind === "claude_subscription") {
       parts.push(el("h4", {}, "2. Allow and test"), status("Experimental: billing basis unknown. A test reply does not establish billing. Turning it on is a separate step.", "warn"),
         el("p", {}, "This allows the installation assistant to use " + r.label + " and sends one short harmless test message to it, which may use quota."),
-        button("Allow the installation assistant to use this provider and test the connection", async () => combined(r, false, res), "primary"));
+        button("Allow the installation assistant to use this provider and test the connection", async () => combined(r, false, res), "primary", null, "route:" + r.id));
     } else if (r.kind === "openrouter") {
       const ok = el("input", { type: "checkbox" });
-      const go2 = button("Allow and send paid test", async () => combined(r, false, res), "primary");
-      go2._sync = () => { go2.disabled = !ok.checked || !(r.cap && r.cap.verified); };
-      ok.addEventListener("change", go2._sync); go2._sync();
+      const go2 = button("Allow and send paid test", async () => combined(r, false, res), "primary", null, "route:" + r.id);
+      setSync(go2, () => ok.checked && !!(r.cap && r.cap.verified));
+      ok.addEventListener("change", go2._sync);
       parts.push(el("h4", {}, "2. Allow and test (paid)"), el("p", {}, "This allows the installation assistant to use " + r.label + " and sends one short test message, charged to this key. Turning it on is a separate step."),
         el("label", { class: "check" }, ok, "I agree to a paid test message being charged to this key (" + capText(r) + ")"), go2);
     }
@@ -1911,10 +2375,18 @@ function connectProvider(routes, eps, s, resumeID) {
   // Each existing call is awaited in order; the route is turned on only
   // after the read-back shows a verified connection, never on HTTP 200 alone.
   async function combined(r, activate, res) {
-    const say = (m, k) => setKids(res, status(m, k));
+    const started = nowISO();
+    const prog = { label: "Connecting " + r.label, stage: "", state: "running", started };
+    const row = progressRow(prog);
+    setKids(res, row);
+    const say = m => { prog.stage = m; updateRow(row, prog); };
+    // The check's own server stages (waiting for the installer, sending the
+    // test, reading the result) replace the generic text while it runs.
+    const stop = watchActivity("route_check", r.id, started, a => { if (LIVE.includes(a.state)) say(a.stage); });
+    kickActivity();
     try {
-      if (!(r.consumers || []).includes("installer")) { say("Allowing the installation assistant…"); await api("POST", "/routes/" + r.id + "/consumers", { consumer: "installer", approve: true }); }
-      say("Testing the connection…");
+      if (!(r.consumers || []).includes("installer")) { say("allowing the installation assistant"); await api("POST", "/routes/" + r.id + "/consumers", { consumer: "installer", approve: true }); }
+      say("testing the connection");
       await api("POST", "/routes/" + r.id + "/check");
       const after = await reread();
       if (after.connection !== "verified") {
@@ -1924,7 +2396,7 @@ function connectProvider(routes, eps, s, resumeID) {
         return;
       }
       if (!activate) { nextStep(after); return; }
-      say("Turning on…");
+      say("turning on");
       await api("POST", "/routes/" + r.id + "/enable");
       nextStep(await reread());
     } catch (e) {
@@ -1932,7 +2404,7 @@ function connectProvider(routes, eps, s, resumeID) {
       try { cur = await reread(); } catch (_) { /* keep message */ }
       if (cur) nextStep(cur);
       body.querySelector(".result").replaceChildren(status("Setup stopped: " + e.message + ". Nothing was retried automatically; continue when ready.", "bad"));
-    }
+    } finally { stop(); kickActivity(); }
   }
 }
 
@@ -1958,22 +2430,41 @@ async function privateSetupCard() {
   const disp = await api("GET", "/display").catch(() => null);
   const dbox = el("div");
   const st = disp && disp.status;
-  dbox.append(el("h3", {}, "Isolated display browser"), st && st.installed ? status("Installed: " + st.image, "ok") : status("Not installed: private web apps cannot be opened until it is set up.", "warn"));
+  const installedLabel = el("div");
+  const showInstalled = s => setKids(installedLabel, !s ? status("Display browser status unknown.", "warn") : s.installed ? status("Installed: " + s.image, "ok") : status("Not installed: private web apps cannot be opened until it is set up.", "warn"));
+  showInstalled(st);
+  dbox.append(el("h3", {}, "Isolated display browser"), installedLabel);
   const planOut = el("div");
+  // Plan and approve are one logical action: neither is offered while the
+  // other is pending, and the server refuses competing ones too.
   const plan = button("Prepare display browser download", async () => {
-    const p = await act(dbox, () => api("POST", "/display/plan"), "Review the download.");
+    const p = await act(dbox, () => api("POST", "/display/plan"), "Review the download.", { label: "Preparing the display browser download", kind: "display_download" });
     if (!p) return;
     const ack = p.lock_qualified ? null : el("input", { type: "checkbox" });
-    const approveBtn = button("Approve download", async () => act(dbox, () => api("POST", "/display/approve", { digest: p.digest, acknowledge_unqualified: ack ? ack.checked : false }), "Display browser installed."), "primary");
-    approveBtn._sync = () => { approveBtn.disabled = !!ack && !ack.checked; };
+    const approveBtn = button("Approve download", async () => {
+      if (ack) ack.disabled = true;
+      const r = await act(dbox, () => api("POST", "/display/approve", { digest: p.digest, acknowledge_unqualified: ack ? ack.checked : false }), "Display browser downloaded and recorded.",
+        { label: "Downloading the display browser", kind: "display_download", stage: "checking the approved digest" });
+      // Read back the installed state on every outcome.
+      const now = await api("GET", "/display").catch(() => null);
+      showInstalled(now && now.status);
+      if (r || (now && now.status && now.status.installed && now.status.image && now.status.image.endsWith("@" + p.digest))) {
+        consume(approveBtn);
+        setKids(planOut);
+        return;
+      }
+      // Not installed: a retry needs a fresh explicit approval of the same digest.
+      if (ack) { ack.checked = false; ack.disabled = false; }
+      approveBtn._sync();
+    }, "primary", null, "display");
+    setSync(approveBtn, () => !ack || ack.checked);
     if (ack) ack.addEventListener("change", approveBtn._sync);
-    approveBtn._sync();
     setKids(planOut, el("dl", {}, el("dt", {}, "Image"), el("dd", {}, p.reference + "@" + p.digest), el("dt", {}, "Size"), el("dd", {}, bytes(p.download_bytes)),
       el("dt", {}, "Source"), el("dd", {}, p.source), el("dt", {}, "Permissions"), el("dd", {}, p.permissions)),
       p.lock_qualified ? null : status(p.lock_note, "warn"), ack ? el("label", { class: "check" }, ack, "I understand this display browser is not yet qualified") : null,
       approveBtn);
-  });
-  dbox.append(el("p", { class: "muted" }, "Nothing is downloaded when you open this page; prepare and approve the download explicitly."), plan, planOut);
+  }, "", null, "display");
+  dbox.append(el("p", { class: "muted" }, "Nothing is downloaded when you open this page; prepare and approve the download explicitly. A started download cannot be cancelled in ATL."), plan, planOut);
   c.append(field("Local model service", sel), mk, dbox);
   return c;
 }
@@ -2011,11 +2502,12 @@ async function evidenceCard(routes) {
   const archive = el("input", { type: "text", placeholder: "optional: path to the downloaded archive" });
   const out = el("div");
   const run = button("Run qualification", async () => {
-    const r = await act(c, () => api("POST", "/qualification/run", { app_id: app.value, accelerator_adapter: adapter.value, archive_path: archive.value }), "Evidence updated.");
+    const r = await act(c, () => api("POST", "/qualification/run", { app_id: app.value, accelerator_adapter: adapter.value, archive_path: archive.value }), "Evidence updated.",
+      { label: "Running qualification", kind: "qualification", stage: "collecting evidence" });
     if (!r) return;
     setKids(out, el("div", { class: "table-wrap" }, el("table", {}, el("tr", {}, el("th", {}, "Check"), el("th", {}, "Outcome"), el("th", {}, "Observed")),
       r.checks.map(k => el("tr", {}, el("td", {}, k.title + (k.manual ? " (manual)" : "")), el("td", {}, badge(k.outcome, { pass: "ok", fail: "bad", blocked: "warn" }[k.outcome] || "")), el("td", {}, k.observed || ""))))));
-  }, "primary");
+  }, "primary", null, "qualification");
   const ids = [["app_feature_used", "app"], ["private_native_interface", "app"], ["private_to_cloud_denied", ""], ["private_installer_local_only", ""], ["accelerated_use_observed", "app"], ["persistent_login", "route"]];
   const sel = el("select", {}, ids.map(([i]) => el("option", { value: i }, i)));
   const route = el("select", {}, routes.map(r => el("option", { value: r.id }, r.label)));

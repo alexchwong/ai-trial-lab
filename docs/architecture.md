@@ -7,7 +7,7 @@ Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt` as amended by
 
 | Component | Code | Role |
 | --- | --- | --- |
-| Launchers | `cmd/ailab`, `cmd/ailab-win`, `packaging/` | Double-click start; one supervisor per OS user; reconnect on second launch. |
+| Launchers | `cmd/ailab`, `cmd/ailab-win`, `packaging/` | Double-click start; one supervisor per OS user; reconnect on second launch. The Linux `.desktop` Exec uses Desktop Entry quoting: `sh -c <fixed script> atl-launch %k`, the entry's path passed as data; the menu entry passes the executable path the same way. |
 | Supervisor | `internal/atl` | Loopback HTTP server, session/CSRF/Origin/Host guard, `/api/v1`, bootstrap, qualification, diagnostics. |
 | Management UI | `web/static/index.html`, `app.js`, `app.css` | Four pages, no framework, text nodes only. Presents existing API state; guided sequences (provider setup, maintenance prefill) call existing endpoints only on explicit actions, never approve or spend on navigation or refresh, keep retried operation bodies byte-identical with their idempotency key, and ignore late responses for a page or form the owner left. Development-only browser fixture: `internal/atl/uifixture_test.go` (build tag `uifixture`) with `scripts/ui-check.mjs`. |
 | Private display | `internal/atl/private.go`, `websocket.go`, `browser.lock.json`, `web/static/display.*`, `web/static/novnc` | Open by verified launch kind; private web apps in an isolated browser on the app network; authenticated same-origin WebSocket (single-use ticket, owner session, app, instance) bridged to the browser's VNC backend through an engine exec byte stream; bundled noVNC. |
@@ -22,6 +22,7 @@ Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt` as amended by
 | Routes | `internal/routes` | Four route kinds, preflight, evidence, caps and quota states, charges. |
 | Fetch | `internal/fetch` | Public HTTPS research fetch with address revalidation and limits. |
 | Transfers | `internal/transfer`, Workspace in `web/static/app.js` | Source selection lists files. Any selection change clears the inline preview and discards late responses. Copy confirms the reviewed ID and digest; the service revalidates file contents and recipients. |
+| Progress and activity | `internal/atl/activity.go`, `signin.go`, header **Activity** in `web/static/app.js` | Read-only `GET /api/v1/activity`: every active durable operation (plus recent outcomes), bootstrap while running or recently settled, and bounded in-memory summaries of long request-bound actions (at most 32 active, 20 settled per session for 10 minutes, session-scoped, conflict key held until the worker exits). Summaries carry no payloads, instructions or secrets and confer no authority. One browser poller (1 s busy, 3 s idle, backoff to 10 s). Sign-in instructions are served only by `GET /routes/{id}/sign-in/status` to the initiating session, sanitised, links only for verified provider hosts, cleared when the attempt or session ends. |
 | Reused 1.x | `sqlite`, `secrets`, `redact`, `registry`, `storage`, `models`, `host`, `hostact`, `config` | See `docs/STATUS.md` for provenance. |
 
 ## Operation states
@@ -67,6 +68,9 @@ observation) and commits the manifest, runtime grants and report in one transact
 ## API
 
 All endpoints are under `/api/v1`, same-origin, session cookie plus `X-CSRF-Token` for mutations.
-Errors: `{code, reason, retryable, operation_id}` with 400/401/403/404/409/422.
+Errors: `{code, reason, retryable, operation_id, activity_id}` with 400/401/403/404/409/422/429.
+`POST /bootstrap/approve` admits the worker first and returns the resulting status (never the
+pre-admission plan); `bootstrap_running` (409) means follow `GET /bootstrap`. `activity_conflict`
+(409) refuses an overlapping long action before any work.
 See `internal/atl/api.go` for the route table (operations, apps, lifecycle, transfers, resources,
 routes, settings, catalogue, schemas, diagnostics, qualification).

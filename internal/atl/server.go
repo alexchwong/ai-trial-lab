@@ -103,6 +103,8 @@ func (l *Lab) endSession(id string) {
 	delete(l.sessions.sessions, id)
 	l.sessions.mu.Unlock()
 	l.closeSessionDisplays(id)
+	l.acts().endSession(id)
+	l.endSignIns(id)
 	if l.Research != nil {
 		l.Research.EndSession(id)
 	}

@@ -9,6 +9,9 @@ evidence of live behaviour.
 
 Extract the archive into a folder you will keep and double-click **Start AI Lab**.
 Your browser opens the lab at `lab.localhost`. Opening it again later reconnects to the same lab.
+On Linux the file manager may first ask you to trust the launcher (GNOME Files: right-click →
+**Allow Launching**); ATL does not bypass that prompt. The launcher works from any folder name. To
+add ATL to the applications menu, run `./ailab install-desktop-entry` once in the extracted folder.
 
     +--------------------------------------------------------------+
     | AI Trial Lab   [My apps] [Discover] [Workspace] [Settings]   |
@@ -24,9 +27,22 @@ the download size (or Unknown), that no personal assistant is created, and the i
 under *Technical details*. If the shipped lock is not qualified, or the digest was resolved from the
 registry now, a notice says so and you must tick the acknowledgement. Press
 **Approve download and start OpenClaw**; it is bound to the digest shown. No AI provider is
-contacted during setup. If setup fails, the error and steps stay on screen and
-**Try again with the same download** asks you to approve the same digest again.
-When setup is ready, ATL opens **My apps**; reopening the lab later does not repeat setup.
+contacted during setup. The approval is replaced at once by a status row (*Setting up the
+installation assistant · downloading the approved OpenClaw image · 0:42*) that updates by itself
+through checking the image, downloading or reusing it, starting the assistant, checking its version
+and saving the result. You can switch pages meanwhile; reloading the page shows the same progress.
+Setup cannot be cancelled in ATL and stops by itself after 30 minutes at most. If setup fails, the
+error and steps stay on screen and **Try again with the same download** asks you to approve the same
+digest again. When setup is ready, ATL opens **My apps** if you are still on the setup page;
+reopening the lab later does not repeat setup.
+
+**Activity** in the header shows what is running and what needs you on every page
+(*2 running · 1 needs you*, or *Idle*). Open it to see current stages, elapsed time and recent
+outcomes, and **Show** to go to the page or progress panel concerned. It never approves, retries or
+cancels anything. Elapsed time is measured from the start, not an estimate; counts (files copied,
+checks completed) appear only where ATL can observe them. Download sizes are estimates, not bytes
+transferred. If ATL cannot read the status, Activity says *Status unavailable — last checked …* and
+keeps checking.
 
 ## 2. Connect an AI provider
 
@@ -44,7 +60,11 @@ When setup is ready, ATL opens **My apps**; reopening the lab later does not rep
 1. Choose the provider and type the exact model identifier (the hint says where the provider shows
    it). ATL suggests no model names. Your first app, including a local model server, needs a cloud
    provider; **Local model** lists only model servers ATL has installed and verified.
-2. **Sign in with ChatGPT/Claude** shows the provider's own instructions. For OpenRouter, paste a key
+2. **Sign in with ChatGPT/Claude** shows the provider's own instructions as soon as the sign-in
+   command prints them, while it waits for you (up to 10 minutes). Only verified provider sign-in
+   addresses are links; anything else is shown as text. If this OpenClaw build offers no instructions
+   ATL can show, sign-in is reported as not supported here (unqualified) rather than as working. A
+   finished sign-in is not a verified connection: test it next. For OpenRouter, paste a key
    that has a credit limit; ATL stores it locally, clears the field and shows the provider-enforced
    cap and remaining amount. The cap applies to the whole key, not to one operation.
 3. ChatGPT and Local: **Allow the installation assistant to use this provider and test the connection**
@@ -241,6 +261,12 @@ incomplete** with the remaining items; press **Retry cleanup**.
 
 ## If something goes wrong
 
+- Every action shows a named status row right away. Buttons that would repeat or conflict with work
+  in progress are unavailable until it settles; Stop, Cancel and turning a provider off stay available.
+- If a response is lost, ATL shows *Outcome unknown*, reads the current state and never sends the
+  request again by itself.
+- Closing a progress panel or switching pages never cancels work; reopen it from the app's card
+  (**Show progress**) or from **Activity**.
 - The failing step and its redacted error appear in the operation panel (**Execution steps**).
 - After a restart, interrupted work shows **Resume**, **Clean up** or **Retry** only when safe.
 - **Settings → Diagnostics → Export redacted diagnostics** produces a report without credentials, prompts or private data.

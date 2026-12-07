@@ -87,6 +87,11 @@ type Lab struct {
 	mu       sync.RWMutex
 	probe    engine.Probe
 	boot     bootState
+	bootGen  uint64 // incremented when a bootstrap approval is admitted
+	actStore *activityStore
+	actInit  sync.Once
+	siStore  *signIns
+	siInit   sync.Once
 	sessions sessionStore
 	disp     *displays
 	dispInit sync.Once
@@ -188,6 +193,7 @@ func New(opt Options) (*Lab, error) {
 // Close stops background work and releases the instance lock.
 func (l *Lab) Close() error {
 	l.cancel()
+	l.acts().shutdown()
 	l.Ops.Close()
 	err := l.S.Close()
 	if l.lock != nil {

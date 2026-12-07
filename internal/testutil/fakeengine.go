@@ -61,6 +61,13 @@ type FakeEngine struct {
 	FailPull bool
 	Tamper   func(c *FakeContainer)
 	Down     bool
+	// Before, when set, runs before each call without holding the engine's
+	// lock, so a test can hold one call (for example a slow pull) while
+	// others proceed.
+	Before func(args []string)
+	// OutputFn handles stdin-less output streams (`exec` with live stdout
+	// and stderr).
+	OutputFn func(args []string) (io.ReadCloser, io.ReadCloser, func() error, error)
 	// StreamFn handles attached `exec -i` / `run -i` streams.
 	StreamFn func(args []string) (io.WriteCloser, io.ReadCloser, func() error, error)
 }
@@ -74,6 +81,18 @@ func (f *FakeEngine) Stream(_ context.Context, args ...string) (io.WriteCloser, 
 	f.mu.Unlock()
 	if fn == nil {
 		return nil, nil, nil, errors.New("fake engine: no stream handler")
+	}
+	return fn(args)
+}
+
+// StreamOutput implements engine.OutputStreamer through OutputFn.
+func (f *FakeEngine) StreamOutput(_ context.Context, args ...string) (io.ReadCloser, io.ReadCloser, func() error, error) {
+	f.mu.Lock()
+	f.Calls = append(f.Calls, append([]string(nil), args...))
+	fn := f.OutputFn
+	f.mu.Unlock()
+	if fn == nil {
+		return nil, nil, nil, errors.New("fake engine: no output stream handler")
 	}
 	return fn(args)
 }
@@ -111,6 +130,9 @@ func (f *FakeEngine) CallsWith(prefix ...string) int {
 
 // Run implements engine.Runner.
 func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byte, []byte, error) {
+	if f.Before != nil {
+		f.Before(args)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Calls = append(f.Calls, append([]string(nil), args...))

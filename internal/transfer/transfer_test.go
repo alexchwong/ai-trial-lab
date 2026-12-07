@@ -114,3 +114,44 @@ func TestPrivateToCloudCopyRefused(t *testing.T) {
 		t.Fatal("private content copied")
 	}
 }
+
+// A09: progress counts only files actually published; a failure after one
+// committed file reports a partial receipt with that count, never success.
+func TestConfirmProgressCountsPublishedFilesOnly(t *testing.T) {
+	m, src, dst := setup(t)
+	os.WriteFile(filepath.Join(src.Location, "b.txt"), []byte("second"), 0o644)
+	p, err := m.NewPreview(src.ID, dst.ID, []string{"a.txt", "b.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type ev struct {
+		stage            string
+		committed, total int
+	}
+	var evs []ev
+	rc, err := m.ConfirmWith(p.ID, p.Digest, func(stage string, committed, total int) {
+		evs = append(evs, ev{stage, committed, total})
+		if stage == "copying and publishing files" && committed == 1 {
+			// Another writer creates the second destination mid-copy.
+			os.WriteFile(filepath.Join(dst.Location, "b.txt"), []byte("theirs"), 0o644)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc.State != "partial" || len(rc.Copied) != 1 {
+		t.Fatalf("receipt: %+v", rc)
+	}
+	last := evs[len(evs)-1]
+	if last.committed != 1 || last.total != 2 || evs[0].stage != "checking the reviewed files" || evs[0].committed != 0 {
+		t.Fatalf("progress events: %+v", evs)
+	}
+	for _, e := range evs {
+		if e.committed > 1 {
+			t.Fatalf("a failed file was counted as published: %+v", evs)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst.Location, "b.txt")); string(b) != "theirs" {
+		t.Fatal("existing destination overwritten")
+	}
+}

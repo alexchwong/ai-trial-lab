@@ -151,3 +151,33 @@ The existing API, privacy limitations and qualification schema still apply. The 
 browser driver adds a `followup` scenario. JavaScript syntax, diff whitespace and synthetic UI logic
 checks passed. The Go gate and browser fixture runs were blocked in the implementation environment.
 Actual engine behavior, live provider use and Gate A remain open.
+
+## Progress tracking and operation-state consistency v1.0 (7 December 2026)
+
+Implemented on `devel` from `8d6bc9d` per
+`docs/ATL_Progress_Tracking_and_Operation_State_Consistency_Spec_v1.0.md.txt` (owner-approved).
+No version change, schema migration, new dependency or new persistence.
+
+- P1 (owner-observed): `POST /bootstrap/approve` returned the pre-admission `planned` snapshot (Go
+  evaluated `BootStatus()` before `ApproveBootstrap`), so the page redrew the plan and a second click
+  hit "already running". Fixed: admit first, then report; `PlanBootstrap` refuses while running and
+  discards a plan resolved across an admission; in-memory stages and start/end times.
+- P13 (owner-observed): the packaged Linux launcher used shell quoting in a Desktop Entry `Exec`.
+  Fixed with Desktop Entry quoting (`sh -c <fixed script> atl-launch %k`); the menu entry passes the
+  executable as a data argument. Verified with GLib `GDesktopAppInfo` launch from a folder with
+  spaces, `$()`, `;`, `&`, quotes, backquotes and `%` (`scripts/check-linux-launcher.sh`). A
+  file-manager double-click and the trust prompt remain an owner live check.
+- Read-only `GET /api/v1/activity`, header Activity control, per-surface stages and elapsed time,
+  subject locks, stale/unknown states, targeted app-card refresh preserving open forms.
+- Sign-in instructions are streamed (stdout and stderr drained, stdin closed) and served only to the
+  initiating session. The existing redactor removes OAuth URLs, so instructions use a dedicated
+  sanitiser that keeps exact `https` URLs only for `auth.openai.com`, `chatgpt.com`, `claude.ai` and
+  `console.anthropic.com`. **Unqualified:** the pinned OpenClaw login flow was not executed; whether it
+  prints usable instructions without a TTY is a Gate A item. If it offers none, ATL reports
+  sign-in as unsupported (Gate A) rather than working.
+- Turning a provider off is never blocked by another action on it; Stop stays available while an
+  operation runs. Docker pulls show stage and elapsed time only (no byte parsing).
+
+Evidence: see the implementation report for this commit (offline gate, browser fixture scenarios at
+1280 and 375 px, GLib launcher check). Docker integration suite: **not run** (no Docker Engine in
+the implementation environment). Owner live acceptance (spec §6) is outstanding.

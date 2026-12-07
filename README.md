@@ -13,9 +13,11 @@ Prerequisites:
 - **macOS:** Docker Desktop or another local Docker context.
 
 1. Download the archive for your computer and extract it into a folder you will keep.
-2. Double-click **Start AI Lab**. Your browser opens the lab at `lab.localhost`. Opening it again reconnects to the running lab.
+2. Double-click **Start AI Lab**. Your browser opens the lab at `lab.localhost`. Opening it again reconnects to the running lab. On Linux, trust the launcher first if your file manager asks (GNOME Files: **Allow Launching**); `./ailab install-desktop-entry` also adds it to the applications menu.
 3. On first launch ATL shows engine readiness. **Review required download** shows the OpenClaw download (size, image, digest) and where state is kept; nothing is downloaded until you approve it, which starts the OpenClaw **installer**. A separate **personal** OpenClaw assistant is optional; create it later from My apps if you want one.
 4. **Connect AI** (or **Settings → Connect an AI provider**) guides you through choosing a provider and its exact model identifier, signing in or storing a capped key, allowing the installation assistant, a consented test message and turning it on. Paid and experimental providers are turned on separately.
+Long actions show a status row (activity · current stage · elapsed) where they start, and **Activity** in the header lists running work, what needs you and recent outcomes on every page. Counts and sizes are shown only where ATL observes them; nothing is cancelled by navigating away.
+
 5. In **Discover**, describe what you want the app to do and one everyday test (what to try, what should happen); the installation assistant turns it into an automatic check. Configure, Repair and Update reuse the app's saved settings.
 
 The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.txt).
@@ -79,6 +81,8 @@ No paid route starts enabled. A route is fixed for an operation and never falls 
 - The isolated display browser, Web Research search (SearXNG) and local-model compatibility depend on the host and app. The display browser lock is **unqualified** and search is disabled until an ATL-managed SearXNG profile is pinned; page retrieval works without it.
 - Exact reinstall needs the recorded digest to be available and the retained data intact.
 - Only the platforms recorded in `docs/STATUS.md` are qualified; others are unverified.
+- Image downloads show stage and elapsed time, not bytes transferred. Live subscription sign-in instructions depend on the unqualified OpenClaw login flow; if it offers none, sign-in is reported as unsupported.
+- In-progress summaries of request-bound actions (display download, provider checks, copies, qualification, sign-in) live in memory and are lost if ATL restarts; re-read the affected page.
 
 ## License
 
