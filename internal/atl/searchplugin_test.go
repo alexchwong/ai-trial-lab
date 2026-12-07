@@ -324,8 +324,17 @@ func TestFailedSetupAndQuitLeaveNoInfrastructureRunning(t *testing.T) {
 	}
 
 	// Quit without a completion record: owned leftovers stop, foreign stays.
-	fe.Containers["left"] = &testutil.FakeContainer{ID: "left", Name: installer.SearchContainer(), Running: true, Networks: []string{"atl_app_search"},
-		Labels: map[string]string{"atl.managed": "true", "atl.app": "search", "atl.role": "searxng"}}
+	// Simulate the owned service left running (Docker allows one per name).
+	var left *testutil.FakeContainer
+	for _, ct := range fe.Containers {
+		if ct.Name == installer.SearchContainer() {
+			left = ct
+		}
+	}
+	if left == nil {
+		t.Fatal("the failed attempt did not create the search service")
+	}
+	left.Running = true
 	fe.Containers["foreign"] = &testutil.FakeContainer{ID: "foreign", Name: "atl_installer_openclaw", Running: true, Networks: []string{"bridge"},
 		Labels: map[string]string{"owner": "someone-else"}}
 	c.l.mu.Lock()
@@ -334,7 +343,7 @@ func TestFailedSetupAndQuitLeaveNoInfrastructureRunning(t *testing.T) {
 	if err := c.l.stopInfrastructure(); err != nil {
 		t.Fatal(err)
 	}
-	if fe.Containers["left"].Running || !fe.Containers["foreign"].Running {
+	if left.Running || !fe.Containers["foreign"].Running {
 		t.Fatal("Quit did not stop owned infrastructure or touched a foreign container")
 	}
 }
