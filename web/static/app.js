@@ -572,7 +572,10 @@ function renderSetup(bs, g) {
     setupRefresh(g, 1000);
     return;
   }
-  if (st.state === "failed") {
+  // A saved setup observed as failed (for example search plugin drift) has
+  // no attempt to show; the owner reviews a fresh plan to repair it.
+  const observedFailure = st.state === "failed" && bs.record && !st.plan;
+  if (st.state === "failed" && !observedFailure) {
     planBox.append(progressRow({ label: "Setting up the installation assistant", stage: st.stage, state: "failed", started: st.started_at, finished: st.finished_at, reason: st.error }),
       details("setup-steps", "Technical details", false, st.detail ? el("p", {}, st.detail) : null,
         el("pre", {}, (st.steps || []).join("\n") || "No steps recorded.")));
@@ -580,6 +583,7 @@ function renderSetup(bs, g) {
   if (st.state === "stopped" || st.state === "unknown") {
     planBox.append(status(st.error, "warn"));
   }
+  if (observedFailure) planBox.append(status(st.error, "bad"));
   if (st.state === "not_started" && !bs.record) {
     planBox.append(el("p", { class: "muted" }, "Setup is not complete. If ATL was restarted during an earlier setup, anything it already downloaded or created is detected and reused when you approve again."));
   }
@@ -613,13 +617,19 @@ function planReview(p, g) {
   box.append(el("dl", {},
     el("dt", {}, "Assistant"), el("dd", {}, "OpenClaw installation assistant (research and proposals only)"),
     el("dt", {}, "Download size"), el("dd", {}, bytes(p.download_bytes)),
-    el("dt", {}, "Personal assistant"), el("dd", {}, "Not created. You can create one later, only if you choose to.")),
+    el("dt", {}, "Personal assistant"), el("dd", {}, "Not created. You can create one later, only if you choose to."),
+    p.search_plugin ? el("dt", {}, "Search plugin") : null,
+    p.search_plugin ? el("dd", {}, "Official OpenClaw SearXNG plugin " + p.search_plugin.version + " (" + bytes(p.search_plugin.archive_bytes) + "), installed with networking turned off. " + p.search_plugin.activation + ".") : null),
     details("plan-tech", "Technical details", false, el("dl", {},
       el("dt", {}, "Image"), el("dd", {}, p.repository + "@" + p.digest),
       el("dt", {}, "Digest source"), el("dd", {}, p.digest_source === "lock" ? "Lock shipped with this release" : "Resolved now from the registry (not the shipped lock)"),
       el("dt", {}, "Platform"), el("dd", {}, p.platform || "Unknown"),
       el("dt", {}, "Instances"), el("dd", {}, (p.instances || []).join("; ")),
-      el("dt", {}, "State locations"), el("dd", {}, (p.state_locations || []).join("; ")))),
+      el("dt", {}, "State locations"), el("dd", {}, (p.state_locations || []).join("; ")),
+      p.search_plugin ? el("dt", {}, "Search plugin artifact") : null,
+      p.search_plugin ? el("dd", {}, p.search_plugin.package + "@" + p.search_plugin.version + " · " + p.search_plugin.integrity + " · capabilities accepted: " + (p.search_plugin.accepted_surface || []).join(", ")) : null,
+      p.config_revision ? el("dt", {}, "Configuration revision") : null,
+      p.config_revision ? el("dd", {}, p.config_revision) : null)),
     unqualified ? status((p.lock_qualified ? "" : "This OpenClaw version is not a tested (qualified) lock. ") + (p.digest_source !== "lock" ? "Its digest was resolved from the registry now. " : "") + (p.lock_note || ""), "warn") : null,
     el("p", { class: "muted" }, "No AI provider is contacted during setup, and no paid provider is turned on."));
   const ack = unqualified ? el("input", { type: "checkbox" }) : null;
@@ -631,7 +641,7 @@ function planReview(p, g) {
     setKids(slot, progressRow({ label: "Starting setup", stage: "sending your approval", state: "running", started: nowISO() }));
     kickActivity();
     try {
-      const r = await api("POST", "/bootstrap/approve", { digest: p.digest, acknowledge_unqualified: ack ? ack.checked : false });
+      const r = await api("POST", "/bootstrap/approve", { digest: p.digest, plan_digest: p.plan_digest || "", acknowledge_unqualified: ack ? ack.checked : false });
       consume(ap);
       announce("Setup started.");
       if (alive(g)) renderSetup(r, g);
@@ -2512,7 +2522,7 @@ async function privateSetupCard() {
     const ack = p.lock_qualified ? null : el("input", { type: "checkbox" });
     const approveBtn = button("Approve download", async () => {
       if (ack) ack.disabled = true;
-      const r = await act(dbox, () => api("POST", "/display/approve", { digest: p.digest, acknowledge_unqualified: ack ? ack.checked : false }), "Display browser downloaded and recorded.",
+      const r = await act(dbox, () => api("POST", "/display/approve", { digest: p.digest, plan_digest: p.plan_digest || "", acknowledge_unqualified: ack ? ack.checked : false }), "Display browser downloaded and recorded.",
         { label: "Downloading the display browser", kind: "display_download", stage: "checking the approved digest" });
       // Read back the installed state on every outcome.
       const now = await api("GET", "/display").catch(() => null);

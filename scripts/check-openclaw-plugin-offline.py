@@ -73,7 +73,8 @@ console.log(JSON.stringify({id: "searxng", version: "2026.12.4", files, links}))
 
 # The pinned CLI links the plugin's optional `openclaw` peer to the image's own
 # OpenClaw at /app. That is the only non-archive entry the installation may hold.
-EXPECTED_LINKS = {"node_modules/openclaw": "/app"}
+EXPECTED_LINKS = json.loads((ROOT.parent / "internal/installer/infrastructure.lock.json").read_text())[
+    "search_plugin"]["installed_links"]
 REPORT_LINES = 30
 REPORT_CHARS = 2000
 SECRET_PATTERNS = (

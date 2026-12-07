@@ -504,6 +504,13 @@ func (m *Manager) ensureInstallerRoute(ctx context.Context, inst string, route r
 			if !m.OC.Ready(ctx, observed) {
 				return errors.New("the installation assistant is running but its health could not be verified")
 			}
+			// Reuse only an installer whose search plugin still matches its
+			// approved bytes and effective policy (spec v1.1 §3.2).
+			if inst == installer.Installer {
+				if _, err := m.OC.VerifySearchPlugin(ctx, observed.ID, true); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 	}

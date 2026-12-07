@@ -81,8 +81,10 @@ type Lab struct {
 	// ManifestDir holds the packaged MANIFEST.json (default: the executable's directory).
 	ManifestDir string
 	helperPath  string
-	noHelper    bool
-	startedAt   time.Time
+	// pluginHTTP fetches the pinned search plugin archive (nil: default client).
+	pluginHTTP *http.Client
+	noHelper   bool
+	startedAt  time.Time
 
 	mu       sync.RWMutex
 	probe    engine.Probe
@@ -152,9 +154,20 @@ func New(opt Options) (*Lab, error) {
 	if err != nil {
 		return nil, err
 	}
-	l.OC = &installer.Adapter{E: l.Eng, SB: l.SB, Lock: lock, EnvDir: p.Run}
+	infra, err := installer.LoadInfraLock()
+	if err != nil {
+		return nil, err
+	}
+	l.pluginHTTP = opt.HTTP
+	l.OC = &installer.Adapter{E: l.Eng, SB: l.SB, Lock: lock, Infra: infra, EnvDir: p.Run,
+		SearchEnabled: func() bool { v, _, _ := s.GetSetting("search.enabled"); return v == "true" }}
 	if rec := l.bootRecord(); rec != nil {
 		l.OC.Image = rec.Image
+		// Only a record whose plugin matches this build's lock carries the
+		// plugin; any other plugin stays disabled until setup is reviewed.
+		sp := rec.SearchPlugin
+		l.OC.SetSearchApproved(sp != nil && sp.Integrity == infra.SearchPlugin.Integrity &&
+			sp.Version == infra.SearchPlugin.Version && sp.ManifestDigest == infra.SearchPlugin.ExpectedManifestDigest())
 	}
 	l.Cat, err = catalogue.Load()
 	if err != nil {

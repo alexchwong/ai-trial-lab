@@ -2,6 +2,7 @@
 """Check the packaged supervisor and optionally its real OpenClaw setup."""
 import argparse
 import http.client
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -40,50 +41,150 @@ def owner_session(url):
     }
 
 
-def docker(env, *args):
-    return subprocess.check_output(["docker", *args], env=env, text=True, timeout=20).strip()
+def docker(env, *args, timeout=20):
+    return subprocess.check_output(["docker", *args], env=env, text=True, timeout=timeout).strip()
 
 
-def openclaw_policy_baseline(env, container, lock):
-    """Record the credential-free catalog before enabling installer plugins."""
-    cli = ("exec", container, *lock["cli_argv"])
-    inventory = json.loads(docker(env, *cli, "plugins", "list", "--json"))
-    catalog = json.loads(docker(env, *cli, "models", "list", "--all", "--json"))
-    plugins = inventory["plugins"]
-    models = catalog["models"]
-    assert isinstance(plugins, list) and isinstance(models, list), "unexpected OpenClaw inventory schema"
-    assert all(type(row["enabled"]) is bool and re.fullmatch(r"[a-zA-Z0-9_.-]+", row["id"]) for row in plugins), (
-        "unexpected OpenClaw plugin record"
-    )
-    enabled = sorted(row["id"] for row in plugins if row["enabled"])
-    assert not enabled, "baseline unexpectedly lists enabled installer plugins"
-    refs = {row["key"] for row in models}
-    assert all(isinstance(ref, str) and "/" in ref for ref in refs), "unexpected model catalog key"
-    route_catalog = {
-        route: {"model_prefix": prefix, "catalog_matches": sum(ref.startswith(prefix) for ref in refs)}
-        for route, prefix in sorted(lock["model_prefix"].items())
+INVENTORY_JS = r"""
+const { spawnSync } = require("node:child_process");
+function claw(...args) {
+  const r = spawnSync(process.execPath, ["dist/index.js", ...args], {encoding: "utf8", maxBuffer: 16 << 20, timeout: 90000});
+  if (r.status !== 0) { console.error(args.slice(0, 2).join(" ") + " exited " + r.status); process.exit(1); }
+  return r.stdout;
+}
+const batch = process.argv[process.argv.length - 1];
+if (batch !== "-") claw("config", "set", "--batch-json", batch);
+const plugins = JSON.parse(claw("plugins", "list", "--json")).plugins;
+const models = JSON.parse(claw("models", "list", "--all", "--json")).models;
+console.log(JSON.stringify({plugins: plugins.map(p => ({id: p.id, enabled: p.enabled, version: p.version, rootDir: p.rootDir})),
+                            refs: models.map(m => m.key)}));
+"""
+
+MANIFEST_JS = r"""
+const fs = require("node:fs"), path = require("node:path"), { createHash } = require("node:crypto");
+const root = path.join(fs.realpathSync(process.env.OPENCLAW_STATE_DIR), process.argv[process.argv.length - 1]);
+const files = {}, links = {};
+(function walk(rel) {
+  for (const e of fs.readdirSync(path.join(root, rel), {withFileTypes: true})) {
+    const key = rel ? rel + "/" + e.name : e.name, full = path.join(root, key);
+    if (e.isDirectory()) walk(key);
+    else if (e.isSymbolicLink()) links[key] = fs.realpathSync(full);
+    else if (e.isFile()) files[key] = createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+    else throw Error("unexpected entry " + key);
+  }
+})("");
+console.log(JSON.stringify({files, links}));
+"""
+
+
+def manifest_digest(files, links):
+    """Independent re-implementation of installer.ManifestDigest."""
+    rows = sorted([f"f\0{k}\0{v}" for k, v in files.items()] + [f"l\0{k}\0{v}" for k, v in links.items()])
+    return "sha256:" + hashlib.sha256("\n".join(rows).encode()).hexdigest()
+
+
+def merged(base, overlay):
+    out = {entry["path"]: entry["value"] for entry in base}
+    out.update({entry["path"]: entry["value"] for entry in overlay})
+    return out
+
+
+def inventory(env, lock, *, container=None, image=None, batch="-"):
+    """Credential-free plugin inventory and model catalog, never inference."""
+    if container:
+        out = docker(env, "exec", container, "node", "-e", INVENTORY_JS, "-", timeout=180)
+    else:
+        out = docker(env, "run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
+                     "--security-opt=no-new-privileges:true", "--memory=2g",
+                     "--tmpfs=/tmp:rw,nosuid,nodev,size=671088640",
+                     "--tmpfs=/home/node/.openclaw:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=67108864",
+                     *[f"--env={k}={v}" for k, v in lock["env"].items()],
+                     "--entrypoint=node", image, "-e", INVENTORY_JS, batch, timeout=240)
+    data = json.loads(out.splitlines()[-1])
+    assert all(re.fullmatch(r"[a-zA-Z0-9_.-]+", p["id"]) and type(p["enabled"]) is bool for p in data["plugins"])
+    refs = set(data["refs"])
+    return {
+        "enabled": sorted(p["id"] for p in data["plugins"] if p["enabled"]),
+        "discovered": len(data["plugins"]),
+        "plugins": {p["id"]: p for p in data["plugins"]},
+        "route_catalog": {route: sum(ref.startswith(prefix) for ref in refs)
+                          for route, prefix in sorted(lock["model_prefix"].items())},
     }
-    print(json.dumps({
-        "check": "openclaw_installer_policy_baseline",
-        "source_commit": env["ATL_EXPECT_SHA"],
-        "platform": env["ATL_EXPECT_PLATFORM"],
-        "image": lock["image"]["repository"] + "@" + lock["image"]["digests"][env["ATL_EXPECT_PLATFORM"]],
-        "plugins_enabled_in_inventory": enabled,
-        "plugins_discovered": len(plugins),
-        "route_catalog": route_catalog,
-        "model_inference_exercised": False,
-    }, sort_keys=True), flush=True)
+
+
+def expect_reject(url, headers, path, payload, code_name):
+    code, _, body = request(url, "POST", "/api/v1" + path, headers, json.dumps(payload).encode(), timeout=12)
+    result = json.loads(body)
+    assert code == 409 and result.get("code") == code_name, f"{path} was not refused as {code_name}: {code} {result}"
 
 
 def openclaw_bootstrap(url, headers, env, lock):
-    def api(path="", payload=None):
+    infra = lock["infrastructure"]
+    plugin = infra["search_plugin"]
+    expected_digest = manifest_digest(plugin["archive_files_sha256"], plugin["installed_links"])
+
+    def api(path="", payload=None, prefix="/api/v1/bootstrap"):
         method = "GET" if payload is None else "POST"
         body = None if payload is None else json.dumps(payload).encode()
         timeout = 45 if path == "/plan" else 12
-        code, _, response = request(url, method, "/api/v1/bootstrap" + path, headers, body, timeout=timeout)
+        code, _, response = request(url, method, prefix + path, headers, body, timeout=timeout)
         result = json.loads(response)
-        assert code == 200, f"bootstrap {method} {path}: HTTP {code}: {result}"
+        assert code == 200, f"{prefix}{path}: HTTP {code}: {result}"
         return result
+
+    def run_setup(plan):
+        approval = {"digest": plan["digest"], "plan_digest": plan["plan_digest"],
+                    "acknowledge_unqualified": not plan["lock_qualified"] or plan["digest_source"] != "lock"}
+        expect_reject(url, headers, "/bootstrap/approve", {**approval, "plan_digest": "sha256:" + "1" * 64}, "plan_mismatch")
+        result = api("/approve", approval)
+        deadline = time.monotonic() + 20 * 60
+        last_stage = None
+        while result["bootstrap"]["state"] == "running" and time.monotonic() < deadline:
+            stage = result["bootstrap"].get("stage")
+            if stage != last_stage:
+                print(f"Setup stage: {stage}", flush=True)
+                last_stage = stage
+            time.sleep(2)
+            result = api()
+        status = result["bootstrap"]
+        assert status["state"] == "ready", f"OpenClaw setup failed or timed out: {status}"
+        steps = "\n".join(status["steps"])
+        assert "obtaining the approved search plugin" in steps and "installing the search plugin offline" in steps, steps
+        record = result["record"]
+        assert record["plan_digest"] == plan["plan_digest"] and record["config_revision"] == plan["config_revision"]
+        sp = record["search_plugin"]
+        assert (sp["package"], sp["version"], sp["integrity"], sp["manifest_digest"]) == (
+            plugin["package"], plugin["version"], plugin["integrity"], expected_digest), sp
+        assert result["search_plugin"]["state"] == "installed", result["search_plugin"]
+        return result
+
+    def check_installer(active, baseline):
+        # Effective configuration: base policy plus the lock's search overlay.
+        overlay = infra["installer_search_config" if active else "installer_search_off_config"]
+        for path, value in merged(lock["installer_config"], overlay).items():
+            got = json.loads(docker(env, "exec", container, *lock["cli_argv"], "config", "get", path, "--json", timeout=60))
+            assert got == value, f"wrong effective installer configuration at {path}: {got!r}"
+        # Installed bytes, checked independently of ATL's verifier.
+        observed = json.loads(docker(env, "exec", container, "node", "-e", MANIFEST_JS, plugin["installed_root"]))
+        assert observed["files"] == plugin["archive_files_sha256"] and observed["links"] == plugin["installed_links"], (
+            "installed plugin differs from the locked file manifest")
+        after = inventory(env, lock, container=container)
+        want = [plugin["id"]] if active else []
+        assert after["enabled"] == want, f"effective plugin activation {after['enabled']}, expected {want}"
+        assert after["plugins"][plugin["id"]]["version"] == plugin["version"]
+        # R8: no regression or unintended activation in route model resolution.
+        assert after["route_catalog"] == baseline["route_catalog"], (
+            f"route catalog changed: before {baseline['route_catalog']}, after {after['route_catalog']}")
+        print(json.dumps({
+            "check": "openclaw_installer_search_plugin_policy", "source_commit": env["ATL_EXPECT_SHA"],
+            "platform": env["ATL_EXPECT_PLATFORM"], "image": image, "search_active": active,
+            "plugin": plugin["id"], "version": plugin["version"], "integrity": plugin["integrity"],
+            "manifest_digest": manifest_digest(observed["files"], observed["links"]), "links": observed["links"],
+            "plugins_enabled_before": baseline["enabled"], "plugins_enabled_after": after["enabled"],
+            "plugins_discovered_before": baseline["discovered"], "plugins_discovered_after": after["discovered"],
+            "route_catalog_before": baseline["route_catalog"], "route_catalog_after": after["route_catalog"],
+            "model_inference_exercised": False,
+        }, sort_keys=True), flush=True)
 
     initial = api()
     probe = initial["engine"]
@@ -93,6 +194,8 @@ def openclaw_bootstrap(url, headers, env, lock):
     assert target == env["ATL_EXPECT_PLATFORM"], f"unexpected Docker platform {target}"
     print(f"Docker {probe['server_version']} on {target}", flush=True)
 
+    # The owner opts in to search before setup, so activation is exercised.
+    api("", {"search.enabled": "true"}, prefix="/api/v1/settings")
     plan = api("/plan", {})
     digest = plan["digest"]
     repository = plan["repository"]
@@ -101,43 +204,51 @@ def openclaw_bootstrap(url, headers, env, lock):
     pinned = lock["image"]["digests"].get(target)
     if pinned:
         assert digest == pinned and plan["digest_source"] == "lock"
+    pp = plan["search_plugin"]
+    assert (pp["package"], pp["version"], pp["tarball"], pp["integrity"], pp["archive_bytes"], pp["manifest_digest"],
+            pp["accepted_surface"]) == (plugin["package"], plugin["version"], plugin["tarball"], plugin["integrity"],
+                                        plugin["archive_bytes"], expected_digest, plugin["declared_surface"]), pp
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", plan["plan_digest"]) and plan["config_revision"].startswith("sha256:")
+    assert not plan["lock_qualified"], "an unqualified infrastructure lock was presented as qualified"
     image = f"{repository}@{digest}"
-    print(f"Approving {image} ({plan['digest_source']}, qualified={plan['lock_qualified']})", flush=True)
-    result = api("/approve", {
-        "digest": digest,
-        "acknowledge_unqualified": not plan["lock_qualified"] or plan["digest_source"] != "lock",
-    })
-    deadline = time.monotonic() + 20 * 60
-    last_stage = None
-    while result["bootstrap"]["state"] == "running" and time.monotonic() < deadline:
-        stage = result["bootstrap"].get("stage")
-        if stage != last_stage:
-            print(f"Setup stage: {stage}", flush=True)
-            last_stage = stage
-        time.sleep(2)
-        result = api()
-
-    status = result["bootstrap"]
-    assert status["state"] == "ready", f"OpenClaw setup failed or timed out: {status}"
-    assert any("downloading the approved OpenClaw image" in step for step in status["steps"])
+    print(f"Approving {image} and {pp['package']}@{pp['version']} ({plan['digest_source']})", flush=True)
+    result = run_setup(plan)
     record = result["record"]
     assert record["image"] == image and record["digest"] == digest, record
     assert record["version"] not in ("", "unknown"), record
     if lock["image"]["version"]:
         assert record["version"] == lock["image"]["version"], record
+    assert any("downloading the approved OpenClaw image" in step for step in result["bootstrap"]["steps"])
+    stage = Path(env["AILAB_HOME"]).rglob(plugin["stage_file"])
+    staged, = list(stage)
+    assert staged.stat().st_mode & 0o777 == 0o444, "staged plugin archive is writable"
 
     container = "atl_installer_openclaw"
     assert docker(env, "inspect", "--format", "{{.State.Running}} {{.Image}}", container) == (
         "true " + docker(env, "image", "inspect", "--format", "{{.Id}}", image)
     ), "installer gateway is stopped or is running a different image"
-    for entry in lock["installer_config"]:
-        value = docker(env, "exec", container, *lock["cli_argv"], "config", "get", entry["path"], "--json")
-        assert json.loads(value) == entry["value"], f"wrong installer configuration at {entry['path']}"
-    openclaw_policy_baseline(env, container, lock)
-    # Re-read via ATL so Ready performs a fresh live gateway health probe.
+    # Pre-activation baseline: same pinned image, base installer policy,
+    # throwaway offline state. Measured live, not copied from an older run.
+    baseline = inventory(env, lock, image=image, batch=json.dumps(lock["installer_config"]))
+    assert baseline["enabled"] == [], f"baseline enables plugins: {baseline['enabled']}"
+    check_installer(True, baseline)
+    # Re-read via ATL so Ready performs a fresh live gateway health probe and drift check.
     assert api()["bootstrap"]["state"] == "ready", "gateway failed its post-configuration health check"
-    assert "atl_personal_openclaw" not in docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()
-    print(f"PASS: packaged ATL downloaded {image}, configured OpenClaw {record['version']} and observed a healthy gateway")
+    names = docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()
+    assert "atl_personal_openclaw" not in names and "atl_privinstaller_openclaw" not in names, names
+
+    # Drift fails closed, and only a freshly approved plan repairs it.
+    docker(env, "exec", container, "node", "-e",
+           "require('fs').appendFileSync(process.env.OPENCLAW_STATE_DIR+'/" + plugin["installed_root"] + "/README.md','x')")
+    drift = api()["bootstrap"]
+    assert drift["state"] == "failed" and "differ from the approved version" in drift["error"], drift
+    print("PASS: modified search plugin files blocked the installation assistant", flush=True)
+    api("", {"search.enabled": "false"}, prefix="/api/v1/settings")
+    repair = api("/plan", {})
+    run_setup(repair)
+    check_installer(False, baseline)
+    print(f"PASS: packaged ATL downloaded {image}, installed {pp['package']}@{pp['version']} offline, "
+          f"verified its files and policy, blocked drift and repaired it through a fresh approved plan")
 
 
 def installed_cycle(binary, env, log, by_signal, openclaw_lock=None):
@@ -209,8 +320,9 @@ def main():
                 "PATH": os.environ["PATH"], "HOME": str(home), "AILAB_HOME": str(data),
                 "ATL_EXPECT_SHA": args.expect_commit, "ATL_EXPECT_PLATFORM": args.openclaw_platform,
             }
-            lock_path = Path(__file__).resolve().parent.parent / "internal/installer/openclaw.lock.json"
-            lock = json.loads(lock_path.read_text())
+            lock_dir = Path(__file__).resolve().parent.parent / "internal/installer"
+            lock = json.loads((lock_dir / "openclaw.lock.json").read_text())
+            lock["infrastructure"] = json.loads((lock_dir / "infrastructure.lock.json").read_text())
             assert not docker(env, "ps", "-aq"), "live OpenClaw test requires a disposable engine with no containers"
             assert not docker(env, "volume", "ls", "-q"), "live OpenClaw test requires an engine with no volumes"
             networks = docker(env, "network", "ls", "--format", "{{.Name}}").splitlines()

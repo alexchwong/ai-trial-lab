@@ -108,6 +108,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	h("POST "+p+"/bootstrap/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
 			Digest                 string `json:"digest"`
+			PlanDigest             string `json:"plan_digest"`
 			AcknowledgeUnqualified bool   `json:"acknowledge_unqualified"`
 		}
 		if err := decode(r, &b); err != nil {
@@ -115,7 +116,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		// Admit first, then report the state the admission produced (never
 		// the pre-admission plan).
-		if err := l.ApproveBootstrap(b.Digest, b.AcknowledgeUnqualified); err != nil {
+		if err := l.ApproveBootstrap(b.Digest, b.PlanDigest, b.AcknowledgeUnqualified); err != nil {
 			return nil, err
 		}
 		return l.BootStatus(), nil
@@ -360,6 +361,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	h("POST "+p+"/display/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var b struct {
 			Digest                 string `json:"digest"`
+			PlanDigest             string `json:"plan_digest"`
 			AcknowledgeUnqualified bool   `json:"acknowledge_unqualified"`
 		}
 		if err := decode(r, &b); err != nil {

@@ -2,9 +2,12 @@ package atl
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -29,6 +32,49 @@ type BootPlan struct {
 	LockNote       string   `json:"lock_note"`
 	StateLocations []string `json:"state_locations"`
 	Instances      []string `json:"instances"`
+	// SearchPlugin is the fixed official search plugin this plan installs
+	// into the ordinary installer (spec v1.1 §3.1). Nil for legacy plans.
+	SearchPlugin *PlanPlugin `json:"search_plugin,omitempty"`
+	// ConfigRevision binds every lock-defined OpenClaw configuration and
+	// search policy; PlanDigest binds the whole plan for approval.
+	ConfigRevision string `json:"config_revision,omitempty"`
+	PlanDigest     string `json:"plan_digest,omitempty"`
+}
+
+// PlanPlugin is the exact plugin artifact a setup plan approves.
+type PlanPlugin struct {
+	Package         string   `json:"package"`
+	ID              string   `json:"id"`
+	Version         string   `json:"version"`
+	Tarball         string   `json:"tarball"`
+	Integrity       string   `json:"integrity"`
+	ArchiveBytes    int64    `json:"archive_bytes"`
+	ManifestDigest  string   `json:"manifest_digest"`
+	AcceptedSurface []string `json:"accepted_surface"`
+	StageLocation   string   `json:"stage_location"`
+	Activation      string   `json:"activation"`
+}
+
+// PluginRecord is the verified plugin identity saved with a setup.
+type PluginRecord struct {
+	Package        string `json:"package"`
+	ID             string `json:"id"`
+	Version        string `json:"version"`
+	Integrity      string `json:"integrity"`
+	ManifestDigest string `json:"manifest_digest"`
+	InstalledAt    string `json:"installed_at"`
+}
+
+func planDigest(p BootPlan) string {
+	p.PlanDigest = ""
+	b, _ := json.Marshal(p)
+	h := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(h[:])
+}
+
+func (l *Lab) pluginStage() string {
+	p := l.OC.Infra.SearchPlugin
+	return filepath.Join(l.Paths.Data, "artifacts", "openclaw-plugin-"+p.ID+"-"+p.Version)
 }
 
 // BootRecord is persisted after a successful bootstrap.
@@ -38,6 +84,11 @@ type BootRecord struct {
 	Version       string `json:"version"`
 	LockQualified bool   `json:"lock_qualified"`
 	At            string `json:"at"`
+	// Fields below are absent from legacy records, which therefore do not
+	// evidence the foundational search setup.
+	SearchPlugin   *PluginRecord `json:"search_plugin,omitempty"`
+	ConfigRevision string        `json:"config_revision,omitempty"`
+	PlanDigest     string        `json:"plan_digest,omitempty"`
 }
 
 type bootState struct {
@@ -80,7 +131,27 @@ func (l *Lab) BootStatus() map[string]any {
 	if st.State == "" {
 		st.State = "not_started"
 	}
-	return map[string]any{"engine": l.Probe(), "bootstrap": st, "record": rec, "data_location": l.Paths.Data, "config_location": l.Paths.Config}
+	return map[string]any{"engine": l.Probe(), "bootstrap": st, "record": rec, "data_location": l.Paths.Data, "config_location": l.Paths.Config,
+		"search_plugin": l.searchPluginStatus(rec)}
+}
+
+// searchPluginStatus reports the plugin component without contacting the
+// engine; drift is detected by observeBootstrap and Ensure.
+func (l *Lab) searchPluginStatus(rec *BootRecord) map[string]any {
+	switch {
+	case rec == nil:
+		return map[string]any{"state": "not_started"}
+	case rec.SearchPlugin == nil:
+		return map[string]any{"state": "not_set_up", "reason": "This setup predates the search plugin. Review setup to add it."}
+	case !l.OC.SearchApproved():
+		return map[string]any{"state": "needs_review", "reason": "The approved search plugin differs from the version this build ships. Review setup to update it."}
+	}
+	on, _, _ := l.S.GetSetting("search.enabled")
+	activation := "inactive: search is turned off in Settings"
+	if on == "true" {
+		activation = "active for the ordinary installer; the search service is not installed yet, so searches fail"
+	}
+	return map[string]any{"state": "installed", "version": rec.SearchPlugin.Version, "manifest_digest": rec.SearchPlugin.ManifestDigest, "activation": activation}
 }
 
 func (l *Lab) observeBootstrap(ctx context.Context, rec *BootRecord) (state, reason string) {
@@ -96,9 +167,19 @@ func (l *Lab) observeBootstrap(ctx context.Context, rec *BootRecord) (state, rea
 		return "unknown", "AI Trial Lab could not verify the installation assistant. Check the container engine."
 	case rec.Version == "" || rec.Version == "unknown" || !l.OC.Ready(ctx, c):
 		return "unknown", "AI Trial Lab could not confirm the installation assistant's health and version."
-	default:
-		return "ready", ""
 	}
+	if rec.SearchPlugin != nil {
+		if !l.OC.SearchApproved() {
+			return "failed", "The approved search plugin differs from the version this build ships. Review setup to update it."
+		}
+		if _, err := l.OC.VerifySearchPlugin(ctx, c.ID, false); err != nil {
+			if errors.Is(err, installer.ErrPluginDrift) {
+				return "failed", "The search plugin's files differ from the approved version, so the installation assistant is blocked. Review setup to repair it."
+			}
+			return "unknown", "AI Trial Lab could not verify the installation assistant's search plugin."
+		}
+	}
+	return "ready", ""
 }
 
 // PlanBootstrap resolves the pinned OpenClaw image for the owner to approve.
@@ -142,6 +223,7 @@ func (l *Lab) PlanBootstrap(ctx context.Context) (*BootPlan, error) {
 		n := res.CompressedBytes
 		p.DownloadBytes = &n
 	}
+	l.completePlan(p)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.boot.State == "running" {
@@ -154,10 +236,29 @@ func (l *Lab) PlanBootstrap(ctx context.Context) (*BootPlan, error) {
 	return p, nil
 }
 
+// completePlan adds the fixed infrastructure (search plugin pins and the
+// configuration revision) and binds the whole plan with its digest.
+func (l *Lab) completePlan(p *BootPlan) {
+	if inf := l.OC.Infra; inf != nil {
+		sp := inf.SearchPlugin
+		p.LockQualified = p.LockQualified && inf.Qualified
+		if !inf.Qualified {
+			p.LockNote = strings.TrimSpace(p.LockNote + " " + inf.Note)
+		}
+		p.SearchPlugin = &PlanPlugin{Package: sp.Package, ID: sp.ID, Version: sp.Version, Tarball: sp.Tarball, Integrity: sp.Integrity,
+			ArchiveBytes: sp.ArchiveBytes, ManifestDigest: sp.ExpectedManifestDigest(), AcceptedSurface: sp.DeclaredSurface,
+			StageLocation: l.pluginStage(),
+			Activation:    "installed offline into the ordinary installer only; searching stays off unless search is turned on in Settings"}
+		p.StateLocations = append(p.StateLocations, l.pluginStage())
+		p.ConfigRevision = l.OC.ConfigRevision()
+	}
+	p.PlanDigest = planDigest(*p)
+}
+
 // ApproveBootstrap pulls the approved digest and starts both instances.
 // It runs in the background; failures keep diagnostics and allow retry of
 // incomplete work (completed effects are detected and skipped).
-func (l *Lab) ApproveBootstrap(digest string, acknowledgeUnqualified bool) error {
+func (l *Lab) ApproveBootstrap(digest, digestOfPlan string, acknowledgeUnqualified bool) error {
 	l.shutdown.mu.Lock()
 	defer l.shutdown.mu.Unlock()
 	if l.shutdown.closing {
@@ -168,6 +269,12 @@ func (l *Lab) ApproveBootstrap(digest string, acknowledgeUnqualified bool) error
 	if plan == nil || plan.Digest != digest || !strings.HasPrefix(digest, "sha256:") {
 		l.mu.Unlock()
 		return &apiError{Code: "digest_mismatch", Reason: "approve the digest shown in the current bootstrap plan", HTTP: 409}
+	}
+	// The approval binds the whole plan: image, plugin pins and config
+	// revision. A stale, edited or substituted plan is refused.
+	if plan.PlanDigest != digestOfPlan || plan.PlanDigest != "" && plan.PlanDigest != planDigest(*plan) {
+		l.mu.Unlock()
+		return &apiError{Code: "plan_mismatch", Reason: "this setup plan changed or is stale. Review the current plan and approve it again", HTTP: 409}
 	}
 	if (!plan.LockQualified || plan.DigestSource != "lock") && !acknowledgeUnqualified {
 		l.mu.Unlock()
@@ -235,10 +342,24 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 			return errors.New("the pulled image could not be observed")
 		}
 		l.OC.Image = ref
+		var opts installer.EnsureOptions
+		if sp := plan.SearchPlugin; sp != nil {
+			lk := l.OC.Infra.SearchPlugin
+			if sp.Integrity != lk.Integrity || sp.Version != lk.Version || sp.ManifestDigest != lk.ExpectedManifestDigest() {
+				return errors.New("the approved search plugin differs from this build's lock")
+			}
+			l.bootStep("obtaining the approved search plugin (reused only if it verifies)", sp.Package+"@"+sp.Version)
+			stage := l.pluginStage()
+			if err := lk.Acquire(ctx, l.pluginHTTP, stage); err != nil {
+				return fmt.Errorf("search plugin: %w", err)
+			}
+			opts.PluginStage = stage
+			l.bootStep("installing the search plugin offline")
+		}
 		// v1.4 §3: only the installer starts at bootstrap; the personal
 		// instance is opt-in and created on first explicit use.
 		l.bootStep("starting the installation assistant")
-		if err := l.OC.Ensure(ctx, installer.InstanceFor(installer.Installer), nil, "bootstrap"); err != nil {
+		if err := l.OC.EnsureWith(ctx, installer.InstanceFor(installer.Installer), nil, "bootstrap", opts); err != nil {
 			return fmt.Errorf("installer instance: %w", err)
 		}
 		l.bootStep("checking the installation assistant's version")
@@ -249,10 +370,19 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 			return errors.New("the installation assistant did not report the expected OpenClaw version")
 		}
 		l.bootStep("saving the setup result")
-		rec := BootRecord{Image: ref, Digest: plan.Digest, Version: ver, LockQualified: plan.LockQualified, At: store.Now()}
+		rec := BootRecord{Image: ref, Digest: plan.Digest, Version: ver, LockQualified: plan.LockQualified, At: store.Now(),
+			ConfigRevision: plan.ConfigRevision, PlanDigest: plan.PlanDigest}
+		if sp := plan.SearchPlugin; sp != nil {
+			rec.SearchPlugin = &PluginRecord{Package: sp.Package, ID: sp.ID, Version: sp.Version, Integrity: sp.Integrity,
+				ManifestDigest: sp.ManifestDigest, InstalledAt: store.Now()}
+		}
 		b, _ := json.Marshal(rec)
 		_ = l.S.SetSetting("instance.installer.route", "", -1)
-		return l.S.SetSetting("bootstrap", string(b), -1)
+		if err := l.S.SetSetting("bootstrap", string(b), -1); err != nil {
+			return err
+		}
+		l.OC.SetSearchApproved(rec.SearchPlugin != nil)
+		return nil
 	}()
 	l.mu.Lock()
 	defer l.mu.Unlock()

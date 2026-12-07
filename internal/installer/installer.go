@@ -12,7 +12,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
@@ -145,6 +148,105 @@ type Adapter struct {
 	Image string
 	// EnvDir holds transient owner-only env files.
 	EnvDir string
+	// Infra is the fixed infrastructure lock (search plugin identity and
+	// the ordinary installer's search policy).
+	Infra *InfraLock
+	// SearchEnabled reports the owner's search preference. Search is
+	// activated only when it returns true and the plugin was approved.
+	SearchEnabled func() bool
+
+	searchApproved atomic.Bool
+}
+
+// SetSearchApproved records whether the bootstrap record holds an approved,
+// verified search plugin for the ordinary installer.
+func (a *Adapter) SetSearchApproved(v bool) { a.searchApproved.Store(v) }
+
+// SearchApproved reports whether the ordinary installer carries the plugin.
+func (a *Adapter) SearchApproved() bool { return a.searchApproved.Load() && a.Infra != nil }
+
+func (a *Adapter) searchActive() bool { return a.SearchEnabled != nil && a.SearchEnabled() }
+
+// EnsureOptions carries approved setup effects for one Ensure call.
+type EnsureOptions struct {
+	// PluginStage is a host directory holding the verified plugin archive.
+	// It is set only by an approved setup plan, and only for the ordinary
+	// installer, and is mounted read-only into the offline worker.
+	PluginStage string
+}
+
+// SearchConfig is the exact ordinary-installer configuration in effect for
+// the given search state: the base policy with the lock's on/off overlay.
+func (a *Adapter) SearchConfig(active bool) []ConfigEntry {
+	overlay := a.Infra.InstallerSearchOffConfig
+	if active {
+		overlay = a.Infra.InstallerSearchConfig
+	}
+	return mergeConfig(a.Lock.InstallerConfig, overlay)
+}
+
+// mergeConfig replaces base entries with overlay entries of the same path
+// and appends the rest, so each path is set exactly once.
+func mergeConfig(base, overlay []ConfigEntry) []ConfigEntry {
+	out := make([]ConfigEntry, 0, len(base)+len(overlay))
+	over := map[string]ConfigEntry{}
+	for _, o := range overlay {
+		over[o.Path] = o
+	}
+	for _, b := range base {
+		if o, ok := over[b.Path]; ok {
+			out = append(out, o)
+			delete(over, b.Path)
+			continue
+		}
+		out = append(out, b)
+	}
+	for _, o := range overlay {
+		if _, ok := over[o.Path]; ok {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// ConfigRevision is the canonical digest of every lock-defined OpenClaw
+// configuration and search policy, bound into setup approval.
+func (a *Adapter) ConfigRevision() string {
+	b, _ := json.Marshal([]any{a.Lock.InstallerConfig, a.Lock.PrivateInstallerConfig, a.Lock.PersonalConfig,
+		a.Lock.LocalProviderConfig, a.Infra.InstallerSearchConfig, a.Infra.InstallerSearchOffConfig})
+	h := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(h[:])
+}
+
+func (a *Adapter) expectedEnabled() []string {
+	if a.searchActive() {
+		return []string{a.Infra.SearchPlugin.ID}
+	}
+	return []string{}
+}
+
+// VerifySearchPlugin checks the plugin installed in a running ordinary
+// installer. full also checks OpenClaw's effective plugin inventory.
+func (a *Adapter) VerifySearchPlugin(ctx context.Context, containerID string, full bool) (*PluginReport, error) {
+	if !a.SearchApproved() {
+		return nil, nil
+	}
+	p := &a.Infra.SearchPlugin
+	mode, want := "files", []string(nil)
+	if full {
+		mode, want = "full", a.expectedEnabled()
+	}
+	timeout := 8 * time.Second
+	if full {
+		timeout = 70 * time.Second
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	out, code, err := a.E.Exec(cctx, containerID, p.verifyArgv(mode), nil)
+	if err != nil || code != 0 {
+		return nil, errors.New("the search plugin could not be verified in the installation assistant")
+	}
+	return p.checkReport(out, want)
 }
 
 // ModelID returns the provider/model identifier for a route.
@@ -158,12 +260,26 @@ func (a *Adapter) ModelID(kind, model string) string {
 // Ensure (re)creates an instance with exactly the given route's credential
 // and egress. A nil route creates it with no model access at all.
 func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op string) error {
+	return a.EnsureWith(ctx, inst, rc, op, EnsureOptions{})
+}
+
+// EnsureWith is Ensure with approved setup effects. Only the ordinary
+// installer can carry the search plugin; it is installed only from an
+// approved stage and is otherwise verified, never silently reinstalled.
+func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig, op string, opts EnsureOptions) error {
 	if a.Image == "" {
 		return errors.New("OpenClaw is not bootstrapped")
 	}
 	cfg, err := a.Lock.instanceConfig(inst.Name)
 	if err != nil {
 		return err
+	}
+	plugin := inst.Name == Installer && (a.SearchApproved() || (opts.PluginStage != "" && a.Infra != nil))
+	if opts.PluginStage != "" && !plugin {
+		return errors.New("only the ordinary installer can receive the search plugin")
+	}
+	if plugin {
+		cfg = a.SearchConfig(a.searchActive())
 	}
 	if rc != nil {
 		if inst.Name == PrivateInstaller && (rc.Credential != "" || len(rc.Allow) > 0) {
@@ -226,7 +342,7 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 			cfg = append(cfg, ConfigEntry{Path: c.Path, Value: v})
 		}
 	}
-	if err := a.configureOffline(ctx, inst, env, cfg); err != nil {
+	if err := a.configureOffline(ctx, inst, env, cfg, plugin, opts.PluginStage); err != nil {
 		return err
 	}
 	if inst.Name != Personal {
@@ -255,7 +371,7 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 	}
 	spec := &engine.Spec{Name: inst.Container, Image: a.Image, Argv: a.Lock.GatewayArgv, Env: env, Network: inst.Network,
 		Aliases: []string{"openclaw", inst.UniqueAlias()}, Volumes: []engine.VolumeMount{{Name: inst.Volume, Target: a.Lock.StateTarget}},
-		MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: 512 << 20, Labels: lbl}
+		MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: openclawTmpfs, Labels: lbl}
 	id, err := a.E.Create(ctx, spec, a.EnvDir+"/"+inst.Name+".env")
 	if err != nil {
 		return err
@@ -281,31 +397,61 @@ func (l *Lock) instanceConfig(name string) ([]ConfigEntry, error) {
 	return append([]ConfigEntry(nil), cfg...), nil
 }
 
-func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[string]string, cfg []ConfigEntry) error {
+// openclawTmpfs leaves margin above the pinned CLI's 512 MiB free-space
+// requirement for plugin source capture. It is memory-backed and bounded by
+// each container's 2 GiB memory limit.
+const openclawTmpfs = 640 << 20
+
+func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[string]string, cfg []ConfigEntry, plugin bool, stage string) error {
 	batch, err := json.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("encode OpenClaw configuration: %w", err)
 	}
 	labels := instanceLabels(inst)
 	labels[engine.LabelRole] = "openclaw-config"
-	spec := &engine.Spec{
-		Name: inst.Container + "_config", Image: a.Image, Env: env, Network: "none",
-		Volumes:     []engine.VolumeMount{{Name: inst.Volume, Target: a.Lock.StateTarget}},
-		MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: 512 << 20, Labels: labels,
+	type step struct {
+		name    string
+		argv    []string
+		stage   bool
+		verify  bool
+		timeout time.Duration
 	}
-	for _, step := range []struct {
-		name string
-		args []string
-	}{
-		{"apply", append(append([]string{}, a.Lock.ConfigArgv...), string(batch))},
-		{"validate", []string{"config", "validate", "--json"}},
-	} {
-		spec.Argv = append(append([]string{}, a.Lock.CLIArgv...), step.args...)
-		configCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	cli := func(args ...string) []string { return append(append([]string{}, a.Lock.CLIArgv...), args...) }
+	var steps []step
+	if stage != "" {
+		p := &a.Infra.SearchPlugin
+		var install []string
+		for _, x := range p.InstallArgv {
+			install = append(install, strings.ReplaceAll(x, "{archive}", p.StageTarget+"/"+p.StageFile))
+		}
+		steps = append(steps, step{name: "install the search plugin for", argv: cli(install...), stage: true, timeout: 150 * time.Second})
+	}
+	steps = append(steps,
+		step{name: "apply", argv: cli(append(append([]string{}, a.Lock.ConfigArgv...), string(batch))...), timeout: 45 * time.Second},
+		step{name: "validate", argv: cli("config", "validate", "--json"), timeout: 45 * time.Second})
+	if plugin {
+		steps = append(steps, step{name: "verify the search plugin for", argv: a.Infra.SearchPlugin.verifyArgv("full"), verify: true, timeout: 90 * time.Second})
+	}
+	for _, s := range steps {
+		spec := &engine.Spec{
+			Name: inst.Container + "_config", Image: a.Image, Env: env, Network: "none", Argv: s.argv,
+			Volumes:     []engine.VolumeMount{{Name: inst.Volume, Target: a.Lock.StateTarget}},
+			MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: openclawTmpfs, Labels: labels,
+		}
+		if s.stage {
+			spec.Binds = []engine.Bind{{Source: stage, Target: a.Infra.SearchPlugin.StageTarget, ReadOnly: true}}
+		}
+		configCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		output, code, err := a.E.RunOfflineOnce(configCtx, spec, a.EnvDir+"/"+inst.Name+"-config.env")
 		cancel()
 		if err != nil {
-			return fmt.Errorf("could not %s the %s configuration in an offline container", step.name, inst.Name)
+			return fmt.Errorf("could not %s the %s configuration in an offline container", s.name, inst.Name)
+		}
+		if s.verify && code == 0 {
+			if _, err := a.Infra.SearchPlugin.checkReport(output, a.expectedEnabled()); err != nil {
+				return err
+			}
+			continue
 		}
 		if code != 0 {
 			diagnostic := strings.ToLower(string(output))
@@ -313,10 +459,16 @@ func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[s
 				strings.Contains(diagnostic, "read-only file system") || strings.Contains(diagnostic, "unable to create fallback openclaw temp dir") {
 				return fmt.Errorf("OpenClaw could not write to its state or temporary directory for %s. The state volume was preserved", inst.Name)
 			}
-			return fmt.Errorf("OpenClaw could not %s the %s configuration (exit %d)", step.name, inst.Name, code)
+			return fmt.Errorf("OpenClaw could not %s the %s configuration (exit %d): %s", s.name, inst.Name, code, lastLine(output))
 		}
 	}
 	return nil
+}
+
+// lastLine is a bounded, redacted diagnostic from offline CLI output.
+func lastLine(out []byte) string {
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	return clip(redact.String(strings.TrimSpace(lines[len(lines)-1])), 240)
 }
 
 func instanceLabels(inst Instance) map[string]string {

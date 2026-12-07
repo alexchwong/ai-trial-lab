@@ -9,6 +9,7 @@ import base64
 import hashlib
 import io
 import json
+from pathlib import Path
 import re
 import sys
 import tarfile
@@ -24,11 +25,14 @@ MANIFESTS = {
     "arm64": "sha256:a56ba93fde5776983ac68ef5182c3a060e1cd0841e98d82fcebada9b3b8bf924",
 }
 NPM = "https://registry.npmjs.org"
-PLUGIN = "@openclaw/searxng-plugin"
-PLUGIN_ID = "searxng"
-VERSION = "2026.12.4"
-PLUGIN_URL = f"{NPM}/{PLUGIN}/-/searxng-plugin-{VERSION}.tgz"
-INTEGRITY = "sha512-HuJsoYZpPjkthWbg4Oxc8eEE3HcqWwj+QU0+BiGe1FyG2w10igFfp4vh2/+lvlbTXMGxXR5sTZAPN/pb2j2RTQ=="
+# Plugin pins come from the shipped infrastructure lock (single source).
+INFRA_LOCK = json.loads((Path(__file__).resolve().parent.parent / "internal/installer/infrastructure.lock.json").read_text())
+_P = INFRA_LOCK["search_plugin"]
+PLUGIN = _P["package"]
+PLUGIN_ID = _P["id"]
+VERSION = _P["version"]
+PLUGIN_URL = _P["tarball"]
+INTEGRITY = _P["integrity"]
 OCI_ACCEPT = ", ".join((
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -36,7 +40,7 @@ OCI_ACCEPT = ", ".join((
     "application/vnd.docker.distribution.manifest.v2+json",
 ))
 LIMIT = 1024 * 1024
-REVIEWED_MANIFEST_KEYS = {"id", "categories", "activation", "uiHints", "contracts", "configGroups", "configSchema"}
+REVIEWED_MANIFEST_KEYS = set(_P["reviewed_manifest_keys"])
 
 
 class ArtifactRedirect(urllib.request.HTTPRedirectHandler):
@@ -130,12 +134,15 @@ def inspect_plugin(data):
         raise ValueError("unexpected OpenClaw peer dependency contract")
     # OpenClaw derives the capability surface an install must accept from this
     # manifest. Consent is granted only for this reviewed, search-only surface.
-    if set(manifest) - REVIEWED_MANIFEST_KEYS or manifest.get("contracts") != {"webSearchProviders": [PLUGIN_ID]}:
+    surface = sorted(f"{k}: {v}" for k, ids in manifest.get("contracts", {}).items() for v in ids)
+    if set(manifest) - REVIEWED_MANIFEST_KEYS or surface != sorted(_P["declared_surface"]):
         raise ValueError("plugin declares capabilities beyond the reviewed search provider")
+    if files != _P["archive_files_sha256"] or len(data) != _P["archive_bytes"]:
+        raise ValueError("plugin archive differs from the locked file manifest")
     return {"name": PLUGIN, "id": PLUGIN_ID, "version": VERSION, "tarball": PLUGIN_URL,
             "integrity": INTEGRITY, "archive_bytes": len(data), "runtime_dependencies": [],
             "host_peer": peers["openclaw"], "archive_files_sha256": files,
-            "declared_surface": {"contracts": [f"webSearchProviders: {PLUGIN_ID}"]}}
+            "declared_surface": {"contracts": surface}}
 
 
 def main():

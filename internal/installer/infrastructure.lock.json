@@ -1,0 +1,54 @@
+{
+  "schema": "atl.infrastructure-lock/1",
+  "qualified": false,
+  "note": "Official @openclaw/searxng-plugin 2026.12.4 for OpenClaw 2026.12.4. Registry integrity, archive members and the search-only capability surface are verified; offline installation is observed on native linux/amd64 and linux/arm64 CI. The SearXNG service and its relay are not part of this lock revision, so search remains unavailable.",
+  "search_plugin": {
+    "package": "@openclaw/searxng-plugin",
+    "id": "searxng",
+    "version": "2026.12.4",
+    "tarball": "https://registry.npmjs.org/@openclaw/searxng-plugin/-/searxng-plugin-2026.12.4.tgz",
+    "integrity": "sha512-HuJsoYZpPjkthWbg4Oxc8eEE3HcqWwj+QU0+BiGe1FyG2w10igFfp4vh2/+lvlbTXMGxXR5sTZAPN/pb2j2RTQ==",
+    "archive_bytes": 45183,
+    "archive_files_sha256": {
+      "README.md": "20051bf8d32780c63333aac02bd7ec15c5c487746b17111a8fc17605dd9e964a",
+      "assets/activity.svg": "b925bae771d6add8071d3285ccd35dd6182c8f912bc9dbf2b3433b53fd6cafcc",
+      "assets/icon.png": "6f54b82b5ffa18ff10b38410d83d21cfea3a2002ff75870087d30a90a8fb94fd",
+      "dist/.setup/searxng-client-CCvLNRZf.mjs": "2025f92b765323d8e76b77b6f1018e62e933ae44f6355937364d188d040dc4e9",
+      "dist/.setup/searxng-search-provider-DA-9J6V6.mjs": "66950426a1fb1fb074c5a79f73d8dd09fb0439847203817ac2485abfd6a0a615",
+      "dist/.source-module-urls/5269b191e9602ca2d2f21224255368aa26997632a9c699e6d428543dc4d20cec.json": "2c9076334db8e9a5eb001c74c07dfd0fb662b839ca551a1f9b5842a9114b0cef",
+      "dist/index.js": "701ec8527e6137a5f197a473b80b96bd29834032abccfdbfef96d88e84af03ad",
+      "dist/web-search-provider.js": "1a295422e011bcae6be1419ab1e4b7661340f3572d8344f3b78379c625eac9ea",
+      "openclaw.plugin.json": "a42b2120cc0c34f02f5c1950e450f6b4f4110e191c58a3d6cb5a3b832ea56a16",
+      "package.json": "a35f0ede44e60465e75780fb63e91873a64a183b5e16fab5a814ea524795204d"
+    },
+    "runtime_dependencies": [],
+    "host_peer": ">=2026.12.4",
+    "installed_root": "extensions/searxng",
+    "installed_links": {"node_modules/openclaw": "/app"},
+    "declared_surface": ["webSearchProviders: searxng"],
+    "reviewed_manifest_keys": ["activation", "categories", "configGroups", "configSchema", "contracts", "id", "uiHints"],
+    "stage_target": "/atl-stage",
+    "stage_file": "searxng-plugin-2026.12.4.tgz",
+    "install_argv": ["plugins", "install", "{archive}", "--force", "--no-enable", "--accept-capabilities"]
+  },
+  "search_relay": {"alias": "atl-search", "port": 8080},
+  "installer_search_config": [
+    {"path": "plugins.enabled", "value": true},
+    {"path": "plugins.allow", "value": ["searxng"]},
+    {"path": "plugins.entries.searxng.enabled", "value": true},
+    {"path": "plugins.entries.searxng.config.webSearch.baseUrl", "value": "http://atl-search:8080"},
+    {"path": "tools.web.search.enabled", "value": true},
+    {"path": "tools.web.search.provider", "value": "searxng"},
+    {"path": "tools.web.search.maxResults", "value": 5},
+    {"path": "tools.web.search.timeoutSeconds", "value": 15},
+    {"path": "tools.web.search.cacheTtlMinutes", "value": 0},
+    {"path": "tools.alsoAllow", "value": ["web_search"]}
+  ],
+  "installer_search_off_config": [
+    {"path": "plugins.enabled", "value": false},
+    {"path": "plugins.allow", "value": []},
+    {"path": "plugins.entries.searxng.enabled", "value": false},
+    {"path": "tools.web.search.enabled", "value": false},
+    {"path": "tools.alsoAllow", "value": []}
+  ]
+}
