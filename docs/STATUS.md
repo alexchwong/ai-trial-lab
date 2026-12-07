@@ -221,3 +221,38 @@ fails with a state-preserved diagnostic if access is denied, and supplies the in
 private installer with separate local gateway tokens. Docker empty-volume copy-up, recovery of
 existing failed volumes and health on both architectures still require live CI. A2 and A3
 remain unverified. Release qualification remains pending.
+
+## Foundational infrastructure and app shop v1.1 — Phase 1 preflight
+
+Baseline `4a7e2d82dfd30ea36d6495ad69776fa48adee3e3`. GitHub CI run
+[47811323862](https://github.com/alexchwong/ai-trial-lab/actions/runs/47811323862)
+passed packaged baseline OpenClaw setup on native amd64 and arm64. This run predates
+the SearXNG work and cannot satisfy the Phase 1 gate. The OpenClaw lock remains
+unqualified for model/provider paths.
+
+- Verified the SHA-256 bytes of the SearXNG index and both platform manifests/configs.
+  The certificate- and ownership-updating branches of the pinned image entrypoint
+  are avoided by running the probe as its image-defined non-root user. Its config is
+  mounted read-only and its cache is a bounded tmpfs. Docker startup and effective
+  configuration under these settings still require the candidate probe.
+- Downloaded the official npm plugin `@openclaw/searxng-plugin@2026.12.4` and verified
+  the SHA-512 SRI, package and manifest identities, declared provider and per-file
+  archive hashes. The package declares no additional runtime dependency and an
+  optional OpenClaw host peer. The archive hashes describe the upstream package.
+  Offline installation and an observed installed-file manifest remain pending.
+- The OpenClaw lock now selects independent ordinary, private and personal
+  configuration blocks. Their existing values are preserved. Ordinary search
+  plugin activation, stale-state cleanup and effective policy tests remain pending.
+- The candidate test is opt-in and separate from the existing offline Docker
+  suite. It uses two single-engine settings profiles on standard sandbox networks.
+  It checks the effective engine and counts usable HTTPS results without persisting
+  queries, returned text or secrets. Engine selection remains pending until native
+  runner results are available. A standalone upstream HTTP response is insufficient.
+
+| v1.1 check | Evidence |
+| --- | --- |
+| P1-01 | Offline baseline and preparatory checkout checks passed locally. Native Docker, packaging and the full exact Phase 1 run remain pending. |
+| P1-02 | Registry identities and archive contents verified. Combined setup, offline plugin installation, and provider inventory are pending. |
+| P1-03–05 | Candidate probe compiles. Live runner results, authenticated gateway search, routing and negative cases are pending. |
+| P1-07–08 | Combined service lifecycle and setup UI remain pending. |
+| Phase 2 | Awaiting completed Phase 1, independent audit, and successful required CI on the exact pushed SHA. |

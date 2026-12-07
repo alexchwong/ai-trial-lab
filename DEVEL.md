@@ -86,6 +86,27 @@ same check with a fresh disposable Linux Docker engine and the package from this
 python3 scripts/check-installed-shutdown.py <installer.zip> --expect-commit "$(git rev-parse HEAD)" --openclaw-platform "linux/$(go env GOARCH)"
 ```
 
+## Foundational search preflight (v1.1)
+
+Verify the candidate SearXNG platform manifests and official OpenClaw plugin archive:
+
+```bash
+python3 scripts/check-search-artifacts.py
+```
+
+On disposable native Linux amd64 and arm64 GitHub runners, before finalising the
+engine list, run the candidate probe on each runner:
+
+```bash
+go test -tags 'integration searchpreflight' -run '^TestSearchEngineCandidates$' -count=1 -v ./integration
+```
+
+This probe pulls the verified SearXNG image for the runner, uses the existing sandbox
+helper and restricted egress, and tries each configured candidate separately. Logs
+contain only the platform, pinned image, engine, result count and outcome. Select a
+common set from observed results. The probe does not start OpenClaw or satisfy the
+packaged Phase 1 test or the Phase 2 gate.
+
 ## Platform rules
 
 - `cmd/ailab` runs on Linux, macOS and inside the lab's WSL distro. `cmd/ailab-win` stays on Windows,

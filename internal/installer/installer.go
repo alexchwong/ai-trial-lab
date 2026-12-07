@@ -67,6 +67,8 @@ type Lock struct {
 	CredentialEnv       map[string]string   `json:"credential_env"`
 	TestTurn            string              `json:"test_turn"`
 	TestExpect          string              `json:"test_expect"`
+
+	PrivateInstallerConfig []ConfigEntry `json:"private_installer_config"`
 }
 
 // LoadLock parses the embedded lock.
@@ -77,7 +79,8 @@ func LoadLock() (*Lock, error) {
 	if err := dec.Decode(&l); err != nil {
 		return nil, fmt.Errorf("openclaw lock: %w", err)
 	}
-	if l.Schema != "atl.openclaw-lock/1" || len(l.CLIArgv) == 0 || len(l.AgentArgv) == 0 {
+	if l.Schema != "atl.openclaw-lock/1" || len(l.CLIArgv) == 0 || len(l.AgentArgv) == 0 ||
+		len(l.InstallerConfig) == 0 || len(l.PrivateInstallerConfig) == 0 || len(l.PersonalConfig) == 0 {
 		return nil, errors.New("openclaw lock: unsupported or incomplete")
 	}
 	return &l, nil
@@ -158,6 +161,10 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 	if a.Image == "" {
 		return errors.New("OpenClaw is not bootstrapped")
 	}
+	cfg, err := a.Lock.instanceConfig(inst.Name)
+	if err != nil {
+		return err
+	}
 	if rc != nil {
 		if inst.Name == PrivateInstaller && (rc.Credential != "" || len(rc.Allow) > 0) {
 			return errors.New("the private installer cannot hold cloud credentials or egress")
@@ -210,10 +217,6 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 	for k, v := range a.Lock.Env {
 		env[k] = v
 	}
-	cfg := append([]ConfigEntry{}, a.Lock.InstallerConfig...)
-	if inst.Name == Personal {
-		cfg = append([]ConfigEntry{}, a.Lock.PersonalConfig...)
-	}
 	if rc != nil && rc.Kind == "local" {
 		for _, c := range a.Lock.LocalProviderConfig {
 			v := c.Value
@@ -261,6 +264,21 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 		return err
 	}
 	return a.waitHealthy(ctx, id)
+}
+
+func (l *Lock) instanceConfig(name string) ([]ConfigEntry, error) {
+	var cfg []ConfigEntry
+	switch name {
+	case Installer:
+		cfg = l.InstallerConfig
+	case PrivateInstaller:
+		cfg = l.PrivateInstallerConfig
+	case Personal:
+		cfg = l.PersonalConfig
+	default:
+		return nil, fmt.Errorf("unknown OpenClaw instance %q", name)
+	}
+	return append([]ConfigEntry(nil), cfg...), nil
 }
 
 func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[string]string, cfg []ConfigEntry) error {

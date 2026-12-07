@@ -33,6 +33,16 @@
     {"path": "cron.enabled", "value": false},
     {"path": "agents.defaults.model.fallbacks", "value": []}
   ],
+  "private_installer_config": [
+    {"path": "gateway.mode", "value": "local"},
+    {"path": "gateway.bind", "value": "loopback"},
+    {"path": "gateway.auth.mode", "value": "token"},
+    {"path": "tools.deny", "value": ["exec", "process"]},
+    {"path": "tools.exec.security", "value": "deny"},
+    {"path": "plugins.enabled", "value": false},
+    {"path": "cron.enabled", "value": false},
+    {"path": "agents.defaults.model.fallbacks", "value": []}
+  ],
   "personal_config": [
     {"path": "gateway.mode", "value": "local"},
     {"path": "gateway.bind", "value": "lan"},

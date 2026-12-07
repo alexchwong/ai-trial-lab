@@ -105,3 +105,29 @@ func TestWaitHealthyDiagnosesExitWithoutDisclosingLogs(t *testing.T) {
 		t.Fatalf("unexpected diagnosis: %#v / %v", startup, err)
 	}
 }
+
+func TestInstallerConfigurationUsesSeparatePrivatePolicy(t *testing.T) {
+	lock, err := LoadLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pluginPath = "plugins.enabled"
+	lock.InstallerConfig = []ConfigEntry{{Path: pluginPath, Value: true}}
+	ordinary, err := lock.instanceConfig(Installer)
+	if err != nil || len(ordinary) != 1 || ordinary[0].Value != true {
+		t.Fatalf("ordinary installer did not use its own configuration: %v", err)
+	}
+	private, err := lock.instanceConfig(PrivateInstaller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range private {
+		if c.Path == pluginPath {
+			if c.Value != false {
+				t.Fatal("ordinary installer plugin policy reached the private installer")
+			}
+			return
+		}
+	}
+	t.Fatal("private installer lacks an explicit plugin denial")
+}
