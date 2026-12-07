@@ -60,6 +60,16 @@ type Publish struct {
 	ContainerPort int `json:"container_port"`
 }
 
+// TmpfsMount is a bounded, non-executable memory mount owned by uid:gid.
+type TmpfsMount struct {
+	Target string `json:"target"`
+	Bytes  int64  `json:"bytes"`
+	UID    int    `json:"uid"`
+	GID    int    `json:"gid"`
+}
+
+var userRe = regexp.MustCompile(`^[1-9][0-9]{0,9}:[1-9][0-9]{0,9}$`)
+
 // Spec is a fully typed, hardened container specification. Nothing in it
 // can express privileged mode, host namespaces, engine sockets, added
 // capabilities, arbitrary host mounts or host command strings.
@@ -80,8 +90,12 @@ type Spec struct {
 	CPUMillis     int64             `json:"cpu_millis"`
 	PidsLimit     int64             `json:"pids_limit"`
 	TmpfsBytes    int64             `json:"tmpfs_bytes"`
-	WritableRoot  bool              `json:"writable_root"` // only for the disposable build container
-	Labels        map[string]string `json:"labels"`
+	// User runs the container as a fixed numeric uid:gid (never root).
+	User string `json:"user,omitempty"`
+	// Tmpfs adds narrowly scoped writable memory mounts besides /tmp.
+	Tmpfs        []TmpfsMount      `json:"tmpfs,omitempty"`
+	WritableRoot bool              `json:"writable_root"` // only for the disposable build container
+	Labels       map[string]string `json:"labels"`
 }
 
 // Validate rejects malformed specs before any engine call.
@@ -127,6 +141,17 @@ func (s *Spec) Validate() error {
 			return fmt.Errorf("volume %q is not an ATL volume", v.Name)
 		}
 		if err := checkTarget(v.Target, seen); err != nil {
+			return err
+		}
+	}
+	if s.User != "" && !userRe.MatchString(s.User) {
+		return fmt.Errorf("user %q is not a fixed non-root uid:gid", s.User)
+	}
+	for _, t := range s.Tmpfs {
+		if t.Target == "/tmp" || t.Bytes <= 0 || t.Bytes > 256<<20 || t.UID <= 0 || t.GID <= 0 {
+			return fmt.Errorf("tmpfs %q is not a bounded non-root mount", t.Target)
+		}
+		if err := checkTarget(t.Target, seen); err != nil {
 			return err
 		}
 	}
@@ -176,6 +201,12 @@ func CreateArgs(s *Spec, envFile string) ([]string, error) {
 		tmp = 256 << 20
 	}
 	a = append(a, "--tmpfs", fmt.Sprintf("/tmp:rw,nosuid,nodev,size=%d", tmp))
+	for _, t := range s.Tmpfs {
+		a = append(a, "--tmpfs", fmt.Sprintf("%s:rw,nosuid,nodev,noexec,uid=%d,gid=%d,mode=0700,size=%d", t.Target, t.UID, t.GID, t.Bytes))
+	}
+	if s.User != "" {
+		a = append(a, "--user", s.User)
+	}
 	for _, al := range s.Aliases {
 		a = append(a, "--network-alias", al)
 	}
@@ -294,6 +325,12 @@ func (e Engine) Start(ctx context.Context, id string) error {
 // Stop stops a container with a grace period.
 func (e Engine) Stop(ctx context.Context, id string) error {
 	_, _, err := e.R.Run(ctx, nil, "stop", "--time", "20", id)
+	return err
+}
+
+// StopWithin stops a container with a bounded grace period in seconds.
+func (e Engine) StopWithin(ctx context.Context, id string, seconds int) error {
+	_, _, err := e.R.Run(ctx, nil, "stop", "--time", strconv.Itoa(seconds), id)
 	return err
 }
 

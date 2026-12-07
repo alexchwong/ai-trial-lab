@@ -140,7 +140,20 @@ func (s *Sandbox) EnsurePublish(ctx context.Context, subject, op, portName, serv
 // (providerTarget, a name the relay itself does not carry) inside the
 // provider network. It is never attached to an external network.
 func (s *Sandbox) EnsureLink(ctx context.Context, consumer, consumerAlias, provider, providerAlias, providerTarget string, port int, op string) error {
-	name := ContainerName(consumer, "link_"+provider)
+	return s.EnsureLinkRole(ctx, "link", consumer, consumerAlias, provider, providerAlias, providerTarget, port, op)
+}
+
+// SearchLinkRole is the ordinary installer's fixed relay to ATL's search
+// service. Its role differs from private links ("link"), so removing or
+// replacing route links never touches it and vice versa (spec v1.1 R1).
+const SearchLinkRole = "search-link"
+
+// EnsureLinkRole is EnsureLink with an explicit helper role and identity.
+func (s *Sandbox) EnsureLinkRole(ctx context.Context, role, consumer, consumerAlias, provider, providerAlias, providerTarget string, port int, op string) error {
+	if role != "link" && role != SearchLinkRole {
+		return fmt.Errorf("unsupported link role %q", role)
+	}
+	name := ContainerName(consumer, role+"_"+provider)
 	_ = s.E.Remove(ctx, name)
 	if err := s.EnsureAppNetwork(ctx, consumer); err != nil {
 		return err
@@ -160,7 +173,7 @@ func (s *Sandbox) EnsureLink(ctx context.Context, consumer, consumerAlias, provi
 	for _, c := range to {
 		argv = append(argv, "--to-cidr", c)
 	}
-	l := labels(consumer, "link", op)
+	l := labels(consumer, role, op)
 	l[engine.LabelProvider] = provider
 	spec := &engine.Spec{Name: name, Image: s.HelperImage, Argv: argv, Network: AppNetwork(consumer), Aliases: []string{providerAlias},
 		ExtraNetworks: []string{AppNetwork(provider)}, MemoryBytes: 32 << 20, PidsLimit: 32, TmpfsBytes: 1 << 20, Labels: l}

@@ -311,7 +311,9 @@ async function boot() {
   // One activity poller for every page (also flags pending Web Research reviews).
   startActivity();
   const bs = await api("GET", "/bootstrap").catch(() => null);
-  if (!bs || bs.bootstrap.state !== "ready") { showSetup(bs); return; }
+  // Degraded (for example search unavailable or turned off) still allows
+  // apps, known official URLs and maintenance; My apps shows why.
+  if (!bs || (bs.bootstrap.state !== "ready" && bs.bootstrap.state !== "degraded")) { showSetup(bs); return; }
   go("apps");
 }
 
@@ -554,7 +556,7 @@ function renderSetup(bs, g) {
   const st = bs.bootstrap || {};
   // Leave Setup only while the owner is still on it; elsewhere the activity
   // summary reports the outcome without moving them.
-  if (st.state === "ready") { if (state.page === "setup" && alive(g)) go("apps"); return; }
+  if (st.state === "ready" || (st.state === "degraded" && !state.reviewSetup)) { if (state.page === "setup" && alive(g)) go("apps"); return; }
   const keepSteps = m.querySelector('details[data-k="setup-progress-steps"]')?.open;
   setKids(m, el("h2", {}, "Set up AI Trial Lab"), box);
   const eng = bs.engine;
@@ -584,6 +586,7 @@ function renderSetup(bs, g) {
     planBox.append(status(st.error, "warn"));
   }
   if (observedFailure) planBox.append(status(st.error, "bad"));
+  if (st.state === "degraded") planBox.append(status(st.error, "warn"));
   if (st.state === "not_started" && !bs.record) {
     planBox.append(el("p", { class: "muted" }, "Setup is not complete. If ATL was restarted during an earlier setup, anything it already downloaded or created is detected and reused when you approve again."));
   }
@@ -618,6 +621,8 @@ function planReview(p, g) {
     el("dt", {}, "Assistant"), el("dd", {}, "OpenClaw installation assistant (research and proposals only)"),
     el("dt", {}, "Download size"), el("dd", {}, bytes(p.download_bytes)),
     el("dt", {}, "Personal assistant"), el("dd", {}, "Not created. You can create one later, only if you choose to."),
+    p.search_service ? el("dt", {}, "Search service") : null,
+    p.search_service ? el("dd", {}, "ATL's own SearXNG search service. The installation assistant's searches go to: " + (p.search_service.destinations || []).join(", ") + ". " + p.search_service.disclosure) : null,
     p.search_plugin ? el("dt", {}, "Search plugin") : null,
     p.search_plugin ? el("dd", {}, "Official OpenClaw SearXNG plugin " + p.search_plugin.version + " (" + bytes(p.search_plugin.archive_bytes) + "), installed with networking turned off. " + p.search_plugin.activation + ".") : null),
     details("plan-tech", "Technical details", false, el("dl", {},
@@ -628,6 +633,8 @@ function planReview(p, g) {
       el("dt", {}, "State locations"), el("dd", {}, (p.state_locations || []).join("; ")),
       p.search_plugin ? el("dt", {}, "Search plugin artifact") : null,
       p.search_plugin ? el("dd", {}, p.search_plugin.package + "@" + p.search_plugin.version + " · " + p.search_plugin.integrity + " · capabilities accepted: " + (p.search_plugin.accepted_surface || []).join(", ")) : null,
+      p.search_service ? el("dt", {}, "Search service image") : null,
+      p.search_service ? el("dd", {}, p.search_service.image + " · engines: " + (p.search_service.engines || []).join(", ") + " · configuration " + p.search_service.config_hash) : null,
       p.config_revision ? el("dt", {}, "Configuration revision") : null,
       p.config_revision ? el("dd", {}, p.config_revision) : null)),
     unqualified ? status((p.lock_qualified ? "" : "This OpenClaw version is not a tested (qualified) lock. ") + (p.digest_source !== "lock" ? "Its digest was resolved from the registry now. " : "") + (p.lock_note || ""), "warn") : null,
@@ -643,6 +650,7 @@ function planReview(p, g) {
     try {
       const r = await api("POST", "/bootstrap/approve", { digest: p.digest, plan_digest: p.plan_digest || "", acknowledge_unqualified: ack ? ack.checked : false });
       consume(ap);
+      state.reviewSetup = false;
       announce("Setup started.");
       if (alive(g)) renderSetup(r, g);
     } catch (e) {
@@ -717,7 +725,13 @@ async function pageApps(options) {
   const connect = installerReady(routes) ? null : el("section", { class: "card" }, el("h3", {}, "Connect an AI provider"),
     el("p", {}, "The installation assistant needs an AI provider before it can research and plan installs."),
     button("Connect AI", async () => { state.focusConnect = true; go("settings"); }, "primary"));
-  setKids(m, el("h2", {}, "My apps"), connect, list, personalCard(routes, personal), el("div", { id: "op-panel" }));
+  const boot = await api("GET", "/bootstrap").catch(() => null);
+  if (!alive(g)) return;
+  const degraded = boot && boot.bootstrap.state === "degraded"
+    ? el("section", { class: "card" }, status("Finding apps by name is unavailable. " + (boot.bootstrap.error || ""), "warn"),
+      button("Review setup", async () => { state.reviewSetup = true; showSetup(boot); }))
+    : null;
+  setKids(m, el("h2", {}, "My apps"), degraded, connect, list, personalCard(routes, personal), el("div", { id: "op-panel" }));
   renderAppList(list, apps);
   const target = options && apps.find(a => a.id === options.configure && a.state === "ready" && (a.actions || []).includes("configure"));
   if (target) {
@@ -2554,11 +2568,10 @@ function policyCard(s) {
   c.className = "card";
   const sub = el("input", { type: "checkbox", checked: s["policy.subscription_only"] === "true" });
   const search = el("input", { type: "checkbox", checked: s["search.enabled"] === "true" });
-  const dest = el("input", { type: "text", value: s["search.destinations"] || "", placeholder: "host:443 of the search provider used by OpenClaw" });
-  const note = el("input", { type: "text", value: s["search.billing_note"] || "", placeholder: "Search provider and billing" });
   c.append(el("label", { class: "check" }, sub, "Require known billing for the installer (blocks indeterminate subscription billing)"),
-    el("label", { class: "check" }, search, "Enable the single OpenClaw web-search route for name-only lookup"), field("Search destinations", dest), field("Search provider and billing (shown to you)", note),
-    button("Save", () => act(c, () => api("POST", "/settings", { "policy.subscription_only": String(sub.checked), "search.enabled": String(search.checked), "search.destinations": dest.value, "search.billing_note": note.value }), "Saved.")));
+    el("label", { class: "check" }, search, "Let the installation assistant search the web to find apps by name"),
+    el("p", { class: "muted" }, "Searches use ATL's own search service, which sends queries to the public search engine listed in setup (no search key or extra account). Private operations never search. Turning this off disconnects the assistant from search at once."),
+    button("Save", () => act(c, () => api("POST", "/settings", { "policy.subscription_only": String(sub.checked), "search.enabled": String(search.checked) }), "Saved.")));
   return c;
 }
 

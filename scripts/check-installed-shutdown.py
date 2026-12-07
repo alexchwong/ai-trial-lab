@@ -118,9 +118,60 @@ def expect_reject(url, headers, path, payload, code_name):
     assert code == 409 and result.get("code") == code_name, f"{path} was not refused as {code_name}: {code} {result}"
 
 
+SEARCH_LINK = "atl_installer_search-link_search"
+SEARXNG = "atl_search_searxng"
+PROBE_JS = (Path(__file__).resolve().parent.parent / "internal/installer/search_probe.js").read_text()
+
+
+def inspect(env, name):
+    return json.loads(docker(env, "inspect", name))[0]
+
+
+def probe(env, lock, container, tool, token):
+    payload = json.dumps({"port": lock["gateway_port"], "tool": tool, "query": "SearXNG documentation", "count": 3, "token": token})
+    out = subprocess.run(["docker", "exec", "-i", container, "node", "-e", PROBE_JS], input=payload, env=env,
+                         capture_output=True, text=True, timeout=90).stdout
+    return json.loads([line for line in out.splitlines() if line.startswith('{"atl_search_probe"')][-1])
+
+
+def check_search_topology(env, lock, container, image):
+    """P1-03/P1-04 boundary evidence on the real engine; never prints env values."""
+    infra = lock["infrastructure"]
+    alias = infra["search_relay"]["alias"]
+    port = infra["search_relay"]["port"]
+    xng = inspect(env, SEARXNG)
+    assert sorted(xng["NetworkSettings"]["Networks"]) == ["atl_app_search"], "search service is multi-homed"
+    assert xng["Config"]["User"] == infra["searxng"]["user"] and xng["HostConfig"]["ReadonlyRootfs"], "search service runs as root or writable"
+    assert not xng["HostConfig"]["PortBindings"] and not xng["HostConfig"]["Privileged"], "search service publishes ports or is privileged"
+    assert not any(e.startswith("SEARXNG_SECRET=") and len(e) < 40 for e in xng["Config"]["Env"]), "weak search service secret"
+    link = inspect(env, SEARCH_LINK)
+    assert sorted(link["NetworkSettings"]["Networks"]) == ["atl_app_installer", "atl_app_search"], "relay networks differ"
+    inst = inspect(env, container)
+    assert sorted(inst["NetworkSettings"]["Networks"]) == ["atl_app_installer"], "installer reaches the search network directly"
+    envs = dict(e.split("=", 1) for e in inst["Config"]["Env"])
+    assert envs.get("NO_PROXY") == alias and envs.get("no_proxy") == alias, "installer proxy exemption is not exactly the search alias"
+    # Positive control from the installer itself, then refusals.
+    fetch = ("fetch(process.argv[1],{signal:AbortSignal.timeout(6000)})"
+             ".then(r=>{console.log('status',r.status)}).catch(e=>{console.log('refused',e.cause?.code||e.name);process.exit(3)})")
+    target = f"http://{alias}:{port}/healthz"
+    ok = docker(env, "exec", container, "node", "-e", fetch, target, timeout=30)
+    assert ok.startswith("status 200"), f"installer cannot reach its search relay: {ok}"
+    for network, why in (("atl_app_installer", "a non-peer on the installer network"), ("none", "an isolated container")):
+        r = subprocess.run(["docker", "run", "--rm", "--pull=never", f"--network={network}", "--read-only", "--cap-drop=ALL",
+                            "--entrypoint=node", image, "-e", fetch, target], env=env, capture_output=True, text=True, timeout=60)
+        assert r.returncode != 0 and "status" not in r.stdout, f"{why} reached the search service: {r.stdout}"
+    for token, tool, want in (("invalid", "web_search", (401, 403)), ("env", "atl_no_such_tool", (404,))):
+        got = probe(env, lock, container, tool, token)
+        assert got["status"] in want, f"gateway {tool}/{token} returned {got.get('status')} {got.get('error')}"
+    print("PASS: search relay reachable only from the ordinary installer; service isolated; gateway refused a bad "
+          "token and an unknown tool", flush=True)
+
+
 def openclaw_bootstrap(url, headers, env, lock):
     infra = lock["infrastructure"]
     plugin = infra["search_plugin"]
+    xng = infra["searxng"]
+    relay = infra["search_relay"]
     expected_digest = manifest_digest(plugin["archive_files_sha256"], plugin["installed_links"])
 
     def api(path="", payload=None, prefix="/api/v1/bootstrap"):
@@ -132,7 +183,7 @@ def openclaw_bootstrap(url, headers, env, lock):
         assert code == 200, f"{prefix}{path}: HTTP {code}: {result}"
         return result
 
-    def run_setup(plan):
+    def run_setup(plan, search_on=True):
         approval = {"digest": plan["digest"], "plan_digest": plan["plan_digest"],
                     "acknowledge_unqualified": not plan["lock_qualified"] or plan["digest_source"] != "lock"}
         expect_reject(url, headers, "/bootstrap/approve", {**approval, "plan_digest": "sha256:" + "1" * 64}, "plan_mismatch")
@@ -147,7 +198,8 @@ def openclaw_bootstrap(url, headers, env, lock):
             time.sleep(2)
             result = api()
         status = result["bootstrap"]
-        assert status["state"] == "ready", f"OpenClaw setup failed or timed out: {status}"
+        want_state = "ready" if search_on else "degraded"
+        assert status["state"] == want_state, f"OpenClaw setup failed or timed out (expected {want_state}): {status}"
         steps = "\n".join(status["steps"])
         assert "obtaining the approved search plugin" in steps and "installing the search plugin offline" in steps, steps
         record = result["record"]
@@ -156,6 +208,20 @@ def openclaw_bootstrap(url, headers, env, lock):
         assert (sp["package"], sp["version"], sp["integrity"], sp["manifest_digest"]) == (
             plugin["package"], plugin["version"], plugin["integrity"], expected_digest), sp
         assert result["search_plugin"]["state"] == "installed", result["search_plugin"]
+        svc = record["search_service"]
+        assert svc["image"] == plan["search_service"]["image"] and svc["config_hash"] == plan["search_service"]["config_hash"], svc
+        check = svc["check"]
+        if search_on:
+            assert check["outcome"] == "passed" and check["results"] > 0, check
+            print(json.dumps({"check": "openclaw_gateway_web_search", "source_commit": env["ATL_EXPECT_SHA"],
+                              "platform": env["ATL_EXPECT_PLATFORM"], "outcome": check["outcome"],
+                              "results": check["results"], "usable_by_engine": check.get("usable_by_engine"),
+                              "unresponsive_engines": check.get("unresponsive_engines"),
+                              "credentials_used": False}, sort_keys=True), flush=True)
+            assert any(n > 0 for e, n in (check.get("usable_by_engine") or {}).items() if e in xng["engines"]), (
+                "no locked engine returned usable results in the same-profile diagnostic")
+        else:
+            assert check["outcome"] == "skipped_search_off", check
         return result
 
     def check_installer(active, baseline):
@@ -210,6 +276,9 @@ def openclaw_bootstrap(url, headers, env, lock):
                                         plugin["archive_bytes"], expected_digest, plugin["declared_surface"]), pp
     assert re.fullmatch(r"sha256:[0-9a-f]{64}", plan["plan_digest"]) and plan["config_revision"].startswith("sha256:")
     assert not plan["lock_qualified"], "an unqualified infrastructure lock was presented as qualified"
+    ps = plan["search_service"]
+    assert ps["image"] == xng["repository"] + "@" + xng["digests"][target] and ps["engines"] == xng["engines"] and (
+        ps["destinations"] == xng["destinations"]) and ps["config_hash"].startswith("sha256:"), ps
     image = f"{repository}@{digest}"
     print(f"Approving {image} and {pp['package']}@{pp['version']} ({plan['digest_source']})", flush=True)
     result = run_setup(plan)
@@ -232,6 +301,7 @@ def openclaw_bootstrap(url, headers, env, lock):
     baseline = inventory(env, lock, image=image, batch=json.dumps(lock["installer_config"]))
     assert baseline["enabled"] == [], f"baseline enables plugins: {baseline['enabled']}"
     check_installer(True, baseline)
+    check_search_topology(env, lock, container, image)
     # Re-read via ATL so Ready performs a fresh live gateway health probe and drift check.
     assert api()["bootstrap"]["state"] == "ready", "gateway failed its post-configuration health check"
     names = docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()
@@ -243,15 +313,23 @@ def openclaw_bootstrap(url, headers, env, lock):
     drift = api()["bootstrap"]
     assert drift["state"] == "failed" and "differ from the approved version" in drift["error"], drift
     print("PASS: modified search plugin files blocked the installation assistant", flush=True)
+    # Opt-out revokes the relay at once; the assistant stays usable.
     api("", {"search.enabled": "false"}, prefix="/api/v1/settings")
+    assert SEARCH_LINK not in docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines(), "opt-out left the search relay"
     repair = api("/plan", {})
-    run_setup(repair)
+    run_setup(repair, search_on=False)
     check_installer(False, baseline)
+    assert SEARCH_LINK not in docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()
+    print("PASS: turning search off removed the relay at once and a repaired setup kept it off", flush=True)
+    # Re-enable through the same approval flow; the live search must pass again.
+    api("", {"search.enabled": "true"}, prefix="/api/v1/settings")
+    run_setup(api("/plan", {}))
+    assert api()["bootstrap"]["state"] == "ready"
     print(f"PASS: packaged ATL downloaded {image}, installed {pp['package']}@{pp['version']} offline, "
           f"verified its files and policy, blocked drift and repaired it through a fresh approved plan")
 
 
-def installed_cycle(binary, env, log, by_signal, openclaw_lock=None):
+def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, infrastructure=False, resume=False):
     with log.open("a") as diagnostics:
         child = subprocess.Popen([binary, "supervise"], env=env, stdout=diagnostics, stderr=diagnostics)
         try:
@@ -273,12 +351,29 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None):
             assert code == 200 and json.loads(body)["source_sha"] == env["ATL_EXPECT_SHA"]
             if openclaw_lock is not None:
                 openclaw_bootstrap(url, headers, env, openclaw_lock)
+            if resume:
+                deadline = time.monotonic() + 240
+                while time.monotonic() < deadline:
+                    code, _, body = request(url, "GET", "/api/v1/bootstrap", headers, timeout=15)
+                    if code == 200 and json.loads(body)["bootstrap"]["state"] == "ready":
+                        break
+                    time.sleep(3)
+                else:
+                    raise AssertionError(f"relaunch did not resume a ready setup: {json.loads(body)['bootstrap']}")
+                names = docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()
+                for name in ("atl_installer_openclaw", SEARXNG, SEARCH_LINK):
+                    assert names.count(name) == 1, f"{name} missing or duplicated after relaunch: {names}"
+                print("PASS: relaunch resumed the approved infrastructure without duplicates or a new approval", flush=True)
             if by_signal:
                 child.send_signal(signal.SIGTERM)
             else:
                 code, _, body = request(url, "POST", "/api/v1/quit", headers, b"{}")
                 assert code == 202 and json.loads(body) == {"state": "shutting_down"}, f"Quit returned HTTP {code}"
-            assert child.wait(timeout=35) == 0, f"supervisor shutdown failed:\n{log.read_text()}"
+            assert child.wait(timeout=45) == 0, f"supervisor shutdown failed:\n{log.read_text()}"
+            if infrastructure:
+                running = docker(env, "ps", "--format", "{{.Names}}").splitlines()
+                assert not {"atl_installer_openclaw", SEARXNG, SEARCH_LINK} & set(running), f"Quit left infrastructure running: {running}"
+                print("PASS: Quit stopped the installer, its search relay and the search service", flush=True)
             assert subprocess.run([binary, "url"], env=env, capture_output=True, timeout=6).returncode != 0
             try:
                 request(url, "GET", "/api/v1/session")
@@ -329,10 +424,10 @@ def main():
             assert set(networks) <= {"bridge", "host", "none"}, "live OpenClaw test requires fresh Docker networks"
             assert not docker(env, "image", "ls", "-q", lock["image"]["repository"]), "OpenClaw image already cached"
         log = root / "supervisor-smoke.log"
-        installed_cycle(binary, env, log, by_signal=False, openclaw_lock=lock)
+        installed_cycle(binary, env, log, by_signal=False, openclaw_lock=lock, infrastructure=lock is not None)
         db, = data.rglob("atl.db")
         inode = db.stat().st_ino
-        installed_cycle(binary, env, log, by_signal=True)
+        installed_cycle(binary, env, log, by_signal=True, infrastructure=lock is not None, resume=lock is not None)
         assert db.stat().st_ino == inode, "relaunch replaced the database"
         print("PASS: packaged supervisor accepted authenticated Quit, exited, relaunched with its existing database and drained SIGTERM")
 

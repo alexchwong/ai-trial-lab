@@ -10,12 +10,15 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
 )
 
 func TestInfraLockScopesSearchPolicyToOrdinaryInstaller(t *testing.T) {
@@ -262,5 +265,62 @@ func TestCheckReportFailsClosedOnDriftAndUnexpectedActivation(t *testing.T) {
 	}
 	if _, err := p.checkReport([]byte("no report"), nil); err == nil {
 		t.Fatal("missing verifier output accepted")
+	}
+}
+
+func TestSearchProbeMapsFailuresToSpecificErrors(t *testing.T) {
+	line := func(s string) []byte { return []byte("noise\n{\"atl_search_probe\":1," + s + "}\n") }
+	cases := map[string]error{
+		`"status":404,"error":"not_found"`:                                                      ErrSearchToolMissing,
+		`"status":401,"error":"unauthorized"`:                                                   ErrSearchForbidden,
+		`"status":403,"error":"tool_call_blocked"`:                                              ErrSearchForbidden,
+		`"status":503,"error":"unavailable"`:                                                    ErrSearchUnavailable,
+		`"status":500,"error":"tool_error","message":"x"`:                                       ErrSearchFailed,
+		`"status":200,"provider":"brave","results":[]`:                                          ErrSearchFailed,
+		`"status":200,"provider":"searxng","results":[]`:                                        ErrSearchNoResults,
+		`"status":200,"provider":"searxng","results":[{"url":"http://x.example/","title":"t"}]`: ErrSearchNoResults,
+	}
+	for body, want := range cases {
+		if _, err := mapProbe(line(body)); !errors.Is(err, want) {
+			t.Errorf("%s: got %v, want %v", body, err, want)
+		}
+	}
+	if _, err := mapProbe([]byte("garbage")); !errors.Is(err, ErrSearchFailed) {
+		t.Fatal("missing probe report accepted")
+	}
+	got, err := mapProbe(line(`"status":200,"provider":"searxng","results":[{"url":"https://docs.searxng.org/","title":"SearXNG","snippet":"s"},{"url":"https://u:p@x.example/","title":"t"}]`))
+	if err != nil || len(got) != 1 || got[0].URL != "https://docs.searxng.org/" {
+		t.Fatalf("usable results: %v %v", got, err)
+	}
+}
+
+func TestSearchServiceConfigIsLockedAndSecretFree(t *testing.T) {
+	infra, _ := LoadInfraLock()
+	s := &SearchService{Infra: infra, Dir: t.TempDir()}
+	cfg := string(s.Settings())
+	for _, want := range []string{`keep_only: ["bing"]`, "limiter: false", "formats: [json]", `all://: ["http://atl-egress:3128"]`, "enable_metrics: false"} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("settings lack %q", want)
+		}
+	}
+	if strings.Contains(cfg, "secret_key") {
+		t.Fatal("the generated settings file holds a secret")
+	}
+	spec := s.spec("docker.io/searxng/searxng@sha256:"+strings.Repeat("a", 64), "t")
+	if err := spec.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	args, err := engine.CreateArgs(spec, "/run/x.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, spec.Env["SEARXNG_SECRET"]) || !strings.Contains(joined, "--user 977:977") ||
+		!strings.Contains(joined, "/var/cache/searxng:rw,nosuid,nodev,noexec,uid=977,gid=977,mode=0700") ||
+		!strings.Contains(joined, "--read-only") || strings.Contains(joined, "--publish") {
+		t.Fatalf("unexpected search service boundary: %s", joined)
+	}
+	if spec.Network != "atl_app_search" || len(spec.ExtraNetworks) != 0 {
+		t.Fatal("the search service must be on its own network only")
 	}
 }

@@ -122,6 +122,9 @@ func (l *Lab) drainSessions() {
 	displayErr := l.closeDisplays(ctx, func(*display) bool { return true })
 	researchErr := l.closeGateways(ctx)
 	l.shutdown.workers.Wait()
+	// Consumers before providers: the installer and its relay stop before
+	// the search service (spec v1.1 §3.5).
+	_ = l.stopInfrastructure()
 	if displayErr != nil || researchErr != nil {
 		l.S.Audit("supervisor", "shutdown.temporary_cleanup_unknown", "", nil)
 		fmt.Fprintln(os.Stderr, "AI Trial Lab closed. Temporary engine sessions could not be verified or cleaned up.")

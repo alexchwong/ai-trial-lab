@@ -16,11 +16,13 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/fetch"
+	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/models"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
 	"github.com/alexchwong/ai-trial-lab/internal/redact"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
+	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 	"github.com/alexchwong/ai-trial-lab/internal/transfer"
 )
@@ -618,15 +620,26 @@ func (l *Lab) routes(mux *http.ServeMux) {
 				if v != "true" && v != "false" {
 					return nil, &apiError{Code: "malformed", Reason: k + " must be true or false", HTTP: 400}
 				}
-			case "search.destinations", "search.billing_note":
 			default:
+				// search.destinations and search.billing_note are retired:
+				// search uses only ATL's own service and its locked engines.
 				return nil, &apiError{Code: "malformed", Reason: "unknown setting " + k, HTTP: 400}
 			}
 			if err := l.S.SetSetting(k, v, -1); err != nil {
 				return nil, err
 			}
 		}
-		_ = l.S.SetSetting("instance.installer.route", "", -1) // reconfigure egress on next use
+		// The applied installer identity includes the search state, so the
+		// next use reconfigures it; the route identity used by route disable
+		// is kept. Turning search off revokes the search relay at once.
+		if b["search.enabled"] == "false" {
+			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			err := l.SB.RemoveAuxiliaryRole(ctx, installer.Installer, sandbox.SearchLinkRole)
+			cancel()
+			if err != nil {
+				return nil, fmt.Errorf("search was turned off, but its relay could not be removed: %w", err)
+			}
+		}
 		return l.settings(), nil
 	})
 	h("GET "+p+"/catalogue", func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -683,7 +696,7 @@ func safeName(s string) string {
 
 func (l *Lab) settings() map[string]any {
 	out := map[string]any{}
-	for _, k := range []string{"policy.subscription_only", "search.enabled", "search.destinations", "search.billing_note"} {
+	for _, k := range []string{"policy.subscription_only", "search.enabled"} {
 		v, _, _ := l.S.GetSetting(k)
 		out[k] = v
 	}
@@ -691,7 +704,11 @@ func (l *Lab) settings() map[string]any {
 		out["policy.subscription_only"] = "true"
 	}
 	if out["search.enabled"] == "" {
+		// Unset means "on once a setup with ATL's search service completes".
 		out["search.enabled"] = "false"
+		if rec := l.bootRecord(); rec == nil || rec.SearchService == nil {
+			out["search.enabled"] = "true"
+		}
 	}
 	return out
 }

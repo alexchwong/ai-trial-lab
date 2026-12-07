@@ -160,7 +160,8 @@ func New(opt Options) (*Lab, error) {
 	}
 	l.pluginHTTP = opt.HTTP
 	l.OC = &installer.Adapter{E: l.Eng, SB: l.SB, Lock: lock, Infra: infra, EnvDir: p.Run,
-		SearchEnabled: func() bool { v, _, _ := s.GetSetting("search.enabled"); return v == "true" }}
+		SearchEnabled: func() bool { v, _, _ := s.GetSetting("search.enabled"); return v == "true" },
+		Search:        &installer.SearchService{E: l.Eng, SB: l.SB, Infra: infra, Dir: filepath.Join(p.Data, "infrastructure", "searxng"), EnvDir: p.Run}}
 	if rec := l.bootRecord(); rec != nil {
 		l.OC.Image = rec.Image
 		// Only a record whose plugin matches this build's lock carries the
@@ -168,6 +169,14 @@ func New(opt Options) (*Lab, error) {
 		sp := rec.SearchPlugin
 		l.OC.SetSearchApproved(sp != nil && sp.Integrity == infra.SearchPlugin.Integrity &&
 			sp.Version == infra.SearchPlugin.Version && sp.ManifestDigest == infra.SearchPlugin.ExpectedManifestDigest())
+		// Likewise only a search service matching this build is reused.
+		if ss := rec.SearchService; ss != nil && ss.ConfigHash == l.OC.Search.ConfigHash() {
+			for _, d := range infra.SearXNG.Digests {
+				if ss.Image == infra.SearXNG.Repository+"@"+d {
+					l.OC.SearchImage = ss.Image
+				}
+			}
+		}
 	}
 	l.Cat, err = catalogue.Load()
 	if err != nil {
@@ -248,6 +257,13 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		}
 	}
 	notes = append(notes, l.Ops.Reconcile(ctx)...)
+	if pr.Reachable {
+		l.shutdown.workers.Add(1)
+		go func() {
+			defer l.shutdown.workers.Done()
+			l.resumeInfrastructure()
+		}()
+	}
 	return notes
 }
 

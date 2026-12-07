@@ -54,7 +54,7 @@ func TestQuitAdmissionAcrossSessions(t *testing.T) {
 		t.Fatalf("Quit during another session's setup returned %d %+v", code, e)
 	}
 	finishPull()
-	c.waitBoot(func(v bootView) bool { return v.Bootstrap.State == "ready" })
+	c.waitBoot(func(v bootView) bool { return usable(v.Bootstrap.State) })
 
 	// A saved plan is not an executing operation.
 	c.l.mu.Lock()

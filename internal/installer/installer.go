@@ -154,6 +154,9 @@ type Adapter struct {
 	// SearchEnabled reports the owner's search preference. Search is
 	// activated only when it returns true and the plugin was approved.
 	SearchEnabled func() bool
+	// Search is ATL's search service; SearchImage its approved reference.
+	Search      *SearchService
+	SearchImage string
 
 	searchApproved atomic.Bool
 }
@@ -166,6 +169,25 @@ func (a *Adapter) SetSearchApproved(v bool) { a.searchApproved.Store(v) }
 func (a *Adapter) SearchApproved() bool { return a.searchApproved.Load() && a.Infra != nil }
 
 func (a *Adapter) searchActive() bool { return a.SearchEnabled != nil && a.SearchEnabled() }
+
+// SearchActive reports whether search policy is active for the ordinary
+// installer: approved plugin and the owner's search setting on.
+func (a *Adapter) SearchActive() bool { return a.SearchApproved() && a.searchActive() }
+
+// SearchServiceRunning verifies the approved search service is running.
+func (a *Adapter) SearchServiceRunning(ctx context.Context) error {
+	if a.Search == nil || a.SearchImage == "" {
+		return errors.New("the search service has not been set up")
+	}
+	c, err := a.Search.Observe(ctx, a.SearchImage)
+	if err != nil {
+		return err
+	}
+	if !c.Running {
+		return errors.New("the search service is stopped")
+	}
+	return nil
+}
 
 // EnsureOptions carries approved setup effects for one Ensure call.
 type EnsureOptions struct {
@@ -218,6 +240,14 @@ func (a *Adapter) ConfigRevision() string {
 	return "sha256:" + hex.EncodeToString(h[:])
 }
 
+// searchPolicy is the exact overlay that must be in effect now.
+func (a *Adapter) searchPolicy() []ConfigEntry {
+	if a.searchActive() {
+		return a.Infra.InstallerSearchConfig
+	}
+	return a.Infra.InstallerSearchOffConfig
+}
+
 func (a *Adapter) expectedEnabled() []string {
 	if a.searchActive() {
 		return []string{a.Infra.SearchPlugin.ID}
@@ -242,7 +272,7 @@ func (a *Adapter) VerifySearchPlugin(ctx context.Context, containerID string, fu
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out, code, err := a.E.Exec(cctx, containerID, p.verifyArgv(mode), nil)
+	out, code, err := a.E.Exec(cctx, containerID, p.verifyArgv(mode, a.searchPolicy()), nil)
 	if err != nil || code != 0 {
 		return nil, errors.New("the search plugin could not be verified in the installation assistant")
 	}
@@ -369,6 +399,24 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 			return err
 		}
 	}
+	if inst.Name == Installer {
+		// The fixed search relay exists only for the ordinary installer,
+		// only while search is on and the approved service is observed.
+		// Its alias is the only proxy exemption (spec v1.1 R1).
+		if err := a.SB.RemoveAuxiliaryRole(ctx, inst.Name, sandbox.SearchLinkRole); err != nil {
+			return err
+		}
+		if plugin && a.searchActive() && a.SearchServiceRunning(ctx) == nil {
+			relay := a.Infra.SearchRelay
+			if err := a.SB.EnsureLinkRole(ctx, sandbox.SearchLinkRole, inst.Name, inst.UniqueAlias(), SearchSubject, relay.Alias, SearchContainer(), relay.Port, op); err != nil {
+				return err
+			}
+			if err := a.SearchLinkReady(ctx); err != nil {
+				return err
+			}
+			env["NO_PROXY"], env["no_proxy"] = relay.Alias, relay.Alias
+		}
+	}
 	spec := &engine.Spec{Name: inst.Container, Image: a.Image, Argv: a.Lock.GatewayArgv, Env: env, Network: inst.Network,
 		Aliases: []string{"openclaw", inst.UniqueAlias()}, Volumes: []engine.VolumeMount{{Name: inst.Volume, Target: a.Lock.StateTarget}},
 		MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: openclawTmpfs, Labels: lbl}
@@ -430,7 +478,7 @@ func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[s
 		step{name: "apply", argv: cli(append(append([]string{}, a.Lock.ConfigArgv...), string(batch))...), timeout: 45 * time.Second},
 		step{name: "validate", argv: cli("config", "validate", "--json"), timeout: 45 * time.Second})
 	if plugin {
-		steps = append(steps, step{name: "verify the search plugin for", argv: a.Infra.SearchPlugin.verifyArgv("full"), verify: true, timeout: 90 * time.Second})
+		steps = append(steps, step{name: "verify the search plugin for", argv: a.Infra.SearchPlugin.verifyArgv("full", a.searchPolicy()), verify: true, timeout: 90 * time.Second})
 	}
 	for _, s := range steps {
 		spec := &engine.Spec{

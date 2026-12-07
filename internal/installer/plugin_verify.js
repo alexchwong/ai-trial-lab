@@ -2,12 +2,14 @@
 // the pinned OpenClaw image (offline worker or the ordinary installer),
 // reads only OpenClaw's state directory and, in "full" mode, the pinned CLI's
 // plugin inventory. It prints one JSON line and never follows links.
-// argv: mode (files|full), plugin id, version, installed root (relative to state).
+// argv: mode (files|full), plugin id, version, installed root (relative to
+// state) and, in full mode, the exact expected search policy as JSON entries.
 const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { spawnSync } = require("node:child_process");
-const [mode, id, version, relRoot] = process.argv.slice(-4);
+const argv = process.argv.slice(1);
+const [mode, id, version, relRoot, expectedJSON] = argv;
 function done(result) {
   console.log(JSON.stringify({ atl_plugin_verify: 1, ...result }));
   process.exit(0);
@@ -56,5 +58,22 @@ if (mode === "full") {
   if (listedRoot !== root) fail("inventory", "inventory loads " + id + " from an unexpected directory");
   result.enabled = inventory.plugins.filter(p => p && p.enabled === true).map(p => String(p.id)).sort();
   result.discovered = inventory.plugins.length;
+  if (expectedJSON) {
+    let expected;
+    try { expected = JSON.parse(expectedJSON); } catch { fail("config", "expected policy unreadable"); }
+    let cfg = null;
+    try { cfg = JSON.parse(fs.readFileSync(path.join(state, "openclaw.json"), "utf8")); } catch { cfg = null; }
+    const get = p => {
+      if (cfg) return p.split(".").reduce((o, k) => (o && typeof o === "object" && k in o ? o[k] : undefined), cfg);
+      const r = spawnSync(process.execPath, ["dist/index.js", "config", "get", p, "--json"], { encoding: "utf8", timeout: 30000 });
+      if (r.status !== 0) return undefined;
+      try { return JSON.parse(r.stdout); } catch { return undefined; }
+    };
+    const canon = v => JSON.stringify(v === undefined ? null : v);
+    for (const e of expected) {
+      if (canon(get(e.path)) !== canon(e.value)) fail("config", "effective " + e.path + " differs from the approved search policy");
+    }
+    result.config_checked = expected.length;
+  }
 }
 done(result);

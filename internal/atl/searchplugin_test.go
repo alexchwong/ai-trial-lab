@@ -89,6 +89,7 @@ func TestBootstrapInstallsApprovedSearchPluginOfflineAndDetectsDrift(t *testing.
 	var commands []string
 	var stageMounts []map[string]any
 	tamper := false
+	probes := 0
 	fe.Attached = func(init *testutil.FakeContainer) (string, int) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -106,11 +107,12 @@ func TestBootstrapInstallsApprovedSearchPluginOfflineAndDetectsDrift(t *testing.
 			if len(init.Mounts) != 1 {
 				t.Error("the verifier received the plugin stage")
 			}
-			return verifierReport(sp, []string{}, false), 0
+			return verifierReport(sp, []string{"searxng"}, false), 0
 		case strings.Contains(cmd, "config set --batch-json"):
 			commands = append(commands, "apply")
-			if !strings.Contains(cmd, `"plugins.entries.searxng.enabled","value":false`) || !strings.Contains(cmd, `"tools.web.search.enabled","value":false`) {
-				t.Error("search was activated although the owner has not turned it on")
+			// A newly approved setup turns search on by default.
+			if !strings.Contains(cmd, `"plugins.entries.searxng.enabled","value":true`) || !strings.Contains(cmd, `"tools.web.search.provider","value":"searxng"`) {
+				t.Error("search policy was not activated for a new setup")
 			}
 		case strings.Contains(cmd, "config validate"):
 			commands = append(commands, "validate")
@@ -124,9 +126,27 @@ func TestBootstrapInstallsApprovedSearchPluginOfflineAndDetectsDrift(t *testing.
 		if slices.Contains(argv, "-e") {
 			mu.Lock()
 			defer mu.Unlock()
-			return verifierReport(sp, nil, tamper), 0
+			if strings.Contains(strings.Join(argv, " "), "atl_search_probe") {
+				probes++
+				return `{"atl_search_probe":1,"status":200,"provider":"searxng","results":[{"url":"https://docs.searxng.org/","title":"SearXNG","snippet":"docs"}]}`, 0
+			}
+			return verifierReport(sp, []string{"searxng"}, tamper), 0
 		}
 		return "{}", 0
+	}
+	fe.RunOnce = func(network string, argv []string) (string, int) {
+		if network != "atl_app_search" {
+			t.Errorf("a search service check ran on %s", network)
+		}
+		u := argv[slices.Index(argv, "--url")+1]
+		switch {
+		case strings.HasSuffix(u, "/healthz"):
+			return `{"status":200,"body":"OK"}`, 0
+		case strings.HasSuffix(u, "/config"):
+			return `{"status":200,"body":"{\"engines\":[{\"name\":\"bing\",\"enabled\":true}],\"autocomplete\":\"\"}"}`, 0
+		default:
+			return `{"status":200,"body":"{\"results\":[{\"url\":\"https://docs.searxng.org/\",\"title\":\"SearXNG\",\"content\":\"x\",\"engine\":\"bing\"}],\"unresponsive_engines\":[]}"}`, 0
+		}
 	}
 
 	c.l.mu.Lock()
@@ -154,6 +174,10 @@ func TestBootstrapInstallsApprovedSearchPluginOfflineAndDetectsDrift(t *testing.
 	if got.Record.SearchPlugin.ManifestDigest != sp.ExpectedManifestDigest() || got.Record.PlanDigest != plan.PlanDigest {
 		t.Fatalf("record does not bind the approved plugin and plan: %+v", got.Record)
 	}
+	if got.Bootstrap.State != "ready" || got.Record.SearchService == nil || got.Record.SearchService.Check == nil ||
+		got.Record.SearchService.Check.Outcome != "passed" || got.Record.SearchService.Check.UsableByEngine["bing"] != 1 || probes != 1 {
+		t.Fatalf("setup completed without a live gateway search: %+v (probes %d)", got.Record.SearchService, probes)
+	}
 	if strings.Join(commands, ",") != "install,apply,validate,verify" || downloads != 1 {
 		t.Fatalf("offline steps %v, downloads %d", commands, downloads)
 	}
@@ -180,5 +204,29 @@ func TestBootstrapInstallsApprovedSearchPluginOfflineAndDetectsDrift(t *testing.
 	drift := c.bootStatus()
 	if drift.Bootstrap.State != "failed" || !strings.Contains(drift.Bootstrap.Error, "differ from the approved version") {
 		t.Fatalf("plugin drift not reported as a blocking failure: %+v", drift.Bootstrap)
+	}
+}
+
+// A3: saving settings keeps the applied route identity that route disable
+// relies on, and turning search off removes the search relay at once.
+func TestSettingsKeepAppliedRouteAndRevokeSearchRelay(t *testing.T) {
+	c, fe := plannedLab(t, Options{})
+	if err := c.l.S.SetSetting("instance.installer.route", "r1@3|search=true", -1); err != nil {
+		t.Fatal(err)
+	}
+	fe.Containers["link"] = &testutil.FakeContainer{ID: "link", Name: "atl_installer_search-link_search", Running: true,
+		Labels: map[string]string{"atl.managed": "true", "atl.app": "installer", "atl.role": "search-link"}}
+	if code := c.do("POST", "/api/v1/settings", map[string]string{"search.enabled": "false"}, nil, nil); code != 200 {
+		t.Fatalf("settings: %d", code)
+	}
+	if v, _, _ := c.l.S.GetSetting("instance.installer.route"); !strings.HasPrefix(v, "r1@") {
+		t.Fatalf("settings save cleared the applied route identity: %q", v)
+	}
+	if _, ok := fe.Containers["link"]; ok {
+		t.Fatal("turning search off left the search relay in place")
+	}
+	var e apiError
+	if code := c.do("POST", "/api/v1/settings", map[string]string{"search.destinations": "evil.example:443"}, nil, &e); code != 400 {
+		t.Fatalf("retired search destinations accepted: %d", code)
 	}
 }

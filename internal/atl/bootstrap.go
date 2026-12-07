@@ -35,6 +35,9 @@ type BootPlan struct {
 	// SearchPlugin is the fixed official search plugin this plan installs
 	// into the ordinary installer (spec v1.1 §3.1). Nil for legacy plans.
 	SearchPlugin *PlanPlugin `json:"search_plugin,omitempty"`
+	// SearchService is ATL's dedicated SearXNG service and the public
+	// destinations its searches reach.
+	SearchService *PlanService `json:"search_service,omitempty"`
 	// ConfigRevision binds every lock-defined OpenClaw configuration and
 	// search policy; PlanDigest binds the whole plan for approval.
 	ConfigRevision string `json:"config_revision,omitempty"`
@@ -53,6 +56,34 @@ type PlanPlugin struct {
 	AcceptedSurface []string `json:"accepted_surface"`
 	StageLocation   string   `json:"stage_location"`
 	Activation      string   `json:"activation"`
+}
+
+// PlanService is the exact search service a setup plan approves.
+type PlanService struct {
+	Image          string   `json:"image"`
+	Tag            string   `json:"tag"`
+	IndexDigest    string   `json:"index_digest"`
+	Engines        []string `json:"engines"`
+	Destinations   []string `json:"destinations"`
+	ConfigHash     string   `json:"config_hash"`
+	ConfigLocation string   `json:"config_location"`
+	Disclosure     string   `json:"disclosure"`
+}
+
+// ServiceRecord is the search service identity and live check saved with a setup.
+type ServiceRecord struct {
+	Image      string       `json:"image"`
+	ConfigHash string       `json:"config_hash"`
+	Check      *SearchCheck `json:"check,omitempty"`
+}
+
+// SearchCheck is the content-free outcome of the setup's live search.
+type SearchCheck struct {
+	At             string         `json:"at"`
+	Outcome        string         `json:"outcome"` // passed, skipped_search_off
+	Results        int            `json:"results"`
+	UsableByEngine map[string]int `json:"usable_by_engine,omitempty"`
+	Unresponsive   []string       `json:"unresponsive_engines,omitempty"`
 }
 
 // PluginRecord is the verified plugin identity saved with a setup.
@@ -86,9 +117,10 @@ type BootRecord struct {
 	At            string `json:"at"`
 	// Fields below are absent from legacy records, which therefore do not
 	// evidence the foundational search setup.
-	SearchPlugin   *PluginRecord `json:"search_plugin,omitempty"`
-	ConfigRevision string        `json:"config_revision,omitempty"`
-	PlanDigest     string        `json:"plan_digest,omitempty"`
+	SearchPlugin   *PluginRecord  `json:"search_plugin,omitempty"`
+	SearchService  *ServiceRecord `json:"search_service,omitempty"`
+	ConfigRevision string         `json:"config_revision,omitempty"`
+	PlanDigest     string         `json:"plan_digest,omitempty"`
 }
 
 type bootState struct {
@@ -123,7 +155,7 @@ func (l *Lab) BootStatus() map[string]any {
 	st.Steps = append([]string{}, l.boot.Steps...)
 	l.mu.RUnlock()
 	rec := l.bootRecord()
-	if rec != nil && (st.State == "" || st.State == "ready") {
+	if rec != nil && (st.State == "" || st.State == "ready" || st.State == "degraded") {
 		ctx, cancel := context.WithTimeout(l.ctx, 5*time.Second)
 		st.State, st.Error = l.observeBootstrap(ctx, rec)
 		cancel()
@@ -178,6 +210,20 @@ func (l *Lab) observeBootstrap(ctx context.Context, rec *BootRecord) (state, rea
 			}
 			return "unknown", "AI Trial Lab could not verify the installation assistant's search plugin."
 		}
+	}
+	// Combined readiness needs the approved search service and its relay.
+	// Without them the assistant still works with known official URLs.
+	switch on, _, _ := l.S.GetSetting("search.enabled"); {
+	case rec.SearchPlugin == nil || rec.SearchService == nil:
+		return "degraded", "This setup predates ATL's search service, so name lookup is unavailable. Review setup to add it."
+	case on != "true":
+		return "degraded", "Search is turned off in Settings, so name lookup is unavailable. Known official URLs still work."
+	}
+	if err := l.OC.SearchServiceRunning(ctx); err != nil {
+		return "degraded", "ATL's search service is unavailable (" + err.Error() + "). Name lookup is unavailable; known official URLs still work. Review setup to repair it."
+	}
+	if err := l.OC.SearchLinkReady(ctx); err != nil {
+		return "degraded", "The installation assistant is not connected to ATL's search service yet. It reconnects the next time it is used, or review setup."
 	}
 	return "ready", ""
 }
@@ -250,6 +296,13 @@ func (l *Lab) completePlan(p *BootPlan) {
 			StageLocation: l.pluginStage(),
 			Activation:    "installed offline into the ordinary installer only; searching stays off unless search is turned on in Settings"}
 		p.StateLocations = append(p.StateLocations, l.pluginStage())
+		if img, err := l.OC.Search.Image(p.Platform); err == nil {
+			x := inf.SearXNG
+			p.SearchService = &PlanService{Image: img, Tag: x.Tag, IndexDigest: x.IndexDigest, Engines: x.Engines,
+				Destinations: x.Destinations, ConfigHash: l.OC.Search.ConfigHash(), ConfigLocation: l.OC.Search.Dir,
+				Disclosure: "Search queries from the installation assistant go to these public search engines. No private data, files or credentials are sent, and no search API key is needed."}
+			p.StateLocations = append(p.StateLocations, "engine network atl_app_search", l.OC.Search.Dir)
+		}
 		p.ConfigRevision = l.OC.ConfigRevision()
 	}
 	p.PlanDigest = planDigest(*p)
@@ -356,6 +409,36 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 			opts.PluginStage = stage
 			l.bootStep("installing the search plugin offline")
 		}
+		var svc *ServiceRecord
+		if ps := plan.SearchService; ps != nil {
+			want, err := l.OC.Search.Image(plan.Platform)
+			if err != nil || ps.Image != want || ps.ConfigHash != l.OC.Search.ConfigHash() {
+				return errors.New("the approved search service differs from this build's lock")
+			}
+			l.bootStep("checking for the approved search service image", ps.Image)
+			if _, _, err := l.Eng.ImageInfo(ctx, ps.Image); err != nil {
+				l.bootStep("downloading the approved search service image", ps.Image)
+				if err := l.Eng.Pull(ctx, ps.Image); err != nil {
+					return fmt.Errorf("search service image: %w", err)
+				}
+			}
+			if _, _, err := l.Eng.ImageInfo(ctx, ps.Image); err != nil {
+				return errors.New("the pulled search service image could not be observed")
+			}
+			// Search is on by default for a newly approved setup; an
+			// explicit earlier choice to turn it off is kept.
+			if v, _, _ := l.S.GetSetting("search.enabled"); v == "" {
+				if err := l.S.SetSetting("search.enabled", "true", -1); err != nil {
+					return err
+				}
+			}
+			l.bootStep("starting the search service", strings.Join(ps.Engines, ", "))
+			l.OC.SearchImage = ps.Image
+			if err := l.OC.Search.Ensure(ctx, ps.Image, "bootstrap"); err != nil {
+				return fmt.Errorf("search service: %w", err)
+			}
+			svc = &ServiceRecord{Image: ps.Image, ConfigHash: ps.ConfigHash}
+		}
 		// v1.4 §3: only the installer starts at bootstrap; the personal
 		// instance is opt-in and created on first explicit use.
 		l.bootStep("starting the installation assistant")
@@ -369,6 +452,13 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 		if ver == "unknown" || ver == "" || (l.OC.Lock.Image.Version != nil && ver != *l.OC.Lock.Image.Version) {
 			return errors.New("the installation assistant did not report the expected OpenClaw version")
 		}
+		if svc != nil {
+			check, err := l.setupSearchCheck(ctx)
+			if err != nil {
+				return err
+			}
+			svc.Check = check
+		}
 		l.bootStep("saving the setup result")
 		rec := BootRecord{Image: ref, Digest: plan.Digest, Version: ver, LockQualified: plan.LockQualified, At: store.Now(),
 			ConfigRevision: plan.ConfigRevision, PlanDigest: plan.PlanDigest}
@@ -376,6 +466,7 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 			rec.SearchPlugin = &PluginRecord{Package: sp.Package, ID: sp.ID, Version: sp.Version, Integrity: sp.Integrity,
 				ManifestDigest: sp.ManifestDigest, InstalledAt: store.Now()}
 		}
+		rec.SearchService = svc
 		b, _ := json.Marshal(rec)
 		_ = l.S.SetSetting("instance.installer.route", "", -1)
 		if err := l.S.SetSetting("bootstrap", string(b), -1); err != nil {
@@ -397,6 +488,39 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 		return
 	}
 	l.boot.State, l.boot.Stage = "ready", "completed"
+}
+
+// setupSearchCheck runs the real web_search tool through the ordinary
+// installer's authenticated gateway, credential-free, for the fixed harmless
+// query. It is required before setup completes unless the owner turned
+// search off. A failure is never recorded as an empty successful search.
+func (l *Lab) setupSearchCheck(ctx context.Context) (*SearchCheck, error) {
+	if v, _, _ := l.S.GetSetting("search.enabled"); v != "true" {
+		l.bootStep("skipping the live search check: search is turned off in Settings")
+		return &SearchCheck{At: store.Now(), Outcome: "skipped_search_off"}, nil
+	}
+	l.bootStep("checking a live search through the installation assistant")
+	if err := l.OC.SearchLinkReady(ctx); err != nil {
+		return nil, fmt.Errorf("search check: %w", err)
+	}
+	c, err := l.OC.Observe(ctx, installer.InstanceFor(installer.Installer))
+	if err != nil {
+		return nil, fmt.Errorf("search check: %w", err)
+	}
+	x := l.OC.Infra.SearXNG
+	results, err := l.OC.InvokeSearch(ctx, c.ID, "web_search", "env", x.ProbeQuery, x.ProbeCount)
+	if err != nil {
+		reason := err.Error()
+		if d, derr := l.OC.Search.EngineDiagnostics(ctx); derr == nil && len(d.Unresponsive) > 0 {
+			reason += "; search engines reported: " + strings.Join(d.Unresponsive, "; ")
+		}
+		return nil, fmt.Errorf("search check: %s", reason)
+	}
+	check := &SearchCheck{At: store.Now(), Outcome: "passed", Results: len(results)}
+	if d, err := l.OC.Search.EngineDiagnostics(ctx); err == nil {
+		check.UsableByEngine, check.Unresponsive = d.UsableByEngine, d.Unresponsive
+	}
+	return check, nil
 }
 
 // CheckRoute runs the route preflight then an authorised minimal functional

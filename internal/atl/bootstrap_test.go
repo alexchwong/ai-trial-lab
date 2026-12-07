@@ -68,6 +68,10 @@ func (c *client) waitBoot(pred func(bootView) bool) bootView {
 	return bootView{}
 }
 
+// usable is a completed setup: ready, or degraded for a legacy plan
+// without ATL's search service (still usable with known official URLs).
+func usable(state string) bool { return state == "ready" || state == "degraded" }
+
 func approveBody(d string) map[string]any {
 	return map[string]any{"digest": d, "acknowledge_unqualified": true}
 }
@@ -106,7 +110,7 @@ func TestBootstrapApprovalReturnsAdmittedStateAndRunsOnce(t *testing.T) {
 	}
 	close(release)
 	done := c.waitBoot(func(v bootView) bool { return v.Bootstrap.State != "running" })
-	if done.Bootstrap.State != "ready" || done.Record == nil || done.Record.Digest != bootDigest || done.Bootstrap.FinishedAt == "" {
+	if !usable(done.Bootstrap.State) || done.Record == nil || done.Record.Digest != bootDigest || done.Bootstrap.FinishedAt == "" {
 		t.Fatalf("expected ready with record, got %+v", done)
 	}
 	if n := fe.CallsWith("pull"); n != 1 {
@@ -138,10 +142,10 @@ func TestBootstrapApprovalRapidCompletion(t *testing.T) {
 	if code := c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, &v); code != 200 {
 		t.Fatalf("approve: %d", code)
 	}
-	if v.Bootstrap.State != "running" && v.Bootstrap.State != "ready" {
+	if v.Bootstrap.State != "running" && !usable(v.Bootstrap.State) {
 		t.Fatalf("approval returned %q, want running or ready", v.Bootstrap.State)
 	}
-	c.waitBoot(func(v bootView) bool { return v.Bootstrap.State == "ready" })
+	c.waitBoot(func(v bootView) bool { return usable(v.Bootstrap.State) })
 }
 
 // A02: a failure keeps its reason and plan; retry is only a fresh explicit
@@ -167,7 +171,7 @@ func TestBootstrapFailureKeepsReasonAndNeedsFreshApproval(t *testing.T) {
 	}
 	fe.FailPull = false
 	c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, &v)
-	c.waitBoot(func(v bootView) bool { return v.Bootstrap.State == "ready" })
+	c.waitBoot(func(v bootView) bool { return usable(v.Bootstrap.State) })
 }
 
 // blockingTransport holds registry requests until released, then fails
@@ -222,7 +226,7 @@ func TestBootstrapConcurrentPlanCannotReplaceAdmittedWorker(t *testing.T) {
 		t.Fatalf("admitted state replaced: %+v", cur.Bootstrap)
 	}
 	close(pullRelease)
-	c.waitBoot(func(v bootView) bool { return v.Bootstrap.State == "ready" })
+	c.waitBoot(func(v bootView) bool { return usable(v.Bootstrap.State) })
 	// After completion a plan may be prepared again only if no approval
 	// intervened; the admitted outcome stays reported as ready by its record.
 	if n := fe.CallsWith("pull"); n != 1 {
@@ -285,7 +289,7 @@ func TestBootstrapConfiguresOfflineBeforeStartingGateway(t *testing.T) {
 			}
 			got := c.waitBoot(func(v bootView) bool { return v.Bootstrap.State != "running" })
 			if writable {
-				if got.Bootstrap.State != "ready" || got.Record == nil {
+				if !usable(got.Bootstrap.State) || got.Record == nil {
 					t.Fatalf("setup did not become ready: %+v", got)
 				}
 			} else if got.Record != nil || !strings.Contains(got.Bootstrap.Error, "The state volume was preserved") ||
@@ -299,7 +303,7 @@ func TestBootstrapConfiguresOfflineBeforeStartingGateway(t *testing.T) {
 func TestBootstrapRecordedAssistantCanBeStopped(t *testing.T) {
 	c, _ := plannedLab(t, Options{})
 	c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, nil)
-	c.waitBoot(func(v bootView) bool { return v.Bootstrap.State == "ready" })
+	c.waitBoot(func(v bootView) bool { return usable(v.Bootstrap.State) })
 	inst := installer.InstanceFor(installer.Installer)
 	if err := c.l.Eng.Stop(context.Background(), inst.Container); err != nil {
 		t.Fatal(err)

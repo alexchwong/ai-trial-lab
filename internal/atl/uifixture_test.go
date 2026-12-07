@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -87,7 +88,12 @@ func TestUIFixture(t *testing.T) {
 		// The approved pull is held until the browser check creates
 		// <urlfile>.release, so the real POST → running → ready transition
 		// is observable (progress spec A01/A03).
-		fe.Exec = func(*testutil.FakeContainer, []string, []byte) (string, int) { return "{}", 0 }
+		fe.Exec = func(_ *testutil.FakeContainer, argv []string, _ []byte) (string, int) {
+			if slices.Contains(argv, "--version") {
+				return *l.OC.Lock.Image.Version, 0
+			}
+			return "{}", 0
+		}
 		release := os.Getenv("ATL_UI_URLFILE") + ".release"
 		fe.Before = func(args []string) {
 			if args[0] == "pull" {

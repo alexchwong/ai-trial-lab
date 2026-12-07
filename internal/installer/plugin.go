@@ -63,6 +63,7 @@ type InfraLock struct {
 	Qualified    bool         `json:"qualified"`
 	Note         string       `json:"note"`
 	SearchPlugin SearchPlugin `json:"search_plugin"`
+	SearXNG      SearXNGLock  `json:"searxng"`
 	SearchRelay  struct {
 		Alias string `json:"alias"`
 		Port  int    `json:"port"`
@@ -95,6 +96,26 @@ func LoadInfraLock() (*InfraLock, error) {
 		return nil, errors.New("infrastructure lock: plugin installation contract is incomplete")
 	case len(l.InstallerSearchConfig) == 0 || len(l.InstallerSearchOffConfig) == 0:
 		return nil, errors.New("infrastructure lock: search policy is incomplete")
+	case l.SearchRelay.Alias == "" || l.SearchRelay.Port != l.SearXNG.Port || l.SearXNG.Port <= 0:
+		return nil, errors.New("infrastructure lock: search relay is incomplete")
+	case len(l.SearXNG.Engines) == 0 || len(l.SearXNG.Destinations) == 0 || l.SearXNG.ProbeQuery == "" ||
+		!strings.HasPrefix(l.SearXNG.IndexDigest, "sha256:") || len(l.SearXNG.Digests) == 0:
+		return nil, errors.New("infrastructure lock: search service is not pinned")
+	}
+	for _, d := range l.SearXNG.Destinations {
+		if h, p, ok := strings.Cut(d, ":"); !ok || h == "" || p != "443" || strings.ContainsAny(h, "*/ ") {
+			return nil, fmt.Errorf("infrastructure lock: search destination %q is not an exact public host:443", d)
+		}
+	}
+	want := "http://" + l.SearchRelay.Alias + ":" + fmt.Sprint(l.SearchRelay.Port)
+	found := false
+	for _, c := range l.InstallerSearchConfig {
+		if c.Path == "plugins.entries.searxng.config.webSearch.baseUrl" {
+			found = c.Value == want
+		}
+	}
+	if !found {
+		return nil, errors.New("infrastructure lock: the search plugin base URL is not the fixed relay alias")
 	}
 	for _, c := range append(append([]ConfigEntry{}, l.InstallerSearchConfig...), l.InstallerSearchOffConfig...) {
 		if !strings.HasPrefix(c.Path, "plugins.") && !strings.HasPrefix(c.Path, "tools.") {
@@ -322,8 +343,13 @@ type PluginReport struct {
 // identity. Use is refused until an approved setup plan repairs it.
 var ErrPluginDrift = errors.New("the search plugin differs from its approved version")
 
-func (p *SearchPlugin) verifyArgv(mode string) []string {
-	return []string{"node", "-e", pluginVerifyJS, mode, p.ID, p.Version, p.InstalledRoot}
+func (p *SearchPlugin) verifyArgv(mode string, policy []ConfigEntry) []string {
+	argv := []string{"node", "-e", pluginVerifyJS, mode, p.ID, p.Version, p.InstalledRoot}
+	if mode == "full" && len(policy) > 0 {
+		b, _ := json.Marshal(policy)
+		argv = append(argv, string(b))
+	}
+	return argv
 }
 
 // checkReport compares a verifier report with the lock. wantEnabled, when
