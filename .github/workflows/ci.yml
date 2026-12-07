@@ -82,6 +82,11 @@ jobs:
           python3 -u scripts/check-installed-shutdown.py "${archives[0]}" \
             --expect-commit "$GITHUB_SHA" --openclaw-platform "linux/$ATL_ARCH"
 
+      - name: Verify local plugin archive install with networking disabled
+        env:
+          ATL_ARCH: ${{ matrix.arch }}
+        run: python3 -u scripts/check-openclaw-plugin-offline.py "linux/$ATL_ARCH" "$GITHUB_SHA"
+
   package-smoke:
     runs-on: ubuntu-latest
     steps:

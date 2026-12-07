@@ -44,6 +44,37 @@ def docker(env, *args):
     return subprocess.check_output(["docker", *args], env=env, text=True, timeout=20).strip()
 
 
+def openclaw_policy_baseline(env, container, lock):
+    """Record the credential-free catalog before enabling installer plugins."""
+    cli = ("exec", container, *lock["cli_argv"])
+    inventory = json.loads(docker(env, *cli, "plugins", "list", "--json"))
+    catalog = json.loads(docker(env, *cli, "models", "list", "--all", "--json"))
+    plugins = inventory["plugins"]
+    models = catalog["models"]
+    assert isinstance(plugins, list) and isinstance(models, list), "unexpected OpenClaw inventory schema"
+    assert all(type(row["enabled"]) is bool and re.fullmatch(r"[a-zA-Z0-9_.-]+", row["id"]) for row in plugins), (
+        "unexpected OpenClaw plugin record"
+    )
+    enabled = sorted(row["id"] for row in plugins if row["enabled"])
+    assert not enabled, "baseline unexpectedly lists enabled installer plugins"
+    refs = {row["key"] for row in models}
+    assert all(isinstance(ref, str) and "/" in ref for ref in refs), "unexpected model catalog key"
+    route_catalog = {
+        route: {"model_prefix": prefix, "catalog_matches": sum(ref.startswith(prefix) for ref in refs)}
+        for route, prefix in sorted(lock["model_prefix"].items())
+    }
+    print(json.dumps({
+        "check": "openclaw_installer_policy_baseline",
+        "source_commit": env["ATL_EXPECT_SHA"],
+        "platform": env["ATL_EXPECT_PLATFORM"],
+        "image": lock["image"]["repository"] + "@" + lock["image"]["digests"][env["ATL_EXPECT_PLATFORM"]],
+        "plugins_enabled_in_inventory": enabled,
+        "plugins_discovered": len(plugins),
+        "route_catalog": route_catalog,
+        "model_inference_exercised": False,
+    }, sort_keys=True), flush=True)
+
+
 def openclaw_bootstrap(url, headers, env, lock):
     def api(path="", payload=None):
         method = "GET" if payload is None else "POST"
@@ -102,6 +133,7 @@ def openclaw_bootstrap(url, headers, env, lock):
     for entry in lock["installer_config"]:
         value = docker(env, "exec", container, *lock["cli_argv"], "config", "get", entry["path"], "--json")
         assert json.loads(value) == entry["value"], f"wrong installer configuration at {entry['path']}"
+    openclaw_policy_baseline(env, container, lock)
     # Re-read via ATL so Ready performs a fresh live gateway health probe.
     assert api()["bootstrap"]["state"] == "ready", "gateway failed its post-configuration health check"
     assert "atl_personal_openclaw" not in docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()

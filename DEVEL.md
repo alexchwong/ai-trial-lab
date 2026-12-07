@@ -107,6 +107,18 @@ contain only the platform, pinned image, engine, result count and outcome. Selec
 common set from observed results. The probe does not start OpenClaw or satisfy the
 packaged Phase 1 test or the Phase 2 gate.
 
+The native packaged OpenClaw job records the credential-free plugin inventory
+and provider catalog before changing the policy. After the package check has
+pulled the pinned image, the offline archive check can also be run on that
+same disposable engine:
+
+```bash
+python3 scripts/check-openclaw-plugin-offline.py "linux/$(go env GOARCH)" "$(git rev-parse HEAD)"
+```
+
+Archive installation and catalog visibility are pre-activation evidence. Phase 1
+acceptance still requires the combined setup and the authenticated search tool.
+
 ## Platform rules
 
 - `cmd/ailab` runs on Linux, macOS and inside the lab's WSL distro. `cmd/ailab-win` stays on Windows,

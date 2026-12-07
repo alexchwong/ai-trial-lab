@@ -256,3 +256,23 @@ unqualified for model/provider paths.
 | P1-03–05 | Candidate probe compiles. Live runner results, authenticated gateway search, routing and negative cases are pending. |
 | P1-07–08 | Combined service lifecycle and setup UI remain pending. |
 | Phase 2 | Awaiting completed Phase 1, independent audit, and successful required CI on the exact pushed SHA. |
+
+### Native search candidate evidence
+
+The [native preflight run](https://github.com/alexchwong/ai-trial-lab/actions/runs/47904185088)
+tested `5525d16aea45c372b65104d41a22cdea67818b85`. Bing returned 10 usable
+results on each architecture. DuckDuckGo reported `engine_unresponsive` with
+zero usable results on both. Bing is the only candidate supported by this
+run, using the tested `www.bing.com:443` destination. This tested SearXNG
+directly through ATL's proxy. Packaged OpenClaw search remains untested.
+
+The packaged native setup test now emits a credential-free baseline report
+with the discovered and enabled plugin inventory counts and the catalog match
+count for each configured route prefix. It records catalog visibility and does
+not qualify route login, model resolution in an agent turn, or inference.
+Capture native baseline evidence before activating the new plugin policy.
+
+The native installer matrix also attempts the verified npm archive install in
+a separate worker with Docker networking disabled, a read-only root, and
+throwaway state. Its installed file manifest must match the archive bytes.
+This check has not run on the new commit yet.
