@@ -129,3 +129,16 @@ Departures and notes for the owner:
 5. Configure the `release` environment (owner as required reviewer) before `publish.yml` is used.
 6. Qualify (or replace) the display browser lock on each claimed platform.
 7. Choose and pin the SearXNG image and the single upstream engine profile before enabling search.
+
+## UX simplification v1.3, Pass 1 (7 December 2026)
+
+Implemented on `devel` from `a87cedd`: plain-language request form and installer prompt wording
+(`internal/ops/research.go`), maintenance prefill from the committed manifest operation, guided
+provider connection, approval/progress/app-card changes and first-launch flow, all in `web/static/`.
+No backend contract, schema, endpoint, dependency or version change. Browser checks run against the
+build-tagged fixture (`internal/atl/uifixture_test.go`, `scripts/ui-check.mjs`): fixture results show
+presentation and submitted request shape only, not provider, sandbox or engine behaviour. Live owner
+walkthrough (spec §6.2) and Gate A remain outstanding. No existing action lets the owner reach a
+candidate before it is ready, so mandatory interactive checks are always withheld from approval and a
+pending observation can only be recorded as not confirmed. The routine follow-up (spec §5) is not
+started.

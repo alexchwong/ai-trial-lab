@@ -1118,3 +1118,71 @@ func (h *harness) privateRoute() routes.Route {
 	h.lastPrivateProvider = app
 	return r
 }
+
+// UX spec v1.3 A06: an everyday-language check with a placeholder kind is
+// sent to the installer unchanged, a reply that supplies a typed HTTP or CLI
+// probe for it passes the existing validation, and changing the owner's
+// fixture or expected result, making the check optional, omitting the
+// launch check or giving a malformed probe is still refused.
+func TestPlainLanguageCheckNeedsTypedProbe(t *testing.T) {
+	const fx, ex = "Open the app's main page using a public sample", "The page shows the word Hostname"
+	plain := map[string]any{"checks": []map[string]any{{"id": "c1", "feature": "Requested task", "mandatory": true, "kind": "interactive",
+		"fixture": fx, "expected": ex, "http": nil, "cli": nil}}, "goal": "I want a simple page that tells me which machine answered"}
+	check := func(p map[string]any) map[string]any { return p["checks"].([]any)[0].(map[string]any) }
+	typed := func(p map[string]any) { c := check(p); c["fixture"], c["expected"] = fx, ex }
+	cli := func(p map[string]any) {
+		typed(p)
+		c := check(p)
+		c["kind"], c["http"] = "cli", nil
+		c["cli"] = map[string]any{"argv": []any{"whoami", "--version"}, "timeout_seconds": 30, "expect_exit": 0, "expect_output_contains": "whoami"}
+		p["launch"] = map[string]any{"interface": "cli", "service_id": "app", "port_name": nil, "path": nil, "argv": []any{"whoami", "--version"}}
+	}
+	t.Run("http probe accepted", func(t *testing.T) {
+		h := newHarness(t)
+		h.reply = func(p string) string { return h.proposalJSON(p, typed) }
+		op := h.waitState(h.create("k", plain).ID, AwaitingApproval)
+		h.mu.Lock()
+		prompt := h.turnInput[0]
+		h.mu.Unlock()
+		for _, want := range []string{"Assume the owner is not technical.", "Treat the request kind as an input hint or placeholder.",
+			"port numbers, HTTP status codes, Docker flags", "Never infer consent for a new route", `"fixture":"Open the app's main page using a public sample"`, `"kind":"interactive"`} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("prompt lacks %q", want)
+			}
+		}
+		if strings.Contains(prompt, "include every requested check unchanged and give http or cli probes") {
+			t.Fatal("old check clause still present")
+		}
+		b, _, _, _ := h.m.Proposal(op.ID, op.Revision)
+		p, _ := contract.DecodeProposal(b)
+		if p.Checks[0].Kind != "http" || p.Checks[0].HTTP == nil || p.Checks[0].Fixture != fx {
+			t.Fatalf("%+v", p.Checks[0])
+		}
+	})
+	t.Run("cli probe accepted", func(t *testing.T) {
+		h := newHarness(t)
+		h.reply = func(p string) string { return h.proposalJSON(p, cli) }
+		h.waitState(h.create("k", plain).ID, AwaitingApproval)
+	})
+	bad := map[string]func(p map[string]any){
+		"changed fixture":  func(p map[string]any) { typed(p); check(p)["fixture"] = "GET /" },
+		"changed expected": func(p map[string]any) { typed(p); check(p)["expected"] = "HTTP 200" },
+		"made optional":    func(p map[string]any) { typed(p); check(p)["mandatory"] = false },
+		"malformed probe":  func(p map[string]any) { typed(p); check(p)["kind"] = "cli" },
+		"no launch check": func(p map[string]any) {
+			cli(p)
+			p["launch"] = map[string]any{"interface": "web", "service_id": "app", "port_name": "web", "path": "/", "argv": nil}
+		},
+	}
+	for name, mut := range bad {
+		mut := mut
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.reply = func(p string) string { return h.proposalJSON(p, mut) }
+			op := h.waitState(h.create("k", plain).ID, Failed)
+			if op.Error.Code != "invalid_installer_output" {
+				t.Fatalf("%+v", op.Error)
+			}
+		})
+	}
+}

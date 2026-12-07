@@ -27,3 +27,9 @@
 - Command-line apps run their verified command from Open; API apps show their endpoint.
 - If no official source can be found, ATL asks you for the URL and continues.
 - New data location; 1.x state is left untouched.
+- Describe the goal and one everyday test; the installation assistant turns it into an automatic check.
+- Guided provider connection: sign in or store a key, consented test, verified before turning on.
+- Configure, Repair and Update reuse the app's saved request, access, limits and checks.
+- Plan review shows authorised spend, exact access, each check's probe and any private-mode switch.
+- First launch prepares the OpenClaw download only when you press Review required download.
+- App cards show state-sensitive actions; progress follows actual server state and refreshes the list.

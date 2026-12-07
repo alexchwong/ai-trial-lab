@@ -47,6 +47,14 @@ AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" linux-amd64 wind
 python3 scripts/check_artifact.py dist/*.zip          # layout, manifest, checksums, no credentials (clean tree)
 ```
 
+Development-only browser checks (fixture data; illustrations, not live evidence):
+
+```bash
+ATL_UI_SCENARIO=lab ATL_UI_URLFILE=/tmp/ui.url ATL_UI_STOPFILE=/tmp/ui.stop \
+  go test -tags uifixture -run TestUIFixture -timeout 0 ./internal/atl &   # scenarios: lab, setup, planned, down
+node scripts/ui-check.mjs /tmp/ui.url lab /tmp/ui-shots              # same scenario name; touch /tmp/ui.stop to end
+```
+
 UI changes must be checked in a real browser (headless Chrome is sufficient) at desktop and 375 px
 width for console errors, CSP violations and horizontal overflow; report if that was not possible.
 

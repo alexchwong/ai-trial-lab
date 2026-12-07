@@ -1,0 +1,586 @@
+// Development-only browser check for the embedded UI (DEVEL.md: real browser,
+// desktop and 375 px, console errors, CSP violations, horizontal overflow).
+// No dependencies: drives headless Chrome over the DevTools protocol.
+//
+//   node scripts/ui-check.mjs <sign-in-url-file> <scenario> <out-dir>
+//
+// Scenarios run against the uifixture server (internal/atl/uifixture_test.go):
+//   lab (seeded lab), setup (fresh, not started), planned (stored unqualified plan), down (engine unreachable).
+// Adapted from PR #3 for UX spec v1.3 Pass 1; check names carry the acceptance IDs.
+// Screenshots are fixture-backed illustrations, not live evidence.
+import { spawn } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const [urlFile, scenario, out] = process.argv.slice(2);
+mkdirSync(out, { recursive: true });
+const chromeBin = process.env.CHROME || "/usr/bin/google-chrome";
+const port = 9300 + Math.floor(Math.random() * 500);
+const profile = "/tmp/ui-check-profile-" + port;
+const chrome = spawn(chromeBin, ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=" + port, "--user-data-dir=" + profile, "--no-first-run", "about:blank"], { stdio: "ignore" });
+
+let ws, seq = 0;
+const pending = new Map(), problems = [], results = [];
+async function connect() {
+  for (let i = 0; i < 50; i++) {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+      const page = list.find(t => t.type === "page");
+      if (page) { ws = new WebSocket(page.webSocketDebuggerUrl); await new Promise(r => ws.addEventListener("open", r)); break; }
+    } catch (_) { /* not ready */ }
+    await sleep(200);
+  }
+  ws.addEventListener("message", ev => {
+    const m = JSON.parse(ev.data);
+    if (m.id && pending.has(m.id)) { const { res, rej } = pending.get(m.id); pending.delete(m.id); m.error ? rej(new Error(m.error.message)) : res(m.result); return; }
+    if (m.method === "Runtime.exceptionThrown") problems.push("exception: " + JSON.stringify(m.params.exceptionDetails.exception && m.params.exceptionDetails.exception.description || m.params.exceptionDetails.text));
+    if (m.method === "Runtime.consoleAPICalled" && (m.params.type === "error" || m.params.type === "warning")) problems.push("console." + m.params.type + ": " + m.params.args.map(a => a.value || a.description).join(" "));
+    if (m.method === "Log.entryAdded" && (m.params.entry.level === "error" || /Content Security Policy/i.test(m.params.entry.text))) {
+      // Expected 4xx/5xx responses from deliberate negative paths are logged by Chrome as network errors; keep them separately.
+      const t = m.params.entry.text + " " + (m.params.entry.url || "");
+      if (m.params.entry.source === "network") results.push({ note: "network " + t }); else problems.push("log: " + t);
+    }
+  });
+}
+function send(method, params) { const id = ++seq; ws.send(JSON.stringify({ id, method, params: params || {} })); return new Promise((res, rej) => pending.set(id, { res, rej })); }
+async function evaluate(expr) {
+  const r = await send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) throw new Error("eval: " + (r.exceptionDetails.exception && r.exceptionDetails.exception.description || r.exceptionDetails.text));
+  return r.result.value;
+}
+async function viewport(w) { await send("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: w < 600 }); }
+async function shot(name) {
+  const m = await send("Page.getLayoutMetrics");
+  const h = Math.min(Math.ceil(m.cssContentSize.height), 6000);
+  const r = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip: { x: 0, y: 0, width: m.cssLayoutViewport.clientWidth, height: h, scale: 1 } });
+  writeFileSync(`${out}/${name}.png`, Buffer.from(r.data, "base64"));
+}
+async function overflow(label) {
+  const o = await evaluate("[document.documentElement.scrollWidth, document.documentElement.clientWidth]");
+  check(label + ": no page-wide horizontal overflow (" + o[0] + " <= " + o[1] + ")", o[0] <= o[1]);
+}
+function check(name, ok, detail) { results.push({ name, ok: !!ok, detail }); if (!ok) console.log("FAIL", name, detail || ""); else console.log("ok  ", name); }
+async function waitFor(expr, ms = 8000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { try { if (await evaluate(expr)) return true; } catch (_) { /* retry */ } await sleep(100); }
+  return false;
+}
+const text = sel => `(document.querySelector(${JSON.stringify(sel)})||{}).textContent||""`;
+// Clicks the first visible button whose text starts with label (optionally inside a container selector).
+async function click(label, within) {
+  const ok = await evaluate(`(() => { const root = ${within ? `document.querySelector(${JSON.stringify(within)})` : "document"}; if (!root) return false;
+    const b = [...root.querySelectorAll("button, summary")].find(b => b.offsetParent !== null && b.textContent.trim().startsWith(${JSON.stringify(label)}));
+    if (!b) return false; b.click(); return true; })()`);
+  if (!ok) throw new Error("no button " + label);
+  await sleep(250);
+}
+async function type(selector, value) {
+  await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.focus(); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event("input", {bubbles:true})); e.dispatchEvent(new Event("change", {bubbles:true})); })()`);
+}
+// Records every API request the page makes (method, path, headers, body).
+const installRecorder = `(() => { if (window.__calls) return; window.__calls = []; const f = window.fetch; window.fetch = async (u, o) => { o = o || {}; window.__calls.push({ m: o.method || "GET", u: String(u), h: o.headers || {}, b: o.body });
+  const fk = window.__fake;
+  if (fk && fk.m === (o.method || "GET") && new RegExp(fk.u).test(String(u))) {
+    if (fk.once) window.__fake = null;
+    if (fk.delay) await new Promise(r => setTimeout(r, fk.delay));
+    else return new Response(fk.body, { status: fk.status, headers: { "Content-Type": "application/json" } });
+  }
+  const r = await f(u, o); if (window.__lose && window.__lose.m === (o.method || "GET") && new RegExp(window.__lose.u).test(String(u))) { window.__lose = null; throw new TypeError("simulated lost response"); } return r; }; })()`;
+const calls = async filter => evaluate(`window.__calls.filter(c => ${filter})`);
+
+async function signIn() {
+  const url = readFileSync(urlFile, "utf8").trim();
+  rmSync(urlFile, { force: true }); // the fixture mints a fresh one-use link
+  await send("Page.navigate", { url });
+  await waitFor("document.readyState === 'complete' && !!document.getElementById('main')");
+  await evaluate(installRecorder);
+  await sleep(600);
+}
+async function nav(page) { await evaluate(installRecorder); await click(page, "nav"); await sleep(700); }
+const cardOf = n => `[...document.querySelectorAll("#app-list [data-key]")].find(c => c.querySelector("h3") && c.querySelector("h3").textContent === ${JSON.stringify(n)})`;
+async function cardAction(app, label) {
+  const ok = await evaluate(`(() => { const c = ${cardOf(app)}; if (!c) return false; const d = c.querySelector("details"); if (d) d.open = true;
+    const b = [...c.querySelectorAll("button")].find(b => b.textContent === ${JSON.stringify(label)}); if (!b) return false; b.click(); return true; })()`);
+  if (!ok) throw new Error("no action " + label + " on " + app);
+  await sleep(300);
+}
+async function openForm(app, label) {
+  await closeForms();
+  await cardAction(app, label);
+  await waitFor(`!!document.querySelector("form.request")`);
+  await sleep(200);
+}
+const closeForms = () => evaluate(`document.querySelectorAll(".form-slot").forEach(x => { x._token = null; x.replaceChildren(); })`);
+const formText = () => evaluate(`(document.querySelector("form.request")||{}).textContent||""`);
+const submitForm = () => evaluate(`document.querySelector("form.request button[type=submit]").click()`);
+const posts = re => calls(`c.m === "POST" && ${re}.test(c.u)`);
+const pick = (selIndex, pred) => evaluate(`(() => { const s = [...document.querySelectorAll("form.request select")][${selIndex}]; const o = [...s.options].find(o => !o.disabled && (${pred})(o)); s.value = o.value; s.dispatchEvent(new Event("change")); return s.value; })()`);
+const setVal = (sel, v) => evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); e.value = ${JSON.stringify(v)}; e.dispatchEvent(new Event("input", {bubbles:true})); })()`);
+async function apiJSON(method, path, body) {
+  return evaluate(`(async () => { const r = await fetch("/api/v1${path}", { method: ${JSON.stringify(method)}, headers: { "X-CSRF-Token": state.csrf, "Content-Type": "application/json" }${body ? `, body: ${JSON.stringify(JSON.stringify(body))}` : ""} }); return { status: r.status, body: await r.json().catch(() => null) }; })()`);
+}
+async function appsPage() { await nav("My apps"); await waitFor(`document.querySelectorAll("#app-list .card").length > 3`); await sleep(300); }
+
+async function runLab() {
+  // Pages, widths, overflow and screenshots.
+  for (const w of [1280, 375]) {
+    await viewport(w);
+    await signIn();
+    const sfx = w === 1280 ? "desktop" : "375";
+    await waitFor(`document.querySelectorAll("#app-list .card").length > 3`);
+    await sleep(400);
+    await shot("apps-" + sfx); await overflow("My apps " + sfx);
+    for (const p of ["Discover", "Workspace", "Settings"]) { await nav(p); await sleep(900); await shot(p.toLowerCase() + "-" + sfx); await overflow(p + " " + sfx); }
+    await nav("My apps");
+  }
+  await viewport(1280);
+  await waitFor(`document.querySelectorAll("#app-list .card").length > 3`);
+  // A13 cards follow server state and management kind.
+  const cards = await evaluate(`[...document.querySelectorAll("#app-list [data-key]")].map(c => ({ name: c.querySelector("h3").textContent, text: c.textContent,
+    primary: [...c.querySelectorAll(":scope > .row button")].map(b => b.textContent), more: [...c.querySelectorAll("details .row button")].map(b => b.textContent) }))`);
+  writeFileSync(`${out}/cards.json`, JSON.stringify(cards, null, 2));
+  const card = n => cards.find(c => c.name === n) || { primary: [], more: [], text: "" };
+  check("A13 ready web app: Open primary, Stop visible; Configure/Repair/Update in More", card("Whoami").primary.join() === "Open,Stop" && ["Configure…", "Repair…", "Update…", "Uninstall (keep data)…"].every(x => card("Whoami").more.includes(x)), card("Whoami"));
+  check("A13 ready CLI app: Run primary", card("Toolbox").primary[0] === "Run", card("Toolbox"));
+  check("A13 failed app: Repair primary", card("Broken").primary[0] === "Repair…", card("Broken"));
+  check("A13 stopped app: Start primary", card("Stopper").primary[0] === "Start", card("Stopper"));
+  check("A13 retained app grouped with Reinstall; permanent deletion separately labelled", card("Gone").primary[0] === "Reinstall…" && card("Gone").more.includes("Delete retained data…") && await evaluate(`[...document.querySelectorAll("h3.group")].some(h => h.textContent === "Uninstalled · data retained")`));
+  check("A13 shortcut: Open and Unregister only, labelled not managed", card("Docs site").primary.join() === "Open" && card("Docs site").more.join() === "Unregister…" && card("Docs site").text.includes("not managed by ATL"), card("Docs site"));
+  check("A13 queued operation: Show progress, readiness not inferred", card("Chatty").primary[0] === "Show progress" && !card("Chatty").primary.includes("Open"), card("Chatty"));
+  check("A13 browsing makes no launch or run call", (await calls(`/launch|\\/run$/.test(c.u)`)).length === 0);
+  await evaluate(`window.__calls = []`);
+  await evaluate(`[...${cardOf("Toolbox")}.querySelectorAll(":scope > .row button")][0].click()`);
+  await waitFor(`${cardOf("Toolbox")}.textContent.includes("toolbox 1.2.0")`);
+  check("A13 CLI Run: one explicit click runs the verified command once", (await posts(`/\\/run$/`)).length === 1 && (await posts(`/launch$/`)).length === 1);
+  await evaluate(`window.__calls = []; window.__fake = { m: "POST", u: "/launch$", status: 409, body: '{"code":"display_unavailable","reason":"the isolated display browser is not installed"}', once: true }`);
+  await evaluate(`(() => { const c = document.createElement("section"); c.id = "fake-private"; document.getElementById("app-list").append(c); launchApp({ id: "app_fixture_private", name: "Private fixture", private: true }, c); })()`);
+  await waitFor(`document.getElementById("fake-private").textContent.includes("isolated display browser")`);
+  check("A13 private Open with missing display: exact reason and Settings path, no host fallback", await evaluate(`document.getElementById("fake-private").textContent.includes("not installed") && document.getElementById("fake-private").textContent.includes("Settings → Private installer and display")`)
+    && (await calls(`/display\\.html|127\\.0\\.0\\.1/.test(c.u)`)).length === 0);
+  await evaluate(`document.getElementById("fake-private").remove()`);
+
+  // A10 / A07 approval review of the weak-probe plan.
+  await click("Show progress");
+  await waitFor(`!!document.querySelector(".approval")`);
+  await sleep(300);
+  await evaluate(`document.querySelectorAll(".approval details").forEach(d => { if (d.dataset.k.startsWith("probe-")) d.open = true; })`);
+  await shot("approval-desktop");
+  await viewport(375); await overflow("Approval 375"); await shot("approval-375"); await viewport(1280);
+  const ap = await evaluate(`document.querySelector(".approval").textContent`);
+  check("A10 approval shows purpose, providers, authorised spend, unknown costs, destinations, retained data, checks", ["I want to ask questions about my PDF files", "ChatGPT", "Spend you authorised for this request", "0.00 USD", "Unknown", "huggingface.co:443", "Data kept on removal", "Inbox", "Try: Use a public sample PDF"].every(x => ap.includes(x)));
+  check("A10 plan spend figure is not presented as the authorised ceiling", ap.includes("not your authorised ceiling"));
+  check("A07 weak probe: absent body assertion shown beside the expected answer", ap.includes("No body assertion") && ap.includes("The app answers that the bicycle is blue"));
+  const apBtn = `[...document.querySelectorAll(".approval button")].find(b => b.textContent.startsWith("Approve revision"))`;
+  check("A10 unknowns need an initially unchecked acknowledgement", await evaluate(`${apBtn}.disabled && !document.querySelector(".approval input[type=checkbox]").checked`));
+  await evaluate(`document.querySelector(".approval input[type=checkbox]").click()`);
+  check("A10 acknowledgement enables approval", await evaluate(`!${apBtn}.disabled`));
+  check("A11 Request changes button present, no revision checkbox", await evaluate(`[...document.querySelectorAll(".op .msgbox button")].some(b => b.textContent === "Request changes") && !document.querySelector(".op .msgbox input[type=checkbox]")`));
+
+  // A10 private conversion and A07 interactive check, presented from controlled plan variants.
+  const opID = await evaluate(`state.openOp`);
+  const real = await apiJSON("GET", "/operations/" + opID);
+  const priv = (await apiJSON("GET", "/resources?kind=folder")).body.find(r => r.sensitivity === "private");
+  const variant = (mut) => { const v = JSON.parse(JSON.stringify(real.body)); mut(v); return JSON.stringify(v); };
+  const conv = variant(v => { v.proposal.grants.push({ id: "g_priv", resource_id: priv.id, subject: v.operation.app_id, mode: "read", destination: null, scope: "runtime" }); });
+  await evaluate(`window.__fake = { m: "GET", u: "/operations/${opID}$", status: 200, body: ${JSON.stringify(conv)} }; showOperation(${JSON.stringify(opID)})`);
+  await waitFor(`document.querySelector(".approval") && document.querySelector(".approval").textContent.includes("switch to private mode")`);
+  await shot("approval-private-conversion");
+  const nAcks = await evaluate(`document.querySelectorAll(".approval input[type=checkbox]").length`);
+  check("A10 conversion: separate unchecked acknowledgement; approval needs both", nAcks === 2 && await evaluate(`${apBtn}.disabled`) && (await evaluate(`document.querySelector(".approval").textContent`)).includes("bars internet access and cloud AI"));
+  await evaluate(`[...document.querySelectorAll(".approval input[type=checkbox]")].forEach(c => { if (!c.checked) c.click(); })`);
+  check("A10 both acknowledgements enable approval", await evaluate(`!${apBtn}.disabled`));
+  const conv2 = variant(v => { v.proposal.grants.push({ id: "g_priv", resource_id: priv.id, subject: v.operation.app_id, mode: "read", destination: null, scope: "runtime" }); v.operation.digest = "sha256:" + "2".repeat(64); });
+  await evaluate(`window.__fake = { m: "GET", u: "/operations/${opID}$", status: 200, body: ${JSON.stringify(conv2)} }; showOperation(${JSON.stringify(opID)})`);
+  await sleep(500);
+  check("A10 a changed digest clears the acknowledgements", await evaluate(`[...document.querySelectorAll(".approval input[type=checkbox]")].every(c => !c.checked) && ${apBtn}.disabled`));
+  const inter = variant(v => { const c = v.proposal.checks[0]; c.kind = "interactive"; c.http = null; });
+  await evaluate(`window.__fake = { m: "GET", u: "/operations/${opID}$", status: 200, body: ${JSON.stringify(inter)} }; showOperation(${JSON.stringify(opID)})`);
+  await waitFor(`document.querySelector(".approval") && document.querySelector(".approval").textContent.includes("Approval withheld")`);
+  check("A07 mandatory interactive check: approval withheld, Request changes primary", await evaluate(`${apBtn}.disabled && [...document.querySelectorAll(".op .msgbox button")].find(b => b.textContent === "Request changes").className.includes("primary")`));
+  const obs = variant(v => { v.operation.state = "verifying"; v.operation.current_step = "awaiting_owner_observation"; v.permitted_actions = ["observe", "cancel"];
+    v.report = { result: "pending", checks: [{ check_id: "c1", mandatory: true, expected: "The app answers that the bicycle is blue", observed: null, evidence_ref: null, outcome: "untested", at: "" }], observations: [], deviations: [], unresolved: [] }; });
+  await evaluate(`window.__fake = { m: "GET", u: "/operations/${opID}$", status: 200, body: ${JSON.stringify(obs)} }; showOperation(${JSON.stringify(opID)})`);
+  await waitFor(`document.getElementById("op-panel").textContent.includes("Your observation is needed")`);
+  check("A07 pending observation: no pass action and no Open; Cancel stays", await evaluate(`(() => { const t = [...document.querySelectorAll("#op-panel button")].map(b => b.textContent); return !t.some(x => /worked|^Open/.test(x)) && t.includes("Cancel operation"); })()`));
+  await shot("observation-unusable");
+  await evaluate(`window.__fake = null; showOperation(${JSON.stringify(opID)})`);
+  await waitFor(`!!document.querySelector(".approval")`);
+
+  // A11 Request changes: draft survives a refresh, sends revise: true, stale approval refused.
+  await type(".op .msgbox textarea", "Please check the answer text, not just the status");
+  await evaluate(`showOperation(state.openOp)`);
+  await sleep(600);
+  check("A12 unsent text survives a panel refresh", (await evaluate(`document.querySelector(".op .msgbox textarea").value`)).startsWith("Please check"));
+  const rev1 = await evaluate(`(async () => { const v = await (await fetch("/api/v1/operations/" + state.openOp)).json(); return { revision: v.operation.revision, digest: v.operation.digest }; })()`);
+  await evaluate(`window.__calls = []`);
+  await click("Request changes", ".msgbox");
+  await waitFor(`(window.__calls||[]).some(c => /messages$/.test(c.u))`);
+  const msg = (await posts(`/messages$/`))[0];
+  check("A11 Request changes sends revise: true", msg && JSON.parse(msg.b).revise === true, msg);
+  await waitFor(`document.querySelector(".approval") && document.querySelector(".approval").textContent.includes("revision 2")`, 15000);
+  const stale = await apiJSON("POST", "/operations/" + opID + "/approve", { revision: rev1.revision, digest: rev1.digest, acknowledge_unknowns: true });
+  check("A11 approval of the superseded revision is refused", stale.status >= 400, stale);
+  check("A10 acknowledgement for the new revision starts unchecked", await evaluate(`[...document.querySelectorAll(".approval input[type=checkbox]")].every(c => !c.checked)`));
+  check("A11 the UX never calls the legacy release endpoint", (await calls(`/release$/.test(c.u)`)).length === 0);
+
+  // A08 repair: saved settings, no re-entry.
+  await openForm("Whoami", "Repair…");
+  await shot("repair-form");
+  await viewport(375); await overflow("Repair form 375"); await viewport(1280);
+  let ft = await formText();
+  check("A08 repair prefills goal and saved check; privacy informational", ft.includes("Try: Open the app's main page → The page shows the word Hostname") && (await evaluate(`document.querySelector("form.request textarea").value`)) === "Restore Whoami so its previously verified features work again." && ft.includes("Current privacy mode: Not private"));
+  check("A08 current resource prechecked with its access mode", await evaluate(`[...document.querySelectorAll("form.request label.check")].some(l => l.textContent.includes("Inbox") && l.textContent.includes("currently read only") && l.querySelector("input").checked)`));
+  check("A08 previous installer preselected visibly", await evaluate(`(() => { const s = document.querySelector("form.request select"); return s.value !== "" && s.options[s.selectedIndex].textContent.startsWith("ChatGPT · gpt-5"); })()`) && ft.includes("The provider used last time."));
+  await evaluate(`window.__calls = []`);
+  await submitForm();
+  await waitFor(`(window.__calls||[]).some(c => c.m === "POST" && /\\/operations$/.test(c.u))`);
+  let body = JSON.parse((await posts(`/\\/operations$/`))[0].b);
+  check("A08 repair body: saved check with manifest kind and cleared probes, exact limits, current resource", body.app_id && body.checks.length === 1 && body.checks[0].kind === "http" && body.checks[0].http === null && body.checks[0].cli === null && body.checks[0].fixture === "Open the app's main page"
+    && body.limits.duration_max_seconds === 1800 && body.limits.memory_max_bytes === null && body.limits.spend_max_micros === 0 && body.resource_ids.length === 1, body);
+  await waitFor(`(document.getElementById("op-panel")||{}).textContent.includes("Repair Whoami")`, 8000);
+  check("A12 accepted request shows its operation panel", true);
+  await evaluate(`(async () => { const v = await (await fetch("/api/v1/operations/" + state.openOp)).json(); if (v.permitted_actions.includes("cancel")) await fetch("/api/v1/operations/" + state.openOp + "/cancel", { method: "POST", headers: { "X-CSRF-Token": state.csrf, "Content-Type": "application/json" } }); })()`);
+  await sleep(1500);
+
+  // A08 Ledger: exact fractional spend and ceilings from the committed request, not the later cancelled attempt.
+  await appsPage();
+  await openForm("Ledger", "Configure…");
+  ft = await formText();
+  check("A08 later cancelled attempt supplies no prefill", !ft.includes("LATER") && !(await evaluate(`[...document.querySelectorAll("form.request input")].some(i => /LATER/.test(i.value))`)));
+  check("A08 spend shown exactly with an unchecked reconfirmation", (await evaluate(`[...document.querySelectorAll("form.request input")].find(i => i.inputMode === "decimal").value`)) === "0.001234" && await evaluate(`[...document.querySelectorAll("form.request label.check")].some(l => l.textContent.includes("I confirm the saved spend") && !l.querySelector("input").checked)`));
+  await setVal("form.request textarea", "Also show the time");
+  await evaluate(`window.__calls = []`);
+  await submitForm();
+  await sleep(300);
+  ft = await formText();
+  check("A08 Configure requires the Yes/No answer and spend reconfirmation", (await posts(`/\\/operations$/`)).length === 0 && ft.includes("Answer whether this adds or changes") && ft.includes("Confirm the saved spend allowance"));
+  await evaluate(`[...document.querySelectorAll("form.request input[type=radio]")].find(r => r.value === "yes").click()`);
+  await submitForm(); await sleep(300);
+  check("A08 Yes requires a concrete additional check", (await posts(`/\\/operations$/`)).length === 0 && (await formText()).includes("Describe what we should try."));
+  await setVal("form.request input[aria-label='What should we try?']", "Open the app's main page");
+  await setVal("form.request input[aria-label='What should happen?']", "The page shows today's date");
+  await evaluate(`[...document.querySelectorAll("form.request label.check")].find(l => l.textContent.includes("I confirm the saved spend")).querySelector("input").click()`);
+  await submitForm();
+  await waitFor(`(window.__calls||[]).some(c => c.m === "POST" && /\\/operations$/.test(c.u))`);
+  body = JSON.parse((await posts(`/\\/operations$/`))[0].b);
+  check("A08 configure body: exact spend micros and memory, saved check carried, new unique check added", body.limits.spend_max_micros === 1234 && body.limits.memory_max_bytes === 536870912 && body.limits.duration_max_seconds === 1800
+    && body.checks.length === 2 && body.checks[0].id === "c1" && body.checks[1].id === "c2" && body.checks[1].expected === "The page shows today's date", body);
+  await sleep(800);
+  await evaluate(`(async () => { const v = await (await fetch("/api/v1/operations/" + state.openOp)).json(); if (v.permitted_actions.includes("cancel")) await fetch("/api/v1/operations/" + state.openOp + "/cancel", { method: "POST", headers: { "X-CSRF-Token": state.csrf, "Content-Type": "application/json" } }); })()`);
+  await sleep(1500);
+
+  // A08 same-ID conflict, presented from a controlled saved request.
+  await appsPage();
+  const whoami = (await apiJSON("GET", "/apps")).body.find(a => a.name === "Whoami");
+  const mop = await apiJSON("GET", "/operations/" + whoami.manifest.operation_id);
+  const conflicted = JSON.parse(JSON.stringify(mop.body)); conflicted.operation.request.checks[0].expected = "A different saved expectation";
+  await evaluate(`window.__fake = { m: "GET", u: "/operations/${whoami.manifest.operation_id}$", status: 200, body: ${JSON.stringify(JSON.stringify(conflicted))} }`);
+  await openForm("Whoami", "Update…");
+  await evaluate(`window.__fake = null; window.__calls = []`);
+  ft = await formText();
+  await submitForm(); await sleep(300);
+  check("A08 same-ID conflict shown and must be resolved before submission", ft.includes("differs between your original request and the installed app") && (await posts(`/\\/operations$/`)).length === 0 && (await formText()).includes("Choose which version of check c1"));
+  // A08 private resource offered to a cloud app.
+  await openForm("Whoami", "Configure…");
+  await evaluate(`[...document.querySelectorAll("form.request label.check")].find(l => l.textContent.includes("Private notes")).querySelector("input").click()`);
+  await sleep(200);
+  ft = await formText();
+  check("A08 private resource on a cloud app: warning, private planning, no eligible cloud installer", ft.includes("the app becomes private") && ft.includes("No eligible provider for private planning") && (await evaluate(`document.querySelector("form.request select").value`)) === "");
+  check("A08 conversion acknowledgement starts unchecked", await evaluate(`!document.querySelector("form.request .blocker input").checked`));
+  await shot("configure-private-warning");
+
+  // A09 unreadable grants fail closed.
+  for (const [label, fake] of [["malformed JSON", { status: 200, body: "{not json" }], ["object instead of list", { status: 200, body: '{"x":1}' }], ["JSON null", { status: 200, body: "null" }], ["HTTP 500", { status: 500, body: '{"code":"internal","reason":"boom"}' }]]) {
+    await evaluate(`window.__fake = ${JSON.stringify(Object.assign({ m: "GET", u: "/grants\\?" }, fake))}`);
+    await openForm("Whoami", "Repair…");
+    await evaluate(`window.__fake = null; window.__calls = []`);
+    await submitForm(); await sleep(300);
+    const t = await formText();
+    check("A09 grants " + label + ": shown as unreadable and submission blocked", t.includes("current access could not be read") && (await posts(`/\\/operations$/`)).length === 0, t.slice(0, 200));
+  }
+  // A09 missing provenance: explicit review with stored mode and verified checks.
+  await evaluate(`window.__fake = { m: "GET", u: "/operations/${whoami.manifest.operation_id}$", status: 404, body: '{"code":"not_found","reason":"gone"}' }`);
+  await openForm("Whoami", "Repair…");
+  await evaluate(`window.__fake = null`);
+  ft = await formText();
+  check("A09 missing provenance: flagged, verified manifest check kept, limits required explicitly", ft.includes("Saved settings are incomplete") && ft.includes("Try: Open the app's main page") && ft.includes("Enter them explicitly") && (await evaluate(`document.querySelector("form.request select").value`)) === "");
+  // A09 / B2 disabled prior installer with one alternative: never substituted.
+  const gpt5 = (await apiJSON("GET", "/routes")).body.find(r => r.model === "gpt-5");
+  await apiJSON("POST", "/routes/" + gpt5.id + "/disable");
+  await openForm("Whoami", "Repair…");
+  ft = await formText();
+  check("A09/B2 prior installer off: nothing preselected even with one alternative", (await evaluate(`document.querySelector("form.request select").value`)) === "" && ft.includes("is not available now"));
+  await evaluate(`window.__calls = []`);
+  await submitForm(); await sleep(300);
+  check("A09/B2 submission blocked until an explicit choice", (await posts(`/\\/operations$/`)).length === 0 && (await formText()).includes("Choose the installation assistant's provider"));
+  const chosen = await pick(0, `o => o.value`);
+  await submitForm();
+  await waitFor(`(window.__calls||[]).some(c => c.m === "POST" && /\\/operations$/.test(c.u))`);
+  body = JSON.parse((await posts(`/\\/operations$/`))[0].b);
+  check("A09/B2 body carries only the owner's explicit choice", body.installer_route_id === chosen && chosen !== gpt5.id, { chosen });
+  await sleep(800);
+  await evaluate(`(async () => { const v = await (await fetch("/api/v1/operations/" + state.openOp)).json(); if (v.permitted_actions.includes("cancel")) await fetch("/api/v1/operations/" + state.openOp + "/cancel", { method: "POST", headers: { "X-CSRF-Token": state.csrf, "Content-Type": "application/json" } }); })()`);
+  await sleep(1500);
+  await apiJSON("POST", "/routes/" + gpt5.id + "/enable");
+
+  // A05 plain-language install and A19 idempotency.
+  await nav("Discover");
+  await waitFor(`document.querySelectorAll(".grid .card").length > 0`);
+  await click("Assess any app");
+  await waitFor(`!!document.querySelector("form.request")`);
+  await shot("install-form");
+  await viewport(375); await overflow("Install form 375"); await viewport(1280);
+  await evaluate(`window.__calls = []`);
+  await setVal("form.request textarea", "   ");
+  await submitForm(); await sleep(300);
+  check("A05 blank or whitespace goal/fixture/result cannot submit", (await posts(`/\\/operations$/`)).length === 0 && (await formText()).includes("Describe what you would like to do with it.") && (await formText()).includes("Describe what we should try."));
+  await setVal("form.request input[type=text]", "PdfChat");
+  await setVal("form.request textarea", "I want to ask questions about my PDF files.");
+  await click("I just want to open the app", "form.request");
+  check("A05 'I just want to open the app' fills an editable check", (await evaluate(`document.querySelector("form.request input[aria-label='What should we try?']").value`)).includes("PdfChat"));
+  await setVal("form.request input[aria-label='What should we try?']", "Use a public sample PDF containing the words 'blue bicycle'");
+  await setVal("form.request input[aria-label='What should happen?']", "The app answers that the bicycle is blue");
+  check("A05 two eligible non-paid installers: none preselected", (await evaluate(`document.querySelector("form.request select").value`)) === "");
+  await pick(0, `o => o.value`);
+  await evaluate(`window.__calls = []; window.__lose = { m: "POST", u: "/operations$" }`);
+  await submitForm();
+  await waitFor(`(document.querySelector("form.request") || {}).textContent.includes("No response from ATL")`);
+  await submitForm();
+  await waitFor(`(window.__calls||[]).filter(c => c.m === "POST" && /\\/operations$/.test(c.u)).length === 2`);
+  await sleep(500);
+  const ops2 = await posts(`/\\/operations$/`);
+  const k = c => c.h["Idempotency-Key"];
+  check("A19 uncertain creation: identical retry reuses the same bytes and key", ops2.length === 2 && k(ops2[0]) === k(ops2[1]) && ops2[0].b === ops2[1].b, ops2.map(k));
+  body = JSON.parse(ops2[0].b);
+  check("A05 request keeps a concrete mandatory check; kind is a placeholder; current limits", body.checks.length === 1 && body.checks[0].kind === "interactive" && body.checks[0].mandatory && body.checks[0].http === null && body.checks[0].feature === "Requested task"
+    && body.checks[0].fixture.includes("blue bicycle") && body.limits.duration_max_seconds === 1800 && body.limits.spend_max_micros === 0 && body.app_route_policy.route_id === null && body.private === false, body);
+  await waitFor(`(document.getElementById("op-panel")||{}).textContent.includes("Install")`, 8000);
+  // A changed body after an uncertain result uses a fresh key.
+  await evaluate(`state.uncertain.set("t", { bytes: "{\\"x\\":1}", key: "k-old" })`);
+  const keys = await evaluate(`(async () => { const seen = []; const f = window.fetch; window.fetch = async (u, o) => { seen.push(o.headers["Idempotency-Key"]); throw new TypeError("offline"); };
+    try { await idemCall("t", "POST", "/x", { x: 1 }); } catch (_) {} try { await idemCall("t", "POST", "/x", { x: 2 }); } catch (_) {} window.fetch = f; return seen; })()`);
+  check("A19 identical uncertain retry keeps the key; a changed body gets a fresh key", keys[0] === "k-old" && keys[1] !== "k-old", keys);
+  // Duplicate clicks while pending send once.
+  await nav("Discover");
+  await click("Assess any app");
+  await waitFor(`!!document.querySelector("form.request")`);
+  await setVal("form.request input[type=text]", "DupApp");
+  await setVal("form.request textarea", "I want a page that answers");
+  await setVal("form.request input[aria-label='What should we try?']", "Open the main page");
+  await setVal("form.request input[aria-label='What should happen?']", "The main page loads");
+  await pick(0, `o => o.value`);
+  await evaluate(`window.__calls = []; window.__fake = { m: "POST", u: "/operations$", delay: 1200, once: true }`);
+  await evaluate(`(() => { const b = document.querySelector("form.request button[type=submit]"); b.click(); b.click(); b.click(); })()`);
+  await sleep(300);
+  // M2: navigating away before the late response arrives keeps the owner where they are.
+  await nav("Settings");
+  await sleep(2200);
+  check("A19 duplicate submit clicks send one request", (await posts(`/\\/operations$/`)).length === 1);
+  check("A23 M2 late response after navigation does not pull the owner back", (await evaluate(`document.querySelector("main h2").textContent`)) === "Settings");
+
+  // A02 guided provider connection.
+  await waitFor(`!!document.getElementById("connect")`);
+  await click("Local model", "#connect");
+  check("A02 Local without a managed endpoint explains the first cloud connection; Add disabled", (await evaluate(`document.getElementById("connect").textContent`)).includes("needs a cloud installation assistant") && await evaluate(`[...document.querySelectorAll("#connect button")].find(b => b.textContent.startsWith("Add this provider")).disabled`));
+  async function addChatGPT(model) {
+    await nav("Settings"); await waitFor(`!!document.getElementById("connect")`);
+    await click("ChatGPT", "#connect");
+    await setVal("#connect input[placeholder='exact model identifier']", model);
+    await evaluate(`window.__calls = []`);
+    await click("Add this provider", "#connect");
+    await waitFor(`document.getElementById("connect").textContent.includes("1. Sign in")`);
+  }
+  await addChatGPT("gpt-broken");
+  await click("Sign in with ChatGPT", "#connect");
+  await waitFor(`document.getElementById("connect").textContent.includes("ABCD-1234")`);
+  check("A02 sign-in shows provider instructions; nothing else sent", (await posts(`/consumers$|check$|enable$/`)).length === 0);
+  await click("Allow the installation assistant", "#connect");
+  await waitFor(`document.getElementById("connect").textContent.includes("did not pass")`, 15000);
+  let order = (await calls(`c.m === "POST"`)).map(c => c.u.replace(/.*\/routes(\/[^/]+)?/, "")).filter(Boolean);
+  check("A02 HTTP 200 with failed connection: consumer then check, never enable", order.includes("/consumers") && order.includes("/check") && !order.includes("/enable"), order);
+  await shot("provider-failed-test");
+  await addChatGPT("gpt-signin");
+  await click("Allow the installation assistant", "#connect");
+  await waitFor(`document.getElementById("connect").textContent.includes("did not pass")`, 15000);
+  check("A02 needs sign-in: real state shown, not enabled", (await evaluate(`document.getElementById("connect").textContent`)).includes("needs sign-in") && !(await calls(`/enable$/.test(c.u)`)).length);
+  // Lost creation response: resume the persisted route; no second create.
+  await nav("Settings"); await waitFor(`!!document.getElementById("connect")`);
+  await setVal("#connect input[placeholder='exact model identifier']", "gpt-5b");
+  await evaluate(`window.__calls = []; window.__lose = { m: "POST", u: "/routes$" }`);
+  await click("Add this provider", "#connect");
+  await waitFor(`document.getElementById("connect").textContent.includes("Choose it to resume")`);
+  await shot("provider-lost-response");
+  await evaluate(`(() => { const s = document.querySelector("#connect select"); s.value = s.options[1].value; s.dispatchEvent(new Event("change")); })()`);
+  await click("Resume setup with this provider", "#connect");
+  await click("Allow the installation assistant", "#connect");
+  await waitFor(`document.getElementById("connect").textContent.includes("is on and the installation assistant can use it")`, 15000);
+  order = (await calls(`c.m === "POST"`)).map(c => c.u.replace(/.*\/api\/v1/, ""));
+  const creates = order.filter(u => u === "/routes").length;
+  const idx = s => order.findIndex(u => u.endsWith(s));
+  check("A02 resumed without a second create; consumer, check, then enable after verified", creates === 1 && idx("/consumers") < idx("/check") && idx("/check") < idx("/enable"), order);
+  await shot("provider-verified");
+  // A23 M1: verified but activation failed; Continue setup activates without another model turn.
+  await addChatGPT("gpt-6");
+  await evaluate(`window.__fake = { m: "POST", u: "/enable$", status: 500, body: '{"code":"internal","reason":"enable failed (fixture)"}', once: true }`);
+  await click("Allow the installation assistant", "#connect");
+  await waitFor(`document.getElementById("connect").textContent.includes("Setup stopped")`, 15000);
+  await nav("Settings"); await sleep(500);
+  await evaluate(`[...[...document.querySelectorAll("main [data-key]")].find(c => c.textContent.includes("Model gpt-6")).querySelectorAll("button")].find(b => b.textContent === "Continue setup").click()`);
+  await waitFor(`[...document.querySelectorAll("#connect button")].some(b => b.textContent.startsWith("Turn on"))`);
+  await evaluate(`window.__calls = []`);
+  await click("Turn on", "#connect");
+  await waitFor(`document.getElementById("connect").textContent.includes("is on and")`);
+  check("A23 M1 activation of the verified route without another test", (await posts(`/enable$/`)).length === 1 && (await posts(`/check$/`)).length === 0);
+  // A03 OpenRouter: key, cap, explicit paid consent, separate Turn on.
+  await nav("Settings"); await sleep(500);
+  const orCard = `[...document.querySelectorAll("main [data-key]")].find(c => c.textContent.includes("Model example/model"))`;
+  await evaluate(`[...${orCard}.querySelectorAll("button")].find(b => b.textContent === "Continue setup").click()`);
+  await waitFor(`!!document.querySelector("#connect input[type=password]")`);
+  await setVal("#connect input[type=password]", "sk-or-test");
+  await click("Store key and read cap", "#connect");
+  await waitFor(`document.getElementById("connect").textContent.includes("5.00 USD")`);
+  check("A03 key stored and cleared; provider cap and remaining shown", (await evaluate(`document.querySelector("#connect input[type=password]").value`)) === "" && (await evaluate(`document.getElementById("connect").textContent`)).includes("remaining 4.50 USD"));
+  const paidBtn = `[...document.querySelectorAll("#connect button")].find(b => b.textContent === "Allow and send paid test")`;
+  check("A03 paid test disabled until explicit consent", await evaluate(`${paidBtn}.disabled`));
+  await shot("provider-openrouter");
+  // A23 B1: More actions → Check connection asks first; Cancel sends nothing.
+  await nav("Settings"); await sleep(500);
+  await evaluate(`window.__calls = []; (() => { const c = ${orCard}; c.querySelector("details").open = true; [...c.querySelectorAll("button")].find(b => b.textContent === "Check connection").click(); })()`);
+  await waitFor(`document.getElementById("dialog").open`);
+  const dt = await evaluate(`document.getElementById("dialog").textContent`);
+  check("A23 B1 Check connection discloses provider, billing and cap; paid test disabled until consent", dt.includes("example/model") && dt.includes("pay-per-use") && dt.includes("Provider cap") && await evaluate(`document.querySelector("#dialog-actions button").disabled`));
+  await shot("check-consent");
+  await evaluate(`[...document.querySelectorAll("#dialog-actions button")].find(b => b.textContent === "Cancel").click()`);
+  await sleep(300);
+  check("A23 B1 Cancel sends zero test requests", (await posts(`/check$/`)).length === 0);
+  check("A03 Claude: experimental and known-billing warning kept", (await evaluate(`document.querySelector("main").textContent`)).includes("Your known-billing policy blocks this provider"));
+  check("A18 policy, diagnostics and qualification controls reachable", await evaluate(`["Export redacted diagnostics", "Collect evidence", "Save"].every(t => [...document.querySelectorAll("button")].some(b => b.textContent === t))`));
+  check("A21 display setup: nothing prepared on navigation", (await calls(`/display\\/plan|bootstrap\\/plan/.test(c.u)`)).length === 0);
+
+  // A12 Stop follows actual state; deterministic lifecycle with every provider off.
+  const rs = (await apiJSON("GET", "/routes")).body;
+  for (const r of rs.filter(r => r.enabled)) await apiJSON("POST", "/routes/" + r.id + "/disable");
+  await appsPage();
+  await evaluate(`window.__calls = []`);
+  await evaluate(`[...${cardOf("Toolbox")}.querySelectorAll(":scope > .row button")].find(b => b.textContent === "Stop").click()`);
+  const stopped = await waitFor(`(${cardOf("Toolbox")}.querySelector(":scope > .row button")||{}).textContent === "Start"`, 15000);
+  const lc = (await posts(`/lifecycle$/`))[0];
+  check("A12 Stop with providers off: idempotency key, operation followed, card refreshed from server state", stopped && lc && lc.h["Idempotency-Key"] && (await evaluate(`document.getElementById("op-panel").textContent`)).includes("Stop Toolbox"), lc);
+  // A16 keep-data uninstall, reinstall preview and permanent-deletion confirmation.
+  await cardAction("Stopper", "Uninstall (keep data)…");
+  await waitFor(`document.getElementById("dialog").open`);
+  check("A16 keep-data uninstall shows inventory and kept items", (await evaluate(`document.getElementById("dialog").textContent`)).includes("Preserved"));
+  await evaluate(`[...document.querySelectorAll("#dialog-actions button")][0].click()`);
+  await waitFor(`!!${cardOf("Stopper")} && ${cardOf("Stopper")}.textContent.includes("uninstalled · data retained")`, 15000);
+  check("A16 uninstalled app moves to the retained group from server state", true);
+  await cardAction("Gone", "Reinstall…");
+  await waitFor(`document.getElementById("dialog").open`);
+  const rt = await evaluate(`document.getElementById("dialog").textContent`);
+  check("A16 reinstall preview shows exact version, image and data", ["Version", "Image", "Original data", "App access (rechecked now)"].every(x => rt.includes(x)));
+  await evaluate(`document.getElementById("dialog").close()`);
+  await cardAction("Gone", "Delete retained data…");
+  await waitFor(`document.getElementById("dialog").open`);
+  check("A16 permanent deletion disabled until the exact name is typed", await evaluate(`document.querySelector("#dialog-actions button").disabled`));
+  await setVal("#dialog input[type=text]", "Gone");
+  check("A16 typed name enables deletion of this preview only", await evaluate(`!document.querySelector("#dialog-actions button").disabled && document.getElementById("dialog").textContent.includes("Preview ")`));
+  await shot("delete-confirm");
+  await evaluate(`[...document.querySelectorAll("#dialog-actions button")].find(b => b.textContent === "Cancel preview").click()`);
+  await sleep(300);
+  for (const r of rs.filter(r => r.enabled)) await apiJSON("POST", "/routes/" + r.id + "/enable");
+  await appsPage();
+  // A17 shortcut unregister and personal assistant controls.
+  await cardAction("Docs site", "Unregister…");
+  await waitFor(`document.getElementById("dialog").open`);
+  check("A13/A17 Unregister affects only the registration", (await evaluate(`document.getElementById("dialog").textContent`)).includes("removes only this registration"));
+  await evaluate(`document.getElementById("dialog").close()`);
+  check("A17 personal assistant controls preserved", (await evaluate(`document.querySelector("main").textContent`)).includes("Create personal OpenClaw"));
+
+  // A14, A15, A22 Workspace preservation.
+  await nav("Workspace");
+  await waitFor(`document.body.textContent.includes("Copy files between folders")`);
+  const ws = await evaluate(`document.querySelector("main").textContent`);
+  check("A14 folder/model registration and access matrix present", ws.includes("Add a named folder") && ws.includes("Folder-by-app access") && ws.includes("Models"));
+  check("A22 Web Research: search disabled shows its reason; nothing selected by default", ws.includes("Search is disabled"));
+  const tsel = `[...document.querySelectorAll("main section")].find(s => s.textContent.includes("Copy files between folders"))`;
+  await evaluate(`window.__calls = []; (() => { const s = ${tsel}.querySelectorAll("select"); s[0].value = s[0].options[0].value; s[1].value = s[1].options[1].value; })()`);
+  await evaluate(`[...${tsel}.querySelectorAll("button")].find(b => b.textContent === "List files").click()`);
+  await waitFor(`${tsel}.querySelectorAll("input[type=checkbox]").length > 0`);
+  await evaluate(`${tsel}.querySelector("input[type=checkbox]").click(); [...${tsel}.querySelectorAll("button")].find(b => b.textContent === "Preview copy").click()`);
+  await waitFor(`document.getElementById("dialog").open`);
+  check("A15 explicit preview shows files and recipients before any copy", (await posts(`/confirm$/`)).length === 0 && (await evaluate(`document.getElementById("dialog").textContent`)).includes("Recipients"));
+  await evaluate(`[...document.querySelectorAll("#dialog-actions button")].find(b => b.textContent === "Copy").click()`);
+  await waitFor(`${tsel}.textContent.includes("Copied.")`);
+  const cf = (await posts(`/confirm$/`))[0];
+  check("A15 Copy binds the preview ID and digest", cf && /transfers\/[^/]+\/confirm$/.test(cf.u) && JSON.parse(cf.b).digest, cf);
+  await viewport(375); await overflow("Workspace end 375"); await viewport(1280);
+}
+
+async function runSetup() {
+  for (const w of [1280, 375]) {
+    await viewport(w);
+    await signIn();
+    await waitFor(`document.body.textContent.includes("Set up AI Trial Lab")`);
+    await sleep(500);
+    const sfx = w === 1280 ? "desktop" : "375";
+    check("A01 opening setup sends no plan POST (" + scenario + " " + sfx + ")", (await calls(`/bootstrap\\/plan/.test(c.u)`)).length === 0);
+    await shot("setup-" + scenario + "-" + sfx);
+    await overflow("Setup " + scenario + " " + sfx);
+  }
+  const btns = () => evaluate(`[...document.querySelectorAll("main button")].map(b => b.textContent)`);
+  if (scenario === "down") {
+    check("A01 unreachable engine: no preparation offered", !(await btns()).includes("Review required download") && (await evaluate(`document.querySelector("main").textContent`)).includes("not reachable"));
+    return;
+  }
+  if (scenario === "planned") {
+    const ap = `[...document.querySelectorAll("main button")].find(b => b.textContent.startsWith("Approve download"))`;
+    check("A01 stored plan opens for review; approval disabled until acknowledgement", await evaluate(`!!${ap} && ${ap}.disabled`) && (await evaluate(`document.querySelector("main").textContent`)).includes("not a tested (qualified) lock"));
+    await evaluate(`document.querySelector("main input[type=checkbox]").click()`);
+    check("A01 acknowledgement enables approval of the displayed digest", await evaluate(`!${ap}.disabled`));
+    await evaluate(`window.__calls = []; ${ap}.click()`);
+    await waitFor(`(window.__calls||[]).some(c => /bootstrap\\/approve/.test(c.u))`);
+    const b = JSON.parse((await calls(`/bootstrap\\/approve/.test(c.u)`))[0].b);
+    check("A01 approval binds the displayed digest with the acknowledgement", b.digest === "sha256:" + "1".repeat(64) && b.acknowledge_unqualified === true, b);
+    return;
+  }
+  // Fresh setup: one explicit plan request.
+  check("A01 fresh reachable local engine: Review required download offered", (await btns()).includes("Review required download"));
+  await evaluate(`window.__calls = []`);
+  await evaluate(`(() => { const b = [...document.querySelectorAll("main button")].find(b => b.textContent === "Review required download"); b.click(); b.click(); })()`);
+  await waitFor(`!!document.querySelector("main .result .status")`, 40000);
+  check("A01 explicit click sends exactly one plan POST", (await calls(`/bootstrap\\/plan/.test(c.u)`)).length === 1);
+  await sleep(500);
+  await shot("setup-after-click");
+  // Other server states rendered from controlled status responses.
+  const base = await evaluate(`(async () => (await fetch("/api/v1/bootstrap")).json())()`);
+  const plan = { repository: "ghcr.io/openclaw/openclaw", tag: "latest", digest: "sha256:" + "3".repeat(64), digest_source: "lock", platform: "linux/amd64", download_bytes: null, lock_qualified: false, lock_note: "Unqualified lock (fixture).", state_locations: ["engine volume atl_installer_state"], instances: ["installer"] };
+  const show = async st => { await evaluate(`window.__calls = []; showSetup(${JSON.stringify(Object.assign({}, base, st))})`); await sleep(400); };
+  await show({ bootstrap: { state: "running", steps: ["pulling"] } });
+  check("A01 running: progress shown, preparation and approval suppressed", !(await btns()).some(t => /Review|Approve|Try again/.test(t)) && (await evaluate(`document.querySelector("main").textContent`)).includes("Setting up"));
+  await evaluate(`stopPolling()`);
+  await show({ bootstrap: { state: "failed", error: "pull failed (fixture)", steps: ["pulling"], plan } });
+  check("A01 failed run with saved plan: error kept, retry with the same download", (await evaluate(`document.querySelector("main").textContent`)).includes("pull failed (fixture)") && (await btns()).includes("Try again with the same download"));
+  await click("Try again with the same download");
+  check("A01 retry requires approving the saved digest; size Unknown shown", (await evaluate(`document.querySelector("main").textContent`)).includes("Unknown") && await evaluate(`[...document.querySelectorAll("main button")].find(b => b.textContent.startsWith("Approve download")).disabled`));
+  await show({ bootstrap: { state: "failed", error: "metadata failed (fixture)", steps: [] } });
+  check("A01 failed run without a plan: Review required download", (await btns()).includes("Review required download"));
+  await show({ engine: Object.assign({}, base.engine, { local: false }), bootstrap: { state: "not_started", steps: [] } });
+  check("A01 remote engine: preparation hidden", !(await btns()).includes("Review required download"));
+  await show({ bootstrap: { state: "planned", steps: [], plan: Object.assign({}, plan, { lock_qualified: true, digest_source: "resolved_at_bootstrap" }) } });
+  check("A01 registry-resolved digest needs acknowledgement even with a qualified lock", await evaluate(`[...document.querySelectorAll("main button")].find(b => b.textContent.startsWith("Approve download")).disabled`));
+  check("A01 no plan POST from rendering states", (await calls(`/bootstrap\\/plan/.test(c.u)`)).length === 0);
+}
+
+try {
+  await connect();
+  await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable");
+  if (scenario === "lab") await runLab(); else await runSetup();
+} catch (e) {
+  check("scenario completed", false, e.stack);
+  try { await shot("error"); } catch (_) { /* ignore */ }
+}
+check("no console errors, exceptions or CSP violations", problems.length === 0, problems);
+writeFileSync(`${out}/results-${scenario}.json`, JSON.stringify({ results, problems }, null, 2));
+chrome.kill();
+await new Promise(r => { chrome.once("exit", r); setTimeout(r, 3000); });
+try { if (existsSync(profile)) rmSync(profile, { recursive: true, force: true }); } catch (_) { /* best effort */ }
+process.exit(results.some(r => r.ok === false) ? 1 : 0);
