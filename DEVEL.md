@@ -76,6 +76,16 @@ To run this check on one native Linux or macOS package:
 python3 scripts/check-installed-shutdown.py <installer.zip> --expect-commit "$(git rev-parse HEAD)"
 ```
 
+The `openclaw-install` development CI job also tests first-time OpenClaw setup from the native
+Linux package on amd64 and arm64. It uses a disposable Docker engine and downloads the real public
+image through ATL's normal plan and approval flow. The check requires a running gateway, a
+reported version and the configured installer settings. Setup failures fail the job. To run the
+same check with a fresh disposable Linux Docker engine and the package from this checkout:
+
+```bash
+python3 scripts/check-installed-shutdown.py <installer.zip> --expect-commit "$(git rev-parse HEAD)" --openclaw-platform "linux/$(go env GOARCH)"
+```
+
 ## Platform rules
 
 - `cmd/ailab` runs on Linux, macOS and inside the lab's WSL distro. `cmd/ailab-win` stays on Windows,
