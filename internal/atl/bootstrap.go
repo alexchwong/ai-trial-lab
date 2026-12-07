@@ -22,7 +22,7 @@ type BootPlan struct {
 	Repository     string   `json:"repository"`
 	Tag            string   `json:"tag"`
 	Digest         string   `json:"digest"`
-	DigestSource   string   `json:"digest_source"` // lock, or resolved_at_bootstrap
+	DigestSource   string   `json:"digest_source"`
 	Platform       string   `json:"platform"`
 	DownloadBytes  *int64   `json:"download_bytes"`
 	LockQualified  bool     `json:"lock_qualified"`
@@ -129,23 +129,18 @@ func (l *Lab) PlanBootstrap(ctx context.Context) (*BootPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d := lk.Image.Digests["linux/"+pr.Arch]; d != nil && *d != "" {
-		p.Digest, p.DigestSource = *d, "lock"
-		ref.Digest = *d
+	digest := lk.Image.Digests[p.Platform]
+	if digest == nil || !strings.HasPrefix(*digest, "sha256:") || len(*digest) != 71 {
+		return nil, fmt.Errorf("this build has no pinned OpenClaw image for %s", p.Platform)
 	}
+	p.Digest, p.DigestSource = *digest, "lock"
+	ref.Digest = *digest
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	res, rerr := l.Ops.Registry.Resolve(rctx, ref, "linux", pr.Arch)
-	switch {
-	case rerr == nil && p.Digest == "":
-		p.Digest, p.DigestSource = res.IndexDigest, "resolved_at_bootstrap"
+	if rerr == nil {
 		n := res.CompressedBytes
 		p.DownloadBytes = &n
-	case rerr == nil:
-		n := res.CompressedBytes
-		p.DownloadBytes = &n
-	case p.Digest == "":
-		return nil, fmt.Errorf("could not resolve %s:%s from the registry: %v", lk.Image.Repository, lk.Image.Tag, rerr)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()

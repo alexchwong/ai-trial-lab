@@ -11,6 +11,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -209,6 +210,25 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 	for k, v := range a.Lock.Env {
 		env[k] = v
 	}
+	cfg := append([]ConfigEntry{}, a.Lock.InstallerConfig...)
+	if inst.Name == Personal {
+		cfg = append([]ConfigEntry{}, a.Lock.PersonalConfig...)
+	}
+	if rc != nil && rc.Kind == "local" {
+		for _, c := range a.Lock.LocalProviderConfig {
+			v := c.Value
+			if s, ok := v.(string); ok {
+				v = strings.ReplaceAll(s, "{endpoint}", rc.Endpoint)
+			}
+			cfg = append(cfg, ConfigEntry{Path: c.Path, Value: v})
+		}
+	}
+	if err := a.configureOffline(ctx, inst, env, cfg); err != nil {
+		return err
+	}
+	if inst.Name != Personal {
+		env["OPENCLAW_GATEWAY_TOKEN"] = rand.Text()
+	}
 	var allow []sandbox.Allow
 	if rc != nil {
 		if k := a.Lock.CredentialEnv[rc.Kind]; k != "" && rc.Credential != "" {
@@ -240,31 +260,43 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 	if err := a.E.Start(ctx, id); err != nil {
 		return err
 	}
-	cfg := append([]ConfigEntry{}, a.Lock.InstallerConfig...)
-	if inst.Name == Personal {
-		cfg = a.Lock.PersonalConfig
+	return a.waitHealthy(ctx, id)
+}
+
+func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[string]string, cfg []ConfigEntry) error {
+	batch, err := json.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("encode OpenClaw configuration: %w", err)
 	}
-	if rc != nil && rc.Kind == "local" {
-		for _, c := range a.Lock.LocalProviderConfig {
-			v := c.Value
-			if s, ok := v.(string); ok {
-				v = strings.ReplaceAll(s, "{endpoint}", rc.Endpoint)
-			}
-			cfg = append(cfg, ConfigEntry{Path: c.Path, Value: v})
-		}
+	labels := instanceLabels(inst)
+	labels[engine.LabelRole] = "openclaw-config"
+	spec := &engine.Spec{
+		Name: inst.Container + "_config", Image: a.Image, Env: env, Network: "none",
+		Volumes:     []engine.VolumeMount{{Name: inst.Volume, Target: a.Lock.StateTarget}},
+		MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: 512 << 20, Labels: labels,
 	}
-	if err := a.waitHealthy(ctx, id); err != nil {
-		return err
-	}
-	if len(cfg) > 0 {
-		b, _ := json.Marshal(cfg)
-		configCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		_, code, err := a.E.Exec(configCtx, id, append(append(append([]string{}, a.Lock.CLIArgv...), a.Lock.ConfigArgv...), string(b)), nil)
+	for _, step := range []struct {
+		name string
+		args []string
+	}{
+		{"apply", append(append([]string{}, a.Lock.ConfigArgv...), string(batch))},
+		{"validate", []string{"config", "validate", "--json"}},
+	} {
+		spec.Argv = append(append([]string{}, a.Lock.CLIArgv...), step.args...)
+		configCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		output, code, err := a.E.RunOfflineOnce(configCtx, spec, a.EnvDir+"/"+inst.Name+"-config.env")
 		cancel()
-		if err != nil || code != 0 {
-			return fmt.Errorf("could not apply the %s configuration (exit %d)", inst.Name, code)
+		if err != nil {
+			return fmt.Errorf("could not %s the %s configuration in an offline container", step.name, inst.Name)
 		}
-		return a.waitHealthy(ctx, id)
+		if code != 0 {
+			diagnostic := strings.ToLower(string(output))
+			if strings.Contains(diagnostic, "eacces") || strings.Contains(diagnostic, "permission denied") ||
+				strings.Contains(diagnostic, "read-only file system") || strings.Contains(diagnostic, "unable to create fallback openclaw temp dir") {
+				return fmt.Errorf("OpenClaw could not write to its state or temporary directory for %s. The state volume was preserved", inst.Name)
+			}
+			return fmt.Errorf("OpenClaw could not %s the %s configuration (exit %d)", step.name, inst.Name, code)
+		}
 	}
 	return nil
 }

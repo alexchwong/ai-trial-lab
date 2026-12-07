@@ -26,16 +26,16 @@
 
 | Gate | State |
 | --- | --- |
-| A. Feasibility trial (real OpenClaw, real model route, CPU app) | **Pending — owner.** Not runnable in the build environment (no registry access, no model credentials). |
+| A. Feasibility trial (real OpenClaw, real model route, CPU app) | **Pending.** The install CI reproduced the first-run failure. The updated lock requires successful Docker setup on both architectures. Real provider routes require the owner. |
 | B. Clean transition | Done on owner instruction (see Archive); archival tag outstanding. |
 | C. Control and recovery | Audit defects fixed (see below); covered by offline behavioural tests (`internal/ops`, `internal/contract`, `internal/transfer`, `internal/atl`) and the real-Docker sandbox suite; live OpenClaw paths pending Gate A. |
 | D. Real application and UI | UI checked in headless Chrome (desktop and 375 px); live install through the UI pending Gate A. |
 | E. Candidate qualification (per configuration, spec v1.4) | **Pending.** |
 | F. Release | Not started. |
 
-The OpenClaw lock (`internal/installer/openclaw.lock.json`) is **unqualified**: image digests are
-null (resolved and disclosed at bootstrap) and the gateway, health, config, login and agent argv follow
-the public docs but were not executed against a pinned image.
+The OpenClaw lock (`internal/installer/openclaw.lock.json`) pins official 2026.12.4 platform images
+and is **unqualified**. The exact amd64 CLI wrote and validated the corrected offline configuration.
+Docker gateway health, retry with previously created state, and agent and provider routes remain unverified.
 
 ## Audit of 44fdacd (ATL_Implementation_Audit_44fdacd_v1.3) — dispositions
 
@@ -207,9 +207,17 @@ and Linux ARM64 manifest
 `sha256:fd2a4b09476f88897ae69d37db1a4b756c9c5a3ffb0b7c8156f2cab3c9cb761a`
 both declare user `node`, workdir `/app`, entrypoint
 `tini -s -- node /app/docker-entrypoint.mjs` and CMD `node openclaw.mjs gateway`.
-Those registry observations establish image identity only. The existing unqualified embedded
-lock and bootstrap sequencing still require the candidate's real non-root state and secure
-config/auth proof on a disposable engine. This workspace has no usable Docker daemon and
-cannot reproduce the owner's failure or qualify a replacement. A1/A2 and their CI matrix,
-safe state-layout correction, automatic credential-preserving restart and A3 remain blocked
-or unverified. Treat this as a development change and keep the release qualification pending.
+Those registry observations established image identity only. The first live install CI run on
+`d1fc1ba` downloaded official 2026.12.4 and reproduced missing gateway configuration (exit 78)
+on amd64 and arm64. Running the exact amd64 image CLI outside Docker reproduced exit 78 and
+rejected the old `tools.exec.enabled` and `channels.enabled` settings. The image declares a
+node-owned `/home/node/.openclaw` directory. A non-writable state directory prevented offline
+configuration with EACCES. The corrected config passed from writable state, but this workspace
+denied the Unix socket bind required for full gateway startup.
+
+ATL now applies and validates configuration in a short-lived container on the `none` network
+before launching the gateway. It uses the verified instance volume at `/home/node/.openclaw`,
+fails with a state-preserved diagnostic if access is denied, and supplies the installer and
+private installer with separate local gateway tokens. Docker empty-volume copy-up, recovery of
+existing failed volumes and health on both architectures still require live CI. A2 and A3
+remain unverified. Release qualification remains pending.

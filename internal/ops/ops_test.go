@@ -873,7 +873,7 @@ func TestPrivateContextNeverReachesCloudInstaller(t *testing.T) {
 
 // Amendment §3: private planning runs on the separate private installer,
 // which reaches only the eligible private endpoint over a link, holds no
-// egress or credentials and keeps its sessions out of the Cloud installer.
+// egress or cloud credentials and keeps its sessions out of the Cloud installer.
 func TestPrivatePlanningUsesLocalOnlyInstaller(t *testing.T) {
 	h := newHarness(t)
 	priv := h.privateRoute()
@@ -889,20 +889,25 @@ func TestPrivatePlanningUsesLocalOnlyInstaller(t *testing.T) {
 		}
 	}
 	h.mu.Unlock()
-	var link, egress bool
+	var link, egress, gatewayToken bool
 	for _, c := range h.fe.Containers {
 		if c.Labels[engine.LabelApp] == "privinstaller" {
 			link = link || (c.Labels[engine.LabelRole] == "link" && c.Labels[engine.LabelProvider] == provider)
 			egress = egress || c.Labels[engine.LabelRole] == "egress"
 			for _, e := range c.Env {
-				if strings.Contains(e, "KEY") || strings.Contains(e, "TOKEN") {
-					t.Fatalf("credential in private installer: %s", e)
+				key, value, _ := strings.Cut(e, "=")
+				if key == "OPENCLAW_GATEWAY_TOKEN" && c.Labels[engine.LabelRole] == "openclaw" {
+					gatewayToken = value != ""
+					continue
+				}
+				if h.m.OC.Lock.Env[key] != value || value == "" {
+					t.Fatalf("unexpected private installer environment variable: %s", key)
 				}
 			}
 		}
 	}
-	if !link || egress {
-		t.Fatalf("private installer link=%v egress=%v", link, egress)
+	if !link || egress || !gatewayToken {
+		t.Fatalf("private installer link=%v egress=%v local gateway token=%v", link, egress, gatewayToken)
 	}
 	inst := h.fe.Containers[findContainer(h, "atl_privinstaller_openclaw")]
 	for _, m := range inst.Mounts {

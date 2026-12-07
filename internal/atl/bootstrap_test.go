@@ -3,7 +3,9 @@ package atl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,9 +22,13 @@ const bootDigest = "sha256:22222222222222222222222222222222222222222222222222222
 func plannedLab(t *testing.T, opt Options) (*client, *testutil.FakeEngine) {
 	t.Helper()
 	fe := testutil.NewFakeEngine()
+	lock, err := installer.LoadLock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	fe.Exec = func(_ *testutil.FakeContainer, argv []string, _ []byte) (string, int) {
 		if strings.Contains(strings.Join(argv, " "), "--version") {
-			return "OpenClaw 0.0.0-test", 0
+			return *lock.Image.Version, 0
 		}
 		return "{}", 0
 	}
@@ -236,6 +242,57 @@ func TestBootstrapVersionFailureDoesNotReportReady(t *testing.T) {
 	got := c.waitBoot(func(v bootView) bool { return v.Bootstrap.State == "failed" })
 	if got.Record != nil || !strings.Contains(got.Bootstrap.Error, "expected OpenClaw version") {
 		t.Fatalf("unexpected bootstrap result: %+v", got)
+	}
+}
+
+func TestBootstrapConfiguresOfflineBeforeStartingGateway(t *testing.T) {
+	for _, writable := range []bool{true, false} {
+		t.Run(fmt.Sprint("writable=", writable), func(t *testing.T) {
+			c, fe := plannedLab(t, Options{})
+			inst := installer.InstanceFor(installer.Installer)
+			var commands []string
+			fe.Attached = func(init *testutil.FakeContainer) (string, int) {
+				if init.Networks[0] != "none" || !init.ReadOnly || len(init.Mounts) != 1 ||
+					init.Mounts[0]["Name"] != inst.Volume {
+					t.Error("setup must run offline with only the installer state volume writable")
+				}
+				for _, item := range init.Env {
+					if strings.HasPrefix(item, "OPENCLAW_GATEWAY_TOKEN=") || strings.HasPrefix(item, "OPENROUTER_API_KEY=") {
+						t.Error("setup received credentials")
+					}
+				}
+				commands = append(commands, strings.Join(init.Cmd, " "))
+				if !writable {
+					return "EACCES: sample-private-path", 1
+				}
+				return "{}", 0
+			}
+			fe.Tamper = func(container *testutil.FakeContainer) {
+				if container.Name == inst.Container && (len(commands) != 2 ||
+					!strings.Contains(commands[0], "config set --batch-json") ||
+					!strings.Contains(commands[1], "config validate --json")) {
+					t.Error("gateway created before initial config was written and validated")
+				}
+			}
+			fe.Exec = func(_ *testutil.FakeContainer, argv []string, _ []byte) (string, int) {
+				if slices.Contains(argv, "--version") {
+					return *c.l.OC.Lock.Image.Version, 0
+				}
+				return "{}", 0
+			}
+			if code := c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, nil); code != 200 {
+				t.Fatalf("approve: %d", code)
+			}
+			got := c.waitBoot(func(v bootView) bool { return v.Bootstrap.State != "running" })
+			if writable {
+				if got.Bootstrap.State != "ready" || got.Record == nil {
+					t.Fatalf("setup did not become ready: %+v", got)
+				}
+			} else if got.Record != nil || !strings.Contains(got.Bootstrap.Error, "The state volume was preserved") ||
+				strings.Contains(got.Bootstrap.Error, "sample-private-path") || fe.CallsWith("start") != 1 {
+				t.Fatalf("failed setup started the gateway or leaked details: %+v", got)
+			}
+		})
 	}
 }
 

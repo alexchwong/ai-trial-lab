@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Label keys on every engine object ATL creates. Reconciliation and removal
@@ -100,7 +101,11 @@ func (s *Spec) Validate() error {
 	if s.Network == "" || s.Network == "host" || s.Network == "bridge" || strings.HasPrefix(s.Network, "container:") {
 		return fmt.Errorf("network %q is not an ATL network", s.Network)
 	}
-	for _, n := range append([]string{s.Network}, s.ExtraNetworks...) {
+	networks := append([]string{s.Network}, s.ExtraNetworks...)
+	if s.Network == "none" && len(networks) == 1 && len(s.Aliases) == 0 && len(s.Publish) == 0 {
+		networks = nil
+	}
+	for _, n := range networks {
 		if !strings.HasPrefix(n, "atl_") {
 			return fmt.Errorf("network %q is not an ATL network", n)
 		}
@@ -785,6 +790,49 @@ func (e Engine) RunOnce(ctx context.Context, s *Spec) ([]byte, int, error) {
 		return append(out, errb...), -1, err
 	}
 	return out, 0, nil
+}
+
+// RunOfflineOnce observes the exit of a named, network-disabled container.
+// Using the created ID keeps cancellation cleanup independent of the Docker
+// client process and prevents cleanup from touching another container.
+func (e Engine) RunOfflineOnce(ctx context.Context, s *Spec, envFile string) (output []byte, code int, err error) {
+	if s.Network != "none" {
+		return nil, -1, errors.New("offline command requires an isolated network namespace")
+	}
+	id, err := e.Create(ctx, s, envFile)
+	if err != nil {
+		return nil, -1, err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		state, cleanupErr := e.ContainerState(cleanup, id)
+		if cleanupErr == nil && state.Running {
+			cleanupErr = e.Stop(cleanup, id)
+		}
+		if cleanupErr == nil {
+			_, _, cleanupErr = e.R.Run(cleanup, nil, "rm", id)
+		}
+		if cleanupErr != nil {
+			err = errors.Join(err, errors.New("could not clean up the OpenClaw setup container"))
+		}
+	}()
+	out, stderr, startErr := e.R.Run(ctx, nil, "start", "--attach", id)
+	output = append(out, stderr...)
+	if ctx.Err() != nil {
+		return output, -1, ctx.Err()
+	}
+	state, err := e.ContainerState(ctx, id)
+	if err != nil {
+		return output, -1, err
+	}
+	if state.State != "exited" {
+		return output, -1, errors.New("offline command did not complete")
+	}
+	if state.ExitCode == 0 && startErr != nil {
+		return output, -1, startErr
+	}
+	return output, state.ExitCode, nil
 }
 
 // RemoveVolume removes an ATL volume (callers check ownership labels first).

@@ -1,31 +1,42 @@
 {
   "schema": "atl.openclaw-lock/1",
   "qualified": false,
-  "note": "Unqualified lock. Values follow docs.openclaw.ai (install/docker, cli/agent) as read on 2026-12-06, but were not executed against a pinned image. Gate A must replace the null digests with tested ones, confirm every argv below against the pinned version, and set qualified=true. Until then bootstrap resolves the tag to a digest, shows it to the owner and records the lock as unqualified.",
+  "note": "Official OpenClaw 2026.12.4 (ba32dcf). Platform manifests verified against the GitHub Container Registry. Offline configuration validated with the exact amd64 image binaries. Docker startup, volume recovery, agent transport and provider routes remain unqualified.",
   "image": {
     "repository": "ghcr.io/openclaw/openclaw",
-    "tag": "latest",
-    "version": null,
-    "digests": {"linux/amd64": null, "linux/arm64": null}
+    "tag": "2026.12.4",
+    "version": "OpenClaw 2026.12.4 (ba32dcf)",
+    "digests": {
+      "linux/amd64": "sha256:f4a0f6c665e2d4397038efbab85fc37426038f61e3d9e576493658b20d2af20d",
+      "linux/arm64": "sha256:492720b29cf58c0da72a37261a052d0f8c5105b7a7cc0792dd0ebf7a7fae2e5f"
+    }
   },
   "cli_argv": ["node", "dist/index.js"],
-  "gateway_argv": null,
-  "env": {"HOME": "/state", "OPENCLAW_STATE_DIR": "/state", "XDG_CACHE_HOME": "/state/.cache"},
-  "state_target": "/state",
+  "gateway_argv": ["node", "openclaw.mjs", "gateway"],
+  "env": {
+    "HOME": "/home/node",
+    "OPENCLAW_STATE_DIR": "/home/node/.openclaw",
+    "XDG_CACHE_HOME": "/home/node/.openclaw/.cache"
+  },
+  "state_target": "/home/node/.openclaw",
   "gateway_port": 18789,
   "health_argv": ["gateway", "health", "--json"],
   "version_argv": ["--version"],
   "config_argv": ["config", "set", "--batch-json"],
   "installer_config": [
     {"path": "gateway.mode", "value": "local"},
-    {"path": "tools.exec.enabled", "value": false},
+    {"path": "gateway.bind", "value": "loopback"},
+    {"path": "gateway.auth.mode", "value": "token"},
+    {"path": "tools.deny", "value": ["exec", "process"]},
+    {"path": "tools.exec.security", "value": "deny"},
     {"path": "plugins.enabled", "value": false},
-    {"path": "channels.enabled", "value": false},
     {"path": "cron.enabled", "value": false},
     {"path": "agents.defaults.model.fallbacks", "value": []}
   ],
   "personal_config": [
     {"path": "gateway.mode", "value": "local"},
+    {"path": "gateway.bind", "value": "lan"},
+    {"path": "gateway.auth.mode", "value": "token"},
     {"path": "agents.defaults.model.fallbacks", "value": []}
   ],
   "agent_argv": ["agent", "--session-id", "{session}", "--message-file", "-", "--json", "--model", "{model}", "--timeout", "{timeout}"],

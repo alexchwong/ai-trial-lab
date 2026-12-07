@@ -28,6 +28,8 @@ type FakeContainer struct {
 	Args            []string
 	Labels          map[string]string
 	Running         bool
+	Exited          bool
+	ExitCode        int
 	ReadOnly        bool
 	Privileged      bool
 	CapAdd          []string
@@ -55,6 +57,8 @@ type FakeEngine struct {
 	n    int
 	// Exec handles `docker exec`: return output and exit code.
 	Exec func(c *FakeContainer, argv []string, stdin []byte) (string, int)
+	// Attached handles the foreground command of a created one-shot container.
+	Attached func(c *FakeContainer) (string, int)
 	// RunOnce handles `docker run --rm` (helper calls).
 	RunOnce func(network string, argv []string) (string, int)
 	// FailPull makes pulls fail; Tamper mutates a container after create.
@@ -321,6 +325,18 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		}
 		switch args[0] {
 		case "start":
+			if len(args) == 3 && args[1] == "--attach" {
+				c.Exited = true
+				if f.Attached != nil {
+					out, code := f.Attached(c)
+					c.ExitCode = code
+					if code != 0 {
+						return []byte(out), nil, ExitError{code}
+					}
+					return []byte(out), nil, nil
+				}
+				return nil, nil, nil
+			}
 			c.Running = true
 		case "stop":
 			c.Running = false
@@ -511,6 +527,8 @@ func (f *FakeEngine) inspect(c *FakeContainer) map[string]any {
 	status := "created"
 	if c.Running {
 		status = "running"
+	} else if c.Exited {
+		status = "exited"
 	}
 	imageID := f.Images[c.Image]
 	if imageID == "" {
@@ -518,7 +536,7 @@ func (f *FakeEngine) inspect(c *FakeContainer) map[string]any {
 	}
 	return map[string]any{"Id": c.ID, "Name": "/" + c.Name, "Image": imageID, "Args": c.Cmd,
 		"Config": map[string]any{"Image": c.Image, "Labels": c.Labels, "Env": c.Env},
-		"State":  map[string]any{"Status": status, "Running": c.Running},
+		"State":  map[string]any{"Status": status, "Running": c.Running, "ExitCode": c.ExitCode},
 		"HostConfig": map[string]any{"Privileged": c.Privileged, "CapAdd": c.CapAdd, "CapDrop": []string{"ALL"},
 			"SecurityOpt": []string{"no-new-privileges:true"}, "ReadonlyRootfs": c.ReadOnly, "NetworkMode": c.Networks[0],
 			"Devices": devs, "PortBindings": pb},
