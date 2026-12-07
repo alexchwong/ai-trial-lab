@@ -2,6 +2,9 @@
 
 ## 0.1.0
 
+- Quit AI Trial Lab from the header. Reopen it with Start AI Lab.
+- Setup reports an exited gateway promptly with bounded, redacted diagnostic details.
+
 - Approving setup shows live progress immediately; approval no longer reappears or needs a second click.
 - Header Activity shows running work, what needs you and recent outcomes on every page.
 - Long actions show their current stage and elapsed time; copies and checks show observed counts.

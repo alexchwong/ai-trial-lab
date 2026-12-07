@@ -2,15 +2,19 @@
 
 Owner-controlled. An agent never merges to `main`, tags or publishes.
 
-1. **Develop** on `devel` (one writer) or task branches. `ci.yml` runs on every push to `devel`:
+1. **Develop** on `devel` with one writer. `ci.yml` runs on every push to `devel`:
    offline tests, contract validation, the real-Docker sandbox suite and a packaging smoke check.
    No model calls or owner credentials are used in CI.
 2. **Candidate.** Open a PR from `devel` into `main`. `pr-release-checks.yml` runs platform tests,
    builds and verifies every installer ZIP (layout, manifest commit, checksums, no credentials),
-   runs an installed-launch smoke check, rebuilds byte-identically and uploads the candidate ZIPs as
+   checks authenticated Quit, relaunch and SIGTERM on each extracted Linux and macOS package, rebuilds byte-identically
+   and uploads the candidate ZIPs as
    workflow artifacts named by PR number and commit.
-3. **Candidate qualification (Gate E, spec v1.4 §9).** For each configuration (OS, CPU
-   architecture, engine) the release will claim, the owner or a tester runs the packaged candidate,
+3. **Candidate qualification (Gate E, spec v1.4 §9).** The approved OpenClaw amendment
+   also requires A1 (real installation) and A2 (real agent transport against a controlled local
+   endpoint) on the required Linux matrix and A3 on genuine provider routes. Check `docs/STATUS.md`
+   for pending evidence. Record a separate result for OpenClaw.
+   For each configuration (OS, CPU architecture, engine) the release will claim, the owner or a tester runs the packaged candidate,
    completes the CPU baseline lifecycle through the normal UI with a small CPU app, and collects
    evidence in *Settings → Run qualification* naming that app, then downloads the report. Each
    accelerator claim is qualified separately on its configuration with an app holding a device grant

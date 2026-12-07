@@ -133,7 +133,14 @@ func (l *Lab) Handler() http.Handler {
 	static, _ := fs.Sub(web.FS, "static")
 	files := http.FileServer(http.FS(static))
 	mux.HandleFunc("GET /bootstrap", func(w http.ResponseWriter, r *http.Request) {
+		l.shutdown.mu.Lock()
+		if l.shutdown.closing {
+			l.shutdown.mu.Unlock()
+			http.Error(w, ClosingMessage, http.StatusConflict)
+			return
+		}
 		id, ok := l.redeem(r.URL.Query().Get("t"))
+		l.shutdown.mu.Unlock()
 		if !ok {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusForbidden)
@@ -197,6 +204,14 @@ func (l *Lab) guard(next http.Handler) http.Handler {
 					writeAPIErr(w, &apiError{Code: "csrf_refused", Reason: "missing or wrong CSRF token", HTTP: 403})
 					return
 				}
+				if r.URL.Path != "/api/v1/quit" || r.Method != http.MethodPost {
+					done, err := l.beginEffect()
+					if err != nil {
+						fail(w, err)
+						return
+					}
+					defer done()
+				}
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -213,28 +228,47 @@ func (l *Lab) hostOK(h string) bool {
 // Serve runs the management server, control socket and agent adapter
 // until ctx ends.
 func (l *Lab) Serve(ctx context.Context, ln net.Listener) error {
-	srv := &http.Server{Handler: l.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	ctl, err := l.listenUnix("control.sock")
 	if err != nil {
+		_ = ln.Close()
 		return err
 	}
-	ctlSrv := &http.Server{Handler: l.controlHandler(), ReadHeaderTimeout: 5 * time.Second}
+	return l.serve(ctx, ln, ctl)
+}
+
+func (l *Lab) serve(ctx context.Context, ln, ctl net.Listener) error {
+	srv := &http.Server{Handler: l.Handler(), ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout: 20 * time.Second, BaseContext: func(net.Listener) context.Context { return l.ctx }}
+	ctlSrv := &http.Server{Handler: l.controlHandler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+	var err error
 	errc := make(chan error, 2)
 	go func() { errc <- srv.Serve(ln) }()
 	go func() { errc <- ctlSrv.Serve(ctl) }()
-	go l.backgroundLoop(ctx)
+	backgroundDone := make(chan struct{})
+	go func() {
+		defer close(backgroundDone)
+		l.backgroundLoop(l.ctx)
+	}()
 	select {
 	case <-ctx.Done():
+	case <-l.shutdown.quit:
 	case err = <-errc:
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
 	}
-	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(sctx)
-	_ = ctlSrv.Shutdown(sctx)
-	if errors.Is(err, http.ErrServerClosed) {
-		err = nil
-	}
-	return err
+	l.stopAdmissions()
+	// Shutdown delivers admitted responses and joins non-hijacked handlers.
+	// Keep the control socket available during the drain so a second launch
+	// can distinguish shutdown from startup.
+	timer := time.AfterFunc(10*time.Second, func() {
+		fmt.Fprintln(os.Stderr, "AI Trial Lab is still closing. Waiting for active connections or workers to finish.")
+	})
+	defer timer.Stop()
+	err = errors.Join(err, srv.Shutdown(context.Background()))
+	<-backgroundDone
+	l.drainWork()
+	return errors.Join(err, ctlSrv.Shutdown(context.Background()))
 }
 
 func (l *Lab) listenUnix(name string) (net.Listener, error) {
@@ -257,7 +291,15 @@ func (l *Lab) listenUnix(name string) (net.Listener, error) {
 // of starting duplicate services.
 func (l *Lab) controlHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /url", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, l.BootstrapURL()) })
+	mux.HandleFunc("GET /url", func(w http.ResponseWriter, _ *http.Request) {
+		l.shutdown.mu.Lock()
+		defer l.shutdown.mu.Unlock()
+		if l.shutdown.closing {
+			http.Error(w, ClosingMessage, http.StatusConflict)
+			return
+		}
+		fmt.Fprintln(w, l.BootstrapURL())
+	})
 	mux.HandleFunc("GET /identity", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, Version, SourceSHA) })
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 	return mux
@@ -271,7 +313,11 @@ func (l *Lab) backgroundLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			l.background(ctx)
+			done, err := l.beginEffect()
+			if err == nil {
+				l.background(ctx)
+				done()
+			}
 		}
 	}
 }

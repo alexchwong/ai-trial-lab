@@ -35,7 +35,7 @@ const (
 
 type gateway struct {
 	cancel context.CancelFunc
-	name   string
+	id     string
 }
 
 type gateways struct {
@@ -69,13 +69,22 @@ func (l *Lab) EnableResearch(ctx context.Context, appID, sessionID string) (map[
 	if err != nil {
 		return nil, err
 	}
+	if !l.startSessionWorker() {
+		return nil, shuttingDown()
+	}
+	started := false
+	defer func() {
+		if !started {
+			l.shutdown.workers.Done()
+		}
+	}()
 	l.stopGateway(appID)
 	c := l.Research.Issue(appID, sessionID)
 	name := sandbox.ContainerName(appID, "research")
-	_ = l.Eng.Remove(ctx, name)
+	created := randomHex(12)
 	spec := &engine.Spec{Name: name, Image: l.SB.HelperImage, Argv: []string{"mcp-gateway", "--listen", fmt.Sprintf(":%d", GatewayPort)},
 		Network: sandbox.AppNetwork(appID), Aliases: []string{GatewayAlias}, MemoryBytes: 64 << 20, PidsLimit: 64, TmpfsBytes: 1 << 20,
-		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "research"}}
+		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "research", engine.LabelCreated: created}}
 	gctx, cancel := context.WithCancel(l.ctx)
 	in, out, wait, err := l.Eng.RunStream(gctx, spec)
 	if err != nil {
@@ -83,11 +92,41 @@ func (l *Lab) EnableResearch(ctx context.Context, appID, sessionID string) (map[
 		l.Research.RevokeApp(appID)
 		return nil, &apiError{Code: "research_unavailable", Reason: "the research endpoint could not start: " + err.Error(), HTTP: 502}
 	}
-	g := &gateway{cancel: cancel, name: name}
+	// RunStream auto-removes on normal exit. Remember the observed ID when
+	// available so an interrupted attachment can be cleaned up by ID.
+	observeCtx, stopObserve := context.WithTimeout(ctx, 4*time.Second)
+	defer stopObserve()
+	var observed *engine.Container
+	for observeCtx.Err() == nil {
+		var inspectErr error
+		observed, inspectErr = l.Eng.ContainerState(observeCtx, name)
+		if !errors.Is(inspectErr, engine.ErrNotFound) {
+			break
+		}
+		select {
+		case <-observeCtx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if observed == nil || observed.Labels[engine.LabelManaged] != "true" ||
+		observed.Labels[engine.LabelApp] != appID || observed.Labels[engine.LabelRole] != "research" || observed.Labels[engine.LabelCreated] != created {
+		cancel()
+		_ = in.Close()
+		_ = out.Close()
+		_ = wait()
+		l.Research.RevokeApp(appID)
+		return nil, &apiError{Code: "research_unavailable", Reason: "the research endpoint could not be verified", HTTP: 502}
+	}
+	g := &gateway{cancel: cancel, id: observed.ID}
 	l.gw().mu.Lock()
 	l.gw().byID[appID] = g
 	l.gw().mu.Unlock()
-	go l.serveGateway(gctx, appID, rt.ContainerID, in, out, wait)
+	started = true
+	go func() {
+		defer l.shutdown.workers.Done()
+		defer cancel()
+		l.serveGateway(gctx, appID, rt.ContainerID, in, out, wait)
+	}()
 	l.S.Audit("owner", "research.enable", appID, nil)
 	return map[string]any{"endpoint": fmt.Sprintf("http://%s:%d/mcp", GatewayAlias, GatewayPort), "capability": c.Token, "transport": "MCP Streamable HTTP",
 		"authorization": "Bearer <capability>", "note": "Configure the app's MCP client with this endpoint and capability. Every call waits for your approval in ATL."}, nil
@@ -95,15 +134,24 @@ func (l *Lab) EnableResearch(ctx context.Context, appID, sessionID string) (map[
 
 // serveGateway relays framed requests to the broker and answers on stdin.
 func (l *Lab) serveGateway(ctx context.Context, appID, runtimeID string, in io.WriteCloser, out io.ReadCloser, wait func() error) {
+	ctx, cancel := context.WithCancel(ctx)
 	var wmu sync.Mutex
-	defer func() {
+	var calls sync.WaitGroup
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		<-ctx.Done()
 		_ = in.Close()
 		_ = out.Close()
+	}()
+	defer func() {
+		cancel()
+		<-closed
+		calls.Wait()
 		if wait != nil {
 			_ = wait()
 		}
 	}()
-	go func() { <-ctx.Done(); _ = in.Close(); _ = out.Close() }()
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 64<<10), 2<<20)
 	for sc.Scan() {
@@ -111,7 +159,9 @@ func (l *Lab) serveGateway(ctx context.Context, appID, runtimeID string, in io.W
 		if json.Unmarshal(sc.Bytes(), &req) != nil {
 			continue
 		}
+		calls.Add(1)
 		go func(req gwRequest) {
+			defer calls.Done()
 			resp := l.gatewayCall(ctx, appID, runtimeID, req)
 			b, _ := json.Marshal(gwResponse{ID: req.ID, HTTPResponse: resp})
 			wmu.Lock()
@@ -135,16 +185,45 @@ func (l *Lab) gatewayCall(ctx context.Context, appID, runtimeID string, req gwRe
 }
 
 func (l *Lab) stopGateway(appID string) {
-	l.gw().mu.Lock()
-	g := l.gw().byID[appID]
-	delete(l.gw().byID, appID)
-	l.gw().mu.Unlock()
-	if g != nil {
-		g.cancel()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		_ = l.Eng.Remove(ctx, g.name)
-		cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_ = l.removeGateway(ctx, appID)
+}
+
+func (l *Lab) removeGateway(ctx context.Context, appID string) error {
+	gws := l.gw()
+	gws.mu.Lock()
+	g := gws.byID[appID]
+	delete(gws.byID, appID)
+	gws.mu.Unlock()
+	if g == nil {
+		return nil
 	}
+	g.cancel()
+	if err := l.Eng.Remove(ctx, g.id); err != nil {
+		if _, inspectErr := l.Eng.ContainerState(ctx, g.id); !errors.Is(inspectErr, engine.ErrNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *Lab) closeGateways(ctx context.Context) error {
+	gws := l.gw()
+	gws.mu.Lock()
+	apps := make([]string, 0, len(gws.byID))
+	for appID := range gws.byID {
+		apps = append(apps, appID)
+	}
+	gws.mu.Unlock()
+	var cleanupErr error
+	for _, appID := range apps {
+		l.Research.RevokeApp(appID)
+		if err := l.removeGateway(ctx, appID); err != nil {
+			cleanupErr = err
+		}
+	}
+	return cleanupErr
 }
 
 // revokeResearch ends an app's research access (capability, pending

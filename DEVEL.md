@@ -3,7 +3,7 @@
 Read this file before changing the repository. It owns development rules, safety invariants and the
 one-command checks. The specification is `docs/ATL_Redo_Technical_Specification_v1.4.md.txt` (v1.3 is kept for
 history; `docs/spec_v1.4_from_v1.3.py` regenerates v1.4 from it) as amended by
-`docs/ATL_Lifecycle_and_Private_Parity_Spec_0.1.0.md.txt`, which takes precedence where they differ; change them only on owner instruction. `AGENTS.md`, `CLAUDE.md` and `.clinerules` point here.
+`docs/ATL_Lifecycle_and_Private_Parity_Spec_0.1.0.md.txt`, which takes precedence where they differ; change them only on owner instruction. The approved [OpenClaw and Quit amendment](docs/ATL_OpenClaw_Installation_CI_and_Graceful_Quit_Spec_v1.1.md.txt) defines the additional acceptance criteria. `AGENTS.md`, `CLAUDE.md` and `.clinerules` point here.
 
 ## Documents
 
@@ -68,6 +68,13 @@ a separate URL and STOP file per scenario.
 
 UI changes must be checked in a real browser (headless Chrome is sufficient) at desktop and 375 px
 width for console errors, CSP violations and horizontal overflow; report if that was not possible.
+
+The release workflows run the packaged Unix supervisor through Quit, relaunch and a separate SIGTERM cycle.
+To run this check on one native Linux or macOS package:
+
+```bash
+python3 scripts/check-installed-shutdown.py <installer.zip> --expect-commit "$(git rev-parse HEAD)"
+```
 
 ## Platform rules
 

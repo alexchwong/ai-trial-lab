@@ -93,6 +93,7 @@ type Lab struct {
 	siStore  *signIns
 	siInit   sync.Once
 	sessions sessionStore
+	shutdown shutdownState
 	disp     *displays
 	dispInit sync.Once
 	gws      *gateways
@@ -186,15 +187,15 @@ func New(opt Options) (*Lab, error) {
 		l.revokeResearch(appID)
 	}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
+	l.shutdown.quit = make(chan struct{})
 	l.Ops.Start(l.ctx)
 	return l, nil
 }
 
 // Close stops background work and releases the instance lock.
 func (l *Lab) Close() error {
-	l.cancel()
-	l.acts().shutdown()
-	l.Ops.Close()
+	l.stopAdmissions()
+	l.drainWork()
 	err := l.S.Close()
 	if l.lock != nil {
 		l.lock.Close()

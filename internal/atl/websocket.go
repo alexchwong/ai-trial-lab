@@ -198,3 +198,6 @@ func (ws *wsConn) Close() {
 		_ = ws.c.Close()
 	})
 }
+
+// abort unblocks a stream even if a peer has stopped reading.
+func (ws *wsConn) abort() { _ = ws.c.Close() }

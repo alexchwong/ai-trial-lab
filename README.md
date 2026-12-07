@@ -22,6 +22,12 @@ Long actions show a status row (activity · current stage · elapsed) where they
 
 The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.txt).
 
+## Quit and reopen
+
+Choose **Quit AI Trial Lab** in the header. ATL closes its management sessions and keeps your settings and files. Apps may continue to run. To stop one first, choose **Stop** in My apps. If ATL is working, open Activity and wait or use the task's existing cancel control.
+
+Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to open a fresh browser session. On Windows, running AI apps may stop when the ATL WSL environment becomes idle.
+
 ## Pages
 
 - **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair and update apps; **Uninstall (keep data)**, **Uninstall** (also deletes the app's data), **Reinstall** and **Delete retained data**; open the installer conversation, review and approve plans, follow progress and cancel. These lifecycle actions work even when every model route is disabled. Private apps open in their own interface (see Private mode).

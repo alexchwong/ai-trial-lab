@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
@@ -495,7 +496,16 @@ func (m *Manager) ensureInstallerRoute(ctx context.Context, inst string, route r
 		want += "|" + rc.Link.Provider + "|" + rc.Link.Target + "|" + rc.Endpoint
 	}
 	if cur, _, _ := m.S.GetSetting(key); cur == want {
-		return nil
+		observed, err := m.OC.Observe(ctx, installer.InstanceFor(inst))
+		if err != nil && !errors.Is(err, engine.ErrNotFound) {
+			return err
+		}
+		if observed != nil && observed.Running {
+			if !m.OC.Ready(ctx, observed) {
+				return errors.New("the installation assistant is running but its health could not be verified")
+			}
+			return nil
+		}
 	}
 	if rc == nil {
 		if rc, err = m.RouteConfig(route); err != nil {

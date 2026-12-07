@@ -149,6 +149,11 @@ func nowRFC() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 // action, with a transient summary registered before fn starts and settled
 // when fn actually exits (including errors, panics and cancellation).
 func (l *Lab) track(r *http.Request, sp actSpec, fn func(ctx context.Context) (any, error)) (out any, err error) {
+	done, err := l.beginEffect()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	sid, _ := l.sessionID(r)
 	t, cerr := l.acts().admit(sid, sp)
 	if cerr != nil {

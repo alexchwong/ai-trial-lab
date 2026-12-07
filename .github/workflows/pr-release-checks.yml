@@ -72,23 +72,13 @@ jobs:
         run: scripts/build-release.sh "$(scripts/version.sh)" ${{ matrix.targets }}
       - name: Check artifacts (layout, manifest commit, checksums, no credentials)
         run: python3 scripts/check_artifact.py dist/*.zip --expect-commit "${{ github.sha }}"
-      - name: Installed-launch smoke check (unzip, start supervisor, sign in, stop)
-        if: runner.os == 'Linux'
+      - name: Installed supervisor Quit, relaunch and SIGTERM
         run: |
           set -euo pipefail
-          z="$(ls dist/AI-Trial-Lab-*-linux-*.zip | head -1)"
-          inst="$(mktemp -d)"; unzip -q "$z" -d "$inst"
-          d="$(ls -d "$inst"/AI-Trial-Lab-*/)"
-          file "$d/ailab" | grep -q 'statically linked'
-          export AILAB_HOME="$(mktemp -d)"
-          "$d/ailab" supervise > "$AILAB_HOME/sup.log" 2>&1 &
-          pid=$!
-          for i in $(seq 1 50); do u="$("$d/ailab" url 2>/dev/null || true)"; [ -n "$u" ] && break; sleep 0.2; done
-          echo "bootstrap URL obtained: ${u%%\?*}"
-          port="$(echo "$u" | sed -E 's#http://lab.localhost:([0-9]+)/.*#\1#')"
-          code="$(curl -s -o /dev/null -w '%{http_code}' --connect-to "lab.localhost:$port:127.0.0.1:$port" "$u")"
-          test "$code" = 303
-          kill "$pid"; wait "$pid" || true
+          shopt -s nullglob
+          archives=(dist/*-linux-*.zip dist/*-darwin-*.zip)
+          test "${#archives[@]}" -eq 1
+          python3 scripts/check-installed-shutdown.py "${archives[0]}" --expect-commit "$GITHUB_SHA"
       - name: Rebuild and require byte-identical zips
         if: runner.os == 'Linux'
         env:

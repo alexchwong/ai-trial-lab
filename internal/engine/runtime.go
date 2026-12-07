@@ -519,6 +519,7 @@ type Container struct {
 	ImageRef       string            `json:"image_ref"`
 	State          string            `json:"state"`
 	Running        bool              `json:"running"`
+	OOMKilled      bool              `json:"oom_killed"`
 	ExitCode       int               `json:"exit_code"`
 	Labels         map[string]string `json:"labels"`
 	Privileged     bool              `json:"privileged"`
@@ -564,9 +565,10 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 			Env    []string          `json:"Env"`
 		} `json:"Config"`
 		State struct {
-			Status   string `json:"Status"`
-			Running  bool   `json:"Running"`
-			ExitCode int    `json:"ExitCode"`
+			Status    string `json:"Status"`
+			Running   bool   `json:"Running"`
+			ExitCode  int    `json:"ExitCode"`
+			OOMKilled bool   `json:"OOMKilled"`
 		} `json:"State"`
 		HostConfig struct {
 			Privileged     bool     `json:"Privileged"`
@@ -603,7 +605,7 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 	var res []Container
 	for _, r := range raw {
 		c := Container{ID: r.ID, Name: strings.TrimPrefix(r.Name, "/"), ImageID: r.Image, ImageRef: r.Config.Image,
-			State: r.State.Status, Running: r.State.Running, ExitCode: r.State.ExitCode, Labels: r.Config.Labels,
+			State: r.State.Status, Running: r.State.Running, ExitCode: r.State.ExitCode, OOMKilled: r.State.OOMKilled, Labels: r.Config.Labels,
 			Privileged: r.HostConfig.Privileged, CapAdd: r.HostConfig.CapAdd, CapDrop: r.HostConfig.CapDrop,
 			SecurityOpt: r.HostConfig.SecurityOpt, ReadonlyRootfs: r.HostConfig.ReadonlyRootfs,
 			NetworkMode: r.HostConfig.NetworkMode, PidMode: r.HostConfig.PidMode, IpcMode: r.HostConfig.IpcMode,

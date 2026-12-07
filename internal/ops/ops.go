@@ -93,8 +93,10 @@ type Manager struct {
 	// Now is overridable for tests.
 	Now func() time.Time
 
-	mu      sync.Mutex
-	workers map[string]context.CancelFunc
+	mu        sync.Mutex
+	workers   map[string]context.CancelFunc
+	closing   bool
+	auxiliary int
 	// queued holds work requested while the operation's worker was still
 	// unwinding (for example an owner reply racing the worker that just
 	// paused for it); it runs as soon as that worker exits.
@@ -129,10 +131,40 @@ func (m *Manager) Start(ctx context.Context) {
 
 // Close stops workers and waits for them.
 func (m *Manager) Close() {
+	m.mu.Lock()
+	m.closing = true
 	if m.stop != nil {
 		m.stop()
 	}
+	m.mu.Unlock()
 	m.wg.Wait()
+}
+
+// Busy includes queued work and asynchronous follow-up effects.
+func (m *Manager) Busy() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.workers) > 0 || len(m.queued) > 0 || m.auxiliary > 0
+}
+
+func (m *Manager) followUp(fn func()) {
+	m.mu.Lock()
+	if m.closing || m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	m.auxiliary++
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.wg.Done()
+		defer func() {
+			m.mu.Lock()
+			m.auxiliary--
+			m.mu.Unlock()
+		}()
+		fn()
+	}()
 }
 
 // Wait blocks until background work finishes (tests).
@@ -147,27 +179,32 @@ func (m *Manager) now() time.Time {
 
 func (m *Manager) spawn(opID string, fn func(ctx context.Context)) {
 	m.mu.Lock()
-	if _, busy := m.workers[opID]; busy {
-		m.queued[opID] = fn
-		m.mu.Unlock()
+	defer m.mu.Unlock()
+	if m.closing || m.ctx.Err() != nil {
 		return
 	}
+	if _, busy := m.workers[opID]; busy {
+		m.queued[opID] = fn
+		return
+	}
+	m.startWorkerLocked(opID, fn)
+}
+
+func (m *Manager) startWorkerLocked(opID string, fn func(context.Context)) {
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.workers[opID] = cancel
-	m.mu.Unlock()
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		defer func() {
+			cancel()
 			m.mu.Lock()
+			defer m.mu.Unlock()
 			delete(m.workers, opID)
 			next := m.queued[opID]
 			delete(m.queued, opID)
-			closing := m.ctx.Err() != nil
-			m.mu.Unlock()
-			cancel()
-			if next != nil && !closing {
-				m.spawn(opID, next)
+			if next != nil && !m.closing && m.ctx.Err() == nil {
+				m.startWorkerLocked(opID, next)
 			}
 		}()
 		defer func() {

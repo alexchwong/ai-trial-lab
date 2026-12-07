@@ -181,3 +181,35 @@ No version change, schema migration, new dependency or new persistence.
 Evidence: see the implementation report for this commit (offline gate, browser fixture scenarios at
 1280 and 375 px, GLib launcher check). Docker integration suite: **not run** (no Docker Engine in
 the implementation environment). Owner live acceptance (spec §6) is outstanding.
+
+
+## OpenClaw and graceful Quit v1.1, partial implementation (7 December 2026)
+
+Baseline `36fbdd767547fdfec14c3107257cfeed0dc2f159`. Quit is implemented in the common
+browser UI and supervisor. API checks exercise same-origin and CSRF refusal, global busy admission,
+duplicate Quit, closing control requests and draining both local listeners. The installed-package
+check covers Quit, normal exit, reopening the same database and SIGTERM on Linux and macOS.
+Full package execution requires native Unix sockets. This workspace refused `AF_UNIX` with
+`operation not permitted`, and actual Windows 11/WSL2 and macOS execution remain unverified.
+Current transient cleanup failures are recorded as uncertain. Reconciliation of unverified
+shutdown cleanup on the next startup remains unimplemented.
+
+The OpenClaw diagnostics detect observed container exit on the exact ID, surface a safe cause,
+and refuse to record a missing version as successful. Retry checks container and volume evidence
+and refuses name collisions or unexpected attachments. Bootstrap status and the matching route cache check that the
+gateway actually runs and responds, while full link, egress and credential observation remains
+pending.
+
+The official `2026.12.1` GHCR tag and both platform manifests/configuration blobs were retrieved
+and their content digests verified. Linux AMD64 manifest
+`sha256:e72b1892bdf3d7f0a644cfa9108ccf4b026ce5bb275506de7a3398e1f04f7a91`
+and Linux ARM64 manifest
+`sha256:fd2a4b09476f88897ae69d37db1a4b756c9c5a3ffb0b7c8156f2cab3c9cb761a`
+both declare user `node`, workdir `/app`, entrypoint
+`tini -s -- node /app/docker-entrypoint.mjs` and CMD `node openclaw.mjs gateway`.
+Those registry observations establish image identity only. The existing unqualified embedded
+lock and bootstrap sequencing still require the candidate's real non-root state and secure
+config/auth proof on a disposable engine. This workspace has no usable Docker daemon and
+cannot reproduce the owner's failure or qualify a replacement. A1/A2 and their CI matrix,
+safe state-layout correction, automatic credential-preserving restart and A3 remain blocked
+or unverified. Treat this as a development change and keep the release qualification pending.

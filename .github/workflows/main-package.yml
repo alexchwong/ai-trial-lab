@@ -71,6 +71,13 @@ jobs:
           scripts/build-release.sh "$(scripts/version.sh)" ${{ matrix.targets }}
       - name: Verify (layout, manifest commit, checksums, no credentials)
         run: python3 scripts/check_artifact.py dist/*.zip --expect-commit "${{ github.sha }}"
+      - name: Installed supervisor Quit, relaunch and SIGTERM
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(dist/*-linux-*.zip dist/*-darwin-*.zip)
+          test "${#archives[@]}" -eq 1
+          python3 scripts/check-installed-shutdown.py "${archives[0]}" --expect-commit "$GITHUB_SHA"
       - name: Rebuild and require byte-identical zips
         if: runner.os == 'Linux'
         env:

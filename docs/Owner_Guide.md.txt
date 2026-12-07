@@ -44,6 +44,12 @@ checks completed) appear only where ATL can observe them. Download sizes are est
 transferred. If ATL cannot read the status, Activity says *Status unavailable — last checked …* and
 keeps checking.
 
+## Quit and reopen
+
+Choose **Quit AI Trial Lab** in the header. **Keep open** returns you to the current page. If a task is running, use **View activity** to see its progress or available cancellation control. Apps may keep running after ATL closes. Use **Stop** in My apps first if needed. Windows may stop them when ATL's WSL environment becomes idle. Unfinished approvals may need review again.
+
+Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to reopen it with your saved settings.
+
 ## 2. Connect an AI provider
 
 **My apps** shows **Connect AI** until the installation assistant has a usable provider. It opens

@@ -327,9 +327,9 @@ func (m *Manager) revokeEndpointConsumers(resID string) {
 		}
 		_, _ = m.Reg.RevokeGrant(g.ID)
 		if g.State == "committed" {
-			go func(subject, id string) {
-				_, _ = m.Lifecycle(subject, "stop", "endpoint-withdrawn-"+id+"-"+fmt.Sprint(time.Now().UnixNano()))
-			}(g.Subject, g.ID)
+			m.followUp(func() {
+				_, _ = m.Lifecycle(g.Subject, "stop", "endpoint-withdrawn-"+g.ID+"-"+fmt.Sprint(time.Now().UnixNano()))
+			})
 		}
 		m.S.Audit("supervisor", "grant.revoked_endpoint_withdrawn", g.ID, map[string]any{"endpoint": resID, "consumer": g.Subject})
 	}

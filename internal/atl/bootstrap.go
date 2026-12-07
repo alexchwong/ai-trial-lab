@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/redact"
 	"github.com/alexchwong/ai-trial-lab/internal/registry"
@@ -40,10 +41,11 @@ type BootRecord struct {
 }
 
 type bootState struct {
-	State string    `json:"state"` // not_started, planned, running, ready, failed
-	Plan  *BootPlan `json:"plan,omitempty"`
-	Error string    `json:"error,omitempty"`
-	Steps []string  `json:"steps"`
+	State  string    `json:"state"` // not_started, planned, running, ready, failed
+	Plan   *BootPlan `json:"plan,omitempty"`
+	Error  string    `json:"error,omitempty"`
+	Detail string    `json:"detail,omitempty"`
+	Steps  []string  `json:"steps"`
 	// Stage is the step the worker most recently entered; StartedAt and
 	// FinishedAt bound the latest admitted attempt (in memory only).
 	Stage      string `json:"stage,omitempty"`
@@ -70,13 +72,33 @@ func (l *Lab) BootStatus() map[string]any {
 	st.Steps = append([]string{}, l.boot.Steps...)
 	l.mu.RUnlock()
 	rec := l.bootRecord()
-	if rec != nil && st.State != "running" {
-		st.State = "ready"
+	if rec != nil && (st.State == "" || st.State == "ready") {
+		ctx, cancel := context.WithTimeout(l.ctx, 5*time.Second)
+		st.State, st.Error = l.observeBootstrap(ctx, rec)
+		cancel()
 	}
 	if st.State == "" {
 		st.State = "not_started"
 	}
 	return map[string]any{"engine": l.Probe(), "bootstrap": st, "record": rec, "data_location": l.Paths.Data, "config_location": l.Paths.Config}
+}
+
+func (l *Lab) observeBootstrap(ctx context.Context, rec *BootRecord) (state, reason string) {
+	if rec == nil {
+		return "not_started", "The installation assistant has not been set up."
+	}
+	inst := installer.InstanceFor(installer.Installer)
+	c, err := l.OC.ObserveImage(ctx, inst, rec.Image)
+	switch {
+	case errors.Is(err, engine.ErrNotFound) || (err == nil && !c.Running):
+		return "stopped", "The installation assistant is stopped. Review setup to start it again."
+	case err != nil:
+		return "unknown", "AI Trial Lab could not verify the installation assistant. Check the container engine."
+	case rec.Version == "" || rec.Version == "unknown" || !l.OC.Ready(ctx, c):
+		return "unknown", "AI Trial Lab could not confirm the installation assistant's health and version."
+	default:
+		return "ready", ""
+	}
 }
 
 // PlanBootstrap resolves the pinned OpenClaw image for the owner to approve.
@@ -141,6 +163,11 @@ func (l *Lab) PlanBootstrap(ctx context.Context) (*BootPlan, error) {
 // It runs in the background; failures keep diagnostics and allow retry of
 // incomplete work (completed effects are detected and skipped).
 func (l *Lab) ApproveBootstrap(digest string, acknowledgeUnqualified bool) error {
+	l.shutdown.mu.Lock()
+	defer l.shutdown.mu.Unlock()
+	if l.shutdown.closing {
+		return shuttingDown()
+	}
 	l.mu.Lock()
 	plan := l.boot.Plan
 	if plan == nil || plan.Digest != digest || !strings.HasPrefix(digest, "sha256:") {
@@ -149,18 +176,30 @@ func (l *Lab) ApproveBootstrap(digest string, acknowledgeUnqualified bool) error
 	}
 	if (!plan.LockQualified || plan.DigestSource != "lock") && !acknowledgeUnqualified {
 		l.mu.Unlock()
-		return &apiError{Code: "unqualified_lock", Reason: "this candidate does not ship a tested OpenClaw lock; the digest was resolved now. Acknowledge that explicitly to continue (qualification stays blocked)", HTTP: 409}
+		reason := "this candidate does not ship a tested OpenClaw lock; the digest was resolved now."
+		if plan.DigestSource == "lock" {
+			reason = "the image digest is pinned in the lock, but this OpenClaw lock is unqualified."
+		}
+		return &apiError{Code: "unqualified_lock", Reason: reason + " Acknowledge that explicitly to continue (qualification stays blocked)", HTTP: 409}
 	}
 	if l.boot.State == "running" {
 		l.mu.Unlock()
 		return errBootRunning()
 	}
+	if l.boot.State != "planned" && l.boot.State != "failed" {
+		l.mu.Unlock()
+		return &apiError{Code: "approval_consumed", Reason: "this setup plan was already used. Review a new plan if setup is needed again", HTTP: 409}
+	}
 	l.bootGen++
-	l.boot.State, l.boot.Error, l.boot.Steps, l.boot.Stage = "running", "", nil, "starting setup"
+	l.boot.State, l.boot.Error, l.boot.Detail, l.boot.Steps, l.boot.Stage = "running", "", "", nil, "starting setup"
 	l.boot.StartedAt, l.boot.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano), ""
 	l.mu.Unlock()
 	l.S.Audit("owner", "bootstrap.approve", digest, nil)
-	go l.runBootstrap(plan)
+	l.shutdown.workers.Add(1)
+	go func() {
+		defer l.shutdown.workers.Done()
+		l.runBootstrap(plan)
+	}()
 	return nil
 }
 
@@ -208,7 +247,12 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 			return fmt.Errorf("installer instance: %w", err)
 		}
 		l.bootStep("checking the installation assistant's version")
-		ver := l.OC.Version(ctx, installer.InstanceFor(installer.Installer))
+		versionCtx, stopVersion := context.WithTimeout(ctx, 8*time.Second)
+		ver := l.OC.Version(versionCtx, installer.InstanceFor(installer.Installer))
+		stopVersion()
+		if ver == "unknown" || ver == "" || (l.OC.Lock.Image.Version != nil && ver != *l.OC.Lock.Image.Version) {
+			return errors.New("the installation assistant did not report the expected OpenClaw version")
+		}
 		l.bootStep("saving the setup result")
 		rec := BootRecord{Image: ref, Digest: plan.Digest, Version: ver, LockQualified: plan.LockQualified, At: store.Now()}
 		b, _ := json.Marshal(rec)
@@ -220,6 +264,11 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 	l.boot.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	if err != nil {
 		l.boot.State, l.boot.Error = "failed", redact.String(err.Error())
+		var startupErr *installer.StartupError
+		if errors.As(err, &startupErr) {
+			l.boot.Detail = startupErr.Detail
+			l.S.Audit("supervisor", "bootstrap.failed", plan.Digest, map[string]string{"stage": l.boot.Stage, "reason": startupErr.Reason, "detail": startupErr.Detail})
+		}
 		return
 	}
 	l.boot.State, l.boot.Stage = "ready", "completed"
@@ -386,8 +435,6 @@ func (l *Lab) PersonalStatus(ctx context.Context) map[string]any {
 	if v != "true" {
 		inst := installer.InstanceFor(installer.Personal)
 		if cs, err := l.Eng.Inspect(ctx, inst.Container); err == nil && len(cs) == 1 {
-			_ = l.S.SetSetting("instance.personal.created", "true", -1)
-			l.S.Audit("supervisor", "personal.reconciled_existing", inst.Container, map[string]any{"running": cs[0].Running})
 			v = "true"
 		}
 	}

@@ -277,10 +277,16 @@ func (l *Lab) RunQualification(ctx context.Context, q QualRequest) (*QualReport,
 	default:
 		add("engine_private_capable", tPriv, "fail", "engine "+pr.ServerVersion+": private workloads are blocked on this engine")
 	}
+	observeCtx, cancelObservation := context.WithTimeout(ctx, 5*time.Second)
+	observed, reason := l.observeBootstrap(observeCtx, rec)
+	cancelObservation()
+	rep.Software["openclaw_runtime_state"] = observed
 	switch {
 	case rec == nil:
 		add("openclaw_bootstrap", "OpenClaw bootstrapped from a tested lock", "blocked", "not bootstrapped")
-	case !rec.LockQualified:
+	case observed != "ready":
+		add("openclaw_bootstrap", "OpenClaw bootstrapped from a tested lock", "blocked", reason)
+	case !rec.LockQualified || !l.OC.Lock.Qualified:
 		add("openclaw_bootstrap", "OpenClaw bootstrapped from a tested lock", "blocked", "running "+rec.Image+" but the distributed lock is unqualified")
 	default:
 		add("openclaw_bootstrap", "OpenClaw bootstrapped from a tested lock", "pass", rec.Image+" "+rec.Version)

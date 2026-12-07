@@ -16,7 +16,7 @@ const state = {
   // Logical subjects (not DOM nodes) with a side-effecting action pending.
   locks: new Set(),
   // Latest activity summary (GET /activity) and the server clock offset.
-  activity: null, skew: 0,
+  activity: null, skew: 0, wsl: false, closing: false,
 };
 const PRIVACY = "ATL 0.1.0 is not fully private.";
 const ACTIVE = ["researching", "awaiting_approval", "applying", "verifying", "interrupted"];
@@ -85,6 +85,7 @@ function keepOpen(root, fn) {
 
 // ---------- API ----------
 async function api(method, path, body, extraHeaders, raw) {
+  if (state.closing) throw new Error("AI Trial Lab is closing.");
   const h = { "Accept": "application/json" };
   if (method !== "GET") { h["Content-Type"] = "application/json"; h["X-CSRF-Token"] = state.csrf; }
   Object.assign(h, extraHeaders || {});
@@ -246,7 +247,7 @@ function openOrLink(url, slot, text) {
 }
 
 // ---------- dialog ----------
-function dialog(title, content, actions) {
+function dialog(title, content, actions, closeLabel, focusClose) {
   const d = document.getElementById("dialog");
   const opener = document.activeElement;
   document.getElementById("dialog-title").textContent = title;
@@ -254,7 +255,7 @@ function dialog(title, content, actions) {
   const bar = document.getElementById("dialog-actions");
   setKids(bar);
   const btns = [];
-  const close = el("button", { type: "button", onclick: () => d.close() }, actions.length ? "Cancel" : "Close");
+  const close = el("button", { type: "button", onclick: () => d.close() }, closeLabel || (actions.length ? "Cancel" : "Close"));
   const preventCancel = event => { if (close.disabled) event.preventDefault(); };
   d.addEventListener("cancel", preventCancel);
   for (const a of actions) {
@@ -276,6 +277,7 @@ function dialog(title, content, actions) {
   bar.append(close);
   d.addEventListener("close", () => { d.removeEventListener("cancel", preventCancel); if (opener && opener.focus) opener.focus(); }, { once: true });
   d.showModal();
+  if (focusClose) close.focus();
   return { resync: () => btns.forEach(b => b._sync && b._sync()) };
 }
 
@@ -285,6 +287,7 @@ function stopPolling() {
   if (state.opPoll) { clearTimeout(state.opPoll); state.opPoll = null; }
 }
 function go(page, options) {
+  if (state.closing) return;
   state.page = page;
   state.gen++;
   stopPolling();
@@ -297,17 +300,77 @@ async function boot() {
   try {
     const s = await api("GET", "/session");
     state.csrf = s.csrf;
+    state.wsl = s.wsl;
     document.getElementById("version").textContent = "v" + s.version + " · " + s.platform;
   } catch (e) {
     main().replaceChildren(status("Not signed in. Double-click Start AI Trial Lab to open the lab.", "bad"));
     return;
   }
+  document.getElementById("quit-lab").addEventListener("click", confirmQuit);
   for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => go(b.dataset.page));
   // One activity poller for every page (also flags pending Web Research reviews).
   startActivity();
   const bs = await api("GET", "/bootstrap").catch(() => null);
   if (!bs || bs.bootstrap.state !== "ready") { showSetup(bs); return; }
   go("apps");
+}
+
+function confirmQuit() {
+  const feedback = el("div", { role: "status" });
+  dialog("Quit AI Trial Lab?", [
+    el("p", {}, "This closes AI Trial Lab. Your installed apps, settings and files are kept. Apps already running may continue to run. To stop an app, use Stop in My apps before quitting. You can reopen AI Trial Lab by double-clicking Start AI Lab."),
+    state.wsl ? el("p", {}, "Windows may stop running AI apps when its Linux environment becomes idle after quitting. Your settings and files are kept.") : null,
+    el("p", { class: "muted" }, "Unfinished approvals may need review again."),
+    feedback,
+  ], [{ label: "Quit AI Trial Lab", kind: "danger", lockPending: true, run: async () => {
+    try {
+      const result = await api("POST", "/quit", {});
+      if (result?.state !== "shutting_down") throw new Error("AI Trial Lab did not acknowledge Quit.");
+      closingLab(true);
+    } catch (e) {
+      if (e.code === "quit_busy") {
+        const activity = button("View activity", async () => {
+          document.getElementById("dialog").close();
+          openActivity();
+        });
+        feedback.replaceChildren(status(e.message, "warn"), activity);
+        activity.focus();
+      } else {
+        feedback.replaceChildren(status(e.uncertain ? "The response was lost. Check whether AI Trial Lab is still reachable." : e.message, "bad"));
+      }
+      return true;
+    }
+  } }], "Keep open", true);
+}
+
+function closingLab(acknowledged) {
+  if (state.closing) return;
+  state.closing = true;
+  state.gen++;
+  stopPolling();
+  clearTimeout(poller.timer);
+  document.getElementById("dialog").close();
+  for (const node of document.querySelectorAll("nav, #activity, #quit-lab")) node.hidden = true;
+  const reopen = "You can close this tab. Double-click Start AI Lab to reopen.";
+  const gone = () => {
+    main().replaceChildren(status((acknowledged ? "AI Trial Lab has been closed or is no longer reachable. " :
+      "AI Trial Lab is no longer reachable. ") + reopen));
+    main().focus();
+  };
+  if (!acknowledged) {
+    gone();
+    return;
+  }
+  main().replaceChildren(status("Closing AI Trial Lab…"));
+  main().focus();
+  async function observe() {
+    try {
+      const r = await fetch("/api/v1/session", { signal: AbortSignal.timeout(3000), credentials: "same-origin" });
+      if (r.ok) { setTimeout(observe, 500); return; }
+    } catch (_) { /* management connection ended or is no longer reachable */ }
+    gone();
+  }
+  observe();
 }
 
 // ---------- activity summary (progress spec v1.0 §4.2) ----------
@@ -328,8 +391,9 @@ function startActivity() {
   document.addEventListener("keydown", ev => { if (ev.key === "Escape" && !document.getElementById("activity-panel")?.hidden) toggleActivity(false); });
   pollActivity();
 }
-function kickActivity() { poller.kickUntil = Date.now() + 5000; if (!poller.inflight) { clearTimeout(poller.timer); poller.timer = setTimeout(pollActivity, 0); } else poller.again = true; }
+function kickActivity() { if (state.closing) return; poller.kickUntil = Date.now() + 5000; if (!poller.inflight) { clearTimeout(poller.timer); poller.timer = setTimeout(pollActivity, 0); } else poller.again = true; }
 async function pollActivity() {
+  if (state.closing) return;
   if (poller.inflight) { poller.again = true; return; }
   poller.inflight = true;
   const mine = ++poller.seq;
@@ -337,10 +401,11 @@ async function pollActivity() {
     const v = await api("GET", "/activity");
     // A response older than one already applied never replaces newer state.
     if (mine > poller.applied) { poller.applied = mine; poller.failures = 0; poller.lastOK = new Date(); applyActivity(v); }
-  } catch (_) {
-    poller.failures++;
-    renderActivityControl();
+  } catch (e) {
+    if (!state.closing && ++poller.failures >= 3 && (e.uncertain || e.status === 401)) closingLab(false);
+    if (!state.closing) renderActivityControl();
   } finally { poller.inflight = false; }
+  if (state.closing) return;
   const items = (state.activity && state.activity.items) || [];
   const busy = items.some(a => a.state === "running" || a.state === "queued") || Date.now() < poller.kickUntil;
   const delay = poller.failures ? Math.min(10000, 1000 * 2 ** (poller.failures - 1)) : busy ? 1000 : 3000;
@@ -509,7 +574,11 @@ function renderSetup(bs, g) {
   }
   if (st.state === "failed") {
     planBox.append(progressRow({ label: "Setting up the installation assistant", stage: st.stage, state: "failed", started: st.started_at, finished: st.finished_at, reason: st.error }),
-      details("setup-steps", "What happened", true, el("pre", {}, (st.steps || []).join("\n") || "No steps recorded.")));
+      details("setup-steps", "Technical details", false, st.detail ? el("p", {}, st.detail) : null,
+        el("pre", {}, (st.steps || []).join("\n") || "No steps recorded.")));
+  }
+  if (st.state === "stopped" || st.state === "unknown") {
+    planBox.append(status(st.error, "warn"));
   }
   if (st.state === "not_started" && !bs.record) {
     planBox.append(el("p", { class: "muted" }, "Setup is not complete. If ATL was restarted during an earlier setup, anything it already downloaded or created is detected and reused when you approve again."));

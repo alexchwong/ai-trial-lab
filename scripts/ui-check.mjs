@@ -637,6 +637,17 @@ async function runFollowup() {
   await viewport(375); await overflow("My apps at 375"); await viewport(1280);
 }
 
+async function checkQuit(label) {
+  const initial = (await calls('c.u === "/api/v1/quit"')).length;
+  await click("Quit AI Trial Lab", "header");
+  check("Q1 " + label + ": confirmation defaults to Keep open",
+    await evaluate(`document.getElementById("dialog").open && document.activeElement.textContent === "Keep open"`));
+  await overflow("Quit dialog " + label);
+  await click("Keep open", "#dialog");
+  check("Q1 " + label + ": cancel sends no Quit request",
+    (await calls('c.u === "/api/v1/quit"')).length === initial && await evaluate(`!document.getElementById("dialog").open`));
+}
+
 async function runSetup() {
   for (const w of [1280, 375]) {
     await viewport(w);
@@ -647,6 +658,7 @@ async function runSetup() {
     check("A01 opening setup sends no plan POST (" + scenario + " " + sfx + ")", (await calls(`/bootstrap\\/plan/.test(c.u)`)).length === 0);
     await shot("setup-" + scenario + "-" + sfx);
     await overflow("Setup " + scenario + " " + sfx);
+    await checkQuit(scenario + " " + sfx);
   }
   const btns = () => evaluate(`[...document.querySelectorAll("main button")].map(b => b.textContent)`);
   if (scenario === "down") {
@@ -670,6 +682,12 @@ async function runSetup() {
     check("A01 exactly one approval POST for a double click", (await calls(`c.m === "POST" && /bootstrap\\/approve/.test(c.u)`)).length === 1);
     check("A01 poll shows the backend's real stage while the pull runs", await waitFor(`document.querySelector("main").textContent.includes("downloading the approved OpenClaw image")`, 8000), await mainText());
     check("A01 header activity reports the running setup", await waitFor(`/1 running/.test(document.getElementById("activity-btn").textContent)`, 6000), await evaluate(`document.getElementById("activity-btn").textContent`));
+    await click("Quit AI Trial Lab", "header");
+    await click("Quit AI Trial Lab", "#dialog");
+    check("Q3 busy bootstrap keeps the lab open and offers Activity", await waitFor(`document.getElementById("dialog").textContent.includes("still working")`));
+    await click("View activity", "#dialog");
+    check("Q3 Activity opens from busy Quit", await evaluate(`!document.getElementById("activity-panel").hidden`));
+    await evaluate(`toggleActivity(false)`);
     await shot("progress-setup-running");
     await viewport(375); await overflow("Setup running 375"); await shot("progress-setup-running-375"); await viewport(1280);
     // A03: status reads fail, then recover; the approval is never restored.
@@ -790,7 +808,13 @@ async function progressChecks() {
 try {
   await connect();
   await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable");
-  if (scenario === "lab") { await runLab(); await runProgress(); }
+  if (scenario === "lab") {
+    await runLab(); await runProgress();
+    for (const width of [1280, 375]) {
+      await viewport(width);
+      await checkQuit("My apps " + width);
+    }
+  }
   else if (scenario === "followup") await runFollowup();
   else await runSetup();
 } catch (e) {

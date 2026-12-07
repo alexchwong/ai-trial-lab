@@ -38,6 +38,12 @@ func main() {
 		err = start()
 	case "supervise":
 		err = supervise()
+	case "running-identity":
+		var id string
+		id, err = controlGet("/identity")
+		if err == nil {
+			fmt.Println(id)
+		}
 	case "url":
 		var u string
 		u, err = controlURL()
@@ -53,7 +59,9 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "AI Trial Lab:", err)
-		notify(err.Error())
+		if cmd == "start" {
+			notify(err.Error())
+		}
 		os.Exit(1)
 	}
 }
@@ -74,6 +82,8 @@ func controlClient() (*http.Client, error) {
 		}}}, nil
 }
 
+var errClosing = errors.New(atl.ClosingMessage)
+
 func controlURL() (string, error) { return controlGet("/url") }
 
 func controlGet(path string) (string, error) {
@@ -86,7 +96,13 @@ func controlGet(path string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusConflict {
+		return "", errClosing
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("supervisor control returned HTTP %d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	return strings.TrimSpace(string(b)), err
 }
 
@@ -104,7 +120,7 @@ func runningMatches() (bool, string) {
 func start() error {
 	if _, err := controlGet("/health"); err == nil {
 		if ok, other := runningMatches(); !ok {
-			return fmt.Errorf("a different AI Trial Lab build is already running (%s; this is %s %s). Quit it before starting this one", other, atl.Version, atl.SourceSHA)
+			return fmt.Errorf("a different AI Trial Lab build is already running (%s; this is %s %s). Open the older lab and choose Quit AI Trial Lab before starting this one", other, atl.Version, atl.SourceSHA)
 		}
 		u, err := controlURL()
 		if err != nil {
@@ -127,6 +143,7 @@ func start() error {
 	if err != nil {
 		return err
 	}
+	defer logf.Close()
 	cmd := exec.Command(exe, "supervise")
 	cmd.Stdout, cmd.Stderr = logf, logf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -139,6 +156,8 @@ func start() error {
 		if ok, _ := runningMatches(); ok {
 			if u, err := controlURL(); err == nil {
 				return hostact.New().OpenURL(u)
+			} else if errors.Is(err, errClosing) {
+				return err
 			}
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -146,7 +165,7 @@ func start() error {
 	return errors.New("the supervisor did not start; see " + filepath.Join(p.Logs, "supervisor.log"))
 }
 
-func supervise() error {
+func supervise() (err error) {
 	l, err := atl.New(atl.Options{})
 	if errors.Is(err, atl.ErrAlreadyRunning) {
 		return err
@@ -154,7 +173,7 @@ func supervise() error {
 	if err != nil {
 		return err
 	}
-	defer l.Close()
+	defer func() { err = errors.Join(err, l.Close()) }()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ln, err := l.Listen()

@@ -65,6 +65,10 @@ observation) and commits the manifest, runtime grants and report in one transact
 - Private apps never use `atl_egress` or `atl_edge`. The private installer reaches its endpoint only
   through a link. The research gateway and the display browser attach only to the app's network.
 
+## Supervisor shutdown
+
+Owner sessions can request Quit through authenticated `POST /api/v1/quit` with the usual Origin and CSRF checks. Admission is shared with mutations, setup and background work. A busy supervisor returns `quit_busy` and continues working. After admission it returns HTTP 202, drains management connections, cancels owned display and research streams, joins workers and closes SQLite and the instance lock. The control socket refuses new sign-in URLs during shutdown. SIGTERM enters the same drain without the idle requirement.
+
 ## API
 
 All endpoints are under `/api/v1`, same-origin, session cookie plus `X-CSRF-Token` for mutations.

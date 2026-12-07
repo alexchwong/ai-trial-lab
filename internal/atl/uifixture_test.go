@@ -31,6 +31,7 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/fetch"
+	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
@@ -240,6 +241,9 @@ func seedLab(t *testing.T, l *Lab, fe *testutil.FakeEngine, base string) {
 			return string(b), 0
 		}
 		return "", 0
+	}
+	if err := l.OC.Ensure(context.Background(), installer.InstanceFor(installer.Installer), nil, "fixture"); err != nil {
+		t.Fatal(err)
 	}
 	fe.RunOnce = func(network string, argv []string) (string, int) {
 		if strings.Contains(strings.Join(argv, " "), "/broken") {

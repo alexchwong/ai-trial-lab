@@ -1,6 +1,7 @@
 package atl
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
 
@@ -219,5 +221,46 @@ func TestBootstrapConcurrentPlanCannotReplaceAdmittedWorker(t *testing.T) {
 	// intervened; the admitted outcome stays reported as ready by its record.
 	if n := fe.CallsWith("pull"); n != 1 {
 		t.Fatalf("pulls = %d", n)
+	}
+}
+
+func TestBootstrapVersionFailureDoesNotReportReady(t *testing.T) {
+	c, fe := plannedLab(t, Options{})
+	fe.Exec = func(_ *testutil.FakeContainer, argv []string, _ []byte) (string, int) {
+		if strings.Contains(strings.Join(argv, " "), "--version") {
+			return "", 1
+		}
+		return "{}", 0
+	}
+	c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, nil)
+	got := c.waitBoot(func(v bootView) bool { return v.Bootstrap.State == "failed" })
+	if got.Record != nil || !strings.Contains(got.Bootstrap.Error, "expected OpenClaw version") {
+		t.Fatalf("unexpected bootstrap result: %+v", got)
+	}
+}
+
+func TestBootstrapRecordedAssistantCanBeStopped(t *testing.T) {
+	c, _ := plannedLab(t, Options{})
+	c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, nil)
+	c.waitBoot(func(v bootView) bool { return v.Bootstrap.State == "ready" })
+	inst := installer.InstanceFor(installer.Installer)
+	if err := c.l.Eng.Stop(context.Background(), inst.Container); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.bootStatus(); got.Record == nil || got.Bootstrap.State != "stopped" {
+		t.Fatalf("stopped gateway reported as ready: %+v", got)
+	}
+}
+
+func TestBootstrapRefusesUnownedVolume(t *testing.T) {
+	c, fe := plannedLab(t, Options{})
+	inst := installer.InstanceFor(installer.Installer)
+	fe.Volumes[inst.Volume] = map[string]string{"owner": "someone-else"}
+	fe.VolumeAt[inst.Volume] = "2026-12-06T00:00:00Z"
+	c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, nil)
+	got := c.waitBoot(func(v bootView) bool { return v.Bootstrap.State == "failed" })
+	if got.Record != nil || !strings.Contains(got.Bootstrap.Error, "ownership could not be verified") ||
+		fe.CallsWith("rm") != 0 {
+		t.Fatalf("unowned state was not refused safely: %+v", got)
 	}
 }

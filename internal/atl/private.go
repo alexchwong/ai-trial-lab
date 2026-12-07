@@ -293,6 +293,11 @@ func (l *Lab) dmu() *sync.Mutex {
 // session, exact origin, app, instance and single-use ticket, and rechecking
 // the app's private eligibility.
 func (l *Lab) serveDisplay(w http.ResponseWriter, r *http.Request) {
+	if !l.startSessionWorker() {
+		fail(w, shuttingDown())
+		return
+	}
+	defer l.shutdown.workers.Done()
 	sid, ok := l.sessionID(r)
 	if !ok || r.Header.Get("Origin") != l.Origin() {
 		writeAPIErr(w, &apiError{Code: "origin_refused", Reason: "the display stream needs the owner session and ATL's exact origin", HTTP: 403})
@@ -324,7 +329,7 @@ func (l *Lab) serveDisplay(w http.ResponseWriter, r *http.Request) {
 		writeAPIErr(w, &apiError{Code: "malformed", Reason: err.Error(), HTTP: 400})
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(l.ctx)
 	l.dmu().Lock()
 	if _, still := l.disp.byID[d.ID]; !still {
 		l.dmu().Unlock()
@@ -346,7 +351,10 @@ func (l *Lab) serveDisplay(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	var streams sync.WaitGroup
+	streams.Add(2)
 	go func() {
+		defer streams.Done()
 		defer cancel()
 		buf := make([]byte, 64<<10)
 		for {
@@ -362,8 +370,9 @@ func (l *Lab) serveDisplay(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	go func() {
+		defer streams.Done()
 		<-ctx.Done()
-		ws.Close()
+		ws.abort()
 		_ = in.Close()
 		_ = out.Close()
 	}()
@@ -377,6 +386,7 @@ func (l *Lab) serveDisplay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cancel()
+	streams.Wait()
 	if wait != nil {
 		_ = wait()
 	}
@@ -394,6 +404,12 @@ func (l *Lab) closeSessionDisplays(sessionID string) {
 }
 
 func (l *Lab) closeWhere(match func(*display) bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_ = l.closeDisplays(ctx, match)
+}
+
+func (l *Lab) closeDisplays(ctx context.Context, match func(*display) bool) error {
 	l.dmu().Lock()
 	var gone []*display
 	for id, d := range l.disp.byID {
@@ -403,18 +419,24 @@ func (l *Lab) closeWhere(match func(*display) bool) {
 		}
 	}
 	l.dmu().Unlock()
+	var cleanupErr error
 	for _, d := range gone {
 		l.dmu().Lock()
 		for ws, cancel := range d.conns {
 			cancel()
-			ws.Close()
+			ws.abort()
 		}
 		l.dmu().Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_ = l.Eng.Remove(ctx, d.Container)
-		cancel()
-		l.S.Audit("supervisor", "app.display_closed", d.AppID, map[string]any{"instance": d.ID})
+		action := "app.display_closed"
+		if err := l.Eng.Remove(ctx, d.Container); err != nil {
+			if _, inspectErr := l.Eng.ContainerState(ctx, d.Container); !errors.Is(inspectErr, engine.ErrNotFound) {
+				action = "app.display_cleanup_unknown"
+				cleanupErr = err
+			}
+		}
+		l.S.Audit("supervisor", action, d.AppID, map[string]any{"instance": d.ID})
 	}
+	return cleanupErr
 }
 
 // sweepDisplays closes displays whose owner session ended or whose app is

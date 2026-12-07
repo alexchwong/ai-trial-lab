@@ -85,15 +85,16 @@ func main() {
 	// Single instance: a second double-click only opens the page.
 	name, _ := syscall.UTF16PtrFromString("Local\\AILabLauncher")
 	h, _, err := pCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(name)))
-	if h != 0 && errors.Is(err, syscall.ERROR_ALREADY_EXISTS) {
+	if h == 0 {
+		msg("AI Trial Lab could not check whether it is already running.", mbIconError)
+		os.Exit(1)
+	}
+	defer syscall.CloseHandle(syscall.Handle(h))
+	if errors.Is(err, syscall.ERROR_ALREADY_EXISTS) {
 		if st := loadState(); st.EngineDistro != "" {
 			labDistro = st.EngineDistro
 		}
-		if u, err := wslOut(labDistro, "", "/opt/ailab/ailab", "url"); err == nil {
-			openURL(strings.TrimSpace(u))
-			return
-		}
-		msg("AI Trial Lab is still starting. Please wait a moment and try again.", mbIconInfo)
+		reopenRunning()
 		return
 	}
 	if err := run(); err != nil {
@@ -101,6 +102,30 @@ func main() {
 		msg(err.Error(), mbIconError)
 		os.Exit(1)
 	}
+}
+
+const closingMessage = "AI Trial Lab is closing. Please wait a moment, then open it again."
+
+func reopenRunning() {
+	id, err := wslOut(labDistro, "", "/opt/ailab/ailab", "running-identity")
+	if err == nil && strings.TrimSpace(id) != Version+" "+SourceSHA {
+		msg("A different AI Trial Lab build is already running. Open the older lab and choose Quit AI Trial Lab before starting this one.", mbIconInfo)
+		return
+	}
+	u, urlErr := wslOut(labDistro, "", "/opt/ailab/ailab", "url")
+	if urlErr != nil && strings.Contains(urlErr.Error(), closingMessage) {
+		msg(closingMessage, mbIconInfo)
+		return
+	}
+	if urlErr == nil && strings.HasPrefix(strings.TrimSpace(u), "http://lab.localhost:") {
+		if err != nil {
+			msg("An older AI Trial Lab build is already running. Close it before starting this one.", mbIconInfo)
+			return
+		}
+		openURL(strings.TrimSpace(u))
+		return
+	}
+	msg("AI Trial Lab is still starting. Please wait a moment and try again.", mbIconInfo)
 }
 
 func run() error {

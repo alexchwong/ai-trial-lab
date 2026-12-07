@@ -157,22 +157,59 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 	if a.Image == "" {
 		return errors.New("OpenClaw is not bootstrapped")
 	}
+	if rc != nil {
+		if inst.Name == PrivateInstaller && (rc.Credential != "" || len(rc.Allow) > 0) {
+			return errors.New("the private installer cannot hold cloud credentials or egress")
+		}
+		if inst.Name != PrivateInstaller && rc.Link != nil {
+			return errors.New("only the private installer reaches a local endpoint over a private link")
+		}
+	}
+	existing, err := a.Observe(ctx, inst)
+	if err != nil && !errors.Is(err, engine.ErrNotFound) {
+		return err
+	}
+	lbl := instanceLabels(inst)
+	vol, err := a.E.InspectVolume(ctx, inst.Volume)
+	if errors.Is(err, engine.ErrNotFound) && existing == nil {
+		if err = a.E.EnsureVolume(ctx, inst.Volume, lbl); err != nil {
+			return err
+		}
+		vol, err = a.E.InspectVolume(ctx, inst.Volume)
+	}
+	if err != nil {
+		return err
+	}
+	if vol.Name != inst.Volume || vol.CreatedAt == "" || !hasInstanceLabels(vol.Labels, inst) {
+		return errors.New("OpenClaw state volume ownership could not be verified. The volume was preserved.")
+	}
+	users, _, err := a.E.R.Run(ctx, nil, "ps", "-aq", "--no-trunc", "--filter", "volume="+inst.Volume)
+	if err != nil {
+		return err
+	}
+	for _, id := range strings.Fields(string(users)) {
+		if existing == nil || id != existing.ID {
+			return errors.New("another container uses the OpenClaw state volume. The volume was preserved.")
+		}
+	}
+	if existing != nil {
+		if existing.Running {
+			if err := a.E.Stop(ctx, existing.ID); err != nil {
+				return err
+			}
+		}
+		if err := a.E.Remove(ctx, existing.ID); err != nil {
+			return err
+		}
+	}
 	if err := a.SB.EnsureAppNetwork(ctx, inst.Name); err != nil {
 		return err
 	}
-	lbl := map[string]string{engine.LabelManaged: "true", engine.LabelApp: inst.Name, engine.LabelRole: "openclaw"}
-	if err := a.E.EnsureVolume(ctx, inst.Volume, lbl); err != nil {
-		return err
-	}
-	_ = a.E.Remove(ctx, inst.Container)
 	env := map[string]string{}
 	for k, v := range a.Lock.Env {
 		env[k] = v
 	}
 	var allow []sandbox.Allow
-	if inst.Name == PrivateInstaller && rc != nil && (rc.Credential != "" || len(rc.Allow) > 0) {
-		return errors.New("the private installer cannot hold cloud credentials or egress")
-	}
 	if rc != nil {
 		if k := a.Lock.CredentialEnv[rc.Kind]; k != "" && rc.Credential != "" {
 			env[k] = rc.Credential
@@ -189,9 +226,6 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 	}
 	_ = a.SB.RemoveAuxiliaryRole(ctx, inst.Name, "link")
 	if rc != nil && rc.Link != nil {
-		if inst.Name != PrivateInstaller {
-			return errors.New("only the private installer reaches a local endpoint over a private link")
-		}
 		if err := a.SB.EnsureLink(ctx, inst.Name, inst.UniqueAlias(), rc.Link.Provider, rc.Link.ProviderAlias, rc.Link.Target, rc.Link.Port, op); err != nil {
 			return err
 		}
@@ -219,36 +253,150 @@ func (a *Adapter) Ensure(ctx context.Context, inst Instance, rc *RouteConfig, op
 			cfg = append(cfg, ConfigEntry{Path: c.Path, Value: v})
 		}
 	}
-	if err := a.waitHealthy(ctx, inst); err != nil {
+	if err := a.waitHealthy(ctx, id); err != nil {
 		return err
 	}
 	if len(cfg) > 0 {
 		b, _ := json.Marshal(cfg)
-		out, code, err := a.E.Exec(ctx, inst.Container, append(append(append([]string{}, a.Lock.CLIArgv...), a.Lock.ConfigArgv...), string(b)), nil)
+		configCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		_, code, err := a.E.Exec(configCtx, id, append(append(append([]string{}, a.Lock.CLIArgv...), a.Lock.ConfigArgv...), string(b)), nil)
+		cancel()
 		if err != nil || code != 0 {
-			return fmt.Errorf("could not apply the %s configuration (exit %d): %s", inst.Name, code, clip(redact.String(string(out)), 400))
+			return fmt.Errorf("could not apply the %s configuration (exit %d)", inst.Name, code)
 		}
+		return a.waitHealthy(ctx, id)
 	}
 	return nil
 }
 
-func (a *Adapter) waitHealthy(ctx context.Context, inst Instance) error {
-	deadline := time.Now().Add(90 * time.Second)
-	var last string
-	for {
-		out, code, err := a.E.Exec(ctx, inst.Container, append(append([]string{}, a.Lock.CLIArgv...), a.Lock.HealthArgv...), nil)
+func instanceLabels(inst Instance) map[string]string {
+	return map[string]string{engine.LabelManaged: "true", engine.LabelApp: inst.Name, engine.LabelRole: "openclaw"}
+}
+
+func hasInstanceLabels(got map[string]string, inst Instance) bool {
+	for k, v := range instanceLabels(inst) {
+		if got[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// Observe checks ownership and sandbox shape before the caller can reuse or
+// remove a named gateway. The returned ID is the observed container, not its alias.
+func (a *Adapter) Observe(ctx context.Context, inst Instance) (*engine.Container, error) {
+	return a.ObserveImage(ctx, inst, a.Image)
+}
+
+// ObserveImage verifies an instance against the caller's recorded image.
+func (a *Adapter) ObserveImage(ctx context.Context, inst Instance, image string) (*engine.Container, error) {
+	c, err := a.E.ContainerState(ctx, inst.Container)
+	if err != nil {
+		return nil, err
+	}
+	if c.ID == "" || c.Name != inst.Container || c.ImageRef != image || !hasInstanceLabels(c.Labels, inst) {
+		return nil, errors.New("OpenClaw container identity could not be verified. The container was preserved.")
+	}
+	violations := engine.Verify(*c, engine.Expect{
+		Networks: []string{inst.Network},
+		Volumes:  []engine.VolumeMount{{Name: inst.Volume, Target: a.Lock.StateTarget}},
+	})
+	if len(violations) != 0 {
+		return nil, errors.New("OpenClaw container has unexpected mounts, networking or isolation. The container was preserved.")
+	}
+	return c, nil
+}
+
+// Ready checks the running gateway over the same internal CLI as startup.
+func (a *Adapter) Ready(ctx context.Context, c *engine.Container) bool {
+	if c == nil || !c.Running {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, code, err := a.E.Exec(ctx, c.ID, append(append([]string{}, a.Lock.CLIArgv...), a.Lock.HealthArgv...), nil)
+	return err == nil && code == 0
+}
+
+// StartupError carries an allowlisted diagnosis. Raw container logs, gateway
+// output and config values never cross this boundary.
+type StartupError struct {
+	Reason string
+	Detail string
+}
+
+func (e *StartupError) Error() string { return e.Reason }
+
+func (a *Adapter) waitHealthy(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	last := "no successful health response"
+	for ctx.Err() == nil {
+		if err := a.runningForHealth(ctx, id); err != nil {
+			return err
+		}
+		probeCtx, cancelProbe := context.WithTimeout(ctx, 8*time.Second)
+		_, code, err := a.E.Exec(probeCtx, id, append(append([]string{}, a.Lock.CLIArgv...), a.Lock.HealthArgv...), nil)
+		cancelProbe()
+		if ctx.Err() != nil {
+			break
+		}
+		if err := a.runningForHealth(ctx, id); err != nil {
+			return err
+		}
 		if err == nil && code == 0 {
 			return nil
 		}
-		last = fmt.Sprintf("exit %d: %s", code, clip(redact.String(string(out)), 300))
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return fmt.Errorf("OpenClaw %s did not become healthy (%s)", inst.Name, last)
-		}
+		last = fmt.Sprintf("gateway health check returned exit %d", code)
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
+	}
+	return &StartupError{
+		Reason: "The installation assistant did not become healthy before setup timed out.",
+		Detail: a.startupDetail(id, last),
+	}
+}
+
+func (a *Adapter) startupDetail(id, diagnosis string) string {
+	return fmt.Sprintf("OpenClaw gateway health · image %s · container %s · %s", a.Image, id, diagnosis)
+}
+
+func (a *Adapter) runningForHealth(ctx context.Context, id string) error {
+	inspectCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	c, err := a.E.ContainerState(inspectCtx, id)
+	if err != nil {
+		return &StartupError{
+			Reason: "AI Trial Lab could not verify that the installation assistant was running.",
+			Detail: a.startupDetail(id, "container could not be inspected"),
+		}
+	}
+	if c.Running {
+		return nil
+	}
+
+	logCtx, cancelLogs := context.WithTimeout(ctx, 4*time.Second)
+	defer cancelLogs()
+	logs, _ := a.E.Logs(logCtx, id, 12)
+	reason := "The installation assistant stopped before it became healthy."
+	diagnosis := "no recognized startup error"
+	switch {
+	case c.OOMKilled:
+		reason = "The installation assistant ran out of memory during startup."
+		diagnosis = "engine reported an out-of-memory kill"
+	case strings.Contains(strings.ToLower(logs), "missing config"):
+		reason = "The installation assistant stopped because its configuration is missing."
+		diagnosis = "OpenClaw reported missing gateway configuration"
+	case strings.Contains(strings.ToLower(logs), "unable to create fallback openclaw temp dir"),
+		strings.Contains(strings.ToLower(logs), "permission denied"):
+		reason = "The installation assistant could not write to its state or temporary directory."
+		diagnosis = "OpenClaw reported a state or temporary directory permission error"
+	}
+	return &StartupError{
+		Reason: reason,
+		Detail: a.startupDetail(id, fmt.Sprintf("container %s · exit %d · %s", c.State, c.ExitCode, diagnosis)),
 	}
 }
 

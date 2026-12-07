@@ -79,3 +79,5 @@ details[data-k] > summary { margin:6px 0; }
 .activity-list li > .progress { flex:1 1 300px; margin:4px 0; }
 .signin a { overflow-wrap:anywhere; }
 @media (max-width:600px) { .activity { flex-basis:100%; } .activity-panel { position:fixed; left:12px; right:12px; top:auto; width:auto; } }
+
+.top [hidden] { display:none; }
