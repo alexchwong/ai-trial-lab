@@ -36,7 +36,9 @@ function claw(step, ...args) {
   return result;
 }
 const archive = "/atl-stage/searxng.tgz";
-claw("plugins install", "plugins", "install", archive, "--force", "--no-enable");
+// The supervisor accepts capabilities only after checking the verified
+// archive declares the reviewed search-only surface.
+claw("plugins install", "plugins", "install", archive, "--force", "--no-enable", "--accept-capabilities");
 const listed = claw("plugins list", "plugins", "list", "--json");
 let inventory;
 try { inventory = JSON.parse(listed.stdout); } catch { fail("plugins list", "unparseable JSON", listed); }
@@ -146,6 +148,7 @@ def main(platform, sha):
         "check": "openclaw_plugin_offline_install",
         "source_commit": sha, "platform": platform, "image": image,
         "plugin": observed["id"], "version": observed["version"], "integrity": expected["integrity"],
+        "accepted_surface": expected["declared_surface"],
         "files": observed["files"],
     }, sort_keys=True))
 

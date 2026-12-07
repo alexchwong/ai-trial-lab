@@ -275,4 +275,11 @@ Capture native baseline evidence before activating the new plugin policy.
 The native installer matrix also attempts the verified npm archive install in
 a separate worker with Docker networking disabled, a read-only root, and
 throwaway state. Its installed file manifest must match the archive bytes.
-This check has not run on the new commit yet.
+On `3d9b80c` it failed on both architectures. The probe now reports the failing
+step with bounded, redacted CLI output, and
+[run 47909498350](https://github.com/alexchwong/ai-trial-lab/actions/runs/47909498350)
+on `c6e6cb7` showed that `plugins install` failed on both: the pinned CLI refuses
+a local archive until its declared capabilities are accepted. The worker now
+passes `--accept-capabilities` only after the artifact check confirms that the
+verified manifest declares exactly `webSearchProviders: searxng` and no other
+capability surface. Networking stays disabled and the artifact stays pinned.

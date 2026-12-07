@@ -36,6 +36,7 @@ OCI_ACCEPT = ", ".join((
     "application/vnd.docker.distribution.manifest.v2+json",
 ))
 LIMIT = 1024 * 1024
+REVIEWED_MANIFEST_KEYS = {"id", "categories", "activation", "uiHints", "contracts", "configGroups", "configSchema"}
 
 
 class ArtifactRedirect(urllib.request.HTTPRedirectHandler):
@@ -127,11 +128,14 @@ def inspect_plugin(data):
     peers = package.get("peerDependencies", {})
     if peers != {"openclaw": f">={VERSION}"} or package.get("peerDependenciesMeta") != {"openclaw": {"optional": True}}:
         raise ValueError("unexpected OpenClaw peer dependency contract")
-    if manifest.get("contracts", {}).get("webSearchProviders") != [PLUGIN_ID]:
-        raise ValueError("unexpected plugin search provider contract")
+    # OpenClaw derives the capability surface an install must accept from this
+    # manifest. Consent is granted only for this reviewed, search-only surface.
+    if set(manifest) - REVIEWED_MANIFEST_KEYS or manifest.get("contracts") != {"webSearchProviders": [PLUGIN_ID]}:
+        raise ValueError("plugin declares capabilities beyond the reviewed search provider")
     return {"name": PLUGIN, "id": PLUGIN_ID, "version": VERSION, "tarball": PLUGIN_URL,
             "integrity": INTEGRITY, "archive_bytes": len(data), "runtime_dependencies": [],
-            "host_peer": peers["openclaw"], "archive_files_sha256": files}
+            "host_peer": peers["openclaw"], "archive_files_sha256": files,
+            "declared_surface": {"contracts": [f"webSearchProviders: {PLUGIN_ID}"]}}
 
 
 def main():
