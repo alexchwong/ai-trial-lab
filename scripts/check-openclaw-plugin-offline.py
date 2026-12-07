@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -15,20 +16,30 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { spawnSync } = require("node:child_process");
-function claw(...args) {
+function fail(step, reason, result) {
+  const tail = s => String(s ?? "").slice(-4096);
+  console.error("ATL_PROBE_FAILURE " + JSON.stringify({
+    step, reason, status: result?.status ?? null, signal: result?.signal ?? null,
+    error: result?.error ? String(result.error.code ?? result.error.name) : null,
+    stderr: tail(result?.stderr), stdout: tail(result?.stdout),
+  }));
+  process.exit(1);
+}
+function claw(step, ...args) {
   const result = spawnSync(process.execPath, ["dist/index.js", ...args], {
     encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 60000
   });
   if (result.status !== 0) {
-    const reason = /ENETUNREACH|EAI_AGAIN|ENOTCACHED/i.test(result.stderr ?? "") ?
-      "registry access required" : "local CLI command failed";
-    throw Error(args.slice(0, 2).join(" ") + ": " + reason);
+    fail(step, /ENETUNREACH|EAI_AGAIN|ENOTCACHED/i.test(result.stderr ?? "") ?
+      "registry access required" : "local CLI command failed", result);
   }
-  return result.stdout;
+  return result;
 }
 const archive = "/atl-stage/searxng.tgz";
-claw("plugins", "install", archive, "--force", "--no-enable");
-const inventory = JSON.parse(claw("plugins", "list", "--json"));
+claw("plugins install", "plugins", "install", archive, "--force", "--no-enable");
+const listed = claw("plugins list", "plugins", "list", "--json");
+let inventory;
+try { inventory = JSON.parse(listed.stdout); } catch { fail("plugins list", "unparseable JSON", listed); }
 const matching = inventory.plugins.filter(p => p.id === "searxng" && p.version === "2026.12.4");
 const state = fs.realpathSync(process.env.OPENCLAW_STATE_DIR) + path.sep;
 const installed = matching.map(p => p.rootDir).filter(p => typeof p === "string")
@@ -52,6 +63,48 @@ function inspect(root, rel = "") {
 inspect(installed[0]);
 console.log(JSON.stringify({id: "searxng", version: "2026.12.4", files}));
 """
+
+
+REPORT_LINES = 30
+REPORT_CHARS = 2000
+SECRET_PATTERNS = (
+    (re.compile(r"(?i)\b(bearer|basic)\s+[^\s\"',;]+"), r"\1 [REDACTED]"),
+    (re.compile(r"(?i)(authorization|token|secret|password|passwd|api[_-]?key|cookie)"
+                r"(\"?\s*[:=]\s*\"?|\s+)[^\s\"',;]+"), r"\1\2[REDACTED]"),
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"\b(?:sk|ghp|gho|ghs|github_pat|xox[a-z])[-_][A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"(?i)\b[0-9a-f]{32,}\b|[A-Za-z0-9+/_-]{40,}={0,2}"), "[REDACTED]"),
+)
+CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def redact(text):
+    """Bound and redact CLI output: last lines only, no escapes, no secret-like values."""
+    text = CONTROL.sub("", text or "")
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()][-REPORT_LINES:]
+    return "\n".join(lines)[-REPORT_CHARS:]
+
+
+def failure_report(stderr):
+    """Identify the failed worker step and keep a bounded, redacted copy of its output."""
+    for line in reversed((stderr or "").splitlines()):
+        if line.startswith("ATL_PROBE_FAILURE "):
+            try:
+                detail = json.loads(line[len("ATL_PROBE_FAILURE "):])
+            except ValueError:
+                break
+            return {
+                "step": str(detail.get("step"))[:40], "reason": str(detail.get("reason"))[:80],
+                "cli_exit": detail.get("status"), "cli_signal": detail.get("signal"),
+                "spawn_error": detail.get("error"),
+                "stderr_tail": redact(detail.get("stderr")), "stdout_tail": redact(detail.get("stdout")),
+            }
+    known = ("expected one state-owned SearXNG installation", "installed plugin exceeds reviewed file limits")
+    reason = next((m for m in known if m in (stderr or "")), "container or pinned CLI failed")
+    step = "manifest" if reason in known else "container"
+    return {"step": step, "reason": reason, "stderr_tail": redact(stderr)}
 
 
 def main(platform, sha):
@@ -78,11 +131,12 @@ def main(platform, sha):
             "--entrypoint=node", image, "-e", WORKER,
         ], env=env, capture_output=True, text=True, timeout=165)
     if result.returncode:
-        category = next((message for message in (
-            "registry access required", "local CLI command failed",
-            "expected one state-owned SearXNG installation", "installed plugin exceeds reviewed file limits",
-        ) if message in result.stderr), "container or pinned CLI failed")
-        raise RuntimeError(f"offline plugin probe failed (exit {result.returncode}): {category}")
+        report = failure_report(result.stderr)
+        print(json.dumps({"check": "openclaw_plugin_offline_install", "source_commit": sha,
+                          "platform": platform, "outcome": "failed", **report}, sort_keys=True),
+              file=sys.stderr)
+        raise RuntimeError(
+            f"offline plugin probe failed (exit {result.returncode}): {report['step']}: {report['reason']}")
     observed = json.loads(result.stdout)
     if (observed["id"], observed["version"], observed["files"]) != (
         expected["id"], expected["version"], expected["archive_files_sha256"]
