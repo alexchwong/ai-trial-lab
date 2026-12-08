@@ -163,22 +163,28 @@ s.setTimeout(2500, () => { s.destroy(); process.exit(3); });
 	}
 
 	l.probe = l.Eng.Probe(ctx)
+	browserStage := "resolve the browser image"
+	defer func() {
+		if t.Failed() && os.Getenv("GITHUB_ACTIONS") == "true" {
+			fmt.Printf("::error title=P1-04 isolated browser::Failed to %s. See the native test output.\n", browserStage)
+		}
+	}()
 	plan, err := l.PlanDisplay(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	browserStage = "pull the approved browser digest"
 	if _, err := l.ApproveDisplay(ctx, plan.Digest, !plan.LockQualified); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("isolated browser artifact %s@%s (lock qualified=%t)", plan.Reference, plan.Digest, plan.LockQualified)
 	defer l.Eng.RemoveVolume(context.Background(), "atl_"+app+"_browser")
+	browserStage = "launch the approved browser under the production isolation policy"
 	if _, err := l.openDisplay(ctx, app, "native-private-search", man, rt); err != nil {
-		if os.Getenv("GITHUB_ACTIONS") == "true" {
-			fmt.Println("::error title=P1-04 isolated browser::The approved browser failed to launch under the production isolation policy.")
-		}
 		t.Fatal(err)
 	}
 	defer l.CloseDisplays(app)
+	browserStage = "verify the running browser's network and probe the private app and search targets"
 	browser := state(sandbox.ContainerName(app, "display"))
 	if !slices.Equal(browser.Networks, []string{network}) || !browser.ReadonlyRootfs || len(browser.Ports) != 0 {
 		t.Fatal("unexpected isolated browser boundary")

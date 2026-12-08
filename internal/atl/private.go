@@ -115,7 +115,9 @@ func (l *Lab) PlanDisplay(ctx context.Context) (*DisplayPlan, error) {
 		return nil, err
 	}
 	arch := l.Probe().Arch
-	ref, err := registry.Parse(lk.Image.Repository + ":" + lk.Image.Tag)
+	// Docker Hub accepts docker.io in image names, while its Distribution API
+	// is served at registry-1.docker.io. The parser uses that host for short names.
+	ref, err := registry.Parse(strings.TrimPrefix(lk.Image.Repository, "docker.io/") + ":" + lk.Image.Tag)
 	if err != nil {
 		return nil, err
 	}
