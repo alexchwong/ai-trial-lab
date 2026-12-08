@@ -557,6 +557,19 @@ func (l *Lab) routes(mux *http.ServeMux) {
 				if !c.Verified {
 					return nil, &apiError{Code: "uncapped", Reason: routes.ErrUncapped.Error(), HTTP: 403}
 				}
+				stage(ctx, "waiting for the installation assistant before replacing its key")
+				unlock := l.Ops.LockInstaller()
+				defer unlock()
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				current, err := l.Routes.Get(rt.ID)
+				if err != nil {
+					return nil, err
+				}
+				if current.Enabled != rt.Enabled || current.SecretName != rt.SecretName {
+					return nil, &apiError{Code: "route_changed", Reason: "The route changed while this key was being checked. Review the route and try again.", HTTP: 409}
+				}
 				stage(ctx, "storing the key")
 				if err := l.Secrets.Set(rt.SecretName, strings.TrimSpace(b.Key)); err != nil {
 					return nil, err

@@ -3,7 +3,9 @@ package installer
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +19,7 @@ var discoveryTurnJS string
 // DiscoveryTurn uses the pinned CLI's transient headless mode with ambient
 // route authentication and a deny-all tool policy. Search is a separate fixed
 // gateway action. The caller holds the ordinary installer lock.
-func (a *Adapter) DiscoveryTurn(ctx context.Context, containerID, model, prompt string) (*TurnResult, error) {
+func (a *Adapter) DiscoveryTurn(ctx context.Context, containerID, model, prompt string, envOnly bool) (*TurnResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -26,6 +28,9 @@ func (a *Adapter) DiscoveryTurn(ctx context.Context, containerID, model, prompt 
 	argv = append(argv, "agent", "exec", "--message-file", "-", "--cwd", "/tmp", "--json", "--model", model,
 		"--code-mode", "direct", "--timeout", "75", "--config-override",
 		`{"tools":{"allow":[],"alsoAllow":[],"deny":["*"]},"agents":{"defaults":{"model":{"fallbacks":[]}}}}`)
+	if envOnly {
+		argv = append(argv, "--auth-env-only")
+	}
 	type turn struct {
 		output []byte
 		code   int
@@ -83,4 +88,19 @@ func parseDiscoveryOutput(output []byte) (*TurnResult, error) {
 		return nil, errors.New("the discovery model returned no accepted final result")
 	}
 	return &TurnResult{Text: envelope.Final}, nil
+}
+
+// CheckDiscoveryCredential compares the key injected into the installer
+// against the key whose provider cap will be read. Neither key nor digest is
+// placed in argv, stdout or diagnostics.
+func (a *Adapter) CheckDiscoveryCredential(ctx context.Context, containerID, key string) error {
+	const verify = `const fs=require("node:fs"), hash=require("node:crypto").createHash;
+const key=process.env.OPENROUTER_API_KEY;
+process.exit(key && hash("sha256").update(key).digest("hex")===fs.readFileSync(0,"utf8")?0:1);`
+	digest := sha256.Sum256([]byte(key))
+	_, code, err := a.E.Exec(ctx, containerID, []string{"node", "-e", verify}, []byte(hex.EncodeToString(digest[:])))
+	if err != nil || code != 0 {
+		return errors.New("the installed OpenRouter key could not be matched")
+	}
+	return nil
 }

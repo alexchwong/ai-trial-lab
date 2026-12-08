@@ -110,6 +110,8 @@ existing route and cap checks and the supervisor's bounded, non-redirecting
 public fetcher. The model ranks already observed search results through
 OpenClaw's one-shot agent command with a deny-all tool override and temporary
 state. A bounded supervisor wrapper signals and drains that command on Stop.
+Paid discovery matches the injected key to the key whose cap is checked.
+Key replacement is serialized with installer work.
 Results are held in the owner session until selected. Discovery does not
 create an install operation. The activity tracks request cancellation.
 Bundled logos are local raster assets with provenance. Candidate URLs are

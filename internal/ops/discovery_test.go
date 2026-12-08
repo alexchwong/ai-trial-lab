@@ -3,6 +3,7 @@ package ops
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,5 +139,21 @@ func TestDiscoveryAdmissionDoesNotRunTurnsOrCreateOperations(t *testing.T) {
 	rows, err := h.m.S.DB.Query("SELECT id FROM operation")
 	if err != nil || len(rows) != 0 || h.turns != 0 {
 		t.Fatalf("rejected discovery had effects: %d operations, %d turns, %v", len(rows), h.turns, err)
+	}
+}
+
+func TestDiscoveryCorrectionRetainsOriginalEvidence(t *testing.T) {
+	const original = "Public request for a local app. Observed source: https://github.com/example/tool"
+	var messages []string
+	reply, err := resolveDiscoveryReply(original, func(message string) (string, error) {
+		messages = append(messages, message)
+		if len(messages) == 1 {
+			return "broken response", nil
+		}
+		return `{"schema":"atl.discovery/1","candidates":[]}`, nil
+	})
+	if err != nil || reply.Schema != "atl.discovery/1" || len(messages) != 2 ||
+		messages[0] != original || !strings.HasPrefix(messages[1], original+"\n") {
+		t.Fatalf("correction lost its original context: %+v, %v", messages, err)
 	}
 }
