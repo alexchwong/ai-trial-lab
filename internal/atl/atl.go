@@ -351,6 +351,14 @@ func (l *Lab) Startup(ctx context.Context) []string {
 			}
 			return append(notes, "lab marker finalisation requires review")
 		}
+		if active, err := l.S.ActiveMaintenance(); err == nil && active.Action == "reconnect_lab" {
+			if err := ownership.ObserveInterruptedReconnect(ctx, l.engineAuthority, l.S, active); err != nil {
+				l.shutdown.mu.Lock()
+				l.shutdown.maintenance = active.ID
+				l.shutdown.mu.Unlock()
+				return append(notes, "previous engine reconnect still requires exact observation")
+			}
+		}
 		if _, err := ownership.ActivateWithLegacy(ctx, l.engineAuthority, l.S, l.buildIdentity, l.observeLegacyMigration); err != nil {
 			return append(notes, "lifecycle ownership requires reconciliation before runtime effects")
 		}

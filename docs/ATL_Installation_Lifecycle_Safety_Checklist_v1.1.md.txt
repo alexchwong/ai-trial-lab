@@ -247,6 +247,13 @@ Based on `0b99276b1cbfbcfc3fa9d31d2ef0c75bb1cd8b26`. The package disposition rem
 | A25–A27 | Partial | The offline cleanup fixture retires the exact references of an observed removed container before deleting its confirmed attached data volume. A failure after marker removal was reconciled by observing absence and committing the saved result without repeating the removal. Activation switches the current helper's reference only after verifying the new image, and exact content-named owned helpers are eligible for cleanup when their last active references end. Real interrupted whole-lab cleanup, remaining-target retry and ten-cycle native evidence remain open. |
 | A31 | Partial | Both hosted `540be15` jobs passed the isolated v2 exact-package qualification. The local amd64 qualification archive also passed with manifest SHA-256 `e805a52b116080f906bf1a349d1e33e28caa0c41d79dcd26ce2f2f98291efa51`. The test checks wrong-root and stale challenge refusal, preserves schema 2 until a verified approval is applied, records the exact sidecar, and excludes the older binary. Independent audit, populated snapshot recovery cases and owner rollout remain open. |
 
+### Interrupted reconnect and native build-change qualification
+
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A02–A05, A31 | Partial | The interrupted reconnect fixture fails the final store commit after exact marker creation. Restart observes the approved marker and resource inventory and finalizes the same attempt without a second creation. An unexplained ATL-pattern network blocks finalization. A closed exact v2 snapshot with matching approval and sidecar can recover its original marker. Missing-marker recovery refuses before opening the metadata for writes when the private creation intent survives. |
+| A26–A27 | Pending run | Native Linux CI now builds three fully verified disposable candidate archives with distinct packaged helper contents. The harness keeps the lab root and claim across ten changes and checks the recorded snapshot, identity sidecar, owner-file contents, foreign volume and legacy alias while measuring the remaining image references. Its interruption stage kills the supervisor after the daemon removes the single confirmed reference and verifies the old receipt after reopening. |
+
 ### A28 source call-site census
 
 | Engine effect | Linux/shared call paths and disposition |

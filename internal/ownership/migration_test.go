@@ -146,4 +146,39 @@ func TestMigrationApprovalBindsExactPackageEngineRootAndSnapshot(t *testing.T) {
 	if again, err := ActivateApprovedClaim(ctx, e, upgraded, candidate); err != nil || again != claim || runner.creates != 1 {
 		t.Fatalf("reopening repeated claim creation: %+v %v", again, err)
 	}
+	if err := upgraded.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := os.ReadFile(preview.Snapshot.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copySnapshot := func() {
+		t.Helper()
+		copyPath := filepath.Join(root, "restored.db")
+		if err := os.WriteFile(copyPath, snapshot, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(copyPath, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copySnapshot()
+	marker := runner.marker
+	runner.marker = nil
+	if _, err := OpenApprovedMigration(ctx, e, path, candidate); !errors.Is(err, ErrMigrationApproval) {
+		t.Fatalf("restored snapshot was admitted on the engine without its marker: %v", err)
+	}
+	if version, err := store.MetadataSchema(path); err != nil || version != 2 {
+		t.Fatalf("unverified recovery changed the v2 snapshot: schema %d, %v", version, err)
+	}
+	runner.marker = marker
+	restored, err := OpenApprovedMigration(ctx, e, path, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if again, err := ActivateApprovedClaim(ctx, e, restored, candidate); err != nil || again != claim || runner.creates != 1 {
+		t.Fatalf("the exact restored snapshot did not recover its claim: %+v %v", again, err)
+	}
 }

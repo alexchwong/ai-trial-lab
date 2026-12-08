@@ -70,42 +70,8 @@ func observeReconnect(ctx context.Context, e engine.Engine, s *store.Store) (Rec
 	if !missingMarker {
 		p.MarkerCreated = marker.CreatedAt
 	}
-	objects, err := s.OwnedObjects(identity.LabID)
+	present, absent, corroborates, err := observeReconnectObjects(ctx, e, s, &p)
 	if err != nil {
-		return p, err
-	}
-	known := map[string]map[string]bool{"container": {}, "network": {}, "volume": {}, "image_ref": {}}
-	present, absent, corroborates := 0, 0, false
-	for _, object := range objects {
-		if object.Kind == "local_path" {
-			continue
-		}
-		if object.EngineID != identity.EngineID || object.State == "planned" || object.State == "removing" || object.State == "unresolved" || object.Identity == "" {
-			return p, fmt.Errorf("%w: recorded %s %s requires reconciliation", ErrReconnectEvidence, object.Kind, object.Locator)
-		}
-		state, err := observeEngineObject(ctx, e, object)
-		p.Objects = append(p.Objects, ReconnectObservation{ID: object.ID, Kind: object.Kind, Locator: object.Locator,
-			Identity: object.Identity, State: state, Revision: object.Revision})
-		if err != nil || object.State == "absent" && state == "present" {
-			return p, fmt.Errorf("%w: recorded %s %s could not be verified", ErrReconnectEvidence, object.Kind, object.Locator)
-		}
-		if state == "absent" {
-			if object.State != "absent" {
-				absent++
-			}
-			continue
-		}
-		present++
-		key := object.Locator
-		if object.Kind == "container" || object.Kind == "network" {
-			key = object.Identity
-			if object.Creation != "" && (object.Provenance == "created" || object.Provenance == "legacy_verified") {
-				corroborates = true
-			}
-		}
-		known[object.Kind][key] = true
-	}
-	if err := detectUnknownObjects(ctx, e, known); err != nil {
 		return p, err
 	}
 	if latest, err := e.ID(ctx); err != nil || latest != selected {
@@ -128,6 +94,43 @@ func observeReconnect(ctx context.Context, e engine.Engine, s *store.Store) (Rec
 		return p, ErrReconnectEvidence
 	}
 	return p, nil
+}
+
+func observeReconnectObjects(ctx context.Context, e engine.Engine, s *store.Store, p *ReconnectPreview) (present, absent int, corroborates bool, err error) {
+	objects, err := s.OwnedObjects(p.LabID)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	known := map[string]map[string]bool{"container": {}, "network": {}, "volume": {}, "image_ref": {}}
+	for _, object := range objects {
+		// Historical generations have no ownership over a reused locator.
+		if object.Kind == "local_path" || object.State == "absent" {
+			continue
+		}
+		if object.EngineID != p.PreviousEngine || object.State == "planned" || object.State == "removing" || object.State == "unresolved" || object.Identity == "" {
+			return 0, 0, false, fmt.Errorf("%w: recorded %s %s requires reconciliation", ErrReconnectEvidence, object.Kind, object.Locator)
+		}
+		state, err := observeEngineObject(ctx, e, object)
+		p.Objects = append(p.Objects, ReconnectObservation{ID: object.ID, Kind: object.Kind, Locator: object.Locator,
+			Identity: object.Identity, State: state, Revision: object.Revision})
+		if err != nil {
+			return 0, 0, false, fmt.Errorf("%w: recorded %s %s could not be verified", ErrReconnectEvidence, object.Kind, object.Locator)
+		}
+		if state == "absent" {
+			absent++
+			continue
+		}
+		present++
+		key := object.Locator
+		if object.Kind == "container" || object.Kind == "network" {
+			key = object.Identity
+			if object.Creation != "" && (object.Provenance == "created" || object.Provenance == "legacy_verified") {
+				corroborates = true
+			}
+		}
+		known[object.Kind][key] = true
+	}
+	return present, absent, corroborates, detectUnknownObjects(ctx, e, known)
 }
 
 func observeEngineObject(ctx context.Context, e engine.Engine, o store.OwnedObject) (string, error) {
@@ -290,6 +293,53 @@ func ConfirmReconnect(ctx context.Context, e engine.Engine, s *store.Store, id, 
 	if err != nil {
 		return store.Maintenance{}, err
 	}
+	return finishReconnect(s, id, root, next, observed, marker, rev+1, body)
+}
+
+// ObserveInterruptedReconnect can only complete a previously confirmed effect
+// backed by an already-present marker. It never reissues marker creation.
+func ObserveInterruptedReconnect(ctx context.Context, e engine.Engine, s *store.Store, m store.Maintenance) error {
+	var approved ReconnectPreview
+	if m.Action != "reconnect_lab" || m.State != store.MaintenanceRunning || json.Unmarshal(m.Preview, &approved) != nil {
+		return ErrReconnectEvidence
+	}
+	root, err := canonicalRoot(s.DB.Path())
+	if err != nil {
+		return err
+	}
+	identity, err := readIdentity(root, s.DB.Path(), "")
+	if err != nil || identity.LabID != approved.LabID {
+		return ErrReconnectEvidence
+	}
+	previous, next := identity, identity
+	previous.EngineID, next.EngineID = approved.PreviousEngine, approved.ObservedEngine
+	if identity != previous && identity != next {
+		return ErrReconnectEvidence
+	}
+	raw, rev, err := s.GetSetting(bindingKey)
+	var saved binding
+	if err != nil || json.Unmarshal([]byte(raw), &saved) != nil || saved.State != "rebind_intent" ||
+		saved.MaintenanceID != m.ID || saved.IdentityDigest != identityDigest(previous) || saved.PendingIdentityDigest != identityDigest(next) {
+		return ErrReconnectEvidence
+	}
+	effect, err := s.DB.QueryRow(`SELECT name,identity,state FROM lifecycle_effect WHERE maintenance_id=? AND seq=0 AND effect='reconnect'`, m.ID)
+	if err != nil || effect.Str("name") != engine.LabOwnerVolume || effect.Str("identity") != saved.IdentityDigest || effect.Str("state") != "intent" {
+		return ErrReconnectEvidence
+	}
+	observed := approved
+	observed.Objects = nil
+	if _, _, _, err := observeReconnectObjects(ctx, e, s, &observed); err != nil || !slices.Equal(approved.Objects, observed.Objects) {
+		return errors.Join(ErrReconnectEvidence, err)
+	}
+	marker, err := verifyMarker(ctx, e, next)
+	if err != nil || approved.Action == "rebind_matching_claim" && marker.CreatedAt != approved.MarkerCreated {
+		return errors.Join(ErrReconnectEvidence, err)
+	}
+	_, err = finishReconnect(s, m.ID, root, next, approved, marker, rev, m.Preview)
+	return err
+}
+
+func finishReconnect(s *store.Store, id, root string, next sidecar, observed ReconnectPreview, marker engine.VolumeInfo, bindingRevision int64, body []byte) (store.Maintenance, error) {
 	if err := publishPrivateRecord(root, identityFile, next, true); err != nil {
 		return store.Maintenance{}, err
 	}
@@ -305,7 +355,7 @@ func ConfirmReconnect(ctx context.Context, e engine.Engine, s *store.Store, id, 
 	if err != nil {
 		return store.Maintenance{}, err
 	}
-	if err := s.FinishEngineReconnect(id, next.LabID, original.EngineID, next.EngineID, string(established), rev+1, objects, body); err != nil {
+	if err := s.FinishEngineReconnect(id, next.LabID, observed.PreviousEngine, next.EngineID, string(established), bindingRevision, objects, body); err != nil {
 		return store.Maintenance{}, err
 	}
 	return s.Maintenance(id)

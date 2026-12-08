@@ -2,9 +2,11 @@
 """Exercise an exact native Linux lifecycle candidate with isolated v2 metadata."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -12,6 +14,13 @@ import time
 import zipfile
 
 from atl_test_engine import preflight
+
+spec = importlib.util.spec_from_file_location("installed_fixture", Path(__file__).with_name("check-installed-shutdown.py"))
+installed = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(installed)
+
+MAINTENANCE = "/api/v1/maintenance/lab"
+LEGACY_ALIAS = "atl/helper:legacy-qualification"
 
 
 def extract(archive, folder, disposition):
@@ -65,23 +74,164 @@ def claim_absent(env):
     return p.returncode != 0 and "no such volume" in p.stderr.lower()
 
 
+def owner_request(url, headers, method, path, expected, body=None, key=None):
+    if key:
+        headers = {**headers, "Idempotency-Key": key}
+    status, _, data = installed.request(url, method, path, headers,
+                                        None if body is None else json.dumps(body), timeout=25)
+    assert status == expected, f"{path}: expected HTTP {expected}, got {status} ({data[:400]!r})"
+    return json.loads(data)
+
+
+def await_file(marker, child):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and child.poll() is None:
+        if marker.exists():
+            return
+        time.sleep(0.1)
+    raise RuntimeError("Docker removal did not reach the interruption boundary")
+
+
+def hold_removal(root, env, exact_ref):
+    bindir = root / "interruption-bin"
+    bindir.mkdir()
+    marker = bindir / "image-removed"
+    wrapper = bindir / "docker"
+    wrapper.write_text('''#!/bin/sh
+if [ "$#" = 4 ] && [ "$1" = image ] && [ "$2" = rm ] && [ "$3" = --no-prune ] && [ "$4" = "$ATL_FIXTURE_REMOVED_REF" ]; then
+    "$ATL_FIXTURE_REAL_DOCKER" "$@" || exit "$?"
+    touch "$ATL_FIXTURE_REMOVE_MARKER"
+    exec sleep 15
+fi
+exec "$ATL_FIXTURE_REAL_DOCKER" "$@"
+''', encoding="utf-8")
+    wrapper.chmod(0o700)
+    real_docker = shutil.which("docker", path=env["PATH"])
+    assert real_docker, "Docker unavailable for removal interruption"
+    return {**env, "PATH": str(bindir) + os.pathsep + env["PATH"],
+            "ATL_FIXTURE_REAL_DOCKER": real_docker, "ATL_FIXTURE_REMOVED_REF": exact_ref,
+            "ATL_FIXTURE_REMOVE_MARKER": str(marker)}, marker
+
+
+def digest_file(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def helper_ref(manifest):
+    digest = manifest["files"]["ailab-helper-" + manifest["target"]]
+    return f"atl/helper:{manifest['version']}-{digest[:16]}", digest
+
+
+def volume_identity(env, name):
+    return hashlib.sha256(installed.docker(env, "volume", "inspect", name).encode()).hexdigest()
+
+
+def verify_cache(url, headers, attempt, interrupted):
+    path = MAINTENANCE + "/status/" + attempt
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        response = owner_request(url, headers, "GET", path, 200)
+        if response["state"] != "running":
+            assert response["state"] == "succeeded", response
+            result, = response["result"]
+            assert result["outcome"] == "absent", response
+            if interrupted:
+                assert result["reason"] == "observed absent after interruption", response
+            return
+        time.sleep(0.2)
+    raise RuntimeError("cache cleanup did not finish")
+
+
+def check_build_cycles(root, env, candidates, preview):
+    claim = volume_identity(env, "atl_lab_owner")
+    snapshot = Path(preview["snapshot"]["path"])
+    sidecar = Path(preview["identity_path"])
+    snapshot_digest, sidecar_digest = digest_file(snapshot), digest_file(sidecar)
+    retained = Path(env["AILAB_HOME"]) / "data" / "folders" / "qualification-retained.txt"
+    retained.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    retained.write_text("Retained owner data for Linux build changes.\n", encoding="utf-8")
+    retained_digest = digest_file(retained)
+    run = env["ATL_TEST_RUN_ID"]
+    foreign = installed.docker(env, "volume", "create", "--label", f"atl.fixture.run={run}",
+                               f"qualification-sentinel-{run[:16]}")
+    foreign_identity = volume_identity(env, foreign)
+    previous, _ = helper_ref(candidates[0][1])
+    installed.docker(env, "image", "tag", previous, LEGACY_ALIAS)
+    legacy_identity = installed.docker(env, "image", "inspect", "--format", "{{.Id}}", LEGACY_ALIAS)
+    preflight(env, "checkpoint")
+
+    for cycle in range(1, 11):
+        binary, manifest = candidates[cycle % len(candidates)]
+        current, helper_digest = helper_ref(manifest)
+        launch_env, marker = (hold_removal(root, env, previous) if cycle == 2 else (env, None))
+        with (root / f"cycle-{cycle}.log").open("w") as log:
+            child = subprocess.Popen([binary, "supervise"], env=launch_env, stdout=log, stderr=log)
+            try:
+                url = installed.wait_for_supervisor(binary, launch_env, child)
+                headers = installed.owner_session(url)
+                observed = installed.docker(env, "image", "inspect", "--format",
+                                            '{{index .Config.Labels "atl.helper.sha256"}}', current)
+                assert observed == helper_digest
+                plan = owner_request(url, headers, "POST", MAINTENANCE + "/cleanup_unused/preview", 200, {})
+                targets = [entry["Locator"] for entry in plan["preview"]]
+                assert targets == [previous], targets
+                approved = owner_request(url, headers, "POST", MAINTENANCE + "/cleanup_unused/confirm", 202,
+                                         {"id": plan["id"], "digest": plan["digest"]}, f"cache-cycle-{cycle}")
+                if marker is not None:
+                    await_file(marker, child)
+                    child.kill()
+                    child.wait(timeout=15)
+                    preflight(env, "checkpoint")
+                    child = subprocess.Popen([binary, "supervise"], env=env, stdout=log, stderr=log)
+                    url = installed.wait_for_supervisor(binary, env, child)
+                    headers = installed.owner_session(url)
+                verify_cache(url, headers, approved["id"], marker is not None)
+                image_lines = installed.docker(env, "image", "ls", "--format",
+                                               "{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}", "atl/helper").splitlines()
+                assert {line.split()[0] for line in image_lines} == {current, LEGACY_ALIAS}, image_lines
+                assert installed.docker(env, "image", "inspect", "--format", "{{.Id}}", LEGACY_ALIAS) == legacy_identity
+                assert volume_identity(env, foreign) == foreign_identity
+                assert volume_identity(env, "atl_lab_owner") == claim
+                assert digest_file(snapshot) == snapshot_digest and digest_file(sidecar) == sidecar_digest
+                assert digest_file(retained) == retained_digest
+                owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, f"quit-cycle-{cycle}")
+                assert child.wait(timeout=50) == 0, "packaged Quit failed"
+                require(command(binary, env, "running-identity"), False)
+                preflight(env, "checkpoint")
+                print(f"PASS A26 {manifest['target']} cycle {cycle}/10 helper {helper_digest}: {', '.join(sorted(image_lines))}", flush=True)
+                if marker is not None:
+                    print("PASS A27 cache removal interrupted after daemon deletion: old receipt observed absent on restart", flush=True)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=65)
+        previous = current
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("test_only", type=Path)
     ap.add_argument("candidate", type=Path)
+    ap.add_argument("--variant", type=Path, action="append", default=[])
     args = ap.parse_args()
     action = "resume" if os.environ.get("ATL_TEST_RESUME") == "1" else "begin"
     parent = preflight(os.environ, action)
-    with tempfile.TemporaryDirectory(prefix="qualification-", dir=parent) as directory:
-        root = Path(directory)
+    root = Path(tempfile.mkdtemp(prefix="qualification-", dir=parent))
+    try:
         lab = root / "lab"
         lab.mkdir(mode=0o700)
         env = dict(os.environ, AILAB_HOME=str(lab))
         preflight(env, "resume")
         old, original = extract(args.test_only, root / "old", "safety_test_only")
         candidate, new = extract(args.candidate, root / "new", "safety_rollout_candidate")
-        assert original["source"]["commit"] == new["source"]["commit"]
-        assert original["target"] == new["target"]
+        candidates = [(candidate, new)]
+        for index, archive in enumerate(args.variant, 2):
+            candidates.append(extract(archive, root / f"variant-{index}", "safety_rollout_candidate"))
+        if args.variant:
+            assert len({helper_ref(manifest) for _, manifest in candidates}) == len(candidates) == 3
+        for _, manifest in candidates:
+            assert original["source"]["commit"] == manifest["source"]["commit"]
+            assert original["target"] == manifest["target"]
         db = lab / "config" / "atl.db"
         offline = dict(env, DOCKER_HOST="unix://" + str(root / "unavailable.sock"))
         try:
@@ -106,8 +256,12 @@ def main():
             require(command(old, env, "supervise"), False)
             verify_supervisor(candidate, env, lambda: schema(db) == 3 and not claim_absent(env))
             print(f"PASS A31 {new['target']} {new['source']['commit']} {preview['build']['manifest_sha256']}: exact v2 snapshot and approved claim survived reopen")
+            if args.variant:
+                check_build_cycles(root, env, candidates, preview)
         finally:
             preflight(env, "checkpoint")
+    finally:
+        print(f"Disposable qualification fixture retained at {root}", flush=True)
 
 
 if __name__ == "__main__":

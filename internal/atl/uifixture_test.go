@@ -248,8 +248,6 @@ func seedLab(t *testing.T, l *Lab, fe *testutil.FakeEngine, base string) {
 	img := "ghcr.io/openclaw/openclaw@" + fxDigest
 	fe.Images[img] = "sha256:openclaw"
 	l.OC.Image = img
-	rec, _ := json.Marshal(BootRecord{Image: img, Digest: fxDigest, Version: "fixture", At: "2026-12-07T00:00:00Z"})
-	l.S.SetSetting("bootstrap", string(rec), -1)
 
 	rm := l.Routes
 	gpt, _ := rm.Create(routes.ChatGPT, "ChatGPT", "gpt-5", "")
@@ -317,6 +315,10 @@ func seedLab(t *testing.T, l *Lab, fe *testutil.FakeEngine, base string) {
 		return "", 0
 	}
 	if err := l.OC.Ensure(context.Background(), installer.InstanceFor(installer.Installer), nil, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := json.Marshal(BootRecord{Image: img, Digest: fxDigest, Version: "fixture", At: "2026-12-07T00:00:00Z"})
+	if err := l.S.SetSetting("bootstrap", string(rec), -1); err != nil {
 		t.Fatal(err)
 	}
 	fe.RunOnce = func(network string, argv []string) (string, int) {

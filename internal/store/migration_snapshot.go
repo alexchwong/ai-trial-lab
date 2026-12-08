@@ -77,6 +77,18 @@ func inspectMigrationSnapshot(path string, publish bool) (MigrationSnapshot, err
 	if current != legacySchemaVersion {
 		return MigrationSnapshot{}, fmt.Errorf("migration preview requires schema %d metadata, observed schema %d", legacySchemaVersion, current)
 	}
+	target := V2SnapshotPath(path)
+	previous, priorErr := MetadataSnapshotDigest(target)
+	// A closed, byte-for-byte restoration is already the approved snapshot.
+	// VACUUM can otherwise change SQLite header fields on a second copy.
+	if priorErr == nil {
+		wal, walErr := os.Lstat(path + "-wal")
+		if errors.Is(walErr, os.ErrNotExist) || walErr == nil && wal.Mode().IsRegular() && wal.Size() == 0 {
+			if exact, err := MetadataSnapshotDigest(path); err == nil && exact == previous {
+				return MigrationSnapshot{Schema: current, Path: target, Digest: previous}, nil
+			}
+		}
+	}
 	parent := filepath.Dir(path)
 	stage, err := os.MkdirTemp(parent, ".migration-preview-")
 	if err != nil {
@@ -91,8 +103,7 @@ func inspectMigrationSnapshot(path string, publish bool) (MigrationSnapshot, err
 	if err != nil {
 		return MigrationSnapshot{}, err
 	}
-	target := V2SnapshotPath(path)
-	previous, err := MetadataSnapshotDigest(target)
+	previous, err = MetadataSnapshotDigest(target)
 	if err == nil && previous != observed {
 		return MigrationSnapshot{}, errors.New("the current metadata differs from the preserved migration snapshot")
 	}

@@ -139,3 +139,44 @@ func TestReconnectRefusesChangedInventoryBeforeAnyEngineEffect(t *testing.T) {
 		t.Fatalf("foreign ATL resource did not block a new preview: %v", err)
 	}
 }
+
+func TestReconnectAfterMarkerCreationObservesWithoutReplaying(t *testing.T) {
+	ctx := t.Context()
+	s := claimStore(t)
+	d := &reconnectTestDaemon{testDaemon: &testDaemon{id: "original"}}
+	e := engine.Engine{R: d}
+	claim, err := AcquireFresh(ctx, e, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.id, d.marker = "reset", nil
+	m, _, err := PreviewReconnect(ctx, e, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.DB.Exec(`CREATE TRIGGER cut_reconnect_receipt BEFORE UPDATE ON maintenance
+WHEN NEW.action='reconnect_lab' AND NEW.state='succeeded' BEGIN SELECT RAISE(ABORT,'lost receipt'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfirmReconnect(ctx, e, s, m.ID, m.Digest, "reset", true); err == nil || d.creates != 2 {
+		t.Fatalf("wanted an interrupted observed marker creation: %v, creates=%d", err, d.creates)
+	}
+	if _, _, err := s.DB.Exec(`DROP TRIGGER cut_reconnect_receipt`); err != nil {
+		t.Fatal(err)
+	}
+	m, err = s.Maintenance(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.foreign = true
+	if err := ObserveInterruptedReconnect(ctx, e, s, m); !errors.Is(err, ErrReconnectEvidence) || d.creates != 2 {
+		t.Fatalf("interruption accepted unexplained objects: %v", err)
+	}
+	d.foreign = false
+	if err := ObserveInterruptedReconnect(ctx, e, s, m); err != nil || d.creates != 2 {
+		t.Fatalf("observation failed or recreated the claim: %v, creates=%d", err, d.creates)
+	}
+	if current, err := VerifyEstablished(ctx, e, s); err != nil || current.LabID != claim.LabID || current.EngineID != d.id {
+		t.Fatalf("expected original lab on verified selected engine: %+v %v", current, err)
+	}
+}

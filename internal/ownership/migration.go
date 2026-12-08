@@ -20,6 +20,7 @@ import (
 
 const migrationPreviewFile = "lifecycle-migration-preview.json"
 const migrationApprovalFile = "lifecycle-migration-approval.json"
+const migrationClaimIntentFile = "lifecycle-migration-claim.json"
 
 var migrationDigestPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
@@ -139,11 +140,36 @@ func (p MigrationPreview) matches(build release.Identity, root, selected string)
 // OpenApprovedMigration applies only the metadata transaction. Binding the
 // engine or adopting legacy resources are separate checked lifecycle steps.
 func OpenApprovedMigration(ctx context.Context, e engine.Engine, path string, build release.Identity) (*store.Store, error) {
-	preview, _, err := approvedMigrationEvidence(ctx, e, path, build)
+	preview, identity, err := approvedMigrationEvidence(ctx, e, path, build)
 	if err != nil {
 		return nil, err
 	}
+	if _, _, err := observeMigrationClaim(ctx, e, preview, identity); err != nil {
+		return nil, err
+	}
 	return store.OpenWithMigrationSnapshot(filepath.Join(preview.Root, filepath.Base(path)), preview.Snapshot)
+}
+
+// Preserving the claim intent outside SQLite excludes automatic recreation
+// after a v2 restore, even though its database cannot contain that intent.
+func observeMigrationClaim(ctx context.Context, e engine.Engine, preview MigrationPreview, identity sidecar) (marker engine.VolumeInfo, present bool, err error) {
+	var intent string
+	intentErr := readMigrationRecord(filepath.Join(preview.Root, migrationClaimIntentFile), &intent)
+	if intentErr != nil && !errors.Is(intentErr, os.ErrNotExist) || intentErr == nil && intent != identityDigest(identity) {
+		return marker, false, ErrMigrationApproval
+	}
+	marker, err = e.VerifyLabClaim(ctx, identity.LabID, identity.Token, identity.RootDigest)
+	if errors.Is(err, engine.ErrNotFound) && errors.Is(intentErr, os.ErrNotExist) {
+		return marker, false, nil
+	}
+	if err != nil || preview.Snapshot.Schema != 2 {
+		return marker, false, errors.Join(ErrMigrationApproval, err)
+	}
+	actual, err := e.ID(ctx)
+	if err != nil || actual != identity.EngineID {
+		return marker, false, ErrMigrationApproval
+	}
+	return marker, true, nil
 }
 
 func approvedMigrationEvidence(ctx context.Context, e engine.Engine, path string, build release.Identity) (MigrationPreview, sidecar, error) {
@@ -206,6 +232,10 @@ func ActivateWithLegacy(ctx context.Context, e engine.Engine, s *store.Store, bu
 	if err != nil {
 		return Claim{}, err
 	}
+	marker, existing, err := observeMigrationClaim(ctx, e, preview, identity)
+	if err != nil {
+		return Claim{}, err
+	}
 	if preview.Snapshot.Schema != 0 && observe == nil {
 		apps, err := s.DB.QueryRow("SELECT COUNT(*) AS managed FROM app WHERE management_kind='managed'")
 		if err != nil {
@@ -219,8 +249,8 @@ func ActivateWithLegacy(ctx context.Context, e engine.Engine, s *store.Store, bu
 			return Claim{}, errors.New("legacy app or setup records require ownership reconciliation before a claim can be created")
 		}
 	}
-	if preview.Snapshot.Schema != 0 && observe != nil {
-		if err := reconcileInitialLegacy(ctx, e, s, preview, identity, observe); err != nil {
+	if preview.Snapshot.Schema != 0 && (observe != nil || existing) {
+		if err := reconcileInitialLegacy(ctx, e, s, preview, identity, observe, existing); err != nil {
 			return Claim{}, err
 		}
 	} else {
@@ -231,21 +261,37 @@ func ActivateWithLegacy(ctx context.Context, e engine.Engine, s *store.Store, bu
 	if err := writeBinding(s, 0, binding{IdentityDigest: identityDigest(identity), State: "claim_intent"}); err != nil {
 		return Claim{}, err
 	}
-	marker, err := e.CreateLabClaim(ctx, identity.EngineID, identity.LabID, identity.Token, identity.RootDigest)
+	if _, err := os.Lstat(filepath.Join(preview.Root, migrationClaimIntentFile)); errors.Is(err, os.ErrNotExist) {
+		if err := publishPrivateRecord(preview.Root, migrationClaimIntentFile, identityDigest(identity), false); err != nil {
+			return Claim{}, err
+		}
+	} else if err != nil {
+		return Claim{}, err
+	}
+	if existing {
+		current, err := verifyMarker(ctx, e, identity)
+		if err != nil || current.CreatedAt != marker.CreatedAt {
+			return Claim{}, errors.Join(ErrMigrationApproval, err)
+		}
+		return establish(s, 1, identity, current)
+	}
+	marker, err = e.CreateLabClaim(ctx, identity.EngineID, identity.LabID, identity.Token, identity.RootDigest)
 	if err != nil {
 		return Claim{}, err
 	}
 	return establish(s, 1, identity, marker)
 }
 
-func reconcileInitialLegacy(ctx context.Context, e engine.Engine, s *store.Store, preview MigrationPreview, identity sidecar, observe LegacyObserver) error {
-	if _, err := e.InspectVolume(ctx, engine.LabOwnerVolume); !errors.Is(err, engine.ErrNotFound) {
-		return errors.New("legacy migration requires an observed absent engine claim")
-	}
+func reconcileInitialLegacy(ctx context.Context, e engine.Engine, s *store.Store, preview MigrationPreview, identity sidecar, observe LegacyObserver, restored bool) error {
 	claim := Claim{LabID: identity.LabID, EngineID: identity.EngineID}
-	evidence, apps, err := observe(ctx, claim)
-	if err != nil {
-		return err
+	var evidence []store.LegacyObjectEvidence
+	var apps json.RawMessage
+	if observe != nil {
+		var err error
+		evidence, apps, err = observe(ctx, claim)
+		if err != nil {
+			return err
+		}
 	}
 	known := map[string]map[string]bool{"container": {}, "network": {}, "volume": {}, "image_ref": {}}
 	corroborates := false
@@ -281,6 +327,13 @@ func reconcileInitialLegacy(ctx context.Context, e engine.Engine, s *store.Store
 		return ErrMigrationApproval
 	}
 	if err := s.RecordMigrationAdoption(claim.LabID, preview.Snapshot.Digest, evidence, report); err != nil {
+		return err
+	}
+	if restored {
+		if len(unknown) != 0 {
+			return fmt.Errorf("%w: restored metadata cannot identify all ATL-pattern engine objects", ErrReconnectEvidence)
+		}
+		_, err := verifyMarker(ctx, e, identity)
 		return err
 	}
 	if !corroborates {

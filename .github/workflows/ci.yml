@@ -91,24 +91,30 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
-      - name: Bind a native qualification archive to an approved v2 snapshot
+      - name: Qualify native packages through approved migration and ten build changes
         shell: bash
         run: |
           version=$(scripts/version.sh)
           target="linux-$(go env GOARCH)"
           AILAB_KIND=dev scripts/build-release.sh "$version" "$target"
-          AILAB_KIND=dev AILAB_SAFETY_CANDIDATE_TEST=1 scripts/build-release.sh "$version" "$target"
           name="AI-Trial-Lab-$version-$target-${GITHUB_SHA:0:7}.zip"
           python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" "dist/$name"
-          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-candidate-test "dist/lifecycle-candidate/$name"
-          scripts/with-ci-test-engine.sh python3 scripts/check-lifecycle-candidate.py "dist/$name" "dist/lifecycle-candidate/$name"
+          for variant in 1 2 3; do
+            AILAB_KIND=dev AILAB_SAFETY_CANDIDATE_TEST=1 AILAB_TEST_HELPER_VARIANT="$variant" \
+              scripts/build-release.sh "$version" "$target"
+            python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-candidate-test \
+              "dist/lifecycle-candidate/variant-$variant/$name"
+          done
+          scripts/with-ci-test-engine.sh python3 scripts/check-lifecycle-candidate.py \
+            "dist/$name" "dist/lifecycle-candidate/variant-1/$name" \
+            --variant "dist/lifecycle-candidate/variant-2/$name" --variant "dist/lifecycle-candidate/variant-3/$name"
 
   phase-one-browser:
     runs-on: ubuntu-latest
