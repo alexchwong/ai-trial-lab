@@ -19,6 +19,7 @@ type LabCleanupPreview struct {
 	DeleteData bool               `json:"delete_data"`
 	Plan       ShutdownPlan       `json:"plan"`
 	Targets    []LabCleanupTarget `json:"targets"`
+	RetryOf    string             `json:"retry_of,omitempty"`
 }
 
 func (s *Store) ActiveObjectReferences(id string) ([]ObjectReference, error) {

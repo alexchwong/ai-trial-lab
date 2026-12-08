@@ -280,6 +280,11 @@ Based on `0b99276b1cbfbcfc3fa9d31d2ef0c75bb1cd8b26`. The package disposition rem
 | A07, A12, A25–A27 | Partial | The `65d874b` hosted writer and qualification jobs passed on amd64 and arm64, including actual shared-volume and writable-bind writer exclusion, ten build changes, and an interruption immediately before final marker deletion. |
 | A31 | Pending run | The native qualification matrix builds a rollout archive whose package kind is bound to the executable, runs it on a disposable engine, and retains the same bytes for subsequent review. It exercises the ordinary launcher with no migration approval against the same isolated daemon. The executable rejects repackaging that tries to promote a disposable dev build. Separate owner approval and the independent audit remain open. |
 
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A15, A25 | Partial | A packaged Stop all fixture now checks the managed app and optional service roles against real Docker, with a running unrelated service as a sentinel. Remaining-target cleanup confirms a new child preview under the original gate. The store refuses the handoff while any issued effect remains uncertain, and the parent receipt survives the handoff. Hosted execution of the expanded fixture is pending. |
+| A31 | Partial | The immutable Linux amd64 `2ccfa53` rollout archive passed the local ten-cycle qualification and both interruption boundaries for whole-lab removal. With the test flags removed, the same archive refused ordinary startup before approval against that disposable engine. ZIP SHA-256 `62d4312f5837e937db16f38cd440a982dbe4e738a3f3b5aa0ba6f972cd93b1cb`. Manifest SHA-256 `b4102d3f5a9ca510c2f29fd6b92996e63b2a150678fc51f33b5f12969d21265e`. The hosted exact candidate runs and independent review remain open. |
+
 ### A28 source call-site census
 
 | Engine effect | Linux/shared call paths and disposition |

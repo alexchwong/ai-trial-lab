@@ -59,8 +59,10 @@ func (s *Store) Maintenance(id string) (Maintenance, error) {
 
 // ActiveMaintenance returns the durable gate owner after a restart.
 func (s *Store) ActiveMaintenance() (Maintenance, error) {
-	row, err := s.DB.QueryRow(`SELECT * FROM maintenance
-WHERE state IN ('running','attention_required','interrupted') AND parent_maintenance_id IS NULL ORDER BY created_at,id LIMIT 1`)
+	row, err := s.DB.QueryRow(`SELECT m.* FROM maintenance m
+WHERE m.state IN ('running','attention_required','interrupted') AND NOT EXISTS (
+SELECT 1 FROM maintenance parent WHERE parent.id=m.parent_maintenance_id AND parent.state IN ('running','attention_required','interrupted'))
+ORDER BY m.created_at,m.id LIMIT 1`)
 	return maintenanceRow(row), err
 }
 
@@ -137,6 +139,20 @@ func (s *Store) ConfirmMaintenance(id, digest, key string, observedRevision int6
 		}
 		if err := reserveMaintenance(tx, m); err != nil {
 			return err
+		}
+		if m.ParentID != "" && (m.Action == "remove_lab" || m.Action == "cleanup_unused") {
+			// Transfer the existing gate only after every old effect settled.
+			// The confirmed preview still identifies the parent and its scope.
+			if _, err := tx.QueryRow(`SELECT 1 FROM lifecycle_effect WHERE maintenance_id=?
+AND state IN ('intent','failed','unresolved') LIMIT 1`, m.ParentID); !errors.Is(err, sqlite.ErrNoRows) {
+				if err != nil {
+					return err
+				}
+				return ErrMaintenanceUnreconciled
+			}
+			if _, _, err := tx.Exec(`UPDATE maintenance SET state='cancelled',updated_at=? WHERE id=?`, Now(), m.ParentID); err != nil {
+				return err
+			}
 		}
 		_, _, err = tx.Exec("UPDATE maintenance SET state='running', idempotency_key=?, updated_at=? WHERE id=?",
 			key, Now(), m.ID)
@@ -217,7 +233,7 @@ func reserveMaintenance(tx *sqlite.Tx, m Maintenance) error {
 		}
 		return nil
 	}
-	if len(rows) != 1 || rows[0].Str("id") != m.ParentID || rows[0].Str("parent_maintenance_id") != "" ||
+	if len(rows) != 1 || rows[0].Str("id") != m.ParentID ||
 		rows[0].Str("state") != MaintenanceAttention {
 		return ErrMaintenanceBusy
 	}

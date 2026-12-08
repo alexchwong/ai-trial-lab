@@ -178,9 +178,36 @@ ORDER BY kind, locator, id`, labID)
 // CreateCacheCleanupPreview binds exact eligible identities and per-object
 // revisions to the standard maintenance confirmation.
 func (s *Store) CreateCacheCleanupPreview(labID string) (Maintenance, error) {
+	return s.createCacheCleanupPreview(labID, "")
+}
+
+func (s *Store) CreateCacheCleanupRetry(labID, parent string) (Maintenance, error) {
+	return s.createCacheCleanupPreview(labID, parent)
+}
+
+func (s *Store) createCacheCleanupPreview(labID, parent string) (Maintenance, error) {
 	objects, err := s.UnusedCacheObjects(labID)
 	if err != nil {
 		return Maintenance{}, err
+	}
+	if parent != "" {
+		prior, err := s.Maintenance(parent)
+		var priorObjects []OwnedObject
+		if err != nil || prior.Action != "cleanup_unused" || prior.State != MaintenanceAttention || json.Unmarshal(prior.Preview, &priorObjects) != nil {
+			return Maintenance{}, ErrMaintenancePreview
+		}
+		allowed := make(map[string]OwnedObject, len(priorObjects))
+		for _, object := range priorObjects {
+			allowed[object.ID] = object
+		}
+		remaining := make([]OwnedObject, 0, len(objects))
+		for _, object := range objects {
+			old, ok := allowed[object.ID]
+			if ok && old.Locator == object.Locator && old.Identity == object.Identity {
+				remaining = append(remaining, object)
+			}
+		}
+		objects = remaining
 	}
 	body, err := json.Marshal(objects)
 	if err != nil {
@@ -188,7 +215,7 @@ func (s *Store) CreateCacheCleanupPreview(labID string) (Maintenance, error) {
 	}
 	// Per-object revisions are embedded in the body and compared in the
 	// effect transaction. There is no separate global inventory counter yet.
-	return s.CreateMaintenancePreview("cleanup_unused", "", 0, body)
+	return s.CreateMaintenancePreview("cleanup_unused", parent, 0, body)
 }
 
 // ReserveUnusedCacheObject makes one previewed object unavailable for new

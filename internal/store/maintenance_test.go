@@ -135,3 +135,39 @@ func TestMaintenanceReservationSerializesCompetingWorkers(t *testing.T) {
 		t.Fatalf("expected one live worker admission, got %d", winners)
 	}
 }
+
+func TestRemainingCleanupCannotSupersedeAnUnresolvedEffect(t *testing.T) {
+	s := openMaintenanceStore(t)
+	parent, err := s.CreateMaintenancePreview("cleanup_unused", "", 0, []byte(`[]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ConfirmMaintenance(parent.ID, parent.Digest, "cleanup", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginMaintenanceEffect(parent.ID, 0, MaintenanceEffect{Kind: "image_ref", Name: "old", Identity: "observed", Action: "remove"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishMaintenance(parent.ID, MaintenanceAttention, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := s.CreateMaintenancePreview("cleanup_unused", parent.ID, 0, []byte(`[]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ConfirmMaintenance(retry.ID, retry.Digest, "retry", 0); !errors.Is(err, ErrMaintenanceUnreconciled) {
+		t.Fatalf("retry admitted while an issued effect was still uncertain: %v", err)
+	}
+	if m, err := s.ActiveMaintenance(); err != nil || m.ID != parent.ID {
+		t.Fatalf("refused retry disturbed the parent gate: %+v %v", m, err)
+	}
+	if err := s.ObserveMaintenanceEffect(parent.ID, 0, "done", "observed absent"); err != nil {
+		t.Fatal(err)
+	}
+	if admitted, err := s.ConfirmMaintenance(retry.ID, retry.Digest, "retry", 0); err != nil || !admitted.Acquired {
+		t.Fatalf("settled attempt could not hand off its gate: %+v %v", admitted, err)
+	}
+	if m, err := s.ActiveMaintenance(); err != nil || m.ID != retry.ID || m.ParentID != parent.ID {
+		t.Fatalf("gate or parent evidence was lost after confirmation: %+v %v", m, err)
+	}
+}

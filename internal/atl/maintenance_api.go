@@ -148,7 +148,9 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 	s := &l.shutdown
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || s.labWorker || s.maintenance != "" && (action != ownership.RetirementRetryAction || s.maintenance != request.Parent) {
+	continuation := request.Parent != "" && s.maintenance == request.Parent &&
+		(action == ownership.RetirementRetryAction || action == "remove_lab" || action == "cleanup_unused")
+	if s.closing || s.labWorker || (s.maintenance != "" || request.Parent != "") && !continuation {
 		fail(w, maintenanceBusy())
 		return
 	}
@@ -161,12 +163,28 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 		var claim ownership.Claim
 		claim, err = ownership.VerifyEstablished(ctx, l.Eng, l.S)
 		if err == nil {
-			m, err = l.S.CreateCacheCleanupPreview(claim.LabID)
+			if continuation {
+				m, err = l.S.CreateCacheCleanupRetry(claim.LabID, request.Parent)
+			} else {
+				m, err = l.S.CreateCacheCleanupPreview(claim.LabID)
+			}
 		}
 	case ownership.LegacyCacheAction:
 		m, err = ownership.PreviewLegacyCache(ctx, l.claimEngine(), l.S, request.LegacyRefs, l.legacyCacheLocks())
 	case "remove_lab":
-		m, _, err = l.previewLabCleanup(ctx, request.DeleteData)
+		if continuation {
+			var p store.LabCleanupPreview
+			p, err = l.observeLabCleanupRetry(ctx, request.Parent)
+			if err == nil {
+				var body []byte
+				body, err = json.Marshal(p)
+				if err == nil {
+					m, err = l.S.CreateMaintenancePreview(action, request.Parent, 0, body)
+				}
+			}
+		} else {
+			m, _, err = l.previewLabCleanup(ctx, request.DeleteData)
+		}
 	case ownership.RetirementRetryAction:
 		m, err = ownership.PreviewRetirementRetry(ctx, l.claimEngine(), l.S, request.Parent)
 	case "reconnect_lab":
@@ -212,6 +230,14 @@ func (l *Lab) confirmMaintenance(w http.ResponseWriter, r *http.Request) {
 			fail(w, &apiError{Code: "acknowledgement_required", Reason: "Confirm possible permanent loss for each selected image with no remaining alias.", HTTP: http.StatusConflict})
 			return
 		}
+	}
+	if m.State != store.MaintenancePreview {
+		if _, err := l.S.ConfirmMaintenance(m.ID, request.Digest, key, 0); err != nil {
+			fail(w, shutdownAPIError(err))
+			return
+		}
+		l.writeMaintenanceStatus(w, m.ID, http.StatusAccepted)
+		return
 	}
 	s := &l.shutdown
 	s.mu.Lock()
@@ -277,7 +303,7 @@ func (l *Lab) startLabMaintenanceLocked(admitted store.MaintenanceAdmission) {
 		if readErr == nil && (current.State == store.MaintenanceSucceeded || current.State == store.MaintenanceCancelled) {
 			if s.maintenance == admitted.ID {
 				s.maintenance = ""
-				if current.State == store.MaintenanceCancelled && admitted.ParentID != "" {
+				if current.State == store.MaintenanceCancelled && admitted.Action == ownership.RetirementRetryAction {
 					s.maintenance = admitted.ParentID
 				}
 			}
@@ -305,6 +331,9 @@ func (l *Lab) writeMaintenanceStatus(w http.ResponseWriter, id string, status in
 		return
 	}
 	result := map[string]any{"id": m.ID, "action": m.Action, "state": m.State}
+	if m.ParentID != "" {
+		result["parent"] = m.ParentID
+	}
 	if json.Valid([]byte(m.Result)) {
 		result["result"] = json.RawMessage(m.Result)
 	}

@@ -2595,7 +2595,9 @@ function labMaintenanceCard() {
       el("p", {}, (item.Locator || item.object_id) + " · " + (item.Outcome || item.outcome) + " " + (item.Reason || item.reason || ""))),
     active ? el("div", { class: "row" }, button("Check recorded effects", () => follow("wait")),
       receipt?.retirement_pending ? button("Review marker removal", () => previewAction("retry_retirement", "Remove the retired lab marker", current.id)) :
-        button("Cancel remaining work", () => follow("cancel"))) : null, feedback);
+        current.state === "attention_required" && ["remove_lab", "cleanup_unused"].includes(current.action) ?
+          button("Review remaining targets", () => previewAction(current.action, "Retry remaining cleanup", current.id)) : null,
+      receipt?.retirement_pending ? null : button("Cancel remaining work", () => follow("cancel"))) : null, feedback);
     if (current.state === "running") {
       setTimeout(async () => {
         if (epoch !== monitorEpoch || !result.isConnected) return;
@@ -2607,9 +2609,10 @@ function labMaintenanceCard() {
   const previewAction = async (action, label, selected = []) => {
     const path = "/maintenance/lab/" + action;
     try {
-      const request = action === "remove_lab" ? { delete_data: deleteData.checked }
+      const request = typeof selected === "string" ? { parent: selected }
+        : action === "remove_lab" ? { delete_data: deleteData.checked }
         : action === "cleanup_legacy_cache" ? { legacy_image_references: selected }
-          : action === "retry_retirement" ? { parent: selected } : {};
+          : {};
       const draft = await api("POST", path + "/preview", request);
       const p = draft.preview || {};
       const reset = p.Action === "acknowledge_engine_reset";

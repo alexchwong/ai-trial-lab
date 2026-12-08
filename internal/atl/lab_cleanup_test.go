@@ -1,6 +1,7 @@
 package atl
 
 import (
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -136,11 +137,28 @@ BEGIN SELECT RAISE(ABORT,'lost container receipt'); END`); err != nil {
 		if err != nil || m.State != store.MaintenanceAttention || !strings.Contains(m.Result, "not_attempted") || fake.Volumes[data] == nil {
 			t.Fatalf("observation failed or consumed remaining data: %+v %v", m, err)
 		}
-		if err := s.FinishMaintenance(m.ID, store.MaintenanceCancelled, []byte(m.Result)); err != nil {
+		remaining, err := l.observeLabCleanupRetry(ctx, m.ID)
+		if err != nil || len(remaining.Targets) != 1 || remaining.Targets[0].Object.Locator != data {
+			t.Fatalf("retry expanded the remaining inventory: %+v %v", remaining, err)
+		}
+		body, err := json.Marshal(remaining)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if result := run(true, "confirmed-remaining"); !result.Retired {
-			t.Fatalf("new confirmation failed to remove the remaining data: %+v", result)
+		retry, err := s.CreateMaintenancePreview("remove_lab", m.ID, 0, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admitted, err = s.ConfirmMaintenance(retry.ID, retry.Digest, "confirmed-remaining", 0)
+		if err != nil || !admitted.Acquired {
+			t.Fatalf("fresh retry did not acquire the same maintenance gate: %+v %v", admitted, err)
+		}
+		active, err := s.ActiveMaintenance()
+		if err != nil || active.ID != retry.ID || active.ParentID != m.ID || fake.Volumes[data] == nil {
+			t.Fatalf("continuation lost parent gate evidence or touched data before execution: %+v %v", active, err)
+		}
+		if result, err := l.runLabCleanup(ctx, admitted); err != nil || !result.Retired {
+			t.Fatalf("new confirmation failed to remove the remaining data: %+v %v", result, err)
 		}
 	case "marker":
 		if err := s.DB.Script(`CREATE TRIGGER fail_final_retirement BEFORE UPDATE ON maintenance

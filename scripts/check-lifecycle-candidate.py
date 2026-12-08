@@ -150,8 +150,7 @@ def verify_cache(url, headers, attempt, interrupted):
     raise RuntimeError("cache cleanup did not finish")
 
 
-def check_legacy_cache(root, env, url, headers, legacy_identity):
-    foreign_alias = "qualification/foreign:keep"
+def check_legacy_cache(root, env, url, headers, legacy_identity, foreign_alias):
     unique = "atl/helper:unique-qualification"
     installed.docker(env, "image", "tag", LEGACY_ALIAS, foreign_alias)
     marker = root / "legacy-cache-fixture.txt"
@@ -220,10 +219,28 @@ def read_retained_volume(env, foreign_image, volume):
         installed.docker(env, "rm", verifier)
 
 
-def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity):
+def check_packaged_stop_all(url, headers, env, owned, foreign, key):
+    path = "/api/v1/maintenance/shutdown"
+    attempt = owner_request(url, headers, "POST", path, 202, {}, key)
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        status = owner_request(url, headers, "GET", path + "/" + attempt["id"], 200)
+        if status["state"] != "running":
+            assert status["state"] == "succeeded", status
+            observed = {target["identity"]: target["observed"]["outcome"] for target in status["result"]["targets"]}
+            assert all(observed.get(cid) == "stopped" for cid in owned), observed
+            assert installed.docker(env, "container", "inspect", "--format", "{{.State.Running}}", foreign) == "true"
+            for cid in owned:
+                assert installed.docker(env, "container", "inspect", "--format", "{{.State.Status}}", cid) == "exited"
+            print("PASS A15 packaged Stop all observed the app and every optional role stopped and preserved the foreign service", flush=True)
+            return
+        time.sleep(0.2)
+    raise RuntimeError("Stop all did not settle on the disposable engine")
+
+
+def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity, foreign_image):
     # Seed one already-recorded application boundary while the supervisor is closed.
     image, _ = helper_ref(manifest)
-    foreign_image = "qualification/foreign:keep"
     lab = installed.docker(env, "volume", "inspect", "--format", '{{index .Labels "atl.lab"}}', "atl_lab_owner")
     marker_identity = volume_identity(env, "atl_lab_owner")
     db = Path(env["AILAB_HOME"]) / "config" / "atl.db"
@@ -263,6 +280,25 @@ def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity):
                 (volume_object, "app", app, "data"),
                 (volume_object, "container", app, "runtime"),
             ])
+    roles = [("installer", "openclaw"), ("privinstaller", "openclaw"), ("personal", "openclaw"),
+             ("search", "searxng"), (app, "display"), (app, "publish")]
+    optional = []
+    for subject, role in roles:
+        token = f"qualification-{subject}-{role}-{suffix}"
+        service_name = f"atl_qualification_{subject}_{role}_{suffix}"
+        cid = installed.docker(env, "run", "--detach", "--pull=never", "--init", "--network=none", "--read-only",
+                               "--name", service_name, "--label", "atl.managed=true", "--label", f"atl.app={subject}",
+                               "--label", f"atl.role={role}", "--label", f"atl.step={token}", image, "fake-app")
+        optional.append((token, service_name, cid, subject))
+    with sqlite3.connect(db) as sql:
+        sql.executemany("""INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,creation_token,observed_identity,
+provenance,state,owner_scope,owner_id,expected_config_digest,created_at,updated_at)
+VALUES(?,?,?,'container',?,?,?,'created','present','app',?,'qualification-fixture',datetime('now'),datetime('now'))""", [
+            (token, lab, env["ATL_TEST_ENGINE_ID"], service, token, cid, subject) for token, service, cid, subject in optional
+        ])
+    alien = installed.docker(env, "run", "--detach", "--pull=never", "--init", "--network=none", "--read-only",
+                             "--name", "qualification-foreign-" + suffix, foreign_image, "fake-app")
+    targets = [writer, *(row[2] for row in optional)]
     launch_env, marker = hold_removal(root, env, writer, "container")
     final_env, before_marker = hold_removal(root, env, "atl_lab_owner", "marker")
     preflight(env, "checkpoint")
@@ -271,6 +307,9 @@ def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity):
         try:
             url = installed.wait_for_supervisor(binary, launch_env, child)
             headers = installed.owner_session(url)
+            check_packaged_stop_all(url, headers, env, targets, alien, "stop-managed-" + suffix)
+            for target in targets:
+                installed.docker(env, "start", target)
             keep = approval(url, headers, "remove_lab", {}, "keep-lab-data")
             await_file(marker, child)
             child.kill()
@@ -284,9 +323,7 @@ def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity):
             assert any(item["Locator"] == name and item["Outcome"] == "absent" for item in result["result"]["targets"]), result
             assert volume_identity(env, volume) == original_data and read_retained_volume(env, foreign_image, volume) == content
             assert volume_identity(env, "atl_lab_owner") == marker_identity
-            status = f"{MAINTENANCE}/status/{keep}"
-            assert owner_request(url, headers, "POST", status + "/cancel", 200, {})["state"] == "cancelled"
-            keep = approval(url, headers, "remove_lab", {}, "keep-confirmed-remaining")
+            keep = approval(url, headers, "remove_lab", {"parent": keep}, "keep-confirmed-remaining")
             kept = cleanup_receipt(url, headers, keep)
             assert kept["state"] == "succeeded" and not kept["result"]["retired"], kept
             assert volume_identity(env, volume) == original_data and read_retained_volume(env, foreign_image, volume) == content
@@ -316,6 +353,7 @@ def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity):
             assert cleanup_receipt(url, headers, fresh)["state"] == "succeeded"
             assert volume_identity(env, "atl_lab_owner") != marker_identity
             assert volume_identity(env, foreign) == foreign_identity
+            assert installed.docker(env, "container", "inspect", "--format", "{{.State.Running}}", alien) == "true"
             owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, "quit-fresh-lab-" + suffix)
             assert child.wait(timeout=50) == 0
             print("PASS A25 real lab cleanup recovered interrupted writer removal, retained and discarded the exact volume, and retried the last marker removal only after fresh confirmation", flush=True)
@@ -323,6 +361,10 @@ def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity):
             if child.poll() is None:
                 child.terminate()
                 child.wait(timeout=65)
+            assert installed.docker(env, "container", "inspect", "--format", "{{.Name}}", alien) == "/qualification-foreign-" + suffix
+            installed.docker(env, "kill", "--signal", "TERM", alien)
+            installed.docker(env, "wait", alien)
+            installed.docker(env, "rm", alien)
     preflight(env, "checkpoint")
 
 
@@ -336,8 +378,10 @@ def check_build_cycles(root, env, candidates, preview):
     retained.write_text("Retained owner data for Linux build changes.\n", encoding="utf-8")
     retained_digest = digest_file(retained)
     run = env["ATL_TEST_RUN_ID"]
+    suffix = hashlib.sha256(str(root).encode()).hexdigest()[:12]
     foreign = installed.docker(env, "volume", "create", "--label", f"atl.fixture.run={run}",
-                               f"qualification-sentinel-{run[:16]}")
+                               f"qualification-sentinel-{suffix}")
+    foreign_image = "qualification/foreign:keep-" + suffix
     foreign_identity = volume_identity(env, foreign)
     previous, _ = helper_ref(candidates[0][1])
     installed.docker(env, "image", "tag", previous, LEGACY_ALIAS)
@@ -387,7 +431,7 @@ def check_build_cycles(root, env, candidates, preview):
                 assert digest_file(snapshot) == snapshot_digest and digest_file(sidecar) == sidecar_digest
                 assert digest_file(retained) == retained_digest
                 if cycle == 10:
-                    check_legacy_cache(root, env, url, headers, legacy_identity)
+                    check_legacy_cache(root, env, url, headers, legacy_identity, foreign_image)
                 owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, f"quit-cycle-{cycle}")
                 assert child.wait(timeout=50) == 0, "packaged Quit failed"
                 require(command(binary, env, "running-identity"), False)
@@ -400,7 +444,7 @@ def check_build_cycles(root, env, candidates, preview):
                     child.terminate()
                     child.wait(timeout=65)
         previous = current
-    check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity)
+    check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity, foreign_image)
 
 
 def main():

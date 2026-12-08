@@ -39,6 +39,40 @@ func (l *Lab) previewLabCleanup(ctx context.Context, deleteData bool) (store.Mai
 	return m, preview, err
 }
 
+func (l *Lab) observeLabCleanupRetry(ctx context.Context, parent string) (store.LabCleanupPreview, error) {
+	m, err := l.S.Maintenance(parent)
+	var prior store.LabCleanupPreview
+	if err != nil || m.Action != "remove_lab" || json.Unmarshal(m.Preview, &prior) != nil {
+		return store.LabCleanupPreview{}, store.ErrMaintenancePreview
+	}
+	current, err := l.observeLabCleanup(ctx, prior.DeleteData)
+	if err != nil || current.Lab != prior.Lab || current.Engine != prior.Engine {
+		return current, errors.Join(store.ErrOwnershipChanged, err)
+	}
+	previous := make(map[string]store.LabCleanupTarget, len(prior.Targets))
+	for _, target := range prior.Targets {
+		previous[target.Object.ID] = target
+	}
+	for i, target := range current.Targets {
+		before, known := previous[target.Object.ID]
+		if target.Disposition == "remove" && (!known || before.Disposition != "remove" ||
+			before.Object.Locator != target.Object.Locator || before.Object.Identity != target.Object.Identity) {
+			current.Targets[i].Disposition, current.Targets[i].Reason = "preserve", "Outside the previous confirmed removal."
+		}
+	}
+	previousRuntimes := make(map[string]string, len(prior.Plan.Targets))
+	for _, target := range prior.Plan.Targets {
+		previousRuntimes[target.ObjectID] = target.Identity
+	}
+	for _, target := range current.Plan.Targets {
+		if previousRuntimes[target.ObjectID] != target.Identity {
+			return current, store.ErrOwnershipChanged
+		}
+	}
+	current.RetryOf = parent
+	return current, nil
+}
+
 func (l *Lab) observeLabCleanup(ctx context.Context, deleteData bool) (store.LabCleanupPreview, error) {
 	plan, err := l.planShutdown(ctx, false)
 	if err != nil {
@@ -107,7 +141,13 @@ func (l *Lab) runLabCleanup(ctx context.Context, admission store.MaintenanceAdmi
 		return result, store.ErrMaintenancePreview
 	}
 	result.DataDeleted = signed.DeleteData
-	current, err := l.observeLabCleanup(ctx, signed.DeleteData)
+	var current store.LabCleanupPreview
+	var err error
+	if signed.RetryOf == "" {
+		current, err = l.observeLabCleanup(ctx, signed.DeleteData)
+	} else {
+		current, err = l.observeLabCleanupRetry(ctx, signed.RetryOf)
+	}
 	body, encodeErr := json.Marshal(current)
 	if err != nil || encodeErr != nil || string(body) != string(admission.Preview) {
 		result.Message = "The lab inventory changed. Review a fresh removal preview."
