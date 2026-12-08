@@ -501,13 +501,16 @@ func (l *Lock) instanceConfig(name string) ([]ConfigEntry, error) {
 // each container's 2 GiB memory limit.
 const openclawTmpfs = 640 << 20
 
+// OfflineConfigRole identifies the isolated, temporary OpenClaw worker.
+const OfflineConfigRole = "openclaw-config"
+
 func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[string]string, cfg []ConfigEntry, plugin bool, stage string) error {
 	batch, err := json.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("encode OpenClaw configuration: %w", err)
 	}
 	labels := instanceLabels(inst)
-	labels[engine.LabelRole] = "openclaw-config"
+	labels[engine.LabelRole] = OfflineConfigRole
 	type step struct {
 		name    string
 		argv    []string

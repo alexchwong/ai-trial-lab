@@ -347,4 +347,17 @@ func TestFailedSetupAndQuitLeaveNoInfrastructureRunning(t *testing.T) {
 	if left.Running || !fe.Containers["foreign"].Running {
 		t.Fatal("Quit did not stop owned infrastructure or touched a foreign container")
 	}
+
+	// A same-name, same-shape service still needs the recorded identity.
+	record, err := json.Marshal(BootRecord{SearchService: &ServiceRecord{ContainerID: "recorded-before-replacement"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.l.S.SetSetting("bootstrap", string(record), -1); err != nil {
+		t.Fatal(err)
+	}
+	left.Running = true
+	if err := c.l.stopInfrastructure(); err == nil || !left.Running {
+		t.Fatal("Quit touched an unrecognized replacement or failed to report it")
+	}
 }

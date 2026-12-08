@@ -24,6 +24,7 @@ import (
 // ATL ownership labels each must carry.
 func infraParts() []struct{ name, app, role string } {
 	return []struct{ name, app, role string }{
+		{installer.InstanceFor(installer.Installer).Container + "_config", installer.Installer, installer.OfflineConfigRole},
 		{installer.InstanceFor(installer.Installer).Container, installer.Installer, "openclaw"},
 		{sandbox.ContainerName(installer.Installer, sandbox.SearchLinkRole+"_"+installer.SearchSubject), installer.Installer, sandbox.SearchLinkRole},
 		{sandbox.ContainerName(installer.Installer, "egress"), installer.Installer, "egress"},
@@ -38,11 +39,43 @@ func (l *Lab) observeInfra(ctx context.Context) map[string]string {
 	out := map[string]string{}
 	for _, p := range infraParts() {
 		c, err := l.Eng.ContainerState(ctx, p.name)
-		if err == nil && c.Labels[engine.LabelManaged] == "true" && c.Labels[engine.LabelApp] == p.app && c.Labels[engine.LabelRole] == p.role {
-			out[p.name] = c.ID
+		if err != nil || c.Labels[engine.LabelManaged] != "true" || c.Labels[engine.LabelApp] != p.app || c.Labels[engine.LabelRole] != p.role {
+			continue
 		}
+		if p.role == installer.OfflineConfigRole && !l.verifiedOfflineWorker(*c) {
+			continue
+		}
+		out[p.name] = c.ID
 	}
 	return out
+}
+
+// verifiedOfflineWorker bounds crash cleanup to ATL's pinned, isolated
+// worker with the exact installer volume and optional read-only plugin stage.
+func (l *Lab) verifiedOfflineWorker(c engine.Container) bool {
+	if c.NetworkMode != "none" || (len(c.Networks) != 0 && (len(c.Networks) != 1 || c.Networks[0] != "none")) {
+		return false
+	}
+	if !l.pinnedOpenClawImage(c.ImageRef) {
+		return false
+	}
+	inst := installer.InstanceFor(installer.Installer)
+	want := engine.Expect{Volumes: []engine.VolumeMount{{Name: inst.Volume, Target: l.OC.Lock.StateTarget}}}
+	for _, mount := range c.Mounts {
+		if mount.Type == "bind" && mount.Destination == l.OC.Infra.SearchPlugin.StageTarget {
+			want.Binds = []engine.Bind{{Source: l.pluginStage(), Target: mount.Destination, ReadOnly: true}}
+		}
+	}
+	return len(engine.Verify(c, want)) == 0
+}
+
+func (l *Lab) pinnedOpenClawImage(image string) bool {
+	for _, digest := range l.OC.Lock.Image.Digests {
+		if digest != nil && image == l.OC.Lock.Image.Repository+"@"+*digest {
+			return true
+		}
+	}
+	return false
 }
 
 // stopOwned stops (never removes) ATL-owned stateful containers and removes
@@ -55,7 +88,7 @@ func (l *Lab) stopOwned(ctx context.Context, only map[string]bool) error {
 		if !ok || (only != nil && !only[id]) {
 			continue
 		}
-		if p.role == sandbox.SearchLinkRole || p.role == "egress" {
+		if p.role == sandbox.SearchLinkRole || p.role == "egress" || p.role == installer.OfflineConfigRole {
 			errs = append(errs, l.Eng.Remove(ctx, id))
 			continue
 		}
@@ -74,11 +107,10 @@ func (l *Lab) stopOwned(ctx context.Context, only map[string]bool) error {
 }
 
 // beginAttempt journals the pre-attempt identities before setup effects.
-func (l *Lab) beginAttempt(ctx context.Context) map[string]string {
+func (l *Lab) beginAttempt(ctx context.Context) (map[string]string, error) {
 	before := l.observeInfra(ctx)
 	b, _ := json.Marshal(before)
-	_ = l.S.SetSetting("bootstrap.attempt", string(b), -1)
-	return before
+	return before, l.S.SetSetting("bootstrap.attempt", string(b), -1)
 }
 
 // endAttempt clears the journal; on failure it first stops or removes the
@@ -115,6 +147,67 @@ func (l *Lab) recoverAttempt() {
 	l.endAttempt(before, true)
 }
 
+// shutdownInfraIDs checks observed runtime shapes and the recorded service
+// identity before shutdown may touch any foundational container.
+func (l *Lab) shutdownInfraIDs(ctx context.Context) (map[string]bool, error) {
+	observed := l.observeInfra(ctx)
+	allowed := map[string]bool{}
+	var issues []error
+	record := l.bootRecord()
+	for _, part := range infraParts() {
+		id := observed[part.name]
+		if id == "" {
+			continue
+		}
+		c, err := l.Eng.ContainerState(ctx, id)
+		if err == nil {
+			switch part.role {
+			case "openclaw":
+				if !l.pinnedOpenClawImage(c.ImageRef) {
+					err = errors.New("unrecognized OpenClaw image")
+				} else {
+					_, err = l.OC.ObserveImage(ctx, installer.InstanceFor(installer.Installer), c.ImageRef)
+				}
+			case "searxng":
+				locked := false
+				for platform := range l.OC.Infra.SearXNG.Digests {
+					image, imageErr := l.OC.Search.Image(platform)
+					if imageErr == nil && image == c.ImageRef {
+						locked = true
+						break
+					}
+				}
+				if locked {
+					_, err = l.OC.Search.Observe(ctx, c.ImageRef)
+				} else {
+					err = errors.New("unrecognized search service image")
+				}
+				if record != nil && record.SearchService != nil {
+					network, networkErr := l.Eng.NetworkID(ctx, sandbox.AppNetwork(installer.SearchSubject))
+					if c.ID != record.SearchService.ContainerID || networkErr != nil || network != record.SearchService.NetworkID {
+						err = errors.New("search service differs from its recorded container or network")
+					}
+				}
+			case "egress", sandbox.SearchLinkRole:
+				image, _, imageErr := l.Eng.ImageInfo(ctx, l.HelperImage)
+				networks := []string{sandbox.AppNetwork(part.app), sandbox.EgressNetwork}
+				if part.role == sandbox.SearchLinkRole {
+					networks[1] = sandbox.AppNetwork(installer.SearchSubject)
+				}
+				if imageErr != nil || image == "" || len(engine.Verify(*c, engine.Expect{ImageID: image, Networks: networks})) != 0 {
+					err = errors.New("helper image or sandbox differs from its approved identity")
+				}
+			}
+		}
+		if err != nil {
+			issues = append(issues, fmt.Errorf("%s was preserved: %w", part.name, err))
+			continue
+		}
+		allowed[id] = true
+	}
+	return allowed, errors.Join(issues...)
+}
+
 // stopInfrastructure runs during Quit after workers have drained. It also
 // covers a failed or interrupted first setup, which has no completion record.
 func (l *Lab) stopInfrastructure() error {
@@ -125,10 +218,11 @@ func (l *Lab) stopInfrastructure() error {
 	defer cancel()
 	unlock := l.Ops.LockInstaller()
 	defer unlock()
-	if len(l.observeInfra(ctx)) == 0 {
+	ids, identityErr := l.shutdownInfraIDs(ctx)
+	if len(ids) == 0 && identityErr == nil {
 		return nil
 	}
-	errs := []error{l.S.SetSetting("instance.installer.route", "", -1), l.stopOwned(ctx, nil)}
+	errs := []error{identityErr, l.S.SetSetting("instance.installer.route", "", -1), l.stopOwned(ctx, ids)}
 	err := errors.Join(errs...)
 	if err != nil {
 		l.S.Audit("supervisor", "shutdown.infrastructure_unverified", "", map[string]string{"error": err.Error()})

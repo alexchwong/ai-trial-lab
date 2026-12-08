@@ -65,17 +65,19 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 	l.OC.Image = state(instance.Container).ImageRef
 	l.OC.SearchImage = state(installer.SearchContainer()).ImageRef
 	l.OC.Search.Dir = filepath.Join(packagedPaths.Data, "infrastructure", "searxng")
+	helper := state(sandbox.ContainerName(installer.SearchSubject, "egress")).ImageRef
+	l.HelperImage, l.SB.HelperImage = helper, helper
 	l.OC.SetSearchApproved(true)
 	if err := l.S.SetSetting("search.enabled", "true", -1); err != nil {
 		t.Fatal(err)
 	}
 
+	checkNativeOfflineWorkerRecovery(t, ctx, l, instance)
 	checkNativeSearchRouteSwitch(t, ctx, l, instance)
 	ordinary := state(instance.Container)
 	relayName := sandbox.ContainerName(installer.Installer, sandbox.SearchLinkRole+"_"+installer.SearchSubject)
 	service := state(installer.SearchContainer())
 	relay := state(relayName)
-	helper := state(sandbox.ContainerName(installer.SearchSubject, "egress")).ImageRef
 
 	private := installer.InstanceFor(installer.PrivateInstaller)
 	defer l.Eng.RemoveNetwork(context.Background(), private.Network)
@@ -451,6 +453,52 @@ except OSError as exc:
 	}
 	t.Log("PASS stale approval refusal, retained legacy profile and browser exit recovery")
 
+}
+
+// checkNativeOfflineWorkerRecovery reproduces the Docker objects left
+// behind if the supervisor process ended after creating its setup worker.
+func checkNativeOfflineWorkerRecovery(t *testing.T, ctx context.Context, l *Lab, inst installer.Instance) {
+	t.Helper()
+	spec := &engine.Spec{
+		Name: inst.Container + "_config", Image: l.OC.Image, Network: "none",
+		Argv: []string{"node", "-e", "setInterval(() => {}, 1000)"}, MemoryBytes: 128 << 20, PidsLimit: 32, TmpfsBytes: 16 << 20,
+		Volumes: []engine.VolumeMount{{Name: inst.Volume, Target: l.OC.Lock.StateTarget}},
+	}
+	for _, owned := range []bool{false, true} {
+		if _, err := l.beginAttempt(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if owned {
+			spec.Labels = map[string]string{engine.LabelManaged: "true", engine.LabelApp: inst.Name, engine.LabelRole: installer.OfflineConfigRole}
+		}
+		id, err := l.Eng.Create(ctx, spec, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Eng.Start(ctx, id); err != nil {
+			_ = l.Eng.Remove(ctx, id)
+			t.Fatal(err)
+		}
+		l.recoverAttempt()
+		c, err := l.Eng.ContainerState(ctx, id)
+		if owned {
+			if !errors.Is(err, engine.ErrNotFound) {
+				_ = l.Eng.Remove(ctx, id)
+				t.Fatalf("crash recovery retained the ATL offline worker: %v", err)
+			}
+		} else {
+			if err != nil || !c.Running {
+				t.Fatalf("crash recovery changed the foreign offline worker: %v", err)
+			}
+			if err := l.Eng.Remove(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := l.Eng.InspectVolume(ctx, inst.Volume); err != nil {
+		t.Fatalf("crash recovery removed the installer state volume: %v", err)
+	}
+	t.Log("PASS P1-05: interrupted setup recovery removed its isolated offline worker and preserved foreign objects and installer state")
 }
 
 // checkNativeSearchRouteSwitch uses ATL's real route configuration and disable

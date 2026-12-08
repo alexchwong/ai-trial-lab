@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -182,23 +183,9 @@ func (s *Sandbox) EnsureLinkRole(ctx context.Context, role, consumer, consumerAl
 	if err := s.EnsureAppNetwork(ctx, consumer); err != nil {
 		return err
 	}
-	from, err := s.E.NetworkSubnets(ctx, AppNetwork(consumer))
+	argv, err := s.linkArgs(ctx, role, consumer, consumerAlias, provider, providerTarget, port)
 	if err != nil {
 		return err
-	}
-	to, err := s.E.NetworkSubnets(ctx, AppNetwork(provider))
-	if err != nil {
-		return err
-	}
-	argv := []string{"relay", "--peer", consumerAlias, "--to", providerTarget, "--port", strconv.Itoa(port)}
-	if role == SearchLinkRole {
-		argv = append(argv, "--observe-search")
-	}
-	for _, c := range from {
-		argv = append(argv, "--listen-cidr", c)
-	}
-	for _, c := range to {
-		argv = append(argv, "--to-cidr", c)
 	}
 	l := labels(consumer, role, op)
 	l[engine.LabelProvider] = provider
@@ -209,6 +196,57 @@ func (s *Sandbox) EnsureLinkRole(ctx context.Context, role, consumer, consumerAl
 		return err
 	}
 	return s.E.Start(ctx, id)
+}
+
+// VerifySearchLink checks the relay identity and pinned runtime boundary
+// against the same arguments and networks used to create it.
+func (s *Sandbox) VerifySearchLink(ctx context.Context, consumer, consumerAlias, provider, providerTarget string, port int) error {
+	name := ContainerName(consumer, SearchLinkRole+"_"+provider)
+	c, err := s.E.ContainerState(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !c.Running || c.Labels[engine.LabelManaged] != "true" || c.Labels[engine.LabelRole] != SearchLinkRole ||
+		c.Labels[engine.LabelApp] != consumer || c.Labels[engine.LabelProvider] != provider {
+		return fmt.Errorf("the search relay is stopped or its ownership differs from the approved relay")
+	}
+	image, _, err := s.E.ImageInfo(ctx, s.HelperImage)
+	if err != nil || image == "" {
+		return fmt.Errorf("the search relay helper image could not be verified")
+	}
+	args, err := s.linkArgs(ctx, SearchLinkRole, consumer, consumerAlias, provider, providerTarget, port)
+	if err != nil {
+		return err
+	}
+	expected := engine.Expect{ImageID: image, Networks: []string{AppNetwork(consumer), AppNetwork(provider)}}
+	if len(engine.Verify(*c, expected)) != 0 || !slices.Equal(c.Args, args) {
+		return fmt.Errorf("the search relay differs from approved policy")
+	}
+	return nil
+}
+
+func (s *Sandbox) linkArgs(ctx context.Context, role, consumer, consumerAlias, provider, providerTarget string, port int) ([]string, error) {
+	from, err := s.E.NetworkSubnets(ctx, AppNetwork(consumer))
+	if err != nil {
+		return nil, err
+	}
+	to, err := s.E.NetworkSubnets(ctx, AppNetwork(provider))
+	if err != nil {
+		return nil, err
+	}
+	argv := []string{"relay", "--peer", consumerAlias, "--to", providerTarget, "--port", strconv.Itoa(port)}
+	if role == SearchLinkRole {
+		argv = append(argv, "--observe-search")
+	}
+	slices.Sort(from)
+	for _, c := range from {
+		argv = append(argv, "--listen-cidr", c)
+	}
+	slices.Sort(to)
+	for _, c := range to {
+		argv = append(argv, "--to-cidr", c)
+	}
+	return argv, nil
 }
 
 // RemoveLinksTo removes every link relay that reaches a provider.

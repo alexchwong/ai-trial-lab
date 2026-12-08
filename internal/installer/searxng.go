@@ -117,34 +117,34 @@ func (s *SearchService) ConfigHash() string {
 	return "sha256:" + hex.EncodeToString(h[:])
 }
 
-func (s *SearchService) writeConfig() error {
+func (s *SearchService) writeConfig() (changed bool, err error) {
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Chmod(s.Dir, 0o755); err != nil {
-		return err
+		return false, err
 	}
 	target := filepath.Join(s.Dir, "settings.yml")
 	want := s.Settings()
 	if got, err := os.ReadFile(target); err == nil && string(got) == string(want) {
-		return os.Chmod(target, 0o444)
+		return false, os.Chmod(target, 0o444)
 	}
 	tmp, err := os.CreateTemp(s.Dir, ".settings-*")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.Remove(tmp.Name())
 	if _, err := tmp.Write(want); err != nil {
 		tmp.Close()
-		return err
+		return false, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Chmod(tmp.Name(), 0o444); err != nil {
-		return err
+		return false, err
 	}
-	return os.Rename(tmp.Name(), target)
+	return true, os.Rename(tmp.Name(), target)
 }
 
 func (s *SearchService) labels(op string) map[string]string {
@@ -197,7 +197,8 @@ var ErrSearchDrift = errors.New("the search service differs from its approved im
 // Ensure starts the approved service, reusing a verified running one.
 // Only the locked destinations are reachable, through the egress proxy.
 func (s *SearchService) Ensure(ctx context.Context, image, op string) error {
-	if err := s.writeConfig(); err != nil {
+	configChanged, err := s.writeConfig()
+	if err != nil {
 		return fmt.Errorf("search service configuration: %w", err)
 	}
 	if err := s.SB.EnsureAppNetwork(ctx, SearchSubject); err != nil {
@@ -207,15 +208,18 @@ func (s *SearchService) Ensure(ctx context.Context, image, op string) error {
 	for _, d := range s.Infra.SearXNG.Destinations {
 		allow = append(allow, sandbox.Allow{Dest: d})
 	}
-	proxyErr := s.verifyEgress(ctx)
 	c, err := s.Observe(ctx, image)
-	switch {
-	case err == nil && c.Running:
-		if proxyErr == nil && s.Check(ctx) == nil {
-			return nil
-		}
-	case err != nil && !errors.Is(err, engine.ErrNotFound) && !errors.Is(err, ErrSearchDrift):
+	if err != nil && !errors.Is(err, engine.ErrNotFound) && !errors.Is(err, ErrSearchDrift) {
 		return err
+	}
+	serviceReady := err == nil && !configChanged && c.Running && s.Check(ctx) == nil
+	if s.verifyEgress(ctx) != nil {
+		if err := s.SB.EnsureEgress(ctx, SearchSubject, op, allow); err != nil {
+			return err
+		}
+	}
+	if serviceReady {
+		return nil
 	}
 	if c != nil {
 		if c.Running {
@@ -224,11 +228,6 @@ func (s *SearchService) Ensure(ctx context.Context, image, op string) error {
 			}
 		}
 		if err := s.E.Remove(ctx, c.ID); err != nil {
-			return err
-		}
-	}
-	if proxyErr != nil {
-		if err := s.SB.EnsureEgress(ctx, SearchSubject, op, allow); err != nil {
 			return err
 		}
 	}

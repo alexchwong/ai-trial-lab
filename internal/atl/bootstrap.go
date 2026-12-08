@@ -257,14 +257,14 @@ func (l *Lab) observeBootstrap(ctx context.Context, rec *BootRecord) (state, rea
 	return "ready", ""
 }
 
-// searchHealth re-verifies the search service, caching a success for 30 s
-// per container so status reads stay cheap. Failures are never cached.
+// searchHealth caches only the live health result for 30 s per container.
+// The config and proxy policy are observed for every status read.
 func (l *Lab) searchHealth(ctx context.Context, id string) error {
 	l.mu.RLock()
 	fresh := l.healthID == id && time.Since(l.healthAt) < 30*time.Second
 	l.mu.RUnlock()
 	if fresh {
-		return nil
+		return l.OC.Search.VerifyPolicy(ctx)
 	}
 	if err := l.OC.Search.Verify(ctx); err != nil {
 		return err
@@ -435,9 +435,12 @@ func (l *Lab) bootStep(stage string, detail ...string) {
 func (l *Lab) runBootstrap(plan *BootPlan) {
 	ctx, cancel := context.WithTimeout(l.ctx, 30*time.Minute)
 	defer cancel()
-	before := l.beginAttempt(ctx)
+	before, journalErr := l.beginAttempt(ctx)
 	previous := l.bootRecord()
 	err := func() error {
+		if journalErr != nil {
+			return errors.New("could not record setup intent")
+		}
 		ref := plan.Repository + "@" + plan.Digest
 		l.bootStep("checking for the approved image", ref)
 		if _, _, err := l.Eng.ImageInfo(ctx, ref); err != nil {
@@ -506,7 +509,7 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 			previous.Image == ref && previous.ConfigRevision == plan.ConfigRevision &&
 			previous.SearchPlugin.ManifestDigest == plan.SearchPlugin.ManifestDigest &&
 			previous.SearchService != nil && previous.SearchService.Image == svc.Image &&
-			previous.SearchService.ConfigHash == svc.ConfigHash && previous.SearchService.ContainerID != svc.ContainerID &&
+			previous.SearchService.ConfigHash == svc.ConfigHash &&
 			previous.SearchService.Check != nil && previous.SearchService.Check.Outcome == "passed" &&
 			routeErr == nil && route == "" && l.OC.CanReuseSearchInstaller(ctx)
 		if reuseInstaller {
@@ -564,7 +567,9 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 	if err != nil {
 		l.bootStep("stopping what this failed attempt started")
 	}
-	l.endAttempt(before, err != nil)
+	if journalErr == nil {
+		l.endAttempt(before, err != nil)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.boot.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)

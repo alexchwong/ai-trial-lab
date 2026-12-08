@@ -514,6 +514,16 @@ def openclaw_bootstrap(url, headers, env, lock):
     print("PASS: approved repair restored live search without replacing or restarting the installer, relay or egress proxy",
           flush=True)
 
+    healthy = {name: inspect(env, name) for name in (SEARXNG, container, SEARCH_LINK)}
+    docker(env, "stop", "atl_search_egress", timeout=45)
+    assert api()["bootstrap"]["state"] == "degraded", "stopped upstream proxy did not degrade setup"
+    run_setup(api("/plan", {}), reuse_installer=True)
+    for name, previous in healthy.items():
+        current = inspect(env, name)
+        assert (current["Id"], current["State"]["StartedAt"]) == (previous["Id"], previous["State"]["StartedAt"]), (
+            f"repair of the upstream proxy replaced or restarted the verified {name}")
+    print("PASS P1-05: approved upstream proxy repair preserved every healthy search component", flush=True)
+
     check_live_search_transport(env, lock, container)
     check_gateway_unavailable(env, container)
 

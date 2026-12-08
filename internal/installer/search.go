@@ -9,9 +9,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-
-	"github.com/alexchwong/ai-trial-lab/internal/engine"
-	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 )
 
 //go:embed search_probe.js
@@ -98,20 +95,12 @@ func (a *Adapter) InvokeSearch(ctx context.Context, containerID, tool, token, qu
 // exists with the exact approved shape: both internal networks only, the
 // installer as its only peer, ATL's service as its only target.
 func (a *Adapter) SearchLinkReady(ctx context.Context) error {
-	name := sandbox.ContainerName(Installer, sandbox.SearchLinkRole+"_"+SearchSubject)
-	c, err := a.E.ContainerState(ctx, name)
-	if err != nil {
+	if a.Infra == nil || a.SB == nil {
 		return errors.New("the installation assistant has no search link")
 	}
-	nets := append([]string{}, c.Networks...)
-	want := []string{sandbox.AppNetwork(Installer), sandbox.AppNetwork(SearchSubject)}
-	ok := c.Running && c.Labels[engine.LabelRole] == sandbox.SearchLinkRole && c.Labels[engine.LabelApp] == Installer &&
-		c.Labels[engine.LabelProvider] == SearchSubject && sameSet(nets, want)
-	args := " " + strings.Join(c.Args, " ") + " "
-	ok = ok && strings.Contains(args, " --peer "+InstanceFor(Installer).UniqueAlias()+" ") &&
-		strings.Contains(args, " --to "+SearchContainer()+" ") && strings.Contains(args, fmt.Sprintf(" --port %d ", a.Infra.SearXNG.Port))
-	if !ok {
-		return errors.New("the installation assistant's search link has an unexpected shape")
+	if err := a.SB.VerifySearchLink(ctx, Installer, InstanceFor(Installer).UniqueAlias(),
+		SearchSubject, SearchContainer(), a.Infra.SearchRelay.Port); err != nil {
+		return fmt.Errorf("the installation assistant has no verified search link: %w", err)
 	}
 	return nil
 }
