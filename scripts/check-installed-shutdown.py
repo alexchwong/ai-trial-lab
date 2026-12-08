@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import subprocess
 import tempfile
 from threading import Barrier
@@ -49,6 +50,8 @@ def docker(env, *args, timeout=20):
 
 INVENTORY_JS = r"""
 const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const { pathToFileURL } = require("node:url");
 function claw(...args) {
   const r = spawnSync(process.execPath, ["dist/index.js", ...args], {encoding: "utf8", maxBuffer: 16 << 20, timeout: 90000});
   if (r.status !== 0) { console.error(args.slice(0, 2).join(" ") + " exited " + r.status); process.exit(1); }
@@ -59,15 +62,38 @@ if (batch !== "-") claw("config", "set", "--batch-json", batch);
 const plugins = JSON.parse(claw("plugins", "list", "--json")).plugins;
 const models = JSON.parse(claw("models", "list", "--all", "--json")).models;
 // Use the real agent resolver shipped in the pinned image, without inference.
-const references = JSON.parse(process.argv[process.argv.length - 2]);
+const { references, localConfig } = JSON.parse(process.argv[process.argv.length - 2]);
 (async () => {
-  const { n: resolveModelAsync } = await import("./dist/model-1gNFzKOL.mjs");
-  const { loadConfig } = await import("./dist/io-B9IGcmKD.mjs");
-  const config = loadConfig();
+  // npm and the image can use different chunk hashes. The pinned image's
+  // compiled resolver preserves the upstream source marker and export name.
+  const candidates = fs.readdirSync("dist").filter(name => /^model-[\w-]+\.mjs$/.test(name));
+  const modules = [];
+  for (const name of candidates) {
+    const source = fs.readFileSync("dist/" + name, "utf8");
+    if (!source.includes("src/agents/embedded-agent-runner/model.ts") ||
+        !/\bfunction resolveModelAsync\(/.test(source)) continue;
+    const exp = source.match(/\bexport\s*\{[^}]*?\bresolveModelAsync(?:\s+as\s+([\w$]+))?\s*[,}]/);
+    if (exp) modules.push({name, exportName: exp[1] || "resolveModelAsync"});
+  }
+  if (modules.length !== 1) throw Error("expected one pinned agent model resolver, found " + modules.length);
+  const {name, exportName} = modules[0];
+  const resolvedModule = await import(pathToFileURL(process.cwd() + "/dist/" + name));
+  const resolveModelAsync = resolvedModule[exportName];
+  const config = JSON.parse(fs.readFileSync(process.env.OPENCLAW_STATE_DIR + "/openclaw.json", "utf8"));
   const resolution = {};
   for (const [route, ref] of Object.entries(references)) {
     const slash = ref.indexOf("/");
-    const result = await resolveModelAsync(ref.slice(0, slash), ref.slice(slash + 1), undefined, config, {
+    const effective = structuredClone(config);
+    if (route === "local") {
+      for (const {path, value} of localConfig) {
+        const parts = path.split(".");
+        const key = parts.pop();
+        let target = effective;
+        for (const part of parts) target = target[part] ??= {};
+        target[key] = value;
+      }
+    }
+    const result = await resolveModelAsync(ref.slice(0, slash), ref.slice(slash + 1), undefined, effective, {
       skipAgentDiscovery: true,
       allowBundledStaticCatalogFallback: true,
       deferProviderDynamicModelPreparation: true,
@@ -82,7 +108,7 @@ const references = JSON.parse(process.argv[process.argv.length - 2]);
   }
   console.log(JSON.stringify({plugins: plugins.map(p => ({id: p.id, enabled: p.enabled, version: p.version, rootDir: p.rootDir})),
                               refs: models.map(m => m.key), resolution}));
-})().catch(e => { console.error("pinned model resolver failed:", e.name, e.code || ""); process.exitCode = 1; });
+})().catch(e => { console.error("pinned model resolver failed:", e.name, e.code || e.message); process.exitCode = 1; });
 """
 
 MANIFEST_JS = r"""
@@ -119,7 +145,11 @@ def inventory(env, lock, *, container=None, image=None, batch="-"):
     examples = {"chatgpt_subscription": "gpt-5.1-codex", "claude_subscription": "claude-sonnet-4-6",
                 "openrouter": "openai/gpt-5.1", "local": "atl-native-sample"}
     assert examples.keys() == lock["model_prefix"].keys()
-    refs = json.dumps({route: lock["model_prefix"][route] + model for route, model in examples.items()})
+    refs = json.dumps({
+        "references": {route: lock["model_prefix"][route] + model for route, model in examples.items()},
+        "localConfig": [{"path": entry["path"], "value": entry["value"].replace("{endpoint}", "http://127.0.0.1:9/v1")}
+                        for entry in lock["local_provider_config"]],
+    })
     if container:
         out = docker(env, "exec", container, "node", "-e", INVENTORY_JS, refs, "-", timeout=180)
     else:
@@ -201,7 +231,9 @@ def check_search_topology(env, lock, container, image):
         docker(env, "network", "rm", unrelated)
     egress = inspect(env, "atl_search_egress")
     assert set(egress["NetworkSettings"]["Networks"]) == {"atl_app_search", "atl_egress"}
-    assert json.loads(docker(env, "network", "inspect", "atl_app_search"))[0]["Internal"]
+    networks = json.loads(docker(env, "network", "inspect", "atl_app_search", "atl_app_installer", "atl_egress"))
+    assert all(not net["EnableIPv6"] for net in networks), "expected IPv6 to be disabled on all search-path networks"
+    assert all(net["Internal"] for net in networks if net["Name"] != "atl_egress")
     argv = egress["Config"]["Cmd"]
     allowed = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--allow"]
     assert sorted(allowed) == sorted(infra["searxng"]["destinations"]) and "--allow-internal" not in argv
@@ -224,8 +256,9 @@ const { spawn } = require("node:child_process");
 const server = http.createServer((req, res) => {
   const expected = req.method === "POST" && req.url === "/tools/invoke" &&
                    req.headers.authorization === "Bearer " + process.env.OPENCLAW_GATEWAY_TOKEN;
-  res.writeHead(expected ? 503 : 403, {"Content-Type": "application/json"});
-  res.end(JSON.stringify({error: {type: expected ? "unavailable" : "forbidden"}}));
+  const oversized = process.argv[2] === "oversized";
+  res.writeHead(expected ? (oversized ? 200 : 503) : 403, {"Content-Type": "application/json"});
+  res.end(oversized ? "x".repeat(1000001) : JSON.stringify({error: {type: expected ? "unavailable" : "forbidden"}}));
 });
 server.listen(0, "127.0.0.1", () => {
   const child = spawn(process.execPath, ["-e", process.argv[1]], {stdio: ["pipe", "inherit", "inherit"]});
@@ -239,7 +272,10 @@ def check_gateway_unavailable(env, container):
     out = docker(env, "exec", container, "node", "-e", GATEWAY_UNAVAILABLE_JS, PROBE_JS)
     report = json.loads(out)
     assert report["status"] == 503 and report.get("error") == "unavailable" and not report.get("results")
-    print("PASS P1-03: fixed native probe preserved explicit HTTP 503 from a loopback failure fixture", flush=True)
+    out = docker(env, "exec", container, "node", "-e", GATEWAY_UNAVAILABLE_JS, PROBE_JS, "oversized")
+    report = json.loads(out)
+    assert report["status"] == 200 and report.get("error") == "response_too_large" and not report.get("results")
+    print("PASS P1-03: fixed native probe preserved HTTP 503 and refused an oversized HTTP 200 body", flush=True)
 
 
 def check_live_search_transport(env, lock, container):
@@ -454,6 +490,7 @@ def openclaw_bootstrap(url, headers, env, lock):
 
     # Exercise failure and repair through the same entry points the owner uses.
     running_installer = inspect(env, container)
+    existing_helpers = {name: inspect(env, name) for name in (SEARCH_LINK, "atl_search_egress")}
     state_volume = docker(env, "volume", "inspect", "--format", "{{.CreatedAt}}", "atl_installer_state")
     docker(env, "stop", SEARXNG, timeout=45)
     outage = api()["bootstrap"]
@@ -470,7 +507,12 @@ def openclaw_bootstrap(url, headers, env, lock):
         "search repair restarted the running installer")
     assert docker(env, "volume", "inspect", "--format", "{{.CreatedAt}}", "atl_installer_state") == state_volume, (
         "search repair replaced the installer state volume")
-    print("PASS: approved repair restored live search with the same running installer and start time", flush=True)
+    for name, previous in existing_helpers.items():
+        current = inspect(env, name)
+        assert (current["Id"], current["State"]["StartedAt"]) == (previous["Id"], previous["State"]["StartedAt"]), (
+            f"repair replaced or restarted the verified {name}")
+    print("PASS: approved repair restored live search without replacing or restarting the installer, relay or egress proxy",
+          flush=True)
 
     check_live_search_transport(env, lock, container)
     check_gateway_unavailable(env, container)
@@ -524,6 +566,66 @@ def approve_packaged_display(url, headers, source_sha):
     return {"ATL_PACKAGED_BROWSER_REF": ref, "ATL_PACKAGED_BROWSER_LOCK": plan["lock_sha256"]}
 
 
+def wait_for_supervisor(binary, env, child):
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        code = child.poll()
+        if code is not None:
+            raise RuntimeError(f"supervisor exited during launch (exit {code})")
+        response = subprocess.run([binary, "url"], env=env, capture_output=True, text=True, timeout=6)
+        if response.returncode == 0:
+            return response.stdout.strip()
+        time.sleep(0.2)
+    raise RuntimeError("supervisor control socket did not become available")
+
+
+def check_interrupted_setup(binary, env, lock, root, log):
+    # Hold the first approved pull at the engine boundary. All surrounding
+    # commands still go to the same disposable Docker engine.
+    bindir = root / "interrupted-setup-bin"
+    bindir.mkdir()
+    marker = bindir / "pull-entered"
+    wrapper = bindir / "docker"
+    wrapper.write_text("""#!/bin/sh
+if [ "$1" = pull ] && [ "$2" = --quiet ] && [ "$3" = "$ATL_HELD_IMAGE" ]; then
+    touch "$ATL_HELD_PULL"
+    exec sleep 90
+fi
+exec "$ATL_REAL_DOCKER" "$@"
+""", encoding="utf-8")
+    wrapper.chmod(0o700)
+    real_docker = shutil.which("docker", path=env["PATH"])
+    assert real_docker, "could not resolve Docker for interrupted setup"
+    ref = lock["image"]["repository"] + "@" + lock["image"]["digests"][env["ATL_EXPECT_PLATFORM"]]
+    interrupted = {**env, "PATH": str(bindir) + os.pathsep + env["PATH"], "ATL_HELD_IMAGE": ref,
+                   "ATL_HELD_PULL": str(marker), "ATL_REAL_DOCKER": real_docker}
+    with log.open("a") as diagnostics:
+        child = subprocess.Popen([binary, "supervise"], env=interrupted, stdout=diagnostics, stderr=diagnostics)
+        try:
+            url = wait_for_supervisor(binary, interrupted, child)
+            headers = owner_session(url)
+            code, _, body = request(url, "POST", "/api/v1/bootstrap/plan", headers, b"{}", timeout=45)
+            assert code == 200, "could not plan interrupted native setup"
+            plan = json.loads(body)
+            approval = {"digest": plan["digest"], "plan_digest": plan["plan_digest"], "acknowledge_unqualified": True}
+            code, _, body = request(url, "POST", "/api/v1/bootstrap/approve", headers, json.dumps(approval).encode())
+            assert code == 200 and json.loads(body)["bootstrap"]["state"] == "running"
+            deadline = time.monotonic() + 30
+            while not marker.is_file() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert marker.is_file(), "setup did not reach the held native image pull"
+            expect_reject(url, headers, "/quit", {}, "quit_busy")
+            child.send_signal(signal.SIGTERM)
+            assert child.wait(timeout=45) == 0, "supervisor did not drain the interrupted setup"
+            assert not docker(env, "ps", "-q", "--filter", "label=atl.managed=true"), "interrupted setup left a runtime running"
+            assert subprocess.run([binary, "url"], env=interrupted, capture_output=True, timeout=6).returncode != 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+    print("PASS P1-05: Quit refused an active packaged setup and SIGTERM drained the interrupted worker", flush=True)
+
+
 def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=False, private_search_boundary=False):
     infrastructure = openclaw_lock is not None
     foreign_volume = None
@@ -531,19 +633,7 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=Fals
         child = subprocess.Popen([binary, "supervise"], env=env, stdout=diagnostics, stderr=diagnostics)
         foreign = None
         try:
-            deadline = time.monotonic() + 40
-            while time.monotonic() < deadline:
-                code = child.poll()
-                if code is not None:
-                    raise RuntimeError(f"supervisor exited during launch (exit {code})")
-                response = subprocess.run([binary, "url"], env=env, capture_output=True, text=True, timeout=6)
-                if response.returncode == 0:
-                    url = response.stdout.strip()
-                    break
-                time.sleep(0.2)
-            else:
-                raise RuntimeError("supervisor control socket did not become available")
-
+            url = wait_for_supervisor(binary, env, child)
             headers = owner_session(url)
             code, _, body = request(url, "GET", "/api/v1/session", headers)
             assert code == 200 and json.loads(body)["source_sha"] == env["ATL_EXPECT_SHA"]
@@ -684,6 +774,8 @@ def main():
             assert set(networks) <= {"bridge", "host", "none"}, "live OpenClaw test requires fresh Docker networks"
             assert not docker(env, "image", "ls", "-q", lock["image"]["repository"]), "OpenClaw image already cached"
         log = root / "supervisor-smoke.log"
+        if lock is not None:
+            check_interrupted_setup(binary, env, lock, root, log)
         credentials = installed_cycle(binary, env, log, by_signal=False, openclaw_lock=lock,
                                       private_search_boundary=args.private_search_boundary)
         db, = data.rglob("atl.db")

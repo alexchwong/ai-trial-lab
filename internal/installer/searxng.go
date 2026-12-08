@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -206,10 +207,11 @@ func (s *SearchService) Ensure(ctx context.Context, image, op string) error {
 	for _, d := range s.Infra.SearXNG.Destinations {
 		allow = append(allow, sandbox.Allow{Dest: d})
 	}
+	proxyErr := s.verifyEgress(ctx)
 	c, err := s.Observe(ctx, image)
 	switch {
 	case err == nil && c.Running:
-		if s.egressRunning(ctx) && s.Check(ctx) == nil {
+		if proxyErr == nil && s.Check(ctx) == nil {
 			return nil
 		}
 	case err != nil && !errors.Is(err, engine.ErrNotFound) && !errors.Is(err, ErrSearchDrift):
@@ -225,8 +227,10 @@ func (s *SearchService) Ensure(ctx context.Context, image, op string) error {
 			return err
 		}
 	}
-	if err := s.SB.EnsureEgress(ctx, SearchSubject, op, allow); err != nil {
-		return err
+	if proxyErr != nil {
+		if err := s.SB.EnsureEgress(ctx, SearchSubject, op, allow); err != nil {
+			return err
+		}
 	}
 	id, err := s.E.Create(ctx, s.spec(image, op), filepath.Join(s.EnvDir, "searxng.env"))
 	if err != nil {
@@ -246,11 +250,6 @@ func (s *SearchService) Ensure(ctx context.Context, image, op string) error {
 		}
 		time.Sleep(time.Second)
 	}
-}
-
-func (s *SearchService) egressRunning(ctx context.Context) bool {
-	c, err := s.E.ContainerState(ctx, sandbox.ContainerName(SearchSubject, "egress"))
-	return err == nil && c.Running
 }
 
 // Check confirms the JSON service answers with exactly the locked engines,
@@ -336,29 +335,44 @@ func (s *SearchService) EngineDiagnostics(ctx context.Context) (*EngineReport, e
 // configuration bytes on the host, an egress proxy that allows exactly the
 // locked destinations, and the live JSON service with the locked engines.
 func (s *SearchService) Verify(ctx context.Context) error {
+	if err := s.VerifyPolicy(ctx); err != nil {
+		return err
+	}
+	return s.Check(ctx)
+}
+
+// VerifyPolicy establishes the on-disk config and egress policy without
+// sending a search or depending on an upstream search engine.
+func (s *SearchService) VerifyPolicy(ctx context.Context) error {
 	got, err := os.ReadFile(filepath.Join(s.Dir, "settings.yml"))
 	if err != nil || string(got) != string(s.Settings()) {
 		return ErrSearchDrift
 	}
-	eg, err := s.E.ContainerState(ctx, sandbox.ContainerName(SearchSubject, "egress"))
-	if err != nil || !eg.Running || eg.Labels[engine.LabelManaged] != "true" || eg.Labels[engine.LabelApp] != SearchSubject {
+	return s.verifyEgress(ctx)
+}
+
+// verifyEgress checks the proxy's exact approved policy before allowing reuse.
+func (s *SearchService) verifyEgress(ctx context.Context) error {
+	proxy, err := s.E.ContainerState(ctx, sandbox.ContainerName(SearchSubject, "egress"))
+	if err != nil || !proxy.Running || proxy.Labels[engine.LabelManaged] != "true" ||
+		proxy.Labels[engine.LabelApp] != SearchSubject || proxy.Labels[engine.LabelRole] != "egress" {
 		return errors.New("the search service's egress proxy is missing")
 	}
-	var allowed []string
-	for i, a := range eg.Args {
-		switch a {
-		case "--allow":
-			if i+1 < len(eg.Args) {
-				allowed = append(allowed, eg.Args[i+1])
-			}
-		case "--allow-internal":
-			return ErrSearchDrift
-		}
+	image, _, err := s.E.ImageInfo(ctx, s.SB.HelperImage)
+	if err != nil || image == "" {
+		return errors.New("the search service's egress proxy image could not be verified")
 	}
-	if !sameSet(allowed, s.Infra.SearXNG.Destinations) {
-		return fmt.Errorf("%w: the egress proxy allows [%s]", ErrSearchDrift, strings.Join(allowed, ", "))
+	expected := engine.Expect{ImageID: image, Networks: []string{sandbox.EgressNetwork, sandbox.AppNetwork(SearchSubject)}}
+	args := []string{"egress", "--listen", ":" + strconv.Itoa(sandbox.EgressPort)}
+	destinations := slices.Clone(s.Infra.SearXNG.Destinations)
+	slices.Sort(destinations)
+	for _, dest := range destinations {
+		args = append(args, "--allow", dest)
 	}
-	return s.Check(ctx)
+	if len(engine.Verify(*proxy, expected)) != 0 || !slices.Equal(proxy.Args, args) {
+		return fmt.Errorf("%w: the search service's egress proxy differs from approved policy", ErrSearchDrift)
+	}
+	return nil
 }
 
 // Stop stops the service and removes its egress proxy. Consumers' links

@@ -82,6 +82,7 @@ func TestBootstrapInstallsApprovedSearchPluginOfflineAndDetectsDrift(t *testing.
 	}))
 	defer srv.Close()
 	c, fe := plannedLab(t, Options{HTTP: srv.Client()})
+	fe.Images[c.l.HelperImage] = "sha256:atl-helper"
 	data, sp := fixturePlugin(t, srv.URL+"/p.tgz")
 	infra := *c.l.OC.Infra
 	infra.SearchPlugin = sp
@@ -231,7 +232,7 @@ func TestBootstrapInstallsApprovedSearchPluginOfflineAndDetectsDrift(t *testing.
 	c.l.mu.Lock()
 	c.l.healthAt = time.Time{}
 	c.l.mu.Unlock()
-	if st := c.bootStatus().Bootstrap; st.State != "degraded" || !strings.Contains(st.Error, "evil.example") {
+	if st := c.bootStatus().Bootstrap; st.State != "degraded" || !strings.Contains(st.Error, "egress proxy differs from approved policy") {
 		t.Fatalf("ready with a widened search egress allowlist: %+v", st)
 	}
 

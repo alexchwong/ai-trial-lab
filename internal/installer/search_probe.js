@@ -20,7 +20,17 @@ process.stdin.on("end", async () => {
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
       body: JSON.stringify({ tool: String(req.tool), args: { query: String(req.query).slice(0, 200), count: Math.min(10, Number(req.count) || 5) } }),
     });
-    text = (await res.text()).slice(0, 1000000);
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of res.body) {
+      bytes += chunk.byteLength;
+      if (bytes > 1000000) {
+        ctl.abort();
+        out({ status: res.status, error: "response_too_large" });
+      }
+      chunks.push(chunk);
+    }
+    text = Buffer.concat(chunks).toString("utf8");
   } catch (e) {
     out({ status: 0, error: ctl.signal.aborted ? "timeout" : "gateway_unreachable" });
   } finally { clearTimeout(timer); }

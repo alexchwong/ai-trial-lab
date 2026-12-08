@@ -426,6 +426,9 @@ func (m *Manager) searchCandidates(ctx context.Context, op *Op, route routes.Rou
 		if err := m.OC.SearchLinkReady(ctx); err != nil {
 			return err
 		}
+		if err := m.OC.Search.VerifyPolicy(ctx); err != nil {
+			return err
+		}
 		c, err := m.OC.Observe(ctx, installer.InstanceFor(installer.Installer))
 		if err != nil {
 			return err

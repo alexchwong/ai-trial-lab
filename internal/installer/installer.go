@@ -457,7 +457,7 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 		if err := a.SB.RemoveAuxiliaryRole(ctx, inst.Name, sandbox.SearchLinkRole); err != nil {
 			return err
 		}
-		if plugin && a.searchActive() && a.SearchServiceRunning(ctx) == nil {
+		if plugin && a.searchActive() && a.SearchServiceRunning(ctx) == nil && a.Search.VerifyPolicy(ctx) == nil {
 			relay := a.Infra.SearchRelay
 			if err := a.SB.EnsureLinkRole(ctx, sandbox.SearchLinkRole, inst.Name, inst.UniqueAlias(), SearchSubject, relay.Alias, SearchContainer(), relay.Port, op); err != nil {
 				return err

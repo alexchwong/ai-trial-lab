@@ -497,6 +497,15 @@ func checkNativeSearchRouteSwitch(t *testing.T, ctx context.Context, l *Lab, ins
 	wantProxy := sandbox.ProxyEnv()
 	wantProxy["NO_PROXY"], wantProxy["no_proxy"] = alias, alias
 	check("cloud route", "SearXNG project search engine documentation", wantProxy)
+	checkNativeKnownURLDuringOutage(t, ctx, l, route)
+	for deadline := time.Now().Add(45 * time.Second); ; {
+		if err := l.OC.Search.Check(ctx); err == nil {
+			break
+		} else if time.Now().After(deadline) || ctx.Err() != nil {
+			t.Fatalf("search service did not become ready after retrieval check: %v", err)
+		}
+		time.Sleep(time.Second)
+	}
 	out, err := l.DisableRoute(ctx, route.ID)
 	if err != nil || out[installer.Installer+"_local_access_removed"] != true {
 		t.Fatalf("disable cloud route and remove its access: %v", err)
@@ -505,7 +514,77 @@ func checkNativeSearchRouteSwitch(t *testing.T, ctx context.Context, l *Lab, ins
 		t.Fatalf("disabled cloud route left its proxy in place: %v", err)
 	}
 	check("route disabled", "SearXNG project user guide", map[string]string{"NO_PROXY": alias, "no_proxy": alias})
+	checkNativeSearchConfigDrift(t, ctx, l, inst)
 
+}
+
+func checkNativeSearchConfigDrift(t *testing.T, ctx context.Context, l *Lab, inst installer.Instance) {
+	t.Helper()
+	cfg := filepath.Join(l.OC.Search.Dir, "settings.yml")
+	original, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit := cfg + ".native-drift"
+	replace := func(data []byte) {
+		t.Helper()
+		if err := os.WriteFile(edit, data, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(edit, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func() {
+		replace(original)
+		if err := l.OC.Ensure(ctx, inst, nil, "native-search-config-restored"); err != nil {
+			t.Errorf("restore route-free search link after drift test: %v", err)
+		}
+	}()
+	replace(append(slices.Clone(original), []byte("\n# controlled CI config drift\n")...))
+	if err := l.OC.Search.VerifyPolicy(ctx); !errors.Is(err, installer.ErrSearchDrift) {
+		t.Fatalf("did not detect modified service config: %v", err)
+	}
+	if err := l.OC.Ensure(ctx, inst, nil, "native-search-config-drift"); err != nil {
+		t.Fatal(err)
+	}
+	if l.OC.SearchLinkReady(ctx) == nil {
+		t.Fatal("a reconfigured installer gained search authority despite config drift")
+	}
+	t.Log("PASS P1-05: live config drift blocked the search link during installer reconfiguration")
+}
+
+// noModelRunner guards the native acceptance operation before it can send
+// a model request. Docker executes every setup and source retrieval step.
+type noModelRunner struct {
+	engine.Runner
+}
+
+func (r noModelRunner) Run(ctx context.Context, stdin []byte, args ...string) ([]byte, []byte, error) {
+	if slices.Contains(args, "--session-id") && slices.Contains(args, "--message-file") {
+		return nil, nil, errors.New("native acceptance stopped before model inference")
+	}
+	return r.Runner.Run(ctx, stdin, args...)
+}
+
+func checkNativeKnownURLDuringOutage(t *testing.T, ctx context.Context, l *Lab, route routes.Route) {
+	t.Helper()
+	// The route's stored preflight is synthetic and remains in this test
+	// database. Credential-free native validation ends before any model turn.
+	for _, allow := range []func() error{
+		func() error {
+			_, err := l.Routes.Record(route.ID, "native", "synthetic admission", "", routes.Verified)
+			return err
+		},
+		func() error { _, err := l.Routes.Approve(route.ID, installer.Installer, true); return err },
+		func() error { _, err := l.Routes.Enable(route.ID, true); return err },
+	} {
+		if err := allow(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	l.OC.E.R = noModelRunner{l.OC.E.R}
 	service := installer.SearchContainer()
 	if err := l.Eng.Stop(ctx, service); err != nil {
 		t.Fatalf("stop search service for public retrieval check: %v", err)
@@ -518,11 +597,39 @@ func checkNativeSearchRouteSwitch(t *testing.T, ctx context.Context, l *Lab, ins
 	if c, err := l.Eng.ContainerState(ctx, service); err != nil || c.Running {
 		t.Fatalf("search was still running during outage check: %v", err)
 	}
-	result, err := l.Ops.Fetch.Fetch(ctx, "https://docs.searxng.org/")
-	if err != nil || result.Status != 200 || !strings.Contains(strings.ToLower(result.Text), "searxng") {
-		t.Fatalf("known official URL was unavailable with search down: %v", err)
+	const official = "https://docs.searxng.org/"
+	request, err := json.Marshal(ops.CreateBody{
+		Action: "install", Name: "Native public retrieval check", OfficialURL: official, Goal: "Inspect the official documentation.",
+		InstallerRouteID: route.ID, AppRoutePolicy: contract.RoutePolicy{RequireKnownBilling: true},
+		ResourceIDs: []string{},
+		Checks: []contract.Check{{ID: "c1", Feature: "public documentation", Mandatory: true, Kind: "http",
+			Fixture: "GET /", Expected: "HTTP 200 containing SearXNG"}},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Log("PASS P1-05: ATL's public evidence fetch retrieved the known official URL with search stopped")
+	op, _, err := l.Ops.Create("native-known-url", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Minute)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		current, err := l.Ops.Get(op.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ops.Active(current.State) {
+			sources, err := l.Ops.Sources(op.ID)
+			if err != nil || len(sources) != 1 || sources[0].RequestedURL != official ||
+				sources[0].Status != 200 || !strings.Contains(strings.ToLower(sources[0].Text), "searxng") {
+				t.Fatalf("known official URL was not selected, retrieved and saved with search down: state %s, %v", current.State, err)
+			}
+			t.Log("PASS P1-05: normal install research saved the supplied official source with search stopped and inference guarded")
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("known-URL operation did not finish before the deadline")
 }
 
 // displayFaultRunner injects errors or a replacement command into the synthetic launch.
