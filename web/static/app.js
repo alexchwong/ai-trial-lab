@@ -945,16 +945,20 @@ function renderAppList(list, apps) {
 
 function stateBadge(s) {
   const k = { ready: "ok", registered: "ok", failed: "bad", suspended: "bad", stopped: "warn", removed: "", assessing: "", installing: "", assessed: "warn",
-    retained: "warn", cleanup_incomplete: "bad", inspection_required: "bad" }[s];
-  const label = { retained: "uninstalled · data retained", cleanup_incomplete: "cleanup incomplete", inspection_required: "needs inspection", assessing: "being assessed" }[s] || s;
+    retained: "warn", install_incomplete: "warn", cleanup_incomplete: "bad", inspection_required: "bad" }[s];
+  const label = { retained: "uninstalled · data retained", install_incomplete: "partial installation data retained", cleanup_incomplete: "cleanup incomplete", inspection_required: "needs inspection", assessing: "being assessed" }[s] || s;
   return badge(label, k);
 }
 const ACTION_LABELS = { launch: "Open", start: "Start", stop: "Stop", configure: "Configure…", repair: "Repair…", update: "Update…", remove_keep_data: "Uninstall (keep data)…",
-  uninstall: "Uninstall and delete data…", reinstall: "Reinstall…", delete_retained_data: "Delete retained data…", retry_cleanup: "Retry cleanup", inspect: "Inspect" };
+  uninstall: "Uninstall and delete data…", reinstall: "Reinstall…", delete_retained_data: "Delete retained data…", retry_cleanup: "Retry cleanup", inspect: "Inspect",
+  cleanup_failed_install: "Clean up failed installation…", discard_failed_install: "Discard failed installation and data…", rollback_safely: "Roll back safely…",
+  retry_same_version: "Retry same approved version…" };
 const OP_LABELS = { install: "Install", configure: "Configure", repair: "Repair", update: "Update", start: "Start", stop: "Stop", remove_keep_data: "Uninstall (keep data)",
-  uninstall: "Uninstall", reinstall: "Reinstall", delete_retained_data: "Delete retained data", make_private: "Make private endpoint", retry_cleanup: "Retry cleanup" };
+  uninstall: "Uninstall", reinstall: "Reinstall", delete_retained_data: "Delete retained data", make_private: "Make private endpoint", retry_cleanup: "Retry cleanup",
+  cleanup_failed_install: "Clean up failed installation", discard_failed_install: "Discard failed installation" };
 function primaryActions(a) {
   if (a.management_kind === "external" || a.management_kind === "shortcut") return ["launch"];
+  if (a.management_kind === "pending" && a.actions?.includes("cleanup_failed_install")) return ["cleanup_failed_install"];
   return ({ ready: ["launch"], stopped: ["start"], suspended: ["repair"], failed: ["repair"], retained: ["reinstall"],
     cleanup_incomplete: ["retry_cleanup"], inspection_required: ["inspect"] })[a.launcher_state || a.state] || [];
 }
@@ -1024,7 +1028,7 @@ function actionButton(a, action, card, primary) {
   let label = ACTION_LABELS[action] || action;
   if (action === "remove_keep_data" && external) label = "Unregister…";
   if (action === "launch" && cli && !external) label = "Run";
-  const danger = ["uninstall", "delete_retained_data"].includes(action);
+  const danger = ["uninstall", "delete_retained_data", "discard_failed_install"].includes(action);
   return button(label, async () => {
     if (action === "start" || action === "stop") {
       const r = await act(card, () => idemCall("lc:" + a.id + ":" + action, "POST", "/apps/" + a.id + "/lifecycle", { action }), action === "stop" ? "Stop requested; progress below." : "Start requested; progress below.",
@@ -1040,9 +1044,37 @@ function actionButton(a, action, card, primary) {
       dialog("Uninstall " + a.name + " and keep its data?", [inventoryView(p.inventory),
         el("p", {}, "Kept: data volumes, settings, history, the verified version and digest, so you can reinstall exactly. Shared images, model files and named folders are never removed.")],
         [{ label: "Uninstall (keep data)", kind: "danger", run: async () => { const r = await act(card, () => idemCall("lc:" + a.id + ":" + action, "POST", "/apps/" + a.id + "/lifecycle", { action }), "Uninstalling…"); if (r) follow(r.operation_id); } }]);
-    } else if (action === "uninstall" || action === "delete_retained_data") {
+    } else if (action === "retry_same_version") {
+      const p = await act(card, () => api("POST", "/apps/" + a.id + "/lifecycle/preview", { action }), "Review the existing approval.");
+      if (!p) return;
+      dialog("Retry " + a.name + "?", [el("p", {}, p.note),
+        el("dl", {}, el("dt", {}, "Exact candidate image"), el("dd", {}, p.retry_same.image), el("dt", {}, "Candidate container"), el("dd", {}, p.retry_same.candidate_container))],
+        [{ label: "Retry same approved version", kind: "primary", run: async () => {
+          const r = await act(card, () => idemCall("preview:" + p.id, "POST", "/lifecycle/previews/" + p.id + "/confirm", { digest: p.digest }), "Continuing the approved candidate…");
+          if (r) follow(r.operation_id);
+        } }]);
+    } else if (action === "rollback_safely") {
+      const p = await act(card, () => api("POST", "/apps/" + a.id + "/lifecycle/preview", { action }), "Review the exact previous runtime.");
+      if (!p) return;
+      const old = p.rollback;
+      dialog("Roll back " + a.name + " safely?", [el("p", {}, p.note),
+        el("dl", {}, el("dt", {}, "Previous image"), el("dd", {}, old.previous_image), el("dt", {}, "Previous container"), el("dd", {}, old.previous_container))],
+        [{ label: "Start the previous runtime", kind: "primary", run: async () => {
+          const r = await act(card, () => idemCall("preview:" + p.id, "POST", "/lifecycle/previews/" + p.id + "/confirm", { digest: p.digest }), "Starting the verified previous runtime…");
+          if (r) follow(r.operation_id);
+        } }]);
+    } else if (action === "cleanup_failed_install") {
+      const p = await act(card, () => api("POST", "/apps/" + a.id + "/lifecycle/preview", { action }), "Review the cleanup.");
+      if (!p) return;
+      dialog("Clean up " + a.name + " and keep partial data?", [inventoryView(p.inventory)],
+        [{ label: "Clean up and keep data", kind: "primary", run: async () => {
+          const r = await act(card, () => idemCall("preview:" + p.id, "POST", "/lifecycle/previews/" + p.id + "/confirm", { digest: p.digest }), "Cleaning up the failed installation…");
+          if (r) follow(r.operation_id);
+        } }]);
+    } else if (action === "uninstall" || action === "delete_retained_data" || action === "discard_failed_install") {
       const p = await act(card, () => api("POST", "/apps/" + a.id + "/lifecycle/preview", { action }), "Review the exact targets.");
-      if (p) confirmDestructive(card, a, p, action === "uninstall" ? "Uninstall " + a.name + " and delete its data?" : "Delete the retained data of " + a.name + "?");
+      if (p) confirmDestructive(card, a, p, action === "discard_failed_install" ? "Discard the failed installation of " + a.name + " and delete its managed data?"
+        : action === "uninstall" ? "Uninstall " + a.name + " and delete its data?" : "Delete the retained data of " + a.name + "?");
     } else if (action === "retry_cleanup") {
       const r = await act(card, () => idemCall("cleanup:" + a.id, "POST", "/apps/" + a.id + "/retry-cleanup"), "Cleanup reconciled with the actual state.");
       if (r && r.preview) confirmDestructive(card, a, r.preview, "Finish deleting the data of " + a.name + "?");

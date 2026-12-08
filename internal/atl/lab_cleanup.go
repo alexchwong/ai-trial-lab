@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -12,8 +11,6 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/ownership"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
-
-var cleanupDigestRef = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$`)
 
 type labCleanupResult struct {
 	State       string            `json:"state"`
@@ -51,6 +48,10 @@ func (l *Lab) observeLabCleanup(ctx context.Context, deleteData bool) (store.Lab
 	if err != nil {
 		return preview, err
 	}
+	removedRuntimes := map[string]bool{}
+	for _, target := range plan.Targets {
+		removedRuntimes[target.ObjectID] = true
+	}
 	for _, o := range objects {
 		if o.State == "absent" {
 			continue
@@ -63,7 +64,7 @@ func (l *Lab) observeLabCleanup(ctx context.Context, deleteData bool) (store.Lab
 			target.Disposition, target.Reason = "unresolved", "Recorded ownership or engine state requires reconciliation."
 		case o.Kind == "volume" && !deleteData:
 			target.Reason = "Keep app data was selected."
-		case o.Kind == "image_ref" && !cleanupDigestRef.MatchString(o.Locator):
+		case o.Kind == "image_ref" && !ownership.CacheImageEligible(o):
 			target.Reason = "This image reference does not have a verified immutable digest."
 		case o.Kind == "container" || o.Kind == "network" || o.Kind == "image_ref" || o.Kind == "volume":
 			refs, err := l.S.ActiveObjectReferences(o.ID)
@@ -72,6 +73,9 @@ func (l *Lab) observeLabCleanup(ctx context.Context, deleteData bool) (store.Lab
 			}
 			target.Disposition = "remove"
 			for _, ref := range refs {
+				if ref.Role == "runtime" && ref.OwnerType == "container" && removedRuntimes[ref.OwnerID] {
+					continue // this attachment must be retired by observed container removal first
+				}
 				if ref.Role == "attempt" || ref.Role == "recovery" || o.Kind == "volume" && (ref.OwnerID != o.OwnerID || ref.Role != "data") {
 					target.Disposition, target.Reason = "preserve", "Still shared or required by an active attempt or recovery."
 					break
@@ -273,7 +277,7 @@ func (l *Lab) removeLabCleanupTarget(ctx context.Context, preview store.LabClean
 		if errors.Is(err, engine.ErrNotFound) {
 			return "absent", "The exact image reference is absent."
 		}
-		if err != nil || image != o.Identity || !cleanupDigestRef.MatchString(o.Locator) {
+		if err != nil || image != o.Identity || !ownership.CacheImageEligible(o) || !ownership.HelperContentMatches(ctx, l.Eng, o.Locator) {
 			return "unresolved", "The exact image reference could not be confirmed."
 		}
 		users, err := l.Eng.ContainersUsingImage(ctx, image)

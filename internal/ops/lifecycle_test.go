@@ -507,3 +507,40 @@ func TestUninstallPreservesRuntimeWhenGracefulStopIsUnconfirmed(t *testing.T) {
 	}
 	t.Fatalf("missing unresolved stop receipt: %+v", effects)
 }
+
+func TestFailedInstallCleanupKeepsDataUntilExplicitDiscard(t *testing.T) {
+	h := newHarness(t)
+	h.httpRes = func([]string) (string, int) { return `{"status":500,"body":"fixture failure"}`, 0 }
+	op := h.waitState(h.create("failed-install", nil).ID, AwaitingApproval)
+	h.approve(op)
+	op = h.waitState(op.ID, Failed)
+	h.m.wg.Wait()
+	candidate := h.m.opRuntime(op.ID, op.ApprovedRevision)
+	if candidate == nil || len(candidate.Volumes) != 1 || candidate.Volumes[0].Identity == "" {
+		t.Fatal("failed installation lost its recorded runtime or data inventory")
+	}
+	keep := h.confirm(op.AppID, ActCleanupFailed, "failed-install-keep")
+	if keep.State != Succeeded {
+		t.Fatalf("keep-data cleanup: %s %+v", keep.State, keep.Error)
+	}
+	if _, err := h.m.E.ContainerState(t.Context(), candidate.ContainerID); !errors.Is(err, engine.ErrNotFound) {
+		t.Fatalf("exact failed runtime remained after cleanup: %v", err)
+	}
+	if v, err := h.m.E.InspectVolume(t.Context(), candidate.Volumes[0].Name); err != nil || v.Identity() != candidate.Volumes[0].Identity {
+		t.Fatalf("keep-data cleanup lost the known volume: %v", err)
+	}
+	if row, err := h.m.S.DB.QueryRow("SELECT state, management_kind FROM app WHERE id=?", op.AppID); err != nil || row.Str("state") != "install_incomplete" || row.Str("management_kind") != "pending" {
+		t.Fatalf("partial installation was presented as a verified install: %v %v", row, err)
+	}
+	if h.m.ReinstallRecordOf(op.AppID) != nil {
+		t.Fatal("partial install obtained a verified reinstall record")
+	}
+	h.m.wg.Wait()
+	discard := h.confirm(op.AppID, ActDiscardFailed, "failed-install-discard")
+	if discard.State != Succeeded {
+		t.Fatalf("discard failed: %s %+v", discard.State, discard.Error)
+	}
+	if _, err := h.m.E.InspectVolume(t.Context(), candidate.Volumes[0].Name); !errors.Is(err, engine.ErrNotFound) {
+		t.Fatalf("confirmed failed-install data removal was not observed: %v", err)
+	}
+}

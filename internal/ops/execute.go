@@ -447,16 +447,9 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 				rt.Volumes = append(rt.Volumes, engine.VolumeMount{Name: name, Target: mt.Target, ReadOnly: ro, Identity: want.Identity})
 				continue
 			}
-			if err := m.E.EnsureVolume(ctx, name, map[string]string{engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelRole: "state",
-				engine.LabelCreated: store.NewID("vol")}); err != nil {
-				return nil, err
-			}
-			obs, err := m.E.InspectVolume(ctx, name)
+			obs, err := m.ensureAttemptVolume(ctx, st, name)
 			if err != nil {
-				return nil, fmt.Errorf("volume %s could not be observed after creation: %v", name, err)
-			}
-			if obs.Labels[engine.LabelApp] != app || obs.Labels[engine.LabelManaged] != "true" {
-				return nil, fmt.Errorf("volume %s exists but is not this app's; refused", name)
+				return nil, err
 			}
 			rt.Volumes = append(rt.Volumes, engine.VolumeMount{Name: name, Target: mt.Target, ReadOnly: ro, Identity: obs.Identity()})
 			continue

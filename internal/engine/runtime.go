@@ -1216,12 +1216,6 @@ func (e Engine) NetworkConnect(ctx context.Context, network, id string, aliases 
 	return err
 }
 
-// NetworkDisconnect detaches a container from a network.
-func (e Engine) NetworkDisconnect(ctx context.Context, network, id string) error {
-	_, _, err := e.R.Run(ctx, nil, "network", "disconnect", "--force", network, id)
-	return err
-}
-
 // Logs returns the last lines of a container's output (diagnostics only).
 func (e Engine) Logs(ctx context.Context, id string, tail int) (string, error) {
 	out, errb, err := e.R.Run(ctx, nil, "logs", "--tail", strconv.Itoa(tail), id)

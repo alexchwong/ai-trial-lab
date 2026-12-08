@@ -340,6 +340,17 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		if !pr.Reachable {
 			return append(notes, "lifecycle ownership could not be observed on the selected engine")
 		}
+		if retirement, err := ownership.ObserveLabRetirement(ctx, l.engineAuthority, l.S); retirement != "" || err != nil {
+			if retirement == "retired" && err == nil {
+				return append(notes, "the previous lab is retired; a new claim requires a separate approval")
+			}
+			if active, err := l.S.ActiveMaintenance(); err == nil {
+				l.shutdown.mu.Lock()
+				l.shutdown.maintenance = active.ID
+				l.shutdown.mu.Unlock()
+			}
+			return append(notes, "lab marker finalisation requires review")
+		}
 		if _, err := ownership.ActivateWithLegacy(ctx, l.engineAuthority, l.S, l.buildIdentity, l.observeLegacyMigration); err != nil {
 			return append(notes, "lifecycle ownership requires reconciliation before runtime effects")
 		}
@@ -357,6 +368,11 @@ func (l *Lab) Startup(ctx context.Context) []string {
 	}
 	if l.safetyStore {
 		current, err := l.S.ActiveMaintenance()
+		if err == nil && current.Action == "cleanup_unused" && pr.Reachable {
+			if recoverErr := ownership.ObserveInterruptedCache(ctx, l.claimEngine(), l.S, current); recoverErr == nil {
+				current, err = l.S.ActiveMaintenance()
+			}
+		}
 		if err == nil {
 			l.shutdown.mu.Lock()
 			l.shutdown.maintenance = current.ID
@@ -444,9 +460,9 @@ func (l *Lab) EnsureHelperImage(ctx context.Context, arch string) error {
 	}
 	sum := sha256.Sum256(bin)
 	digest := hex.EncodeToString(sum[:])
-	l.HelperImage = "atl/helper:" + Version + "-" + digest[:16]
-	l.SB.HelperImage = l.HelperImage
-	if _, _, err := l.Eng.ImageInfo(ctx, l.HelperImage); err == nil && l.Eng.Ownership == nil {
+	ref := "atl/helper:" + Version + "-" + digest[:16]
+	if _, _, err := l.Eng.ImageInfo(ctx, ref); err == nil && l.Eng.Ownership == nil {
+		l.HelperImage, l.SB.HelperImage = ref, ref
 		return nil
 	}
 	var buf bytes.Buffer
@@ -465,7 +481,24 @@ func (l *Lab) EnsureHelperImage(ctx context.Context, arch string) error {
 	if err := tw.Close(); err != nil {
 		return err
 	}
-	return l.Eng.ImportHelper(ctx, buf.Bytes(), l.HelperImage, digest)
+	if err := l.Eng.ImportHelper(ctx, buf.Bytes(), ref, digest); err != nil {
+		return err
+	}
+	if l.Eng.Ownership != nil {
+		claim, err := ownership.VerifyEstablished(ctx, l.Eng, l.S)
+		if err != nil {
+			return err
+		}
+		id, _, err := l.Eng.ImageInfo(ctx, ref)
+		if err != nil {
+			return err
+		}
+		if err := l.S.ActivateHelperReference(claim.LabID, claim.EngineID, ref, id); err != nil {
+			return err
+		}
+	}
+	l.HelperImage, l.SB.HelperImage = ref, ref
+	return nil
 }
 
 func (l *Lab) findHelper(arch string) string {

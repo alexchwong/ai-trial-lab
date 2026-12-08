@@ -58,13 +58,23 @@ func (s *Store) ReserveLabCleanupTarget(id string, seq int, selected OwnedObject
 			return ErrMaintenancePreview
 		}
 		now := Now()
+		// An earlier removal in this exact preview may have retired this
+		// object's runtime reference. Any other revision change is stale.
+		r, err := tx.QueryRow(`SELECT COUNT(DISTINCT r.owner_id) AS removed_runtimes
+FROM owned_object_reference r JOIN lifecycle_effect e ON e.owned_object_id=r.owner_id
+WHERE r.object_id=? AND r.owner_type='container' AND r.role='runtime' AND r.state='retired'
+AND e.maintenance_id=? AND e.kind='container' AND e.effect='remove' AND e.state='done'`, selected.ID, id)
+		if err != nil {
+			return err
+		}
+		expectedRevision := selected.Revision + r.Int("removed_runtimes")
 		_, n, err := tx.Exec(`UPDATE owned_object SET state='removing',revision=revision+1,updated_at=?
 WHERE id=? AND lab_id=? AND engine_id=? AND kind=? AND locator=? AND observed_identity=? AND revision=? AND state='present'
 AND provenance IN ('created','legacy_verified') AND NOT EXISTS (
   SELECT 1 FROM owned_object_reference r WHERE r.object_id=owned_object.id AND r.state='active'
-  AND (r.role IN ('attempt','recovery') OR (owned_object.kind='volume' AND (r.owner_id<>owned_object.owner_id OR r.role<>'data'))))`,
+  AND (r.role IN ('attempt','recovery') OR r.owner_type='container' OR (owned_object.kind='volume' AND (r.owner_id<>owned_object.owner_id OR r.role<>'data'))))`,
 			now, selected.ID, selected.LabID, selected.EngineID, selected.Kind,
-			selected.Locator, selected.Identity, selected.Revision)
+			selected.Locator, selected.Identity, expectedRevision)
 		if err != nil {
 			return err
 		}
@@ -108,7 +118,12 @@ WHERE id=? AND observed_identity=? AND state='removing'`, state, now, object, r.
 			return ErrOwnershipChanged
 		}
 		if observation == "absent" {
-			if _, _, err := tx.Exec("UPDATE owned_object_reference SET state='retired',updated_at=? WHERE object_id=? AND state='active'", now, object); err != nil {
+			if _, _, err := tx.Exec(`UPDATE owned_object SET revision=revision+1,updated_at=? WHERE id IN (
+SELECT object_id FROM owned_object_reference WHERE owner_type='container' AND owner_id=? AND role='runtime' AND state='active')`, now, object); err != nil {
+				return err
+			}
+			if _, _, err := tx.Exec(`UPDATE owned_object_reference SET state='retired',updated_at=? WHERE state='active'
+AND (object_id=? OR (owner_type='container' AND owner_id=? AND role='runtime'))`, now, object, object); err != nil {
 				return err
 			}
 		}
@@ -119,7 +134,10 @@ WHERE id=? AND observed_identity=? AND state='removing'`, state, now, object, r.
 
 // BeginLabRetirement atomically retires the metadata before an engine-side
 // marker removal. An interrupted retirement never admits fresh setup.
-func (s *Store) BeginLabRetirement(id, lab, oldBinding, pendingBinding string, seq int, revision int64, marker string) error {
+func (s *Store) BeginLabRetirement(id, lab, oldBinding, pendingBinding string, seq int, revision int64, marker string, receipt []byte) error {
+	if !json.Valid(receipt) {
+		return ErrMaintenancePreview
+	}
 	return s.DB.Tx(func(tx *sqlite.Tx) error {
 		if _, err := tx.QueryRow("SELECT id FROM maintenance WHERE id=? AND action='remove_lab' AND state='running'", id); err != nil {
 			return err
@@ -143,8 +161,8 @@ func (s *Store) BeginLabRetirement(id, lab, oldBinding, pendingBinding string, s
 		if n != 1 {
 			return ErrStale
 		}
-		_, _, err = tx.Exec(`INSERT INTO lifecycle_effect(maintenance_id,seq,kind,name,identity,effect,state,at)
-VALUES(?,?,'volume','atl_lab_owner',?,'retire_marker','intent',?)`, id, seq, marker, now)
+		_, _, err = tx.Exec(`INSERT INTO lifecycle_effect(maintenance_id,seq,kind,name,identity,effect,state,detail,at)
+VALUES(?,?,'volume','atl_lab_owner',?,'retire_marker','intent',?,?)`, id, seq, marker, string(receipt), now)
 		return err
 	})
 }
@@ -203,6 +221,18 @@ WHERE maintenance_id=? AND seq=0 AND effect='start_new_lab' AND state='intent'`,
 			return errors.Join(err, ErrStale)
 		}
 		if _, _, err := tx.Exec(`UPDATE app SET state='purged',updated_at=? WHERE management_kind='managed' AND state<>'removed'`, now); err != nil {
+			return err
+		}
+		// Retired runtime receipts remain inspectable but no longer describe
+		// the new identity. Provider routes and credential storage stay in place.
+		const retiredRuntimeKeys = `key IN ('bootstrap','bootstrap.attempt','instance.installer.route','instance.privinstaller.route',
+'instance.personal.route','instance.personal.created') OR key LIKE 'openclaw.runtime:%' OR key LIKE 'sandbox.network:%'
+OR key LIKE 'sandbox.helper:%' OR key LIKE 'display.writer:%' OR key LIKE 'image.ownership:%'`
+		if _, _, err := tx.Exec(`INSERT INTO settings(key,value,version) SELECT ? || key,value,version FROM settings WHERE `+retiredRuntimeKeys,
+			"history.fresh:"+id+":"); err != nil {
+			return err
+		}
+		if _, _, err := tx.Exec("DELETE FROM settings WHERE " + retiredRuntimeKeys); err != nil {
 			return err
 		}
 		_, _, err = tx.Exec("UPDATE maintenance SET state='succeeded',result_json=?,updated_at=? WHERE id=?", string(receipt), now, id)

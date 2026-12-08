@@ -13,10 +13,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
@@ -235,25 +233,6 @@ func (e Engine) Probe(ctx context.Context) Probe {
 		p.Problems = append(p.Problems, "remote Docker contexts are not supported in this release: "+p.Endpoint)
 	}
 	return p
-}
-
-// MountCheck performs a real bind-mount write/read test with a local image.
-func (e Engine) MountCheck(ctx context.Context, image, dir string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	token := strconv.FormatInt(time.Now().UnixNano(), 36)
-	_, _, err := e.R.Run(ctx, nil, "run", "--rm", "--network", "none", "--cap-drop", "ALL",
-		"--security-opt", "no-new-privileges:true", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
-		"-v", dir+":/probe", image, "write-file", "/probe/probe.txt", token)
-	if err != nil {
-		return fmt.Errorf("container could not write to a bind mount: %w", err)
-	}
-	b, err := os.ReadFile(filepath.Join(dir, "probe.txt"))
-	if err != nil || strings.TrimSpace(string(b)) != token {
-		return errors.New("bind-mount write was not visible on the host")
-	}
-	return os.Remove(filepath.Join(dir, "probe.txt"))
 }
 
 // ImageDigest returns the repo digest of a local image, if any.

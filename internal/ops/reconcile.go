@@ -21,7 +21,8 @@ import (
 // cleanup. Nothing is replayed blindly.
 // destructive lists journalled lifecycle actions that are never replayed:
 // after a restart they are reconciled resource by resource.
-var destructive = map[string]bool{ActRemoveKeep: true, ActUninstall: true, ActDeleteData: true, ActRetryCleanup: true, ActReinstall: true}
+var destructive = map[string]bool{ActRemoveKeep: true, ActUninstall: true, ActDeleteData: true, ActRetryCleanup: true,
+	ActReinstall: true, ActCleanupFailed: true, ActDiscardFailed: true}
 
 func (m *Manager) Reconcile(ctx context.Context) []string {
 	rows, err := m.S.DB.Query("SELECT * FROM operation WHERE state IN ('researching','applying','verifying')")
@@ -39,6 +40,9 @@ func (m *Manager) Reconcile(ctx context.Context) []string {
 		rec := map[string]any{"previous_state": op.State, "actions": []string{}}
 		var actions []string
 		switch {
+		case op.Action == ActRollbackSafely:
+			actions = []string{"cancel"}
+			rec["detail"] = "The exact prior runtime start requires observation. Rollback will not be replayed."
 		case op.State == Researching:
 			actions = []string{"resume", "cancel"}
 			rec["detail"] = "the installer session was interrupted before a proposal was stored"
@@ -234,6 +238,13 @@ func (m *Manager) Cleanup(ctx context.Context, opID string) (*Op, error) {
 	op, err := m.Get(opID)
 	if err != nil {
 		return nil, err
+	}
+	if op.Action == "install" && (op.State == Failed || op.State == Cancelled || op.State == Interrupted) {
+		preview, err := m.PreviewLifecycle(ctx, op.AppID, ActCleanupFailed)
+		if err != nil {
+			return nil, err
+		}
+		return m.ConfirmLifecycle(ctx, preview.ID, preview.Digest, "cleanup-"+preview.ID)
 	}
 	if op.State != Interrupted || !m.allowed(op, "cleanup") {
 		return nil, errf(409, "not_eligible", false, "cleanup is not available for this operation")

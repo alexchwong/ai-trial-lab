@@ -13,6 +13,15 @@ import (
 )
 
 func TestLabCleanupRetainsDataByDefaultAndRetiresMarkerLast(t *testing.T) {
+	checkLabCleanupRetirement(t, false)
+}
+
+func TestLabCleanupPurgesAnAttachedVolumeAndRecoversMarkerReceipt(t *testing.T) {
+	checkLabCleanupRetirement(t, true)
+}
+
+func checkLabCleanupRetirement(t *testing.T, immediate bool) {
+	t.Helper()
 	ctx := t.Context()
 	s, err := store.Open(filepath.Join(t.TempDir(), "config", "atl.db"))
 	if err != nil {
@@ -31,6 +40,7 @@ func TestLabCleanupRetainsDataByDefaultAndRetiresMarkerLast(t *testing.T) {
 	}
 	const data = "atl_fixture_data"
 	id := strings.Repeat("d", 64)
+	var runtimeID string
 	for i, object := range []store.OwnedObject{
 		{Kind: "container", Locator: "atl_fixture_writer", Creation: "fixture-step"},
 		{Kind: "volume", Locator: data, Creation: "fixture-volume"},
@@ -40,12 +50,15 @@ func TestLabCleanupRetainsDataByDefaultAndRetiresMarkerLast(t *testing.T) {
 		if object.Kind == "volume" {
 			role = "data"
 		}
-		if _, err := s.BeginObjectAcquisition(setup.ID, i, object, store.ObjectReference{OwnerType: "app", OwnerID: "fixture", Role: role}); err != nil {
+		recorded, err := s.BeginObjectAcquisition(setup.ID, i, object, store.ObjectReference{OwnerType: "app", OwnerID: "fixture", Role: role})
+		if err != nil {
 			t.Fatal(err)
 		}
 		identity := id
 		if object.Kind == "container" {
+			runtimeID = recorded.ID
 			fake.Containers[id] = &testutil.FakeContainer{ID: id, Name: object.Locator, Networks: []string{"none"}, Running: true,
+				Mounts: []map[string]any{{"Type": "volume", "Name": data, "Destination": "/data", "RW": true}},
 				Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: "fixture", engine.LabelRole: "app", engine.LabelStep: object.Creation}}
 		} else {
 			if err := l.Eng.EnsureVolume(ctx, data, map[string]string{engine.LabelCreated: object.Creation}); err != nil {
@@ -64,6 +77,17 @@ func TestLabCleanupRetainsDataByDefaultAndRetiresMarkerLast(t *testing.T) {
 	if err := s.FinishMaintenance(setup.ID, store.MaintenanceSucceeded, []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
+	objects, err := s.OwnedObjects(claim.LabID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range objects {
+		if object.Kind == "volume" {
+			if err := s.UpdateObjectReference(object.ID, object.Revision, store.ObjectReference{OwnerType: "container", OwnerID: runtimeID, Role: "runtime"}, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	run := func(deleteData bool, key string) labCleanupResult {
 		t.Helper()
 		m, _, err := l.previewLabCleanup(ctx, deleteData)
@@ -80,11 +104,35 @@ func TestLabCleanupRetainsDataByDefaultAndRetiresMarkerLast(t *testing.T) {
 		}
 		return result
 	}
-	if result := run(false, "keep"); result.Retired || fake.Containers[id] != nil || fake.Volumes[data] == nil || fake.Volumes[engine.LabOwnerVolume] == nil {
-		t.Fatalf("default cleanup changed retained data or marker: %+v", result)
-	}
-	if result := run(true, "delete"); !result.Retired {
-		t.Fatalf("observed full cleanup did not retire: %+v", result)
+	if immediate {
+		if err := s.DB.Script(`CREATE TRIGGER fail_final_retirement BEFORE UPDATE ON maintenance
+WHEN NEW.action='remove_lab' AND NEW.state='succeeded' BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END`); err != nil {
+			t.Fatal(err)
+		}
+		m, _, err := l.previewLabCleanup(ctx, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admitted, err := s.ConfirmMaintenance(m.ID, m.Digest, "purge-attached", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result, err := l.runLabCleanup(ctx, admitted); err == nil || result.Retired || fake.Volumes[data] != nil || fake.Volumes[engine.LabOwnerVolume] != nil {
+			t.Fatalf("attached volume or marker did not reach the expected receipt gap: %+v %v", result, err)
+		}
+		if err := s.DB.Script("DROP TRIGGER fail_final_retirement"); err != nil {
+			t.Fatal(err)
+		}
+		if state, err := ownership.ObserveLabRetirement(ctx, l.Eng, s); err != nil || state != "retired" {
+			t.Fatalf("marker absence did not recover the final receipt: %s %v", state, err)
+		}
+	} else {
+		if result := run(false, "keep"); result.Retired || fake.Containers[id] != nil || fake.Volumes[data] == nil || fake.Volumes[engine.LabOwnerVolume] == nil {
+			t.Fatalf("default cleanup changed retained data or marker: %+v", result)
+		}
+		if result := run(true, "delete"); !result.Retired {
+			t.Fatalf("observed full cleanup did not retire: %+v", result)
+		}
 	}
 	if _, err := l.Eng.InspectVolume(ctx, data); !errors.Is(err, engine.ErrNotFound) {
 		t.Fatalf("confirmed app data survived: %v", err)

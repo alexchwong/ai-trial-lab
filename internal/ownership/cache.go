@@ -4,14 +4,35 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
 var immutableImageRef = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$`)
 var immutableImageID = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+var contentNamedHelper = regexp.MustCompile(`^atl/helper:[a-zA-Z0-9._-]+-([a-f0-9]{16})$`)
+
+// CacheImageEligible accepts immutable references and ATL-created local
+// helpers whose name embeds the recorded payload digest prefix.
+func CacheImageEligible(object store.OwnedObject) bool {
+	return object.Kind == "image_ref" && immutableImageID.MatchString(object.Identity) &&
+		(immutableImageRef.MatchString(object.Locator) || object.Provenance == "created" && contentNamedHelper.MatchString(object.Locator))
+}
+
+func HelperContentMatches(ctx context.Context, e engine.Engine, ref string) bool {
+	match := contentNamedHelper.FindStringSubmatch(ref)
+	if len(match) == 0 {
+		return true
+	}
+	out, _, err := e.R.Run(ctx, nil, "image", "inspect", "--format", `{{index .Config.Labels "atl.helper.sha256"}}`, ref)
+	digest := strings.TrimSpace(string(out))
+	return err == nil && len(digest) == 64 && immutableImageID.MatchString("sha256:"+digest) && strings.HasPrefix(digest, match[1])
+}
 
 type CacheResult struct {
 	ObjectID string `json:"object_id"`
@@ -46,7 +67,7 @@ func CleanupUnusedImages(ctx context.Context, e engine.Engine, s *store.Store, a
 		if target.LabID != claim.LabID {
 			return results, store.ErrMaintenancePreview
 		}
-		if target.Kind != "image_ref" || !immutableImageRef.MatchString(target.Locator) || !immutableImageID.MatchString(target.Identity) {
+		if !CacheImageEligible(target) {
 			results = append(results, CacheResult{target.ID, "preserved", "exact immutable image identity required"})
 			continue
 		}
@@ -87,7 +108,7 @@ func removeUnusedImage(ctx context.Context, e engine.Engine, s *store.Store, cla
 	if errors.Is(err, engine.ErrNotFound) {
 		return "absent", "reference already absent"
 	}
-	if err != nil || id != object.Identity {
+	if err != nil || id != object.Identity || !HelperContentMatches(ctx, e, object.Locator) {
 		return "unresolved", "image identity could not be verified"
 	}
 	users, err := e.ContainersUsingImage(ctx, id)
@@ -110,4 +131,63 @@ func removeUnusedImage(ctx context.Context, e engine.Engine, s *store.Store, cla
 		return "unresolved", "reference removal could not be verified"
 	}
 	return "unresolved", "reference is still present"
+}
+
+// ObserveInterruptedCache checks only effects from the original confirmed
+// plan. An observed absence completes the durable receipt without a replay.
+func ObserveInterruptedCache(ctx context.Context, e engine.Engine, s *store.Store, attempt store.Maintenance) error {
+	if attempt.Action != "cleanup_unused" || attempt.State == store.MaintenancePreview {
+		return store.ErrMaintenancePreview
+	}
+	claim, err := VerifyEstablished(ctx, e, s)
+	if err != nil {
+		return err
+	}
+	var targets []store.OwnedObject
+	if json.Unmarshal(attempt.Preview, &targets) != nil {
+		return store.ErrMaintenancePreview
+	}
+	state := store.MaintenanceSucceeded
+	results := make([]CacheResult, 0, len(targets))
+	for seq, target := range targets {
+		if target.LabID != claim.LabID || target.EngineID != claim.EngineID || !CacheImageEligible(target) {
+			return store.ErrOwnershipChanged
+		}
+		r, err := s.DB.QueryRow(`SELECT state,owned_object_id,name,identity FROM lifecycle_effect WHERE maintenance_id=? AND seq=? AND effect='remove'`, attempt.ID, seq)
+		if errors.Is(err, sqlite.ErrNoRows) {
+			results = append(results, CacheResult{target.ID, "not_attempted", "a fresh review is required"})
+			state = store.MaintenanceAttention
+			continue
+		}
+		if err != nil || r.Str("owned_object_id") != target.ID || r.Str("identity") != target.Identity || r.Str("name") != target.Locator {
+			return store.ErrOwnershipChanged
+		}
+		switch r.Str("state") {
+		case "done":
+			results = append(results, CacheResult{target.ID, "absent", "already recorded absent"})
+		case "preserved":
+			results = append(results, CacheResult{target.ID, "preserved", "previous effect preserved this reference"})
+		case "intent", "unresolved":
+			_, _, err := e.ImageInfo(ctx, target.Locator)
+			if errors.Is(err, engine.ErrNotFound) {
+				if err := s.ObserveCacheRemoval(attempt.ID, seq, "absent"); err != nil {
+					return err
+				}
+				results = append(results, CacheResult{target.ID, "absent", "observed absent after interruption"})
+			} else {
+				results = append(results, CacheResult{target.ID, "unresolved", "removal needs an exact observation and fresh review"})
+				state = store.MaintenanceAttention
+			}
+		default:
+			return fmt.Errorf("unexpected cache-effect state: %s", r.Str("state"))
+		}
+	}
+	if again, err := VerifyEstablished(ctx, e, s); err != nil || again != claim {
+		return store.ErrOwnershipChanged
+	}
+	body, err := json.Marshal(results)
+	if err != nil {
+		return err
+	}
+	return s.FinishMaintenance(attempt.ID, state, body)
 }

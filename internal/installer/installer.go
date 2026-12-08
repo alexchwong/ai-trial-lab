@@ -408,8 +408,15 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 	if op != "" {
 		lbl[engine.LabelOperation] = op
 	}
+	expectedVolume, previouslyConfigured, err := a.expectedInstanceVolume(inst)
+	if err != nil {
+		return err
+	}
 	vol, err := a.E.InspectVolume(ctx, inst.Volume)
 	if errors.Is(err, engine.ErrNotFound) && existing == nil {
+		if previouslyConfigured {
+			return errors.New("the recorded OpenClaw state volume is missing; no empty replacement was created")
+		}
 		volumeLabels := instanceLabels(inst)
 		volumeLabels[engine.LabelCreated] = rand.Text()
 		if err = a.E.EnsureVolume(ctx, inst.Volume, volumeLabels); err != nil {
@@ -422,6 +429,9 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 	}
 	if vol.Name != inst.Volume || vol.CreatedAt == "" || !hasInstanceLabels(vol.Labels, inst) {
 		return errors.New("OpenClaw state volume ownership could not be verified. The volume was preserved.")
+	}
+	if expectedVolume != "" && vol.Identity() != expectedVolume {
+		return errors.New("the OpenClaw state volume has a different generation; it was preserved")
 	}
 	users, _, err := a.E.R.Run(ctx, nil, "ps", "-aq", "--no-trunc", "--filter", "volume="+inst.Volume)
 	if err != nil {

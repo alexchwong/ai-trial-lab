@@ -1255,3 +1255,84 @@ func TestUndeclaredImageVolumeRefusesApplicationCreate(t *testing.T) {
 		}
 	}
 }
+
+func TestSafeRollbackStartsOnlyTheRecordedPreviousContainer(t *testing.T) {
+	h := newHarness(t)
+	app := h.installApp("install-prior")
+	previous := h.m.runtimeOf(app)
+	h.httpRes = func([]string) (string, int) { return `{"status":500,"body":"fixture failure"}`, 0 }
+	h.reply = func(prompt string) string {
+		return h.proposalJSON(prompt, func(p map[string]any) {
+			step := p["steps"].([]any)[1].(map[string]any)
+			step["params"].(map[string]any)["mounts"].([]any)[0].(map[string]any)["resource_id"] = "new-volume:candidate-data"
+			p["grants"].([]any)[0].(map[string]any)["resource_id"] = "new-volume:candidate-data"
+			p["retention"].(map[string]any)["persistent_data"].([]any)[0].(map[string]any)["volume"] = "candidate-data"
+		})
+	}
+	update, _, err := h.m.Create("failed-update", mustBody(map[string]any{"action": "update", "app_id": app, "goal": "update", "installer_route_id": h.route.ID,
+		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{h.inbox.ID},
+		"checks": []map[string]any{{"id": "c1", "feature": "echo", "mandatory": true, "kind": "http", "fixture": "GET /", "expected": "HTTP 200 containing Hostname"}}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	update = h.waitState(update.ID, AwaitingApproval)
+	h.approve(update)
+	update = h.waitState(update.ID, Failed)
+	h.m.wg.Wait()
+	candidate := h.m.opRuntime(update.ID, update.ApprovedRevision)
+	if candidate == nil {
+		t.Fatalf("fixture did not create a candidate: %+v", update.Error)
+	}
+	if h.fe.Containers[previous.ContainerID].Running || h.fe.Containers[candidate.ContainerID].Running {
+		t.Fatal("a writer was restarted automatically")
+	}
+	priorStarts, candidateStarts, turns := h.fe.CallsWith("start", previous.ContainerID), h.fe.CallsWith("start", candidate.ContainerID), h.turns
+	rolledBack := h.confirm(app, ActRollbackSafely, "explicit-safe-rollback")
+	if rolledBack.State != Succeeded || h.fe.CallsWith("start", previous.ContainerID) != priorStarts+1 ||
+		h.fe.CallsWith("start", candidate.ContainerID) != candidateStarts || h.turns != turns {
+		t.Fatalf("rollback did not start only the exact previous runtime: %+v", rolledBack.Error)
+	}
+}
+
+func TestRetrySameVersionReusesAnInterruptedExactCreate(t *testing.T) {
+	h := newHarness(t)
+	app := h.installApp("install-before-retry")
+	update, _, err := h.m.Create("retry-interrupted-update", mustBody(map[string]any{"action": "update", "app_id": app, "goal": "update", "installer_route_id": h.route.ID,
+		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{h.inbox.ID},
+		"checks": []map[string]any{{"id": "c1", "feature": "echo", "mandatory": true, "kind": "http", "fixture": "GET /", "expected": "HTTP 200 containing Hostname"}}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	update = h.waitState(update.ID, AwaitingApproval)
+	if err := h.m.S.DB.Script(`CREATE TRIGGER fixture_interrupt_before_start BEFORE INSERT ON operation_step
+WHEN NEW.action='start_service' BEGIN SELECT RAISE(ABORT,'simulate interrupted supervisor'); END`); err != nil {
+		t.Fatal(err)
+	}
+	h.approve(update)
+	h.m.wg.Wait()
+	if err := h.m.S.DB.Script(`DROP TRIGGER fixture_interrupt_before_start`); err != nil {
+		t.Fatal(err)
+	}
+	h.m.Reconcile(t.Context())
+	update = h.waitState(update.ID, Interrupted)
+	candidate := h.m.opRuntime(update.ID, update.ApprovedRevision)
+	if candidate == nil || h.fe.Containers[candidate.ContainerID].Running {
+		t.Fatal("fixture did not preserve a stopped candidate")
+	}
+	p, err := h.m.PreviewLifecycle(t.Context(), app, ActRetrySameVersion)
+	if err != nil || p.RetrySame.Container != candidate.ContainerID {
+		t.Fatalf("exact retry preview unavailable: %v", err)
+	}
+	turns := h.turns
+	resumed, err := h.m.ConfirmLifecycle(t.Context(), p.ID, p.Digest, "continue-exact-candidate")
+	if err != nil || resumed.ID != update.ID {
+		t.Fatalf("retry substituted a new operation: %v", err)
+	}
+	resumed = h.waitState(resumed.ID, Succeeded, Failed)
+	if resumed.State != Succeeded || h.m.runtimeOf(app).ContainerID != candidate.ContainerID || h.turns != turns {
+		t.Fatalf("retry recreated or replanned the approved runtime: %+v", resumed.Error)
+	}
+	if repeated, err := h.m.ConfirmLifecycle(t.Context(), p.ID, p.Digest, "continue-exact-candidate"); err != nil || repeated.ID != update.ID {
+		t.Fatalf("retry idempotency lost the exact operation: %v", err)
+	}
+}

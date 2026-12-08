@@ -53,7 +53,7 @@ func (m *Manager) recordJournalFailure(opID string, err error) {
 func (m *Manager) journalEffect(opID string, seq int, it Item, effect, state, detail string) error {
 	if state == effIntent {
 		_, _, err := m.S.DB.Exec(`INSERT INTO lifecycle_effect(operation_id,seq,kind,name,identity,effect,state,detail,at)
-VALUES(?,?,?,?,?,?,?,?,?)`, opID, seq, it.Kind, it.Name, it.Identity, effect, state, nil, store.Now())
+VALUES(?,?,?,?,?,?,?,?,?)`, opID, seq, it.Kind, it.Name, it.Identity, effect, state, nullable(redact.String(detail)), store.Now())
 		if err != nil {
 			return fmt.Errorf("%w: write lifecycle intent: %v", errJournalUnavailable, err)
 		}
@@ -92,6 +92,9 @@ func (m *Manager) runManaged(ctx context.Context, opID string, p *Preview) {
 		return
 	}
 	switch p.Action {
+	case ActRollbackSafely:
+		m.runSafeRollback(ctx, op, p)
+		return
 	case ActReinstall:
 		m.runReinstall(ctx, op)
 		return
@@ -174,6 +177,10 @@ func (m *Manager) removeInventory(ctx context.Context, op *Op, inv *Inventory) {
 		break
 	}
 	res.Retained = append(append([]Item{}, inv.Preserve...), inv.Unresolved...)
+	if (inv.Action == ActCleanupFailed || inv.Action == ActDiscardFailed) && len(inv.Unresolved) != 0 {
+		res.Outstanding = append(res.Outstanding, inv.Unresolved...)
+		stopped = true
+	}
 	after := m.Capacity()
 	shared := false
 	for _, p := range inv.Preserve {
@@ -191,9 +198,20 @@ func (m *Manager) removeInventory(ctx context.Context, op *Op, inv *Inventory) {
 	rj, _ := json.Marshal(res)
 	if stopped {
 		cj, _ := json.Marshal(map[string]any{"operation": op.ID, "action": op.Action, "result": res})
-		_ = m.S.SetSetting("cleanup:"+op.AppID, string(cj), -1)
-		_, _, _ = m.S.DB.Exec("UPDATE app SET state=?, updated_at=? WHERE id=?", AppCleanupIncomplete, store.Now(), op.AppID)
-		_, _, _ = m.S.DB.Exec("UPDATE operation SET recovery_json=? WHERE id=?", string(rj), op.ID)
+		if err := m.S.SetSetting("cleanup:"+op.AppID, string(cj), -1); err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
+		if err := m.S.DB.Tx(func(tx *sqlite.Tx) error {
+			if _, _, err := tx.Exec("UPDATE app SET state=?, updated_at=? WHERE id=?", AppCleanupIncomplete, store.Now(), op.AppID); err != nil {
+				return err
+			}
+			_, _, err := tx.Exec("UPDATE operation SET recovery_json=? WHERE id=?", string(rj), op.ID)
+			return err
+		}); err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
 		m.fail(op.ID, Failed, "cleanup_incomplete", fmt.Sprintf("%d item(s) removed; %d outstanding. The app shows Cleanup incomplete; use Retry cleanup.", len(res.Completed), len(res.Outstanding)))
 		return
 	}
@@ -220,6 +238,18 @@ func (m *Manager) settleRemoval(op *Op, inv *Inventory, res *Result, rj string) 
 				// Eligible targets remain (unresolved or shared): the retained
 				// record stays so the owner can inspect them.
 				final = AppRetained
+			}
+		}
+	}
+	if action == ActCleanupFailed || action == ActDiscardFailed {
+		final = "failed"
+		if action == ActDiscardFailed {
+			final = AppPurged
+		}
+		for _, item := range res.Retained {
+			if item.Kind == "volume" && item.Reason != "recorded but missing on the engine" {
+				final = "install_incomplete"
+				break
 			}
 		}
 	}

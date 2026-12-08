@@ -186,3 +186,30 @@ AND observed_identity=? AND state IN ('present','removing') AND provenance IN ('
 	}
 	return err
 }
+
+// ActivateHelperReference makes one observed helper current. Previous helpers
+// keep every runtime or recovery reference until the owning effects retire it.
+func (s *Store) ActivateHelperReference(lab, engine, locator, image string) error {
+	return s.DB.Tx(func(tx *sqlite.Tx) error {
+		current, err := tx.QueryRow(`SELECT id FROM owned_object WHERE lab_id=? AND engine_id=? AND kind='image_ref'
+AND locator=? AND observed_identity=? AND state='present'`, lab, engine, locator, image)
+		if err != nil {
+			return err
+		}
+		key, now := current.Str("id"), Now()
+		if err := setObjectReference(tx, key, ObjectReference{OwnerType: "infrastructure", OwnerID: "infrastructure", Role: "infrastructure"}, "active"); err != nil {
+			return err
+		}
+		if _, _, err := tx.Exec(`UPDATE owned_object SET revision=revision+1,updated_at=? WHERE id=? OR id IN (
+SELECT o.id FROM owned_object o JOIN owned_object_reference r ON r.object_id=o.id
+WHERE o.lab_id=? AND o.engine_id=? AND o.kind='image_ref' AND substr(o.locator,1,11)='atl/helper:'
+AND r.state='active' AND r.owner_type='infrastructure' AND r.owner_id='infrastructure' AND r.role='infrastructure')`, now, key, lab, engine); err != nil {
+			return err
+		}
+		_, _, err = tx.Exec(`UPDATE owned_object_reference SET state='retired',updated_at=? WHERE state='active'
+AND owner_type='infrastructure' AND owner_id='infrastructure' AND role='infrastructure' AND object_id IN (
+SELECT id FROM owned_object WHERE lab_id=? AND engine_id=? AND kind='image_ref' AND substr(locator,1,11)='atl/helper:' AND id<>?)`,
+			now, lab, engine, key)
+		return err
+	})
+}

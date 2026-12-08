@@ -46,6 +46,8 @@ const (
 	ActReinstall     = "reinstall"
 	ActRetryCleanup  = "retry_cleanup"
 	ActRemoveKeep    = "remove_keep_data"
+	ActCleanupFailed = "cleanup_failed_install"
+	ActDiscardFailed = "discard_failed_install"
 	previewLifetimeM = 15
 )
 
@@ -141,17 +143,26 @@ func (m *Manager) priorRuntimeOf(app string) *Runtime {
 // app's own containers being removed: another app's runtime or reinstall
 // record, or any other container on the engine.
 func (m *Manager) imageShared(ctx context.Context, appID, imageID, ref string, own map[string]bool) (string, error) {
-	rows, err := m.S.DB.Query(`SELECT id,runtime_json,prior_runtime_json FROM app
+	rows, err := m.S.DB.Query(`SELECT id,runtime_json FROM app
 WHERE id<>? AND state NOT IN ('removed','retained','purged')`, appID)
 	if err != nil {
 		return "", err
 	}
 	for _, r := range rows {
-		for _, col := range []string{"runtime_json", "prior_runtime_json"} {
-			var rt Runtime
-			if json.Unmarshal([]byte(r.Str(col)), &rt) == nil && (rt.ImageID == imageID || rt.ImageRef == ref) && rt.ImageID != "" {
-				return "used by app " + r.Str("id"), nil
-			}
+		var rt Runtime
+		if json.Unmarshal([]byte(r.Str("runtime_json")), &rt) == nil && (rt.ImageID == imageID || rt.ImageRef == ref) && rt.ImageID != "" {
+			return "used by app " + r.Str("id"), nil
+		}
+	}
+	if m.E.Ownership != nil {
+		row, err := m.S.DB.QueryRow(`SELECT 1 FROM owned_object o JOIN owned_object_reference r ON r.object_id=o.id
+LEFT JOIN operation op ON op.id=r.owner_id WHERE o.kind='image_ref' AND o.state='present' AND o.observed_identity=?
+AND r.state='active' AND r.role IN ('attempt','recovery') AND COALESCE(op.app_id,r.owner_id)<>? LIMIT 1`, imageID, appID)
+		if err == nil && row != nil {
+			return "reserved by another attempt or recovery record", nil
+		}
+		if err != nil && !errors.Is(err, sqlite.ErrNoRows) {
+			return "", err
 		}
 	}
 	recs, err := m.S.DB.Query(`SELECT r.app_id,r.body FROM reinstall_record r WHERE r.state='current' AND r.app_id<>?
@@ -221,6 +232,24 @@ func (m *Manager) recordedVolumes(appID string) (map[string]engine.VolumeMount, 
 	if rt := m.priorRuntimeOf(appID); rt != nil {
 		add(rt.Volumes)
 	}
+	if m.E.Ownership != nil {
+		rows, err := m.S.DB.Query(`SELECT locator,observed_identity FROM owned_object WHERE kind='volume'
+AND owner_id=? AND state='present' AND provenance IN ('created','legacy_verified')`, appID)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			add([]engine.VolumeMount{{Name: row.Str("locator"), Identity: row.Str("observed_identity")}})
+		}
+	}
+	receipts, err := m.S.DB.Query(`SELECT e.name,e.identity FROM lifecycle_effect e JOIN operation o ON o.id=e.operation_id
+WHERE o.app_id=? AND e.effect=? AND e.state='done' ORDER BY e.at,e.seq`, appID, acquireAttemptVolume)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range receipts {
+		add([]engine.VolumeMount{{Name: row.Str("name"), Identity: row.Str("identity")}})
+	}
 	// The isolated display browser's app-exclusive profile volume.
 	if v, _, _ := m.S.GetSetting("display.volume:" + appID); v != "" {
 		name, id, _ := strings.Cut(v, "|")
@@ -248,11 +277,20 @@ func (m *Manager) Inventory(ctx context.Context, appID, action string) (*Invento
 	if err != nil {
 		return nil, errf(404, "not_found", false, "app %s not found", appID)
 	}
-	if a.Str("management_kind") != "managed" {
+	failedInstall := action == ActCleanupFailed || action == ActDiscardFailed
+	if !failedInstall && a.Str("management_kind") != "managed" {
 		return nil, errf(422, "unsupported", false, "external apps and shortcuts can only be unregistered; ATL does not manage their software or data")
 	}
 	state := a.Str("state")
 	switch action {
+	case ActCleanupFailed, ActDiscardFailed:
+		if a.Str("management_kind") != "pending" {
+			return nil, errf(409, "state_conflict", false, "only an incomplete first installation uses this action")
+		}
+		if _, err := m.S.DB.QueryRow(`SELECT 1 FROM operation WHERE app_id=? AND action='install'
+AND state IN ('failed','cancelled','interrupted') LIMIT 1`, appID); err != nil {
+			return nil, errf(409, "state_conflict", false, "the first installation has no terminal or interrupted attempt")
+		}
 	case ActRemoveKeep, ActUninstall:
 		if !installed(state) {
 			return nil, errf(409, "state_conflict", false, "the app is %s, not installed", state)
@@ -274,7 +312,7 @@ func (m *Manager) Inventory(ctx context.Context, appID, action string) (*Invento
 // collect fills an inventory. data selects whether app-owned volumes are
 // removal targets (uninstall, delete retained data) or retained.
 func (m *Manager) collect(ctx context.Context, appID, action string, inv *Inventory) error {
-	data := action == ActUninstall || action == ActDeleteData
+	data := action == ActUninstall || action == ActDeleteData || action == ActDiscardFailed
 	rt := m.runtimeOf(appID)
 	prior := m.priorRuntimeOf(appID)
 	opsOf := m.appOperations(appID)
@@ -300,10 +338,21 @@ func (m *Manager) collect(ctx context.Context, appID, action string, inv *Invent
 	if err != nil {
 		return errf(503, "engine_unavailable", true, "the engine could not be inspected: %v", err)
 	}
-	recorded := map[string]bool{}
+	recorded := map[string]*Runtime{}
 	for _, r := range []*Runtime{rt, prior} {
 		if r != nil && r.ContainerID != "" {
-			recorded[r.ContainerID] = true
+			recorded[r.ContainerID] = r
+		}
+	}
+	history, err := m.S.DB.Query(`SELECT s.observation_json FROM operation_step s JOIN operation o ON o.id=s.operation_id
+WHERE o.app_id=? AND s.action='create_service' AND s.state='done'`, appID)
+	if err != nil {
+		return err
+	}
+	for _, row := range history {
+		var observed struct{ Runtime *Runtime }
+		if json.Unmarshal([]byte(row.Str("observation_json")), &observed) == nil && observed.Runtime != nil && observed.Runtime.ContainerID != "" {
+			recorded[observed.Runtime.ContainerID] = observed.Runtime
 		}
 	}
 	for _, id := range ids {
@@ -316,7 +365,8 @@ func (m *Manager) collect(ctx context.Context, appID, action string, inv *Invent
 		}
 		role := c.Labels[engine.LabelRole]
 		switch {
-		case recorded[c.ID] || (role == "app" && opsOf[c.Labels[engine.LabelOperation]]):
+		case recorded[c.ID] != nil && matchesRuntime(c, appID, recorded[c.ID]),
+			role == "app" && opsOf[c.Labels[engine.LabelOperation]] && m.E.Ownership != nil && m.E.Ownership.CanStart(ctx, c.ID) == nil:
 			own[c.ID] = true
 			inv.Remove = append(inv.Remove, Item{Kind: "container", Name: c.Name, Identity: c.ID})
 		case helperRoles[role] && strings.HasPrefix(c.Name, "atl_"+appID+"_") && m.helperImage(c.ImageRef) && m.SB.VerifyRecordedHelper(ctx, c) == nil:
@@ -362,37 +412,29 @@ func (m *Manager) collect(ctx context.Context, appID, action string, inv *Invent
 	} else if rec := m.reinstallRecord(appID); rec != nil {
 		img = Item{Kind: "image", Name: rec.ImageRef, Identity: rec.ImageID}
 	}
+	images := map[string]Item{}
 	if img.Name != "" {
-		id, size, err := m.E.ImageInfo(ctx, img.Name)
-		switch {
-		case err != nil && !errors.Is(err, engine.ErrNotFound):
-			return errf(503, "engine_unavailable", true, "the app image could not be inspected: %v", err)
-		case err != nil: // already absent: nothing to do
-		case img.Identity != "" && id != img.Identity:
-			img.Reason = "the reference now names a different image; preserved"
-			inv.Unresolved = append(inv.Unresolved, img)
-		default:
-			img.Identity = id
-			why, err := m.imageShared(ctx, appID, id, img.Name, own)
-			if err != nil {
-				return errf(503, "engine_unavailable", true, "image references could not be checked: %v", err)
+		images[img.Name] = img
+	}
+	if action == ActCleanupFailed || action == ActDiscardFailed {
+		rows, err := m.S.DB.Query(`SELECT s.observation_json FROM operation_step s JOIN operation o ON o.id=s.operation_id
+WHERE o.app_id=? AND o.action='install' AND s.action='pull_image' AND s.state='done' ORDER BY o.created_at,o.id,s.seq`, appID)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			var pull struct {
+				Ref string `json:"ref"`
+				ID  string `json:"image_id"`
 			}
-			created, err := m.isCreatedImage(ctx, img.Name, id)
-			if err != nil {
-				return errf(503, "engine_unavailable", true, "image creation evidence could not be checked: %v", err)
+			if json.Unmarshal([]byte(row.Str("observation_json")), &pull) == nil && pull.Ref != "" && pull.ID != "" {
+				images[pull.Ref] = Item{Kind: "image", Name: pull.Ref, Identity: pull.ID}
 			}
-			if why != "" || !created {
-				if why == "" {
-					why = "image acquisition provenance could not authorise deletion"
-				}
-				img.Reason = why
-				inv.Preserve = append(inv.Preserve, img)
-				inv.Unknown = append(inv.Unknown, "shared image layers")
-			} else {
-				s := size
-				img.Bytes = &s
-				inv.Remove = append(inv.Remove, img)
-			}
+		}
+	}
+	for _, image := range images {
+		if err := m.collectImage(ctx, appID, inv, own, image); err != nil {
+			return err
 		}
 	}
 
@@ -491,6 +533,41 @@ func (m *Manager) collect(ctx context.Context, appID, action string, inv *Invent
 	return nil
 }
 
+func (m *Manager) collectImage(ctx context.Context, appID string, inv *Inventory, own map[string]bool, img Item) error {
+	id, size, err := m.E.ImageInfo(ctx, img.Name)
+	switch {
+	case err != nil && !errors.Is(err, engine.ErrNotFound):
+		return errf(503, "engine_unavailable", true, "the app image could not be inspected: %v", err)
+	case err != nil: // already absent: nothing to do
+	case img.Identity != "" && id != img.Identity:
+		img.Reason = "the reference now names a different image; preserved"
+		inv.Unresolved = append(inv.Unresolved, img)
+	default:
+		img.Identity = id
+		why, err := m.imageShared(ctx, appID, id, img.Name, own)
+		if err != nil {
+			return errf(503, "engine_unavailable", true, "image references could not be checked: %v", err)
+		}
+		created, err := m.isCreatedImage(ctx, img.Name, id)
+		if err != nil {
+			return errf(503, "engine_unavailable", true, "image creation evidence could not be checked: %v", err)
+		}
+		if why != "" || !created {
+			if why == "" {
+				why = "image acquisition provenance could not authorise deletion"
+			}
+			img.Reason = why
+			inv.Preserve = append(inv.Preserve, img)
+			inv.Unknown = append(inv.Unknown, "shared image layers")
+		} else {
+			s := size
+			img.Bytes = &s
+			inv.Remove = append(inv.Remove, img)
+		}
+	}
+	return nil
+}
+
 // volumeUsers reports containers outside the removal set that mount a volume.
 func (m *Manager) volumeUsers(ctx context.Context, name string, own map[string]bool) (string, error) {
 	out, _, err := m.E.R.Run(ctx, nil, "ps", "-aq", "--no-trunc", "--filter", "volume="+name)
@@ -530,6 +607,8 @@ type Preview struct {
 	Inventory *Inventory     `json:"inventory,omitempty"`
 	Reinstall *ReinstallPlan `json:"reinstall,omitempty"`
 	Privatize *PrivatizePlan `json:"privatize,omitempty"`
+	Rollback  *RollbackPlan  `json:"rollback,omitempty"`
+	RetrySame *RetrySamePlan `json:"retry_same,omitempty"`
 	Note      string         `json:"note"`
 }
 
@@ -539,7 +618,21 @@ func (m *Manager) PreviewLifecycle(ctx context.Context, appID, action string) (*
 	p := &Preview{ID: store.NewID("lp"), AppID: appID, Action: action,
 		ExpiresAt: m.now().Add(previewLifetimeM * 60 * 1e9).UTC().Format("2006-01-02T15:04:05Z")}
 	switch action {
-	case ActUninstall, ActDeleteData, ActRemoveKeep:
+	case ActRetrySameVersion:
+		plan, err := m.planRetrySame(ctx, appID)
+		if err != nil {
+			return nil, err
+		}
+		p.RetrySame, p.Digest = &plan, plan.digest()
+		p.Note = "Continue the same approval from the verified candidate. The completed create is reused."
+	case ActRollbackSafely:
+		plan, _, err := m.planRollback(ctx, appID)
+		if err != nil {
+			return nil, err
+		}
+		p.Rollback, p.Digest = &plan, plan.digest()
+		p.Note = "Start the exact previous runtime after verifying that the stopped candidate could not write its persistent data."
+	case ActUninstall, ActDeleteData, ActRemoveKeep, ActCleanupFailed, ActDiscardFailed:
 		inv, err := m.Inventory(ctx, appID, action)
 		if err != nil {
 			return nil, err
@@ -600,6 +693,15 @@ func (m *Manager) ConfirmLifecycle(ctx context.Context, previewID, digest, idemK
 		}
 		return rowOp(r), nil
 	}
+	if value, _, err := m.S.GetSetting(retryConfirmationKey(idemKey)); err != nil {
+		return nil, err
+	} else if value != "" {
+		var previous retryConfirmation
+		if json.Unmarshal([]byte(value), &previous) != nil || previous.Hash != hash {
+			return nil, errf(409, "idempotency_conflict", false, "this Idempotency-Key was used with different content")
+		}
+		return m.Get(previous.Attempt)
+	}
 	r, err := m.S.DB.QueryRow("SELECT * FROM lifecycle_preview WHERE id=?", previewID)
 	if err != nil {
 		return nil, errf(404, "preview_invalid", false, "the preview does not exist; prepare a new preview")
@@ -616,10 +718,19 @@ func (m *Manager) ConfirmLifecycle(ctx context.Context, previewID, digest, idemK
 	if exp, _ := parseTime(r.Str("expires_at")); m.now().After(exp) {
 		return nil, errf(409, "preview_expired", false, "the preview expired; prepare a new preview")
 	}
+	if p.Action == ActRetrySameVersion {
+		return m.confirmRetrySame(ctx, p, digest, idemKey, hash)
+	}
 	// Recompute the target set: changed identity or a new reference
 	// invalidates the stale approval.
 	var cur string
 	switch p.Action {
+	case ActRollbackSafely:
+		plan, _, err := m.planRollback(ctx, p.AppID)
+		if err != nil {
+			return nil, err
+		}
+		cur = plan.digest()
 	case ActReinstall:
 		plan, err := m.planReinstall(ctx, p.AppID)
 		if err != nil {
@@ -657,13 +768,45 @@ func (m *Manager) ConfirmLifecycle(ctx context.Context, previewID, digest, idemK
 	}
 	opID := store.NewID("op")
 	now := store.Now()
+	failedCleanup := p.Action == ActCleanupFailed || p.Action == ActDiscardFailed
+	rollback := p.Action == ActRollbackSafely && p.Rollback != nil
+	if failedCleanup || rollback {
+		m.mu.Lock()
+	}
 	err = m.S.DB.Tx(func(tx *sqlite.Tx) error {
 		pr, err := tx.QueryRow("SELECT state FROM lifecycle_preview WHERE id=?", previewID)
 		if err != nil || pr.Str("state") != "open" {
 			return errf(409, "preview_invalid", false, "the preview was already used or cancelled; prepare a new preview")
 		}
-		if act, err := tx.QueryRow("SELECT id FROM operation WHERE app_id=? AND state IN ('researching','awaiting_approval','applying','verifying','interrupted')", p.AppID); err == nil {
-			return &Error{Code: "conflict", Reason: "another operation is active for this app", OperationID: act.Str("id"), Retryable: true, HTTP: 409}
+		if failedCleanup {
+			attempts, err := tx.Query("SELECT id FROM operation WHERE app_id=? AND action='install'", p.AppID)
+			if err != nil {
+				return err
+			}
+			for _, attempt := range attempts {
+				if _, busy := m.workers[attempt.Str("id")]; busy {
+					return errf(409, "conflict", true, "the installation worker is still settling")
+				}
+			}
+		}
+		if rollback {
+			if _, busy := m.workers[p.Rollback.Attempt]; busy {
+				return errf(409, "conflict", true, "the update worker is still settling")
+			}
+		}
+		if act, err := tx.QueryRow("SELECT id,action,state FROM operation WHERE app_id=? AND state IN ('researching','awaiting_approval','applying','verifying','interrupted')", p.AppID); err == nil {
+			allowedRetirement := (failedCleanup && act.Str("action") == "install") || (rollback && act.Str("id") == p.Rollback.Attempt)
+			if !allowedRetirement || act.Str("state") != Interrupted {
+				return &Error{Code: "conflict", Reason: "another operation is active for this app", OperationID: act.Str("id"), Retryable: true, HTTP: 409}
+			}
+			if err := m.Reg.RevokeOperation(tx, act.Str("id")); err != nil {
+				return err
+			}
+			if err := setStateTx(tx, act.Str("id"), Cancelled, map[string]any{"current_step": nil}); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, sqlite.ErrNoRows) {
+			return err
 		}
 		rq, _ := json.Marshal(map[string]any{"preview_id": previewID, "digest": digest})
 		if _, _, err := tx.Exec(`INSERT INTO operation(id,app_id,action,state,idempotency_key,request_sha256,request_json,current_step,created_at,updated_at)
@@ -674,6 +817,9 @@ VALUES(?,?,?,?,?,?,?,'queued',?,?)`, opID, p.AppID, p.Action, Applying, idemKey,
 		_, _, err = tx.Exec("UPDATE lifecycle_preview SET state='consumed', operation_id=? WHERE id=?", opID, previewID)
 		return err
 	})
+	if failedCleanup || rollback {
+		m.mu.Unlock()
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -822,7 +823,9 @@ func permitted(op *ops.Op) []string {
 // appsView lists apps with lifecycle state, management kind, actual route,
 // drift and actions.
 func (l *Lab) appsView() (any, error) {
-	rows, err := l.S.DB.Query("SELECT * FROM app WHERE state NOT IN ('cancelled','purged') ORDER BY created_at DESC")
+	rows, err := l.S.DB.Query(`SELECT * FROM app WHERE state<>'purged' AND (state<>'cancelled' OR (
+management_kind='pending' AND EXISTS (SELECT 1 FROM operation o JOIN operation_step s ON s.operation_id=o.id
+WHERE o.app_id=app.id AND o.action='install'))) ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -851,8 +854,10 @@ func (l *Lab) appsView() (any, error) {
 		if as, _, _ := l.S.GetSetting("assessment:" + id); as != "" {
 			v["assessment"] = json.RawMessage(as)
 		}
-		if ops, _ := l.Ops.List(id, 1); len(ops) > 0 {
-			v["latest_operation"] = ops[0]
+		var latest *ops.Op
+		if operations, _ := l.Ops.List(id, 1); len(operations) > 0 {
+			latest = operations[0]
+			v["latest_operation"] = latest
 		}
 		var rt ops.Runtime
 		if json.Unmarshal([]byte(a.Str("runtime_json")), &rt) == nil {
@@ -866,6 +871,18 @@ func (l *Lab) appsView() (any, error) {
 		if act := l.activeOpFor(id); act != "" {
 			v["actions"] = conflictFree(v["actions"].([]string))
 			v["active_operation"] = act
+		}
+		if latest != nil && latest.Action == "install" && latest.State == ops.Interrupted && a.Str("management_kind") == "pending" {
+			v["actions"] = []string{ops.ActCleanupFailed, ops.ActDiscardFailed}
+		}
+		if latest != nil && latest.Action == "update" && state == "stopped" &&
+			(latest.State == ops.Interrupted || latest.State == ops.Failed || latest.State == ops.Cancelled) {
+			v["actions"] = append(v["actions"].([]string), ops.ActRollbackSafely)
+		}
+		if latest != nil && latest.Action == "update" && latest.State == ops.Interrupted {
+			if allowed, _ := latest.Recovery["actions"].([]any); slices.Contains(allowed, any("resume")) {
+				v["actions"] = append(v["actions"].([]string), ops.ActRetrySameVersion)
+			}
 		}
 		if a.Str("state") == ops.AppCleanupIncomplete {
 			v["cleanup"] = l.Ops.CleanupState(id)
@@ -881,6 +898,15 @@ func appActions(kind, state string) []string {
 			return []string{}
 		}
 		return []string{"launch", "remove_keep_data"}
+	}
+	if kind == "pending" {
+		switch state {
+		case "failed", "cancelled", "install_incomplete":
+			return []string{ops.ActCleanupFailed, ops.ActDiscardFailed}
+		case ops.AppCleanupIncomplete:
+			return []string{"retry_cleanup"}
+		}
+		return []string{}
 	}
 	switch state {
 	case "ready":

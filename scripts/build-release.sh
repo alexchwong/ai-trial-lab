@@ -4,6 +4,7 @@
 #   scripts/build-release.sh VERSION [targets...]
 #   AILAB_KIND=dev|candidate|final (default dev); AILAB_SOURCE_SHA overrides the recorded commit.
 #   AILAB_SAFETY_CANDIDATE_TEST=1 builds a separate native Linux qualification archive.
+#   AILAB_TEST_HELPER_VARIANT=1|2|3 varies the qualification helper's ELF build ID.
 #   Zips are deterministic: name AI-Trial-Lab-<version>-<target>-<sha7>.zip, single top-level
 #   folder, fixed timestamps, sorted entries, inner MANIFEST.json and SHA256SUMS.
 #   targets: linux-amd64 linux-arm64 windows-amd64 windows-arm64 darwin-arm64 darwin-amd64
@@ -25,6 +26,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
 KIND="${AILAB_KIND:-dev}"
 SAFETY_DISPOSITION=safety_test_only
+HELPER_LDFLAGS="-s -w"
 if [ "${AILAB_SAFETY_CANDIDATE_TEST:-0}" = 1 ]; then
   host="$(go env GOHOSTOS)-$(go env GOHOSTARCH)"
   if [ "$KIND" != dev ] || [ "${#TARGETS[@]}" != 1 ] || [[ "$host" != linux-* ]] || [ "${TARGETS[0]}" != "$host" ]; then
@@ -33,6 +35,14 @@ if [ "${AILAB_SAFETY_CANDIDATE_TEST:-0}" = 1 ]; then
   fi
   SAFETY_DISPOSITION=safety_rollout_candidate
   DIST="$DIST/lifecycle-candidate"
+  if [ "${AILAB_TEST_HELPER_VARIANT:-}" != "" ]; then
+    case "$AILAB_TEST_HELPER_VARIANT" in
+    1|2|3) ;;
+    *) echo 'Select qualification helper variant 1, 2 or 3.' >&2; exit 2 ;;
+    esac
+    HELPER_LDFLAGS="$HELPER_LDFLAGS -buildid=atl-lifecycle-$AILAB_TEST_HELPER_VARIANT"
+    DIST="$DIST/variant-$AILAB_TEST_HELPER_VARIANT"
+  fi
 fi
 mkdir -p "$DIST"
 SIGNLOG="$DIST/SIGNING.txt"; : >> "$SIGNLOG"
@@ -44,7 +54,7 @@ EPOCH="$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 1700000000)"
 export SOURCE_DATE_EPOCH="$EPOCH"
 
 helper() { # arch outfile
-  CGO_ENABLED=0 GOOS=linux GOARCH="$1" go build -trimpath -ldflags "-s -w" -o "$2" "$ROOT/cmd/ailab-helper"
+  CGO_ENABLED=0 GOOS=linux GOARCH="$1" go build -trimpath -ldflags "$HELPER_LDFLAGS" -o "$2" "$ROOT/cmd/ailab-helper"
 }
 
 supervisor_linux() { # arch outfile target

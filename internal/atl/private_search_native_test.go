@@ -3,6 +3,7 @@
 package atl
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -467,11 +468,25 @@ except OSError as exc:
 	if len(l.DisplayInstances()) != 1 {
 		t.Fatal("overlapping Opens did not converge on one display")
 	}
+	forceBrowser := state(sandbox.ContainerName(app, "display"))
+	writer, _, err := l.readDisplayWriter(app)
+	if err != nil || !writer.matches(forceBrowser, app) || !l.verifyDisplayProfile(ctx, writer) {
+		t.Fatal("native Force fixture could not verify the exact browser writer and profile")
+	}
+	forcedBrowser, err := l.Eng.ForceStop(ctx, forceBrowser.ID)
+	if err != nil || forcedBrowser.Outcome != "forced" {
+		t.Fatalf("browser Force outcome could not be observed: %+v %v", forcedBrowser, err)
+	}
 	l.endSession(owner.cookie.Value)
 	l.endSession(other.cookie.Value)
 	if len(l.DisplayInstances()) != 0 {
 		t.Fatal("session revocation left a display alive")
 	}
+	if volume, err := l.Eng.InspectVolume(ctx, profile); err != nil || volume.Identity() != writer.Boundary.Volumes[0].Identity {
+		t.Fatal("browser Force changed the recorded profile generation")
+	}
+	_, profileCode, profileErr := inspectStoppedFirefoxHistory(ctx, l, lk, app, ref, profile, target)
+	t.Logf("PASS A14 Firefox Force observed on the exact browser, original profile preserved, data_consistency=forced_unverified, read-only SQLite check=%t", profileErr == nil && profileCode == 0)
 	t.Log("PASS stale approval refusal, retained legacy profile and browser exit recovery")
 	t.Run("managed_app", func(t *testing.T) {
 		checkNativeManagedApp(t, ctx, l, signInTestOwner(t, l))
@@ -500,7 +515,9 @@ except OSError as exc:
 		defer func() {
 			clean, stop := context.WithTimeout(context.Background(), engine.StopObservationWindow+5*time.Second)
 			defer stop()
-			if _, err := l.Eng.StopAndObserve(clean, person.ID); err != nil {
+			if _, err := l.Eng.StopAndObserve(clean, person.ID); errors.Is(err, engine.ErrNotFound) {
+				return
+			} else if err != nil {
 				t.Error(err)
 				return
 			}
@@ -512,8 +529,68 @@ except OSError as exc:
 			t.Error(err)
 		}
 		checkNativeOpenClawSettings(t, ctx, l, personal, "info")
+		checkNativeOpenClawForce(t, ctx, l, personal, person.ID)
 	})
 
+}
+
+func checkNativeOpenClawForce(t *testing.T, ctx context.Context, l *Lab, inst installer.Instance, id string) {
+	t.Helper()
+	volume, err := l.Eng.InspectVolume(ctx, inst.Volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, ok := l.Eng.R.(engine.Streamer)
+	if !ok {
+		t.Fatal("the native runner does not expose the configuration worker's progress")
+	}
+	mutation, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	batch, _ := json.Marshal([]installer.ConfigEntry{{Path: "logging.level", Value: "error"}})
+	argv := append([]string{"exec", "-i", id, "node", "-e", `
+const {spawn} = require('node:child_process');
+const [file, ...args] = process.argv.slice(1);
+const worker = spawn(file, args, {stdio: 'ignore'});
+worker.once('spawn', () => process.stdout.write('config-process-started\n'));
+worker.once('exit', (code) => process.exitCode = code ?? 1);
+`, "node"}, l.OC.Lock.CLIArgv[1:]...)
+	argv = append(argv, l.OC.Lock.ConfigArgv...)
+	argv = append(argv, string(batch))
+	in, out, wait, err := stream.Stream(mutation, argv...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { in.Close(); out.Close(); cancel(); _ = wait() }()
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "config-process-started" {
+		t.Fatal("native OpenClaw configuration command did not start")
+	}
+	forced, err := l.Eng.ForceStop(ctx, id)
+	if err != nil || forced.Outcome != "forced" {
+		t.Fatalf("OpenClaw Force outcome could not be verified: %+v %v", forced, err)
+	}
+	if after, err := l.Eng.InspectVolume(ctx, inst.Volume); err != nil || after.Identity() != volume.Identity() {
+		t.Fatal("OpenClaw Force changed the original state volume")
+	}
+	validation := &engine.Spec{Name: inst.Container + "_force_validation", Image: l.OC.Image, Network: "none",
+		Argv: append(slices.Clone(l.OC.Lock.CLIArgv), "config", "validate"), Env: l.OC.Lock.Env,
+		Volumes:     []engine.VolumeMount{{Name: inst.Volume, Target: l.OC.Lock.StateTarget, ReadOnly: true}},
+		MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: 640 << 20,
+		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: inst.Name, engine.LabelRole: installer.OfflineConfigRole}}
+	_, code, checkErr := l.Eng.RunOfflineOnce(ctx, validation, filepath.Join(l.Paths.Run, inst.Name+"-force-validation.env"))
+	t.Logf("PASS A14 OpenClaw Force observed after native config started, original volume preserved, data_consistency=forced_unverified, read-only config validation=%t", checkErr == nil && code == 0)
+	if err := l.Eng.RemoveStopped(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Eng.RemoveVolume(ctx, inst.Volume); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.OC.Ensure(ctx, inst, nil, "missing-recorded-state-fixture"); err == nil || !strings.Contains(err.Error(), "state volume is missing") {
+		t.Fatalf("missing native state was not refused: %v", err)
+	}
+	if _, err := l.Eng.InspectVolume(ctx, inst.Volume); !errors.Is(err, engine.ErrNotFound) {
+		t.Fatalf("missing-state refusal created a new volume: %v", err)
+	}
 }
 
 func checkNativeOpenClawSettings(t *testing.T, ctx context.Context, l *Lab, inst installer.Instance, setting string) {
@@ -885,6 +962,14 @@ func checkFreshDisplayProfile(t *testing.T, ctx context.Context, l *Lab, app, fo
 
 func checkStoppedFirefoxHistory(t *testing.T, ctx context.Context, l *Lab, lk *BrowserLock, app, ref, volume, marker string) {
 	t.Helper()
+	output, code, err := inspectStoppedFirefoxHistory(ctx, l, lk, app, ref, volume, marker)
+	if err != nil || code != 0 {
+		t.Fatalf("stopped Firefox history or its integrity check did not pass: status %d, %v, %s", code, err, output)
+	}
+	t.Log("PASS graceful Firefox close retained a real navigation in an integrity-checked profile copy")
+}
+
+func inspectStoppedFirefoxHistory(ctx context.Context, l *Lab, lk *BrowserLock, app, ref, volume, marker string) ([]byte, int, error) {
 	spec := lk.containerSpec(app, ref, volume, "about:blank")
 	spec.Name += "_history_fixture"
 	spec.Network = "none"
@@ -903,11 +988,7 @@ with sqlite3.connect("file:/tmp/places.sqlite?mode=ro", uri=True) as db:
     assert db.execute("SELECT count(*) FROM moz_places WHERE instr(url, ?) > 0 AND visit_count > 0",
                       (sys.argv[2],)).fetchone()[0] > 0
 `, lk.ProfileTarget, marker}
-	output, code, err := l.Eng.RunOnce(ctx, spec)
-	if err != nil || code != 0 {
-		t.Fatalf("stopped Firefox history or its integrity check did not pass: status %d, %v, %s", code, err, output)
-	}
-	t.Log("PASS graceful Firefox close retained a real navigation in an integrity-checked profile copy")
+	return l.Eng.RunOnce(ctx, spec)
 }
 
 func withLegacyProfile(t *testing.T, ctx context.Context, l *Lab, lk *BrowserLock, app, ref, volume, action string) {

@@ -16,6 +16,37 @@ type instanceReceipt struct {
 	Engine, Container, Operation, Image, ImageID, VolumeIdentity string
 }
 
+func (a *Adapter) expectedInstanceVolume(inst Instance) (string, bool, error) {
+	if a.E.LocalFiles == nil {
+		return "", false, nil
+	}
+	raw, _, err := a.E.LocalFiles.GetSetting(instanceReceiptPrefix + inst.Name)
+	if err != nil {
+		return "", false, err
+	}
+	if raw != "" {
+		var receipt instanceReceipt
+		if json.Unmarshal([]byte(raw), &receipt) != nil || receipt.VolumeIdentity == "" {
+			return "", false, errors.New("recorded OpenClaw state identity is incomplete")
+		}
+		return receipt.VolumeIdentity, true, nil
+	}
+	var setting string
+	switch inst.Name {
+	case Installer:
+		setting = "bootstrap"
+	case PrivateInstaller:
+		setting = "instance.privinstaller.route"
+	case Personal:
+		setting = "instance.personal.created"
+	}
+	if setting == "" {
+		return "", false, nil
+	}
+	legacy, _, err := a.E.LocalFiles.GetSetting(setting)
+	return "", legacy != "", err
+}
+
 func (a *Adapter) recordInstance(ctx context.Context, inst Instance, id string, v engine.VolumeInfo) error {
 	if a.E.LocalFiles == nil {
 		return nil
