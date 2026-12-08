@@ -74,8 +74,9 @@ func probeBrowser(t *testing.T, spec *engine.Spec, ready, bridge []string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !state.Running || !state.ReadonlyRootfs || len(state.Ports) != 0 || state.Privileged || len(state.CapAdd) != 0 || len(state.Networks) != 1 || state.Networks[0] != spec.Network {
-			t.Fatalf("candidate stopped or production isolation did not match (running=%t)", state.Running)
+		expect := engine.Expect{Networks: []string{spec.Network}, Volumes: spec.Volumes}
+		if differences := engine.Verify(*state, expect); !state.Running || len(differences) != 0 {
+			t.Fatalf("candidate stopped or production isolation did not match (running=%t): %v", state.Running, differences)
 		}
 		if _, code, err := e.Exec(ctx, id, ready, nil); code == 0 && err == nil {
 			verifyBrowserListeners(t, ctx, e, id)

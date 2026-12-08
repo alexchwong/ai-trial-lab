@@ -293,7 +293,7 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 	mu.Unlock()
 	if existing != nil && existing.boundary.ImageID == imageID && l.displayRunning(ctx, existing) {
 		mu.Lock()
-		if l.disp.byID[existing.ID] == existing {
+		if l.disp.byID[existing.ID] == existing && l.sessionValid(sessionID) {
 			existing.ticket, existing.ticketExp = randomHex(24), time.Now().Add(2*time.Minute)
 			out := displayResponse(existing)
 			mu.Unlock()
@@ -351,10 +351,6 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 		case <-time.After(time.Second):
 		}
 	}
-	if ready && !l.sessionValid(sessionID) {
-		ready = false
-		reason = "the owner session ended during display startup"
-	}
 	if !ready {
 		if onReadinessFailure != nil {
 			onReadinessFailure(id, probeOutput, probeCode, probeErr)
@@ -365,11 +361,17 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 	}
 	d := &display{ID: randomHex(12), AppID: appID, Session: sessionID, Container: id, boundary: boundary, ticket: randomHex(24), ticketExp: time.Now().Add(2 * time.Minute),
 		conns: map[*wsConn]context.CancelFunc{}}
-	l.dmu().Lock()
+	mu.Lock()
+	if !l.sessionValid(sessionID) {
+		mu.Unlock()
+		_ = l.Eng.Remove(context.Background(), id)
+		return nil, &apiError{Code: "display_refused", Reason: "the owner session ended during display startup", HTTP: 403}
+	}
+	out := displayResponse(d)
 	l.disp.byID[d.ID] = d
-	l.dmu().Unlock()
+	mu.Unlock()
 	l.S.Audit("owner", "app.display_open", appID, map[string]any{"instance": d.ID})
-	return displayResponse(d), nil
+	return out, nil
 }
 
 // Versioned profiles have a separate inventory key so the legacy record remains

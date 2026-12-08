@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -313,10 +314,16 @@ except OSError as exc:
 			t.Fatal("replacement browser mounted legacy profile")
 		}
 	}
+	unused, err := l.openDisplay(ctx, app, owner.cookie.Value, man, rt, reportReadinessFailure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unusedReceipt := unused.(map[string]any)
+	oldPath := "/api/v1/display/" + unusedReceipt["instance"].(string) + "/ws?ticket=" + unusedReceipt["ticket"].(string)
 	if err := l.Eng.StopWithin(ctx, browser.ID, 2); err != nil {
 		t.Fatal(err)
 	}
-	// Mint a valid, unused ticket before attempting a display from a dead instance.
+	// Open after the browser exits must create a new instance.
 	reopened, err := l.openDisplay(ctx, app, owner.cookie.Value, man, rt, reportReadinessFailure)
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +331,7 @@ except OSError as exc:
 	if reopened.(map[string]any)["instance"] == receipt["instance"] {
 		t.Fatal("Open re-used the stopped browser")
 	}
-	oldConn, _, code := wsDial(t, owner, path, l.Origin())
+	oldConn, _, code := wsDial(t, owner, oldPath, l.Origin())
 	oldConn.Close()
 	if code != 403 {
 		t.Fatalf("closed display ticket returned %d", code)
@@ -343,12 +350,74 @@ except OSError as exc:
 		t.Fatalf("lifecycle preview lost browser profile identities: %v", preserved)
 	}
 	withLegacyProfile(t, ctx, l, lk, app, ref, legacy, "read")
+	l.CloseDisplays(app)
+	for _, fault := range []struct {
+		argv []string
+		want string
+	}{
+		{[]string{"/bin/sh", "-c", "exit 42"}, "exited before VNC was ready (exit 42)"},
+		{[]string{"/bin/sleep", "60"}, "VNC backend did not become ready"},
+	} {
+		trapped := false
+		runner := l.Eng.R
+		l.Eng.R = &displayFaultRunner{Runner: runner, image: ref, argv: fault.argv}
+		got, err := l.openDisplay(ctx, app, owner.cookie.Value, man, rt, func(id string, _ []byte, _ int, _ error) {
+			_, inspectErr := l.Eng.ContainerState(ctx, id)
+			trapped = inspectErr == nil
+		})
+		l.Eng.R = runner
+		if got != nil || err == nil || !strings.Contains(err.Error(), fault.want) || !trapped {
+			t.Fatalf("startup fault %v returned %v / %v, observed before cleanup: %t", fault.argv, got, err, trapped)
+		}
+		if _, err := l.Eng.ContainerState(ctx, sandbox.ContainerName(app, "display")); !errors.Is(err, engine.ErrNotFound) {
+			t.Fatalf("failed display was not cleaned up: %v", err)
+		}
+	}
+
+	// Competing owner sessions may both complete Open, but only one instance survives.
+	type opened struct {
+		result any
+		err    error
+	}
+	opens := make(chan opened, 2)
+	for _, session := range []string{owner.cookie.Value, other.cookie.Value} {
+		go func() {
+			result, err := l.openDisplay(ctx, app, session, man, rt, nil)
+			opens <- opened{result, err}
+		}()
+	}
+	for range 2 {
+		if outcome := <-opens; outcome.err != nil || outcome.result == nil {
+			t.Fatalf("overlapping private Open failed: %v", outcome.err)
+		}
+	}
+	if len(l.DisplayInstances()) != 1 {
+		t.Fatal("overlapping Opens did not converge on one display")
+	}
 	l.endSession(owner.cookie.Value)
+	l.endSession(other.cookie.Value)
 	if len(l.DisplayInstances()) != 0 {
 		t.Fatal("session revocation left a display alive")
 	}
 	t.Log("PASS stale approval refusal, retained legacy profile and browser exit recovery")
 
+}
+
+// displayFaultRunner changes only the command of the synthetic browser container.
+// Docker still creates, starts, inspects and removes the real isolated container.
+type displayFaultRunner struct {
+	engine.Runner
+	image string
+	argv  []string
+}
+
+func (r *displayFaultRunner) Run(ctx context.Context, stdin []byte, args ...string) ([]byte, []byte, error) {
+	if len(args) > 0 && args[0] == "create" {
+		if image := slices.Index(args, r.image); image >= 0 {
+			args = append(slices.Clone(args[:image+1]), r.argv...)
+		}
+	}
+	return r.Runner.Run(ctx, stdin, args...)
 }
 
 func withLegacyProfile(t *testing.T, ctx context.Context, l *Lab, lk *BrowserLock, app, ref, volume, action string) {
