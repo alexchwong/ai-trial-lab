@@ -93,8 +93,8 @@ func VerifyNativeLinux(executable string, expected Identity) (Identity, error) {
 	}
 	required := []string{"ailab", helper, "Owner_Guide.md.txt", "Start AI Lab.desktop"}
 	if expected.Disposition == "safety_rollout_candidate" {
-		if m.Kind != "dev" {
-			return Identity{}, errors.New("only disposable-development lifecycle candidates are admitted")
+		if m.Kind != expected.Kind || (m.Kind != "dev" && m.Kind != "candidate") {
+			return Identity{}, errors.New("native lifecycle candidate kind does not match the executable")
 		}
 		required = append(required, "atl_test_engine.py")
 	}

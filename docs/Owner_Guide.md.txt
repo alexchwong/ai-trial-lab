@@ -65,6 +65,14 @@ Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to reo
 
 **Leave apps running and close ATL** also keeps the current installation assistant and search service running. ATL closes its management sessions. Windows can stop the workloads when the WSL environment becomes idle.
 
+### Lifecycle controls in the disposable Linux qualification archive
+
+In the schema-3 qualification lab, **Stop all managed apps** stops the verified apps and services and leaves the ATL page open. **Quit AI Trial Lab** also closes ATL after the stop is observed. If a writer is still running, **Wait** checks it again. **Force stop** requires a separate review for the selected IDs and leaves their data consistency unverified.
+
+Open **Settings → Lab maintenance** to review unused cache, reconnect the recorded engine or remove the lab's managed apps and services. Whole-lab removal keeps app data by default. Select permanent data deletion separately and review the exact volumes before confirming. Check recorded effects after an interruption. If the last ownership marker remains, review that exact marker before retrying. **Start a new lab here** requires verified retirement of the previous claim.
+
+For a failed first installation, review **Clean up failed installation** to retain its recorded data. **Discard failed installation and data** requires a separate review. The recovery copy of ATL metadata contains settings and journal entries. Back up application data separately before any rollout.
+
 ## 2. Connect an AI provider
 
 **My apps** shows **Connect AI** until the installation assistant has a usable provider. It opens

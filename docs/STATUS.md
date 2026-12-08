@@ -416,6 +416,17 @@ addresses, P1-03 fails until the lock is revised.
 
 ## Installation Lifecycle Safety v1.1 Part A
 
+The current candidate implementation uses schema-3 ownership and maintenance on a bound
+disposable native Linux Docker engine. On `3a64b82`, hosted amd64 and arm64 passed ten package
+changes, graceful OpenClaw and Firefox persistence, native Force observations, legacy cache
+alias protection and exact whole-lab cleanup. The local follow-up passed real writable-bind
+and named-volume recovery exclusions and the separately confirmed last-marker retry. Current
+qualification, open acceptance work and the independent audit are tracked in the
+[unified acceptance checklist](ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
+Ordinary schema-3 migration remains gated.
+
+### Development checkpoints
+
 Incremental source delivery from `ffeb9213d7ce2c8227f57f157ed5e8478c06b816`.
 SQLite durability, migration snapshot publication, selected transfer journal checks and
 container log configuration are implemented. Packages are test-only. See the

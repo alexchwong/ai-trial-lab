@@ -52,6 +52,19 @@ migration command for that verified archive is
 `ailab lifecycle-migration preview`, followed by `ailab lifecycle-migration approve CHALLENGE`
 after the owner has reviewed the exact package, engine and snapshot.
 
+Build the native rollout archive with `AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1`.
+The archive records its kind in the executable and manifest. Its disposable qualification
+and later owner-approved rollout use the same archive bytes. A dev qualification variant
+can only use its bound disposable engine.
+
+The native qualification job checks three fully verified archives with distinct helper
+build IDs. It performs ten build changes against one test root and uses the owner API
+for scoped cache and whole-lab cleanup. The shared-writer job exercises actual writes to
+a named volume and a writable bind on each native architecture. Use the disposable
+preflight for both jobs and keep the exact archive and manifest identities with the evidence.
+The v2 snapshot contains metadata. Keep its owner-only identity sidecar with it. Restore
+only into a disposable recovery environment that can verify the matching engine claim.
+
 ## Checks
 
 Go 1.24, Python 3, gcc and the system SQLite development library (`libsqlite3-dev` on Debian/Ubuntu).

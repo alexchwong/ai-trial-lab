@@ -433,6 +433,10 @@ def main():
             assert claim_absent(env)
             verify_supervisor(old, offline, lambda: db.exists() and schema(db) == 2)
             initial = hashlib.sha256(db.read_bytes()).hexdigest()
+            if new["kind"] == "candidate":
+                working_entry = {key: value for key, value in env.items() if not key.startswith("ATL_TEST_")}
+                require(command(candidate, working_entry, "supervise"), False)
+                assert hashlib.sha256(db.read_bytes()).hexdigest() == initial and claim_absent(env)
             require(command(old, env, "lifecycle-migration", "preview"), False)
             require(command(candidate, dict(env, AILAB_HOME=str(parent)), "lifecycle-migration", "preview"), False)
             require(command(candidate, env, "supervise"), False)

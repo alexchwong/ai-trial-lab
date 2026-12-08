@@ -26,11 +26,13 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("zip", type=Path, nargs="+")
     ap.add_argument("--expect-commit")
-    ap.add_argument("--lifecycle-candidate-test", action="store_true")
+    lifecycle = ap.add_mutually_exclusive_group()
+    lifecycle.add_argument("--lifecycle-candidate-test", action="store_true")
+    lifecycle.add_argument("--lifecycle-rollout-candidate", action="store_true")
     args = ap.parse_args(argv)
     bad = 0
     for z in args.zip:
-        problems = check(z, args.expect_commit, args.lifecycle_candidate_test)
+        problems = check(z, args.expect_commit, args.lifecycle_candidate_test, args.lifecycle_rollout_candidate)
         for p in problems:
             print(f"{z.name}: {p}", file=sys.stderr)
         print(f"{z.name}: {'FAIL' if problems else 'ok'}")
@@ -38,7 +40,8 @@ def main(argv=None) -> int:
     return 1 if bad else 0
 
 
-def check(path: Path, expect_commit: str | None, lifecycle_candidate_test: bool = False) -> list[str]:
+def check(path: Path, expect_commit: str | None, lifecycle_candidate_test: bool = False,
+          lifecycle_rollout_candidate: bool = False) -> list[str]:
     problems: list[str] = []
     m = re.match(r"AI-Trial-Lab-(.+)-(linux|windows|darwin)-(amd64|arm64)-([0-9a-f]{7})\.zip$", path.name)
     if not m:
@@ -71,12 +74,14 @@ def check(path: Path, expect_commit: str | None, lifecycle_candidate_test: bool 
         man = json.loads(files["MANIFEST.json"])
         if man.get("version") != version or man.get("target") != f"{osname}-{arch}":
             problems.append("manifest version/target do not match the file name")
-        expected_disposition = "safety_rollout_candidate" if lifecycle_candidate_test else "safety_test_only"
+        is_lifecycle_candidate = lifecycle_candidate_test or lifecycle_rollout_candidate
+        expected_disposition = "safety_rollout_candidate" if is_lifecycle_candidate else "safety_test_only"
         if man.get("safety_disposition") != expected_disposition:
             problems.append(f"manifest must declare {expected_disposition}")
-        if lifecycle_candidate_test and (osname != "linux" or man.get("kind") != "dev"):
-            problems.append("lifecycle qualification requires a Linux dev archive")
-        if lifecycle_candidate_test and "atl_test_engine.py" not in files:
+        candidate_kind = "candidate" if lifecycle_rollout_candidate else "dev"
+        if is_lifecycle_candidate and (osname != "linux" or man.get("kind") != candidate_kind):
+            problems.append(f"lifecycle qualification requires a native Linux {candidate_kind} archive")
+        if is_lifecycle_candidate and "atl_test_engine.py" not in files:
             problems.append("missing the packaged disposable-engine verifier")
         commit = man.get("source", {}).get("commit", "")
         if not commit.startswith(short):

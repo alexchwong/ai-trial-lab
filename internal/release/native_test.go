@@ -88,6 +88,32 @@ func TestManifestIdentityIncludesExactBytes(t *testing.T) {
 	}
 }
 
+func TestLifecycleCandidateKindCannotChangeByEditingManifest(t *testing.T) {
+	root, expected, m := fixture(t)
+	const verifier = "atl_test_engine.py"
+	payload := []byte("disposable test verifier fixture")
+	if err := os.WriteFile(filepath.Join(root, verifier), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.Files[verifier] = fileDigest(payload)
+	expected.Disposition, expected.Kind = "safety_rollout_candidate", "dev"
+	m.SafetyDisposition = expected.Disposition
+	writeManifest(t, root, m)
+	exe := filepath.Join(root, "ailab")
+	if _, err := VerifyNativeLinux(exe, expected); err != nil {
+		t.Fatal(err)
+	}
+	m.Kind = "candidate"
+	writeManifest(t, root, m)
+	if _, err := VerifyNativeLinux(exe, expected); err == nil {
+		t.Fatal("a changed manifest promoted a disposable build to a normal candidate")
+	}
+	expected.Kind = "candidate"
+	if _, err := VerifyNativeLinux(exe, expected); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRejectsCorruptOrAmbiguousPackage(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string

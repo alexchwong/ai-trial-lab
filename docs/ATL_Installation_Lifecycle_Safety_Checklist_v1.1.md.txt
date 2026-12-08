@@ -275,6 +275,11 @@ Based on `0b99276b1cbfbcfc3fa9d31d2ef0c75bb1cd8b26`. The package disposition rem
 | A13–A14 | Partial | Hosted native amd64 and arm64 `3a64b82` passed Firefox navigation and SQLite profile integrity, ordinary/private/personal OpenClaw config persistence across graceful restart, and the exact Traefik Whoami install, HTTP verification and uninstall. Force preserved the exact Firefox profile and OpenClaw volume and recorded unverified consistency. The read-only mounted OpenClaw validation returned a failure on both architectures. A subsequent fixture validates a scratch copy of the stopped configuration and truncates only that copy for the corruption check. Its native results are pending. |
 | A25 | Partial | The exact `fe3e5a7` Linux amd64 archive passed a cut immediately before marker removal. The marker survived the restart, and only the new authenticated exact preview and confirmation removed it. The original and retry receipts completed together. The foreign volume survived and Start a new lab here created a different claim. |
 
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A07, A12, A25–A27 | Partial | The `65d874b` hosted writer and qualification jobs passed on amd64 and arm64, including actual shared-volume and writable-bind writer exclusion, ten build changes, and an interruption immediately before final marker deletion. |
+| A31 | Pending run | The native qualification matrix builds a rollout archive whose package kind is bound to the executable, runs it on a disposable engine, and retains the same bytes for subsequent review. It exercises the ordinary launcher with no migration approval against the same isolated daemon. The executable rejects repackaging that tries to promote a disposable dev build. Separate owner approval and the independent audit remain open. |
+
 ### A28 source call-site census
 
 | Engine effect | Linux/shared call paths and disposition |

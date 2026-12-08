@@ -1,5 +1,13 @@
 # News
 
+## Installation Lifecycle Safety v1.1 development
+
+- The disposable Linux candidate binds one metadata root to a verified Docker lab claim.
+- Failed first installs have separate keep-data and discard reviews.
+- Failed updates block the previous runtime when a candidate may have written shared data.
+- Settings supports Stop all, cache review, engine reconnect and whole-lab removal.
+- Ordinary schema-3 migration remains gated. See the [acceptance evidence](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
+
 ## 0.1.0
 
 - New ATL containers request Docker log rotation with three files of up to 10 MB.

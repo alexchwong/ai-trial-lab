@@ -4,6 +4,7 @@
 #   scripts/build-release.sh VERSION [targets...]
 #   AILAB_KIND=dev|candidate|final (default dev); AILAB_SOURCE_SHA overrides the recorded commit.
 #   AILAB_SAFETY_CANDIDATE_TEST=1 builds a separate native Linux qualification archive.
+#   AILAB_SAFETY_ROLLOUT_CANDIDATE=1 with AILAB_KIND=candidate builds a native Linux rollout candidate.
 #   AILAB_TEST_HELPER_VARIANT=1|2|3 varies the qualification helper's ELF build ID.
 #   Zips are deterministic: name AI-Trial-Lab-<version>-<target>-<sha7>.zip, single top-level
 #   folder, fixed timestamps, sorted entries, inner MANIFEST.json and SHA256SUMS.
@@ -27,14 +28,24 @@ DIST="$ROOT/dist"
 KIND="${AILAB_KIND:-dev}"
 SAFETY_DISPOSITION=safety_test_only
 HELPER_LDFLAGS="-s -w"
-if [ "${AILAB_SAFETY_CANDIDATE_TEST:-0}" = 1 ]; then
+if [ "${AILAB_SAFETY_CANDIDATE_TEST:-0}" = 1 ] || [ "${AILAB_SAFETY_ROLLOUT_CANDIDATE:-0}" = 1 ]; then
   host="$(go env GOHOSTOS)-$(go env GOHOSTARCH)"
-  if [ "$KIND" != dev ] || [ "${#TARGETS[@]}" != 1 ] || [[ "$host" != linux-* ]] || [ "${TARGETS[0]}" != "$host" ]; then
-    echo 'Lifecycle qualification requires one native Linux dev target.' >&2
+  if [ "${#TARGETS[@]}" != 1 ] || [[ "$host" != linux-* ]] || [ "${TARGETS[0]}" != "$host" ]; then
+    echo 'Lifecycle qualification requires one native Linux target.' >&2
     exit 2
   fi
   SAFETY_DISPOSITION=safety_rollout_candidate
   DIST="$DIST/lifecycle-candidate"
+  if [ "${AILAB_SAFETY_ROLLOUT_CANDIDATE:-0}" = 1 ]; then
+    if [ "$KIND" != candidate ] || [ "${AILAB_SAFETY_CANDIDATE_TEST:-0}" = 1 ] || [ -n "${AILAB_TEST_HELPER_VARIANT:-}" ]; then
+      echo 'A lifecycle rollout candidate requires the candidate build kind and its standard helper.' >&2
+      exit 2
+    fi
+    DIST="$DIST/rollout"
+  elif [ "$KIND" != dev ]; then
+    echo 'Disposable lifecycle test variants require the dev build kind.' >&2
+    exit 2
+  fi
   if [ "${AILAB_TEST_HELPER_VARIANT:-}" != "" ]; then
     case "$AILAB_TEST_HELPER_VARIANT" in
     1|2|3) ;;
@@ -49,6 +60,9 @@ SIGNLOG="$DIST/SIGNING.txt"; : >> "$SIGNLOG"
 SHA="${AILAB_SOURCE_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
 SHORT="${SHA:0:7}"
 LDV="-X github.com/alexchwong/ai-trial-lab/internal/atl.SafetyDisposition=$SAFETY_DISPOSITION -X github.com/alexchwong/ai-trial-lab/internal/atl.Version=$VERSION -X github.com/alexchwong/ai-trial-lab/internal/atl.SourceSHA=$SHA"
+if [ "$SAFETY_DISPOSITION" = safety_rollout_candidate ]; then
+  LDV="$LDV -X github.com/alexchwong/ai-trial-lab/internal/atl.SafetyCandidateKind=$KIND"
+fi
 DIRTY=false; [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ] && DIRTY=true
 EPOCH="$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 1700000000)"
 export SOURCE_DATE_EPOCH="$EPOCH"

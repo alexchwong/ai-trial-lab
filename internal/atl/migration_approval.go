@@ -58,11 +58,23 @@ func MigrationApproval(ctx context.Context, challenge string) (ownership.Migrati
 	return ownership.PreviewMigration(ctx, e, p.DB, build)
 }
 
-// A development candidate runs only on the shared test-engine lease. The
-// ordinary build stays test-only pending qualification and owner rollout.
+// A development candidate runs only on the shared test-engine lease. A
+// rollout candidate can use that same lease or the local approval path.
 func checkQualificationPackage(build release.Identity) error {
 	if build.Disposition != "safety_rollout_candidate" {
 		return nil
+	}
+	if build.Kind == "candidate" {
+		disposable := false
+		for _, key := range []string{"ATL_TEST_ENGINE", "ATL_TEST_ROOT", "ATL_TEST_ENGINE_ID", "ATL_TEST_RUN_ID", "ATL_TEST_RESUME"} {
+			if _, present := os.LookupEnv(key); present {
+				disposable = true
+				break
+			}
+		}
+		if !disposable {
+			return nil
+		}
 	}
 	if os.Getenv("AILAB_HOME") == "" {
 		return errors.New("a lifecycle qualification package requires a dedicated lab root")

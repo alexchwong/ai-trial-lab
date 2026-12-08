@@ -67,6 +67,9 @@ func PreviewMigration(ctx context.Context, e engine.Engine, path string, build r
 	preview := MigrationPreview{Schema: "atl.migration-preview/1", Build: build, Snapshot: snap, Root: root,
 		IdentityPath: filepath.Join(root, identityFile), EngineID: selected, ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
 		Challenge: rand.Text(), Warning: "Migration and engine claim prevent ordinary use of older ATL builds. The metadata snapshot contains no application data."}
+	if build.Kind == "candidate" {
+		preview.Warning += " Confirm normal use only after independent qualification of this exact package manifest."
+	}
 	if f, err := openPrivateFile(filepath.Join(root, migrationPreviewFile)); err == nil {
 		f.Close()
 	} else if !errors.Is(err, os.ErrNotExist) {

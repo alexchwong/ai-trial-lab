@@ -587,6 +587,8 @@ function validate() {
   return result.status === 0;
 }
 const intact = validate();
+fs.writeFileSync(config, JSON.stringify({gateway: {mode: 'local'}}));
+if (!validate()) process.exit(4);
 fs.writeFileSync(config, '{ invalid');
 if (validate()) process.exit(2);
 console.log('atl-copy-validation ' + JSON.stringify({intact, corruptRefused: true}));

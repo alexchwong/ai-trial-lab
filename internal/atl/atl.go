@@ -48,7 +48,9 @@ var (
 	// SafetyDisposition is set on packaged builds. Unfinished packages
 	// declare safety_test_only and retain the legacy supervisor admission.
 	SafetyDisposition = ""
-	PackageTarget     = ""
+	// SafetyCandidateKind binds the native candidate's package kind to its executable.
+	SafetyCandidateKind = ""
+	PackageTarget       = ""
 )
 
 // MgmtHost is the management UI hostname.

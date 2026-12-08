@@ -15,6 +15,12 @@ import (
 // behavior until its generation activation work is enabled.
 func LocalBuildIdentity() (release.Identity, error) {
 	identity := release.Identity{Version: Version, Commit: SourceSHA, Target: PackageTarget, Disposition: SafetyDisposition}
+	if SafetyDisposition == "safety_rollout_candidate" {
+		identity.Kind = SafetyCandidateKind
+		if identity.Kind != "dev" && identity.Kind != "candidate" {
+			return release.Identity{}, errors.New("invalid native lifecycle candidate kind")
+		}
+	}
 	if SafetyDisposition == "" {
 		identity.Target = runtime.GOOS + "-" + runtime.GOARCH
 		identity.Disposition = "source_dev"

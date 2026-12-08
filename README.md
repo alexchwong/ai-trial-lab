@@ -7,7 +7,10 @@ Version 0.1.0 is a clean redo of the 1.x lab. It keeps its state in a new locati
 ## Installation lifecycle safety development builds
 
 Packages marked `safety_test_only` in `MANIFEST.json` are for development and qualification work
-in an isolated test environment. See the [unified acceptance checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
+in an isolated test environment. The native Linux qualification archive exercises schema-3 lab
+ownership, exact cleanup reviews and graceful Stop all on a bound disposable Docker engine.
+Migration for a working lab remains gated on independent qualification and owner approval.
+See the [unified acceptance checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
 
 ## Install and launch
 

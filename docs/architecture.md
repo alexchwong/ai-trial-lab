@@ -48,7 +48,16 @@ The isolated schema-3 claim path preserves a private identity sidecar, binds it 
 metadata root and engine ID, and journals an intent before attempting the reserved
 `atl_lab_owner` volume. The claim is verified by its exact token, lab UUID, root digest and local
 volume configuration. Fresh admission refuses pre-existing ATL inventory and preserves mismatching
-or missing records for recovery. The intermediate supervisor has no production claim admission.
+or missing records for recovery. The Linux qualification archive restricts claim admission
+to the bound disposable Docker engine. Ordinary rollout requires separate owner approval.
+
+The typed ledger links creation receipts, exact engine observations and live references.
+Application runtime admission checks shared writable binds and named volumes and records whether
+a prior runtime's data could be exposed before creating a candidate. Unresolved work reserves the
+app or the lab maintenance gate. Reopening reconciles previously issued effects before accepting
+another mutation. Cache workers remove scoped references, and whole-lab retirement publishes
+its final result after the exact marker disappears. A fresh review is required to retry a pending
+marker removal.
 
 
 Managed container creation requests Docker's per-container `json-file` driver with `max-size=10m`
