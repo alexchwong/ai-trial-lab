@@ -61,7 +61,7 @@ func probeBrowser(t *testing.T, spec *engine.Spec, ready, bridge []string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer e.Remove(context.Background(), id)
+	defer e.R.Run(context.Background(), nil, "rm", "--force", id)
 	defer func() {
 		if t.Failed() {
 			logCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

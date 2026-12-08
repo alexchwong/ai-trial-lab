@@ -90,32 +90,50 @@ func (l *Lab) pinnedOpenClawImage(image string) bool {
 // stateless helpers (relay, egress). only, when set, limits it to those IDs.
 func (l *Lab) stopOwned(ctx context.Context, only map[string]bool) error {
 	current, observeErr := l.observeInfra(ctx)
-	errs := []error{observeErr}
+	if observeErr != nil {
+		return observeErr
+	}
+	var targets []struct{ name, app, role string }
 	for _, p := range infraParts() {
 		id, ok := current[p.name]
 		if !ok || (only != nil && !only[id]) {
 			continue
 		}
-		if p.role == sandbox.SearchLinkRole || p.role == "egress" || p.role == installer.OfflineConfigRole {
-			errs = append(errs, l.Eng.Remove(ctx, id))
-			continue
-		}
-		if c, err := l.Eng.ContainerState(ctx, id); err == nil && c.Running {
-			errs = append(errs, l.Eng.StopWithin(ctx, id, 8))
-		} else if err != nil && !errors.Is(err, engine.ErrNotFound) {
-			errs = append(errs, err)
-		}
+		targets = append(targets, p)
 	}
-	for _, p := range infraParts() {
-		if id, ok := current[p.name]; ok && (only == nil || only[id]) {
-			if c, err := l.Eng.ContainerState(ctx, id); err == nil && c.Running {
-				errs = append(errs, fmt.Errorf("%s is still running", p.name))
-			} else if err != nil && !errors.Is(err, engine.ErrNotFound) {
-				errs = append(errs, err)
+	providers := make([][]int, len(targets))
+	for consumer, c := range targets {
+		for provider, p := range targets {
+			switch {
+			case c.role == "openclaw" && (p.role == sandbox.SearchLinkRole || p.role == "egress" && p.app == c.app):
+				providers[consumer] = append(providers[consumer], provider)
+			case c.role == sandbox.SearchLinkRole && p.role == "searxng":
+				providers[consumer] = append(providers[consumer], provider)
+			case c.role == "searxng" && p.role == "egress" && p.app == c.app:
+				providers[consumer] = append(providers[consumer], provider)
 			}
 		}
 	}
-	return errors.Join(errs...)
+	outcomes := stopInDependencyOrder(ctx, providers, func(ctx context.Context, target int) error {
+		p := targets[target]
+		id := current[p.name]
+		if _, err := l.Eng.StopAndObserve(ctx, id); err != nil {
+			return fmt.Errorf("stop %s: %w", p.name, err)
+		}
+		if p.role == sandbox.SearchLinkRole || p.role == "egress" || p.role == installer.OfflineConfigRole {
+			if err := l.Eng.RemoveStopped(ctx, id); err != nil {
+				return fmt.Errorf("remove %s: %w", p.name, err)
+			}
+		}
+		return nil
+	})
+	var issues []error
+	for i, outcome := range outcomes {
+		if outcome != nil {
+			issues = append(issues, fmt.Errorf("%s: %w", targets[i].name, outcome))
+		}
+	}
+	return errors.Join(issues...)
 }
 
 type setupAttempt struct {
@@ -156,7 +174,9 @@ func (l *Lab) endAttempt(attempt setupAttempt, failed bool) {
 				issues = append(issues, err)
 			}
 		}
-		issues = append(issues, l.stopOwned(ctx, created))
+		if errors.Join(issues...) == nil {
+			issues = append(issues, l.stopOwned(ctx, created))
+		}
 		if err := errors.Join(issues...); err != nil {
 			l.S.Audit("supervisor", "bootstrap.cleanup_incomplete", "", map[string]string{"error": err.Error()})
 			return // keep the journal so the next launch retries the cleanup
@@ -231,6 +251,8 @@ func (l *Lab) shutdownInfraIDs(ctx context.Context) (map[string]bool, error) {
 				}
 				if imageErr != nil || image == "" || len(engine.Verify(*c, engine.Expect{ImageID: image, Networks: networks})) != 0 {
 					err = errors.New("helper image or sandbox differs from its approved identity")
+				} else {
+					err = l.SB.VerifyRecordedHelper(ctx, c)
 				}
 			}
 		}
@@ -257,8 +279,13 @@ func (l *Lab) stopInfrastructure() error {
 	if len(ids) == 0 && identityErr == nil {
 		return nil
 	}
-	errs := []error{identityErr, l.S.SetSetting("instance.installer.route", "", -1), l.stopOwned(ctx, ids)}
-	err := errors.Join(errs...)
+	err := identityErr
+	if err == nil {
+		err = l.S.SetSetting("instance.installer.route", "", -1)
+	}
+	if err == nil {
+		err = l.stopOwned(ctx, ids)
+	}
 	if err != nil {
 		l.S.Audit("supervisor", "shutdown.infrastructure_unverified", "", map[string]string{"error": err.Error()})
 		fmt.Fprintln(os.Stderr, "AI Trial Lab closed. Its installation assistant or search service could not be verified as stopped.")

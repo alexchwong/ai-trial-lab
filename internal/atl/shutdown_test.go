@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/installer"
 )
 
 func TestQuitAdmissionAcrossSessions(t *testing.T) {
@@ -92,6 +94,35 @@ func TestQuitRefusesInFlightMutationAdmission(t *testing.T) {
 	finish()
 	if code := c.do("POST", "/api/v1/quit", struct{}{}, nil, nil); code != 202 {
 		t.Fatalf("Quit after mutation returned %d", code)
+	}
+}
+
+func TestLeaveRunningQuitPreservesInstallerAndRecordsOutcome(t *testing.T) {
+	c, fe := plannedLab(t, Options{})
+	if code := c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, nil); code != 200 {
+		t.Fatalf("bootstrap approval returned %d", code)
+	}
+	c.waitBoot(func(v bootView) bool { return usable(v.Bootstrap.State) })
+	name := installer.InstanceFor(installer.Installer).Container
+	before, err := c.l.Eng.ContainerState(t.Context(), name)
+	if err != nil || !before.Running {
+		t.Fatalf("installer did not start: %v", err)
+	}
+	if code := c.do("POST", "/api/v1/quit", map[string]string{"mode": "leave_running"}, nil, nil); code != 202 {
+		t.Fatalf("leave-running Quit returned %d", code)
+	}
+	if code := c.do("POST", "/api/v1/quit", struct{}{}, nil, nil); code != 409 {
+		t.Fatalf("second session could change the shutdown mode: %d", code)
+	}
+	c.l.stopAdmissions()
+	c.l.drainWork()
+	after, err := c.l.Eng.ContainerState(t.Context(), before.ID)
+	if err != nil || !after.Running || fe.CallsWith("kill", "--signal", "SIGKILL") != 0 {
+		t.Fatalf("leave-running changed the installer: %v", err)
+	}
+	receipt, _, err := c.l.S.GetSetting("shutdown.receipt")
+	if err != nil || receipt != `{"mode":"leave_running","state":"closed","stopped_all":false}` {
+		t.Fatalf("incorrect leave-running receipt: %s %v", receipt, err)
 	}
 }
 

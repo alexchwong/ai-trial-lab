@@ -305,7 +305,11 @@ func TestBootstrapRecordedAssistantCanBeStopped(t *testing.T) {
 	c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, nil)
 	c.waitBoot(func(v bootView) bool { return usable(v.Bootstrap.State) })
 	inst := installer.InstanceFor(installer.Installer)
-	if err := c.l.Eng.Stop(context.Background(), inst.Container); err != nil {
+	current, err := c.l.Eng.ContainerState(context.Background(), inst.Container)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.l.Eng.StopAndObserve(context.Background(), current.ID); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.bootStatus(); got.Record == nil || got.Bootstrap.State != "stopped" {

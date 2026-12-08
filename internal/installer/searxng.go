@@ -371,14 +371,3 @@ func (s *SearchService) verifyEgress(ctx context.Context) error {
 	}
 	return nil
 }
-
-// Stop stops the service and removes its egress proxy. Consumers' links
-// must be revoked first.
-func (s *SearchService) Stop(ctx context.Context) error {
-	var errs []error
-	if c, err := s.E.ContainerState(ctx, SearchContainer()); err == nil && c.Running && c.Labels[engine.LabelApp] == SearchSubject {
-		errs = append(errs, s.E.Stop(ctx, c.ID))
-	}
-	errs = append(errs, s.SB.RemoveAuxiliaryRole(ctx, SearchSubject, "egress"))
-	return errors.Join(errs...)
-}

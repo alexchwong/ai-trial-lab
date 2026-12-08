@@ -42,6 +42,9 @@ func newClientWith(t *testing.T, opt Options) *client {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if fake, ok := opt.Engine.(*testutil.FakeEngine); ok {
+		fake.Images[l.HelperImage] = "sha256:fixturehelper"
+	}
 	t.Cleanup(func() { l.Close() })
 	return signInTestOwner(t, l)
 }

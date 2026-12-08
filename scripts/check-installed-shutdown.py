@@ -738,6 +738,9 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=Fals
                 openclaw_bootstrap(url, headers, env, openclaw_lock)
                 if native_check is not None:
                     browser = approve_packaged_display(url, headers, env["ATL_EXPECT_SHA"])
+                    code, _, body = request(url, "POST", "/api/v1/quit", headers, b'{"mode":"leave_running"}')
+                    assert code == 202 and json.loads(body) == {"state": "shutting_down"}, "could not release packaged supervisor lock for the native fixture"
+                    assert child.wait(timeout=45) == 0, "leave-running shutdown failed"
                     preflight(env, "checkpoint")
                     subprocess.run(
                         [native_check, "-test.timeout=9m", "-test.run=^TestNativePrivateSearchBoundary$", "-test.v"],
@@ -746,6 +749,9 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=Fals
                              "GITHUB_ACTIONS": os.environ.get("GITHUB_ACTIONS", "")},
                         check=True, timeout=600,
                     )
+                    child = subprocess.Popen([binary, "supervise"], env=env, stdout=diagnostics, stderr=diagnostics)
+                    url = wait_for_supervisor(binary, env, child)
+                    headers = owner_session(url)
             if resume:
                 deadline = time.monotonic() + 240
                 while time.monotonic() < deadline:

@@ -83,7 +83,8 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	e := engine.Engine{R: h.fe}
-	sb := &sandbox.Sandbox{E: e, HelperImage: "atl/helper:test"}
+	sb := &sandbox.Sandbox{E: e, HelperImage: "atl/helper:test", Store: s}
+	h.fe.Images[sb.HelperImage] = "sha256:fixturehelper"
 	reg := &resources.Registry{S: s, Protected: []string{paths.Config}}
 	if err := reg.EnsureBuiltins([]resources.Device{{Path: "/dev/dri/renderD131", GID: 105, Label: "render node"}}); err != nil {
 		t.Fatal(err)

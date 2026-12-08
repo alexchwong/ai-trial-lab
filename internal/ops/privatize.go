@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
-	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
@@ -131,8 +131,20 @@ func (m *Manager) runPrivatize(ctx context.Context, op *Op) {
 	}
 	m.step(op.ID, "stopping")
 	if rt := m.runtimeOf(op.AppID); rt != nil && rt.ContainerID != "" {
-		if err := m.E.Remove(ctx, rt.ContainerID); err != nil {
+		if _, err := m.stopRecordedRuntime(ctx, op, rt); err != nil {
+			if errors.Is(err, errJournalUnavailable) {
+				m.recordJournalFailure(op.ID, err)
+				return
+			}
 			m.fail(op.ID, Failed, "privatize_failed", "the service could not be stopped: "+err.Error())
+			return
+		}
+		if err := m.journaledRemoveStopped(ctx, op.ID, Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}); err != nil {
+			if errors.Is(err, errJournalUnavailable) {
+				m.recordJournalFailure(op.ID, err)
+				return
+			}
+			m.fail(op.ID, Failed, "privatize_failed", "the stopped service could not be removed: "+err.Error())
 			return
 		}
 	}
@@ -140,7 +152,10 @@ func (m *Manager) runPrivatize(ctx context.Context, op *Op) {
 		m.fail(op.ID, Failed, "privatize_failed", err.Error())
 		return
 	}
-	_ = m.SB.RemoveLinksTo(ctx, op.AppID)
+	if err := m.SB.RemoveLinksTo(ctx, op.AppID); err != nil {
+		m.fail(op.ID, Failed, "privatize_failed", err.Error())
+		return
+	}
 	if err := m.S.DB.Tx(func(tx *sqlite.Tx) error {
 		if err := m.Reg.RevokeApp(tx, op.AppID); err != nil {
 			return err
@@ -200,16 +215,24 @@ func (m *Manager) runPrivatize(ctx context.Context, op *Op) {
 		m.fail(op.ID, Failed, "privatize_failed", err.Error())
 		return
 	}
-	failed := func(why string) {
-		cctx := context.Background()
-		if ids, err := m.E.ListContainers(cctx, map[string]string{engine.LabelOperation: op.ID, engine.LabelRole: "app"}); err == nil {
-			for _, id := range ids {
-				_ = m.E.Stop(cctx, id)
+	failed := func(candidate *Runtime, why string) {
+		cctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		if candidate != nil && candidate.ContainerID != "" {
+			if _, err := m.stopRecordedRuntime(cctx, op, candidate); err != nil {
+				m.recordJournalFailure(op.ID, fmt.Errorf("private candidate stop unconfirmed: %w", err))
+				return
 			}
 		}
-		_ = m.SB.RemoveAuxiliary(cctx, op.AppID)
-		_, _, _ = m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), op.AppID)
-		m.fail(op.ID, Failed, "privatize_check_failed", "the service was left stopped: "+why)
+		if err := m.SB.RemoveAuxiliary(cctx, op.AppID); err != nil {
+			m.recordJournalFailure(op.ID, fmt.Errorf("private candidate helper cleanup unconfirmed: %w", err))
+			return
+		}
+		if _, _, err := m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), op.AppID); err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
+		m.fail(op.ID, Failed, "privatize_check_failed", "the launch failed: "+why)
 	}
 	rt, man, results, err := m.recreateAndVerify(ctx, op, &nrec, false)
 	if err != nil {
@@ -217,7 +240,7 @@ func (m *Manager) runPrivatize(ctx context.Context, op *Op) {
 			m.recordJournalFailure(op.ID, err)
 			return
 		}
-		failed(err.Error())
+		failed(rt, err.Error())
 		return
 	}
 	nrec.Volumes = rt.Volumes
@@ -259,7 +282,7 @@ func (m *Manager) runPrivatize(ctx context.Context, op *Op) {
 	}
 	// 3. Verify the endpoint and its runtime as private before eligible.
 	if _, err := m.PrivateEligible(ctx, op.AppID); err != nil {
-		failed("private verification failed: " + err.Error())
+		failed(rt, "private verification failed: "+err.Error())
 		return
 	}
 	_ = m.setState(op.ID, []string{Applying}, Succeeded, map[string]any{"current_step": nil})

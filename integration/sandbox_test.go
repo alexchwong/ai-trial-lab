@@ -82,7 +82,7 @@ func cleanupApp(e engine.Engine, app string) {
 	ctx := context.Background()
 	ids, _ := e.ListContainers(ctx, map[string]string{engine.LabelApp: app})
 	for _, id := range ids {
-		e.Remove(ctx, id)
+		e.R.Run(ctx, nil, "rm", "--force", id)
 	}
 	e.RemoveNetwork(ctx, sandbox.AppNetwork(app))
 	e.RemoveVolume(ctx, "atl_"+app+"_data")

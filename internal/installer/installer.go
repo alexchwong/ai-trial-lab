@@ -445,7 +445,9 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 	if err := a.SB.EnsureEgress(ctx, inst.Name, op, allow); err != nil {
 		return err
 	}
-	_ = a.SB.RemoveAuxiliaryRole(ctx, inst.Name, "link")
+	if err := a.SB.RemoveAuxiliaryRole(ctx, inst.Name, "link"); err != nil {
+		return err
+	}
 	if rc != nil && rc.Link != nil {
 		if err := a.SB.EnsureLink(ctx, inst.Name, inst.UniqueAlias(), rc.Link.Provider, rc.Link.ProviderAlias, rc.Link.Target, rc.Link.Port, op); err != nil {
 			return err

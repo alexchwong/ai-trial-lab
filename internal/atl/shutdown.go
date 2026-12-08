@@ -12,12 +12,13 @@ import (
 const ClosingMessage = "AI Trial Lab is closing. Please wait a moment, then open it again."
 
 type shutdownState struct {
-	mu      sync.Mutex
-	closing bool
-	effects int
-	quit    chan struct{}
-	workers sync.WaitGroup
-	drain   sync.Once
+	mu           sync.Mutex
+	closing      bool
+	leaveRunning bool
+	effects      int
+	quit         chan struct{}
+	workers      sync.WaitGroup
+	drain        sync.Once
 }
 
 func shuttingDown() *apiError {
@@ -55,8 +56,15 @@ func (l *Lab) startSessionWorker() bool {
 }
 
 func (l *Lab) quit(w http.ResponseWriter, r *http.Request) {
-	if err := decode(r, &struct{}{}); err != nil {
+	var body struct {
+		Mode string `json:"mode,omitempty"`
+	}
+	if err := decode(r, &body); err != nil {
 		fail(w, err)
+		return
+	}
+	if body.Mode != "" && body.Mode != "leave_running" {
+		fail(w, &apiError{Code: "malformed", Reason: "unknown Quit mode", HTTP: http.StatusBadRequest})
 		return
 	}
 
@@ -69,6 +77,20 @@ func (l *Lab) quit(w http.ResponseWriter, r *http.Request) {
 			Reason: "AI Trial Lab is still working. Finish or cancel the current task before quitting."})
 		return
 	}
+	leave := body.Mode == "leave_running"
+	if !first && leave != s.leaveRunning {
+		s.mu.Unlock()
+		fail(w, shuttingDown())
+		return
+	}
+	if first && leave {
+		if err := l.S.SetSetting("shutdown.receipt", `{"mode":"leave_running","state":"accepted","stopped_all":false}`, -1); err != nil {
+			s.mu.Unlock()
+			fail(w, err)
+			return
+		}
+	}
+	s.leaveRunning = leave
 	s.closing = true
 	s.mu.Unlock()
 
@@ -124,9 +146,23 @@ func (l *Lab) drainSessions() {
 	l.shutdown.workers.Wait()
 	// Consumers before providers: the installer and its relay stop before
 	// the search service (spec v1.1 §3.5).
-	_ = l.stopInfrastructure()
+	l.shutdown.mu.Lock()
+	leave := l.shutdown.leaveRunning
+	l.shutdown.mu.Unlock()
+	if !leave {
+		_ = l.stopInfrastructure()
+	}
 	if displayErr != nil || researchErr != nil {
 		l.S.Audit("supervisor", "shutdown.temporary_cleanup_unknown", "", nil)
 		fmt.Fprintln(os.Stderr, "AI Trial Lab closed. Temporary engine sessions could not be verified or cleaned up.")
+	}
+	if leave {
+		receipt := `{"mode":"leave_running","state":"closed","stopped_all":false}`
+		if displayErr != nil || researchErr != nil {
+			receipt = `{"mode":"leave_running","state":"temporary_cleanup_unknown","stopped_all":false}`
+		}
+		if err := l.S.SetSetting("shutdown.receipt", receipt, -1); err != nil {
+			fmt.Fprintln(os.Stderr, "AI Trial Lab could not record the leave-running outcome.")
+		}
 	}
 }

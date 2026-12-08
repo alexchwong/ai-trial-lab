@@ -248,15 +248,30 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 		m.fail(op.ID, Blocked, "reinstall_blocked", strings.Join(plan.Blocked, "; "))
 		return
 	}
-	_, _, _ = m.S.DB.Exec("UPDATE app SET state='installing', updated_at=? WHERE id=?", store.Now(), op.AppID)
-	netExisted, _ := m.E.NetworkPresent(ctx, sandbox.AppNetwork(op.AppID))
-	_ = m.S.SetSetting("reinstall_net:"+op.ID, fmt.Sprint(netExisted), -1)
+	netExisted, err := m.E.NetworkPresent(ctx, sandbox.AppNetwork(op.AppID))
+	if err != nil {
+		m.fail(op.ID, Failed, "reinstall_blocked", "could not inspect the app network: "+err.Error())
+		return
+	}
+	if err := m.S.SetSetting("reinstall_net:"+op.ID, fmt.Sprint(netExisted), -1); err != nil {
+		m.recordJournalFailure(op.ID, err)
+		return
+	}
+	if _, _, err := m.S.DB.Exec("UPDATE app SET state='installing', updated_at=? WHERE id=?", store.Now(), op.AppID); err != nil {
+		m.recordJournalFailure(op.ID, err)
+		return
+	}
 	fail := func(code string, err error) {
-		if !m.reinstallRollback(context.Background(), op) {
-			m.fail(op.ID, Failed, "cleanup_incomplete", err.Error()+"; some runtime objects from this attempt could not be removed. Retained data is unchanged; use Retry cleanup.")
+		cleanupErr := m.reinstallRollback(context.Background(), op)
+		if errors.Is(cleanupErr, errJournalUnavailable) {
+			m.recordJournalFailure(op.ID, cleanupErr)
 			return
 		}
-		m.fail(op.ID, Failed, code, err.Error()+"; the attempt's runtime objects were removed and the retained data is unchanged")
+		if cleanupErr != nil {
+			m.fail(op.ID, Failed, "cleanup_incomplete", err.Error()+"; some runtime effects could not be confirmed. The data volumes were retained; use Retry cleanup.")
+			return
+		}
+		m.fail(op.ID, Failed, code, err.Error()+"; the attempt's runtime objects were removed and the data volumes were retained")
 	}
 	// Grants are bound afresh to this operation and, after verification, to
 	// the new runtime ID. Nothing beyond the recorded set is granted.
@@ -370,18 +385,22 @@ func (m *Manager) recreateAndVerify(ctx context.Context, op *Op, rec *ReinstallR
 	}
 	m.step(op.ID, "create")
 	target := Item{Kind: "container", Name: "runtime"}
-	if err := m.journalEffect(op.ID, 1, target, "create", effIntent, ""); err != nil {
+	seq, err := m.nextEffectSeq(op.ID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := m.journalEffect(op.ID, seq, target, "create", effIntent, ""); err != nil {
 		return nil, nil, nil, err
 	}
 	svc := rec.Service
 	rt, err := m.createService(ctx, st, &svc)
 	if err != nil {
-		if journalErr := m.journalEffect(op.ID, 1, target, "create", effFailed, err.Error()); journalErr != nil {
+		if journalErr := m.journalEffect(op.ID, seq, target, "create", effFailed, err.Error()); journalErr != nil {
 			return nil, nil, nil, journalErr
 		}
 		return nil, nil, nil, err
 	}
-	if err := m.journalEffect(op.ID, 1, Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}, "create", effDone, "created"); err != nil {
+	if err := m.journalEffect(op.ID, seq, Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}, "create", effDone, "created"); err != nil {
 		return rt, nil, nil, err
 	}
 	m.step(op.ID, "start")
@@ -430,37 +449,74 @@ func deref2(s *string) string {
 // reinstallRollback removes only the runtime objects a reinstall attempt
 // created and preserves retained data. Complete rollback returns the app to
 // retained; otherwise it enters Cleanup incomplete for those objects only.
-func (m *Manager) reinstallRollback(ctx context.Context, op *Op) bool {
+func (m *Manager) reinstallRollback(ctx context.Context, op *Op) error {
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	_ = m.S.DB.Tx(func(tx *sqlite.Tx) error { return m.Reg.RevokeOperation(tx, op.ID) })
+	if err := m.S.DB.Tx(func(tx *sqlite.Tx) error { return m.Reg.RevokeOperation(tx, op.ID) }); err != nil {
+		return fmt.Errorf("%w: revoke reinstall grants: %v", errJournalUnavailable, err)
+	}
 	var outstanding []Item
+	recorded, err := m.S.DB.QueryRow(`SELECT name, identity FROM lifecycle_effect
+WHERE operation_id=? AND kind='container' AND effect='create' AND state='done' ORDER BY seq DESC LIMIT 1`, op.ID)
+	if err != nil && !errors.Is(err, sqlite.ErrNoRows) {
+		return fmt.Errorf("%w: read reinstall creation receipt: %v", errJournalUnavailable, err)
+	}
 	ids, err := m.E.ListContainers(cctx, map[string]string{engine.LabelManaged: "true", engine.LabelOperation: op.ID})
 	if err != nil {
 		outstanding = append(outstanding, Item{Kind: "container", Name: "containers of " + op.ID, Reason: "engine could not be inspected"})
 	}
 	for _, id := range ids {
-		if err := m.E.Remove(cctx, id); err != nil {
-			outstanding = append(outstanding, Item{Kind: "container", Name: id, Identity: id, Reason: err.Error()})
+		target := Item{Kind: "container", Name: recorded.Str("name"), Identity: id}
+		c, err := m.E.ContainerState(cctx, id)
+		if errors.Is(err, engine.ErrNotFound) {
+			continue
+		}
+		if err != nil || recorded.Str("identity") != id || !matchesInventoryContainer(c, op.AppID, target) ||
+			c.Labels[engine.LabelApp] != op.AppID || c.Labels[engine.LabelOperation] != op.ID || c.Labels[engine.LabelRole] != "app" {
+			outstanding = append(outstanding, Item{Kind: "container", Name: id, Identity: id, Reason: "container creation identity was not confirmed; preserved"})
+			continue
+		}
+		_, err = m.journaledStop(cctx, op.ID, target)
+		if err == nil {
+			err = m.journaledRemoveStopped(cctx, op.ID, target)
+		}
+		if errors.Is(err, errJournalUnavailable) {
+			return err
+		}
+		if err != nil {
+			target.Reason = err.Error()
+			outstanding = append(outstanding, target)
 		}
 	}
-	if err := m.SB.RemoveAuxiliary(cctx, op.AppID); err != nil {
-		outstanding = append(outstanding, Item{Kind: "helper", Name: "helpers of " + op.AppID, Reason: err.Error()})
+	if len(outstanding) == 0 {
+		if err := m.SB.RemoveAuxiliary(cctx, op.AppID); err != nil {
+			outstanding = append(outstanding, Item{Kind: "helper", Name: "helpers of " + op.AppID, Reason: err.Error()})
+		}
 	}
-	if v, _, _ := m.S.GetSetting("reinstall_net:" + op.ID); v == "false" {
-		if present, err := m.E.NetworkPresent(cctx, sandbox.AppNetwork(op.AppID)); err == nil && present {
-			if err := m.E.RemoveNetwork(cctx, sandbox.AppNetwork(op.AppID)); err != nil {
-				outstanding = append(outstanding, Item{Kind: "network", Name: sandbox.AppNetwork(op.AppID), Identity: sandbox.AppNetwork(op.AppID), Reason: err.Error()})
+	if len(outstanding) == 0 {
+		if v, _, err := m.S.GetSetting("reinstall_net:" + op.ID); err != nil {
+			return fmt.Errorf("%w: read reinstall network inventory: %v", errJournalUnavailable, err)
+		} else if v == "false" {
+			name := sandbox.AppNetwork(op.AppID)
+			present, err := m.E.NetworkPresent(cctx, name)
+			if err != nil || present {
+				outstanding = append(outstanding, Item{Kind: "network", Name: name, Reason: "new network has no durable creation identity; preserved"})
 			}
 		}
 	}
 	if len(outstanding) == 0 {
-		_, _, _ = m.S.DB.Exec("UPDATE app SET state=?, updated_at=? WHERE id=?", AppRetained, store.Now(), op.AppID)
-		return true
+		if _, _, err := m.S.DB.Exec("UPDATE app SET state=?, updated_at=? WHERE id=?", AppRetained, store.Now(), op.AppID); err != nil {
+			return fmt.Errorf("%w: record retained app: %v", errJournalUnavailable, err)
+		}
+		return nil
 	}
 	res := &Result{Outstanding: outstanding, Unit: "bytes", MeasurementSource: "not measured"}
 	cj, _ := json.Marshal(map[string]any{"operation": op.ID, "action": ActRemoveKeep, "result": res})
-	_ = m.S.SetSetting("cleanup:"+op.AppID, string(cj), -1)
-	_, _, _ = m.S.DB.Exec("UPDATE app SET state=?, updated_at=? WHERE id=?", AppCleanupIncomplete, store.Now(), op.AppID)
-	return false
+	if err := m.S.SetSetting("cleanup:"+op.AppID, string(cj), -1); err != nil {
+		return fmt.Errorf("%w: record reinstall cleanup: %v", errJournalUnavailable, err)
+	}
+	if _, _, err := m.S.DB.Exec("UPDATE app SET state=?, updated_at=? WHERE id=?", AppCleanupIncomplete, store.Now(), op.AppID); err != nil {
+		return fmt.Errorf("%w: record incomplete reinstall: %v", errJournalUnavailable, err)
+	}
+	return errors.New("reinstall cleanup is incomplete")
 }

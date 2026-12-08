@@ -158,6 +158,8 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 	switch args[0] {
 	case "version":
 		return []byte(fmt.Sprintf(`{"Server":{"Version":%q,"Os":"linux","Arch":"amd64"}}`, f.Version)), nil, nil
+	case "info":
+		return []byte("test-engine-id\n"), nil, nil
 	case "context":
 		return []byte("default|unix:///var/run/docker.sock\n"), nil, nil
 	case "pull":

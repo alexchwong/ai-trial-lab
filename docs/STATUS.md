@@ -454,3 +454,10 @@ reserve maintenance and record its intents and outcomes. Full runtime maintenanc
 reconciliation, shutdown and owner controls are still open. Hosted native OpenClaw
 passed install, search and plugin checks on amd64 before a nested inventory handoff
 failed. The handoff now compares stable network identity fields.
+
+Hosted amd64 and arm64 packaged OpenClaw and browser candidate checks passed on
+`05e38f1`. The following checkpoint records display writer and helper creation
+identities, removes the legacy timed-stop and force-remove engine wrappers, and
+uses dependency order for foundational stops. Leave-running Quit has a distinct
+receipt. The packaged native private test now takes the same disposable
+metadata lock after the supervisor leaves its infrastructure running.

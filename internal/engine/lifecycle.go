@@ -57,7 +57,46 @@ func (e Engine) stopAndObserve(ctx context.Context, id string, grace time.Durati
 		}
 		return result, fmt.Errorf("%w: signal dispatch failed: %v", ErrStopUnknown, signalErr)
 	}
+	return e.observeStop(ctx, id, grace, result)
+}
 
+// ObserveStop gives an already signalled exact target another observation
+// window. It does not change the container or dispatch another signal.
+func (e Engine) ObserveStop(ctx context.Context, id string) (StopResult, error) {
+	return e.observeStop(ctx, id, StopObservationWindow, StopResult{Outcome: ErrStopUnknown.Error()})
+}
+
+// ContainRuntime enforces an already-existing access revocation against an
+// exact ID its caller has independently verified. It never removes objects.
+func (e Engine) ContainRuntime(ctx context.Context, id string) (StopResult, error) {
+	result := StopResult{Outcome: ErrStopUnknown.Error()}
+	before, err := e.exactContainer(ctx, id)
+	if err != nil {
+		return result, fmt.Errorf("%w: %v", ErrStopUnknown, err)
+	}
+	if terminalContainer(before) {
+		result.Outcome = "already_stopped"
+		return result, nil
+	}
+	if !before.Running {
+		return result, fmt.Errorf("%w: unexpected container state %q", ErrStopUnknown, before.State)
+	}
+	result.Signal = "SIGKILL"
+	dispatch, cancel := context.WithTimeout(ctx, 5*time.Second)
+	_, _, err = e.R.Run(dispatch, nil, "kill", "--signal", result.Signal, id)
+	cancel()
+	if err != nil {
+		now, observeErr := e.exactContainer(ctx, id)
+		if observeErr == nil && terminalContainer(now) {
+			result.Outcome = "stopped"
+			return result, nil
+		}
+		return result, fmt.Errorf("%w: containment dispatch failed: %v", ErrStopUnknown, err)
+	}
+	return e.observeStop(ctx, id, StopObservationWindow, result)
+}
+
+func (e Engine) observeStop(ctx context.Context, id string, grace time.Duration, result StopResult) (StopResult, error) {
 	wait, cancel := context.WithTimeout(ctx, grace)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)

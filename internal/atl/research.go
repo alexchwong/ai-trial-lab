@@ -34,8 +34,10 @@ const (
 )
 
 type gateway struct {
-	cancel context.CancelFunc
-	id     string
+	cancel          context.CancelFunc
+	id              string
+	stopMu          sync.Mutex
+	signalRequested bool
 }
 
 type gateways struct {
@@ -78,7 +80,10 @@ func (l *Lab) EnableResearch(ctx context.Context, appID, sessionID string) (map[
 			l.shutdown.workers.Done()
 		}
 	}()
-	l.stopGateway(appID)
+	l.Research.RevokeApp(appID)
+	if err := l.removeGateway(ctx, appID); err != nil {
+		return nil, &apiError{Code: "research_unavailable", Reason: "the previous research endpoint is still unconfirmed", HTTP: 409}
+	}
 	c := l.Research.Issue(appID, sessionID)
 	name := sandbox.ContainerName(appID, "research")
 	created := randomHex(12)
@@ -184,27 +189,46 @@ func (l *Lab) gatewayCall(ctx context.Context, appID, runtimeID string, req gwRe
 	return l.Research.ServeMCP(ctx, appID, research.HTTPRequest{Method: req.Method, Headers: req.Headers, Body: req.Body})
 }
 
-func (l *Lab) stopGateway(appID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	_ = l.removeGateway(ctx, appID)
-}
-
 func (l *Lab) removeGateway(ctx context.Context, appID string) error {
 	gws := l.gw()
 	gws.mu.Lock()
 	g := gws.byID[appID]
-	delete(gws.byID, appID)
 	gws.mu.Unlock()
 	if g == nil {
 		return nil
 	}
-	g.cancel()
-	if err := l.Eng.Remove(ctx, g.id); err != nil {
-		if _, inspectErr := l.Eng.ContainerState(ctx, g.id); !errors.Is(inspectErr, engine.ErrNotFound) {
+	g.stopMu.Lock()
+	defer g.stopMu.Unlock()
+	current, err := l.Eng.ContainerState(ctx, g.id)
+	if !errors.Is(err, engine.ErrNotFound) {
+		if err != nil {
+			return err
+		}
+		if current.ID != g.id || current.Labels[engine.LabelApp] != appID || current.Labels[engine.LabelRole] != "research" {
+			return errors.New("recorded research endpoint identity differs")
+		}
+		if g.signalRequested {
+			_, err = l.Eng.ObserveStop(ctx, g.id)
+		} else {
+			var result engine.StopResult
+			result, err = l.Eng.StopAndObserve(ctx, g.id)
+			g.signalRequested = result.Signal != ""
+		}
+		if err != nil {
+			// The attached Docker worker auto-removes after exit.
+			if _, inspectErr := l.Eng.ContainerState(ctx, g.id); !errors.Is(inspectErr, engine.ErrNotFound) {
+				return err
+			}
+		} else if err := l.Eng.RemoveStopped(ctx, g.id); err != nil {
 			return err
 		}
 	}
+	g.cancel()
+	gws.mu.Lock()
+	if gws.byID[appID] == g {
+		delete(gws.byID, appID)
+	}
+	gws.mu.Unlock()
 	return nil
 }
 
@@ -220,7 +244,7 @@ func (l *Lab) closeGateways(ctx context.Context) error {
 	for _, appID := range apps {
 		l.Research.RevokeApp(appID)
 		if err := l.removeGateway(ctx, appID); err != nil {
-			cleanupErr = err
+			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
 	return cleanupErr
@@ -232,7 +256,11 @@ func (l *Lab) revokeResearch(appID string) {
 	if l.Research != nil {
 		l.Research.RevokeApp(appID)
 	}
-	l.stopGateway(appID)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	if err := l.removeGateway(ctx, appID); err != nil {
+		l.S.Audit("supervisor", "research.cleanup_incomplete", appID, nil)
+	}
 }
 
 // ImportResult writes a completed result into a private folder that only

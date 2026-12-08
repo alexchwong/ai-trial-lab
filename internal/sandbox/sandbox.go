@@ -19,9 +19,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
 // Shared networks.
@@ -36,6 +38,9 @@ const (
 type Sandbox struct {
 	E           engine.Engine
 	HelperImage string
+	Store       *store.Store
+	helperMu    sync.Mutex
+	helpers     map[string]helperRecord
 }
 
 // AppNetwork is the internal network of a subject (app ID or instance).
@@ -63,6 +68,16 @@ func (s *Sandbox) EnsureAppNetwork(ctx context.Context, subject string) error {
 func (s *Sandbox) replaceOwned(ctx context.Context, name, subject, role string) error {
 	c, err := s.E.ContainerState(ctx, name)
 	if errors.Is(err, engine.ErrNotFound) {
+		record, err := s.readHelper(name)
+		if err != nil {
+			return err
+		}
+		if record.Step != "" {
+			selected, err := s.E.ID(ctx)
+			if err != nil || selected != record.Engine || record.Container == "" {
+				return fmt.Errorf("previous helper %s has an unresolved creation receipt", name)
+			}
+		}
 		return nil
 	}
 	if err != nil {
@@ -71,7 +86,7 @@ func (s *Sandbox) replaceOwned(ctx context.Context, name, subject, role string) 
 	if c.Labels[engine.LabelManaged] != "true" || c.Labels[engine.LabelApp] != subject || c.Labels[engine.LabelRole] != role {
 		return fmt.Errorf("a container named %s is not owned by AI Trial Lab for this role. It was preserved", name)
 	}
-	return s.E.Remove(ctx, c.ID)
+	return s.removeRecordedHelper(ctx, c, false)
 }
 
 // ProxyEnv is the environment a container needs to use its egress proxy.
@@ -92,6 +107,8 @@ type Allow struct {
 // EnsureEgress (re)creates the subject's egress proxy with exactly allow.
 // With no entries the proxy is removed and the runtime has no egress.
 func (s *Sandbox) EnsureEgress(ctx context.Context, subject, op string, allow []Allow) error {
+	s.helperMu.Lock()
+	defer s.helperMu.Unlock()
 	name := ContainerName(subject, "egress")
 	if err := s.replaceOwned(ctx, name, subject, "egress"); err != nil {
 		return err
@@ -122,7 +139,7 @@ func (s *Sandbox) EnsureEgress(ctx context.Context, subject, op string, allow []
 	sort.Strings(nets)
 	spec := &engine.Spec{Name: name, Image: s.HelperImage, Argv: argv, Network: EgressNetwork, ExtraNetworks: nets,
 		MemoryBytes: 64 << 20, PidsLimit: 64, TmpfsBytes: 1 << 20, Labels: labels(subject, "egress", op)}
-	id, err := s.E.Create(ctx, spec, "")
+	id, err := s.createRecordedHelper(ctx, spec)
 	if err != nil {
 		return err
 	}
@@ -135,6 +152,8 @@ func (s *Sandbox) EnsureEgress(ctx context.Context, subject, op string, allow []
 // EnsurePublish forwards 127.0.0.1:hostPort to service:port on the app
 // network. It never binds beyond loopback.
 func (s *Sandbox) EnsurePublish(ctx context.Context, subject, op, portName, service string, port, hostPort int) error {
+	s.helperMu.Lock()
+	defer s.helperMu.Unlock()
 	name := ContainerName(subject, "pub_"+portName)
 	if err := s.replaceOwned(ctx, name, subject, "publish"); err != nil {
 		return err
@@ -146,7 +165,7 @@ func (s *Sandbox) EnsurePublish(ctx context.Context, subject, op, portName, serv
 		Argv:        []string{"forward", "--listen", ":" + strconv.Itoa(port), "--to", service + ":" + strconv.Itoa(port)},
 		Publish:     []engine.Publish{{HostPort: hostPort, ContainerPort: port}},
 		MemoryBytes: 64 << 20, PidsLimit: 64, TmpfsBytes: 1 << 20, Labels: labels(subject, "publish", op)}
-	id, err := s.E.Create(ctx, spec, "")
+	id, err := s.createRecordedHelper(ctx, spec)
 	if err != nil {
 		return err
 	}
@@ -174,6 +193,8 @@ const SearchLinkRole = "search-link"
 
 // EnsureLinkRole is EnsureLink with an explicit helper role and identity.
 func (s *Sandbox) EnsureLinkRole(ctx context.Context, role, consumer, consumerAlias, provider, providerAlias, providerTarget string, port int, op string) error {
+	s.helperMu.Lock()
+	defer s.helperMu.Unlock()
 	if role != "link" && role != SearchLinkRole {
 		return fmt.Errorf("unsupported link role %q", role)
 	}
@@ -192,7 +213,7 @@ func (s *Sandbox) EnsureLinkRole(ctx context.Context, role, consumer, consumerAl
 	l[engine.LabelProvider] = provider
 	spec := &engine.Spec{Name: name, Image: s.HelperImage, Argv: argv, Network: AppNetwork(consumer), Aliases: []string{providerAlias},
 		ExtraNetworks: []string{AppNetwork(provider)}, MemoryBytes: 32 << 20, PidsLimit: 32, TmpfsBytes: 1 << 20, Labels: l}
-	id, err := s.E.Create(ctx, spec, "")
+	id, err := s.createRecordedHelper(ctx, spec)
 	if err != nil {
 		return err
 	}
@@ -252,46 +273,62 @@ func (s *Sandbox) linkArgs(ctx context.Context, role, consumer, consumerAlias, p
 
 // RemoveLinksTo removes every link relay that reaches a provider.
 func (s *Sandbox) RemoveLinksTo(ctx context.Context, provider string) error {
-	ids, err := s.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelRole: "link", engine.LabelProvider: provider})
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if err := s.E.Remove(ctx, id); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.removeHelpers(ctx, map[string]string{engine.LabelRole: "link", engine.LabelProvider: provider}, false)
 }
 
 // RemoveAuxiliaryRole removes the subject's helpers of one role.
 func (s *Sandbox) RemoveAuxiliaryRole(ctx context.Context, subject, role string) error {
-	ids, err := s.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelApp: subject, engine.LabelRole: role})
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if err := s.E.Remove(ctx, id); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.removeHelpers(ctx, map[string]string{engine.LabelApp: subject, engine.LabelRole: role}, false)
 }
 
 // RemoveAuxiliary removes the subject's egress proxy, forwarders and links.
 func (s *Sandbox) RemoveAuxiliary(ctx context.Context, subject string) error {
 	for _, role := range []string{"egress", "publish", "link"} {
-		ids, err := s.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelApp: subject, engine.LabelRole: role})
-		if err != nil {
+		if err := s.RemoveAuxiliaryRole(ctx, subject, role); err != nil {
 			return err
-		}
-		for _, id := range ids {
-			if err := s.E.Remove(ctx, id); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
+}
+
+// RevokeAuxiliaryRole enforces an existing access revocation. It uses the same
+// creation receipt as ordinary cleanup and permits exact signal-only force.
+func (s *Sandbox) RevokeAuxiliaryRole(ctx context.Context, subject, role string) error {
+	return s.removeHelpers(ctx, map[string]string{engine.LabelApp: subject, engine.LabelRole: role}, true)
+}
+
+func (s *Sandbox) removeHelpers(ctx context.Context, labels map[string]string, containment bool) error {
+	s.helperMu.Lock()
+	defer s.helperMu.Unlock()
+	labels[engine.LabelManaged] = "true"
+	ids, err := s.E.ListContainers(ctx, labels)
+	if err != nil {
+		return err
+	}
+	var issues []error
+	for _, id := range ids {
+		c, err := s.E.ContainerState(ctx, id)
+		if errors.Is(err, engine.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			issues = append(issues, err)
+			continue
+		}
+		for label, expected := range labels {
+			if c.Labels[label] != expected {
+				err = fmt.Errorf("helper %s no longer matches removal scope; preserved", c.Name)
+				break
+			}
+		}
+		if err == nil && c.ID == id {
+			err = s.removeRecordedHelper(ctx, c, containment)
+		} else if err == nil {
+			err = fmt.Errorf("helper %s identity differs from inventory; preserved", c.Name)
+		}
+		issues = append(issues, err)
+	}
+	return errors.Join(issues...)
 }
 
 // HTTPResult is the helper's http-call output.

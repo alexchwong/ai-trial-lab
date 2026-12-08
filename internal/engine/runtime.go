@@ -337,27 +337,9 @@ func (e Engine) Create(ctx context.Context, s *Spec, envFile string) (string, er
 	return id, nil
 }
 
-// Start, Stop and Remove act on one container by ID or name.
+// Start starts one container by ID or name.
 func (e Engine) Start(ctx context.Context, id string) error {
 	_, _, err := e.R.Run(ctx, nil, "start", id)
-	return err
-}
-
-// Stop stops a container with a grace period.
-func (e Engine) Stop(ctx context.Context, id string) error {
-	_, _, err := e.R.Run(ctx, nil, "stop", "--time", "20", id)
-	return err
-}
-
-// StopWithin stops a container with a bounded grace period in seconds.
-func (e Engine) StopWithin(ctx context.Context, id string, seconds int) error {
-	_, _, err := e.R.Run(ctx, nil, "stop", "--time", strconv.Itoa(seconds), id)
-	return err
-}
-
-// Remove force-removes a container (never its volumes).
-func (e Engine) Remove(ctx context.Context, id string) error {
-	_, _, err := e.R.Run(ctx, nil, "rm", "--force", id)
 	return err
 }
 

@@ -116,3 +116,29 @@ func TestStopAndObservePreservesUnconfirmedTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveStopDoesNotSendAnotherSignal(t *testing.T) {
+	r := &lifecycleRunner{id: strings.Repeat("a", 64), running: true}
+	e := Engine{R: r}
+	if _, err := e.stopAndObserve(t.Context(), r.id, time.Millisecond); !errors.Is(err, ErrStopIncomplete) {
+		t.Fatalf("expected an unresponsive target, got %v", err)
+	}
+	r.running = false
+	result, err := e.ObserveStop(t.Context(), r.id)
+	if err != nil || result.Outcome != "stopped" || !slices.Equal(r.signals, []string{"SIGTERM"}) {
+		t.Fatalf("Wait outcome %+v, signals %v, error %v", result, r.signals, err)
+	}
+}
+
+func TestContainRuntimeRequiresExactIDAndOnlySendsSignal(t *testing.T) {
+	r := &lifecycleRunner{id: strings.Repeat("a", 64), running: true, exitOnSignal: true}
+	e := Engine{R: r}
+	if _, err := e.ContainRuntime(t.Context(), "runtime"); !errors.Is(err, ErrStopUnknown) || len(r.mutations) != 0 {
+		t.Fatalf("name was accepted: mutations %v, error %v", r.mutations, err)
+	}
+	result, err := e.ContainRuntime(t.Context(), r.id)
+	if err != nil || result.Outcome != "stopped" || !slices.Equal(r.signals, []string{"SIGKILL"}) ||
+		!slices.Equal(r.mutations, []string{"kill"}) {
+		t.Fatalf("containment outcome %+v, mutations %v, error %v", result, r.mutations, err)
+	}
+}

@@ -163,7 +163,7 @@ func New(opt Options) (*Lab, error) {
 		return nil, err
 	}
 	l.Routes = &routes.Manager{S: s, HTTP: opt.HTTP, OpenRouterBase: opt.OpenRouterBase}
-	l.SB = &sandbox.Sandbox{E: l.Eng, HelperImage: l.HelperImage}
+	l.SB = &sandbox.Sandbox{E: l.Eng, HelperImage: l.HelperImage, Store: s}
 	lock, err := installer.LoadLock()
 	if err != nil {
 		return nil, err
@@ -265,6 +265,11 @@ func (l *Lab) Startup(ctx context.Context) []string {
 	l.probe = pr
 	l.mu.Unlock()
 	notes = append(notes, pr.Problems...)
+	if pr.Reachable {
+		recovery, cancel := context.WithTimeout(ctx, engine.StopObservationWindow+5*time.Second)
+		notes = append(notes, l.recoverDisplayWriters(recovery)...)
+		cancel()
+	}
 	if pr.Reachable && !l.noHelper {
 		if err := l.EnsureHelperImage(ctx, pr.Arch); err != nil {
 			notes = append(notes, "helper image: "+err.Error())

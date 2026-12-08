@@ -270,11 +270,54 @@ func TestPrivateDisplayPreservesUnconfirmedProfileWriter(t *testing.T) {
 	if code := c.do("POST", launch, struct{}{}, nil, &result); code != 409 || fe.CallsWith("kill") != sent {
 		t.Fatalf("reopen launched or signalled a competing writer: %d %v", code, result)
 	}
+	// A fresh supervisor would have the receipt and no in-memory display.
+	c.l.dmu().Lock()
+	clear(c.l.disp.pending)
+	c.l.dmu().Unlock()
+	if code := c.do("POST", launch, struct{}{}, nil, &result); code != 409 || fe.CallsWith("kill") != sent {
+		t.Fatalf("a recorded unresolved stop was repeated or forgotten: %d %v", code, result)
+	}
 	browser.Running, browser.Exited = false, true
 	if code := c.do("POST", launch, struct{}{}, nil, &result); code != 200 {
 		t.Fatalf("reopen after observed exit returned %d: %v", code, result)
 	}
 	if fe.CallsWith("kill") != sent || fe.Containers[browser.ID] != nil {
 		t.Fatal("reopening repeated the stop signal or kept the observed stopped browser")
+	}
+}
+
+func TestPrivateDisplayReconcilesRecordedWriterBeforeReplacingIt(t *testing.T) {
+	c := newClient(t)
+	app, fe := privateWebApp(t, c)
+	browserRef := testBrowserRef(t, c.l)
+	fe.Images[browserRef] = "sha256:browser"
+	if err := c.l.S.SetSetting("display.image", browserRef, -1); err != nil {
+		t.Fatal(err)
+	}
+	c.l.Ops.BrowserImage = browserRef
+	fe.Exec = func(_ *testutil.FakeContainer, _ []string, _ []byte) (string, int) { return "", 0 }
+	launch := "/api/v1/apps/" + app + "/launch"
+	var response map[string]any
+	if code := c.do("POST", launch, struct{}{}, nil, &response); code != 200 {
+		t.Fatalf("initial launch returned %d: %v", code, response)
+	}
+	first, _, err := c.l.readDisplayWriter(app)
+	if err != nil || first.Container == "" || first.Stopping {
+		t.Fatalf("initial writer receipt was not recorded: %+v %v", first, err)
+	}
+	ticket, _ := response["ticket"].(string)
+	raw, _, err := c.l.S.GetSetting(displayJournalPrefix + app)
+	if err != nil || ticket == "" || strings.Contains(raw, ticket) {
+		t.Fatalf("the transient display ticket was unavailable or persisted: %v", err)
+	}
+	c.l.dmu().Lock()
+	clear(c.l.disp.byID)
+	c.l.dmu().Unlock()
+	if code := c.do("POST", launch, struct{}{}, nil, &response); code != 200 {
+		t.Fatalf("replacement returned %d: %v", code, response)
+	}
+	second, _, err := c.l.readDisplayWriter(app)
+	if err != nil || second.Container == first.Container || fe.Containers[first.Container] != nil || response["ticket"] == ticket {
+		t.Fatalf("old writer or ticket survived reconciliation: %+v %v", second, err)
 	}
 }

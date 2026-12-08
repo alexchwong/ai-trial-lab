@@ -44,12 +44,9 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.MkdirTemp(os.Getenv("ATL_TEST_ROOT"), "private-search-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(data) })
-	t.Setenv("AILAB_HOME", data)
+	// The packaged supervisor left its existing infrastructure running and
+	// released the lifetime lock. This fixture takes that same lock and uses
+	// the same disposable metadata, including the recorded helper identities.
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
 	l, err := New(Options{NoHelperImage: true, Devices: []resources.Device{}})
@@ -57,7 +54,7 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		// The packaged supervisor owns the shared ordinary infrastructure.
+		// Return the ordinary infrastructure to the packaged supervisor.
 		l.probe = engine.Probe{}
 		_ = l.Close()
 	}()
@@ -95,7 +92,7 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	pc := state(private.Container)
-	defer l.Eng.Remove(context.Background(), pc.ID)
+	defer l.Eng.R.Run(context.Background(), nil, "rm", "--force", pc.ID)
 	assertNativePrivateInstaller(t, ctx, l, pc)
 
 	app := store.NewID("app")
@@ -111,7 +108,7 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Eng.Remove(context.Background(), id)
+	defer l.Eng.R.Run(context.Background(), nil, "rm", "--force", id)
 	if err := l.Eng.Start(ctx, id); err != nil {
 		t.Fatal(err)
 	}
@@ -382,6 +379,10 @@ except OSError as exc:
 	checkNavigation(strings.Fields(string(newAddresses)))
 	checkNativeFramebuffer(t, owner, openPath())
 	t.Log("PASS Firefox-only exit closed the stream and revoked the ticket, and the replacement navigated")
+	if err := l.CloseDisplays(app); err != nil {
+		t.Fatal(err)
+	}
+	checkStoppedFirefoxHistory(t, ctx, l, lk, app, ref, profile, target)
 	inventory, err := l.Ops.Inventory(ctx, app, ops.ActUninstall)
 	if err != nil {
 		t.Fatal(err)
@@ -396,7 +397,6 @@ except OSError as exc:
 		t.Fatalf("lifecycle preview lost browser profile identities: %v", preserved)
 	}
 	withLegacyProfile(t, ctx, l, lk, app, ref, legacy, "read")
-	l.CloseDisplays(app)
 	for _, command := range []string{"create", "start"} {
 		runner := l.Eng.R
 		l.Eng.R = &displayFaultRunner{Runner: runner, image: ref, failCommand: command}
@@ -409,6 +409,17 @@ except OSError as exc:
 		}
 		if _, err := l.Eng.ContainerState(ctx, sandbox.ContainerName(app, "display")); !errors.Is(err, engine.ErrNotFound) {
 			t.Fatalf("failed display was not cleaned up: %v", err)
+		}
+		if command == "create" {
+			writer, rev, err := l.readDisplayWriter(app)
+			if err != nil || writer.Claim == "" || writer.Container != "" {
+				t.Fatalf("ambiguous create did not preserve its intent: %+v %v", writer, err)
+			}
+			// This fixture rejected the invocation before Docker saw it. The
+			// source supervisor cannot assume that from a generic CLI error.
+			if err := l.S.SetSetting(displayJournalPrefix+app, "", rev); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	t.Log("PASS create/start failures suppressed synthetic private paths")
@@ -487,21 +498,21 @@ func checkNativeOfflineWorkerRecovery(t *testing.T, ctx context.Context, l *Lab,
 			t.Fatal(err)
 		}
 		if err := l.Eng.Start(ctx, id); err != nil {
-			_ = l.Eng.Remove(ctx, id)
+			_, _, _ = l.Eng.R.Run(ctx, nil, "rm", "--force", id)
 			t.Fatal(err)
 		}
 		l.recoverAttempt()
 		c, err := l.Eng.ContainerState(ctx, id)
 		if owned {
 			if !errors.Is(err, engine.ErrNotFound) {
-				_ = l.Eng.Remove(ctx, id)
+				_, _, _ = l.Eng.R.Run(ctx, nil, "rm", "--force", id)
 				t.Fatalf("crash recovery retained the ATL offline worker: %v", err)
 			}
 		} else {
 			if err != nil || !c.Running {
 				t.Fatalf("crash recovery changed the foreign offline worker: %v", err)
 			}
-			if err := l.Eng.Remove(ctx, id); err != nil {
+			if _, _, err := l.Eng.R.Run(ctx, nil, "rm", "--force", id); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -645,7 +656,11 @@ func checkNativeKnownURLDuringOutage(t *testing.T, ctx context.Context, l *Lab, 
 
 	l.OC.E.R = noModelRunner{l.OC.E.R}
 	service := installer.SearchContainer()
-	if err := l.Eng.Stop(ctx, service); err != nil {
+	current, err := l.Eng.ContainerState(ctx, service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Eng.StopAndObserve(ctx, current.ID); err != nil {
 		t.Fatalf("stop search service for public retrieval check: %v", err)
 	}
 	defer func() {
@@ -748,6 +763,33 @@ func checkFreshDisplayProfile(t *testing.T, ctx context.Context, l *Lab, app, fo
 	t.Log("PASS fresh profile allocated once across retry and missing generation stayed recorded")
 }
 
+func checkStoppedFirefoxHistory(t *testing.T, ctx context.Context, l *Lab, lk *BrowserLock, app, ref, volume, marker string) {
+	t.Helper()
+	spec := lk.containerSpec(app, ref, volume, "about:blank")
+	spec.Name += "_history_fixture"
+	spec.Network = "none"
+	spec.Volumes[0].ReadOnly = true
+	spec.Argv = []string{"/usr/bin/python3", "-c", `
+from pathlib import Path
+import shutil, sqlite3, sys
+profile = Path(sys.argv[1]) / "atl-profile"
+prefix = "/tmp/"
+for suffix in ("", "-wal", "-shm"):
+    name = "places.sqlite" + suffix
+    if (profile / name).is_file():
+        shutil.copyfile(profile / name, prefix + name)
+with sqlite3.connect("file:/tmp/places.sqlite?mode=ro", uri=True) as db:
+    assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    assert db.execute("SELECT count(*) FROM moz_places WHERE instr(url, ?) > 0 AND visit_count > 0",
+                      (sys.argv[2],)).fetchone()[0] > 0
+`, lk.ProfileTarget, marker}
+	output, code, err := l.Eng.RunOnce(ctx, spec)
+	if err != nil || code != 0 {
+		t.Fatalf("stopped Firefox history or its integrity check did not pass: status %d, %v, %s", code, err, output)
+	}
+	t.Log("PASS graceful Firefox close retained a real navigation in an integrity-checked profile copy")
+}
+
 func withLegacyProfile(t *testing.T, ctx context.Context, l *Lab, lk *BrowserLock, app, ref, volume, action string) {
 	t.Helper()
 	spec := lk.containerSpec(app, ref, volume, "about:blank")
@@ -765,7 +807,7 @@ else:
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Eng.Remove(context.Background(), id)
+	defer l.Eng.R.Run(context.Background(), nil, "rm", "--force", id)
 	if err := l.Eng.Start(ctx, id); err != nil {
 		t.Fatal(err)
 	}

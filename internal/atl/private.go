@@ -83,6 +83,8 @@ type display struct {
 	Session   string
 	Container string
 	boundary  engine.Expect
+	claim     string
+	cleanupMu sync.Mutex
 	ticket    string
 	ticketExp time.Time
 	conns     map[*wsConn]context.CancelFunc
@@ -315,6 +317,9 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 			return nil, &apiError{Code: "display_unavailable", Reason: "the previous display stop is unresolved; its profile was preserved", HTTP: 409}
 		}
 	}
+	if err := l.recoverDisplayWriter(ctx, appID); err != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the recorded display writer could not be reconciled; its profile was preserved", HTTP: 409}
+	}
 	name := sandbox.ContainerName(appID, "display")
 	if _, err := l.Eng.ContainerState(ctx, name); err == nil {
 		return nil, &apiError{Code: "display_unavailable", Reason: "a previous display has no verified session identity; its profile was preserved", HTTP: 409}
@@ -333,12 +338,36 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 		return nil, &apiError{Code: "display_unavailable", Reason: "the browser profile may still be in use", HTTP: 409}
 	}
 	spec := lk.containerSpec(appID, img, vol, origin)
+	identity, err := l.recordedDisplayProfile(appID, vol)
+	if err != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the browser profile generation could not be observed", HTTP: 409}
+	}
+	engineID, err := l.Eng.ID(ctx)
+	if err != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the browser engine identity could not be observed", HTTP: 409}
+	}
+	boundary := engine.Expect{ImageID: imageID, Networks: []string{spec.Network}, Volumes: spec.Volumes}
+	boundary.Volumes[0].Identity = identity
+	writer := displayWriter{EngineID: engineID, Claim: store.NewID("display"), Boundary: boundary}
+	if !l.verifyDisplayProfile(ctx, writer) {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the browser profile generation changed", HTTP: 409}
+	}
+	spec.Labels[engine.LabelCreated] = writer.Claim
+	previous, rev, err := l.readDisplayWriter(appID)
+	if err != nil || previous.Claim != "" || l.saveDisplayWriter(appID, rev, writer) != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the browser creation intent could not be recorded", HTTP: 409}
+	}
 	id, err := l.Eng.Create(ctx, spec, l.Paths.Run+"/display-"+appID+".env")
 	if err != nil {
 		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not be created", HTTP: 502}
 	}
-	boundary := engine.Expect{ImageID: imageID, Networks: []string{spec.Network}, Volumes: spec.Volumes}
-	d := &display{ID: randomHex(12), AppID: appID, Session: sessionID, Container: id, boundary: boundary,
+	writer.Container = id
+	observed, err := l.Eng.ContainerState(ctx, id)
+	if err != nil || !writer.matches(observed, appID) || !l.verifyDisplayProfile(ctx, writer) ||
+		l.saveDisplayWriter(appID, rev+1, writer) != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the browser creation identity could not be verified and recorded", HTTP: 502}
+	}
+	d := &display{ID: randomHex(12), AppID: appID, Session: sessionID, Container: id, boundary: boundary, claim: writer.Claim,
 		conns: map[*wsConn]context.CancelFunc{}}
 	if err := l.Eng.Start(ctx, id); err != nil {
 		return nil, &apiError{Code: "display_unavailable", Reason: l.discardDisplay(d, "the display browser could not start"), HTTP: 502}
@@ -390,6 +419,11 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 
 // Versioned profiles have a separate inventory key so the legacy record remains
 // readable and purge can account for both volumes.
+type displayProfile struct {
+	engine.VolumeMount
+	Claim string `json:"creation_claim,omitempty"`
+}
+
 func (l *Lab) ensureDisplayProfile(ctx context.Context, appID, format string) (string, error) {
 	vol := "atl_" + appID + "_browser"
 	labels := map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "state", engine.LabelCreated: store.NewID("vol")}
@@ -402,7 +436,7 @@ func (l *Lab) ensureDisplayProfile(ctx context.Context, appID, format string) (s
 	if err != nil {
 		return "", err
 	}
-	var profiles []engine.VolumeMount
+	var profiles []displayProfile
 	if raw != "" {
 		if err := json.Unmarshal([]byte(raw), &profiles); err != nil {
 			return "", err
@@ -417,6 +451,15 @@ func (l *Lab) ensureDisplayProfile(ctx context.Context, appID, format string) (s
 	}
 	obs, err := l.Eng.InspectVolume(ctx, vol)
 	if errors.Is(err, engine.ErrNotFound) && index == len(profiles) {
+		profiles = append(profiles, displayProfile{VolumeMount: engine.VolumeMount{Name: vol}, Claim: labels[engine.LabelCreated]})
+		body, encodeErr := json.Marshal(profiles)
+		if encodeErr != nil {
+			return "", encodeErr
+		}
+		if err := l.S.SetSetting(key, string(body), version); err != nil {
+			return "", err
+		}
+		version++
 		if err := l.Eng.EnsureVolume(ctx, vol, labels); err != nil {
 			return "", err
 		}
@@ -429,13 +472,19 @@ func (l *Lab) ensureDisplayProfile(ctx context.Context, appID, format string) (s
 		obs.Labels[engine.LabelRole] != "state" || obs.Labels[formatLabel] != format || obs.Labels[engine.LabelCreated] == "" {
 		return "", errors.New("versioned browser profile ownership mismatch")
 	}
-	if index < len(profiles) {
+	if index == len(profiles) {
+		return "", errors.New("existing browser profile has no recorded generation; preserved")
+	}
+	if profiles[index].Identity != "" {
 		if profiles[index].Identity != obs.Identity() {
 			return "", errors.New("browser profile generation mismatch")
 		}
 		return vol, nil
 	}
-	profiles = append(profiles, engine.VolumeMount{Name: vol, Identity: obs.Identity()})
+	if profiles[index].Claim == "" || profiles[index].Claim != obs.Labels[engine.LabelCreated] {
+		return "", errors.New("browser profile creation identity mismatch")
+	}
+	profiles[index].Identity = obs.Identity()
 	record, err := json.Marshal(profiles)
 	if err != nil {
 		return "", err
@@ -639,6 +688,18 @@ func (l *Lab) discardDisplay(d *display, reason string) string {
 }
 
 func (l *Lab) cleanupDisplay(ctx context.Context, d *display, signal bool) error {
+	d.cleanupMu.Lock()
+	defer d.cleanupMu.Unlock()
+	writer, rev, err := l.readDisplayWriter(d.AppID)
+	if err != nil {
+		return err
+	}
+	if writer.Claim != "" {
+		selected, err := l.Eng.ID(ctx)
+		if err != nil || selected != writer.EngineID || writer.Claim != d.claim || writer.Container != d.Container {
+			return errors.New("recorded display writer identity differs")
+		}
+	}
 	c, err := l.Eng.ContainerState(ctx, d.Container)
 	if !errors.Is(err, engine.ErrNotFound) {
 		if err != nil {
@@ -647,12 +708,27 @@ func (l *Lab) cleanupDisplay(ctx context.Context, d *display, signal bool) error
 		if !ownsDisplay(c, d.AppID) || c.ID != d.Container || c.ImageID != d.boundary.ImageID {
 			return errors.New("display ownership could not be verified")
 		}
-		if signal {
+		if writer.Claim != "" && (!writer.matches(c, d.AppID) || !l.verifyDisplayProfile(ctx, writer)) {
+			return errors.New("recorded display boundary or profile differs")
+		}
+		if signal && !writer.Stopping {
+			if writer.Claim != "" {
+				writer.Stopping = true
+				if err := l.saveDisplayWriter(d.AppID, rev, writer); err != nil {
+					return err
+				}
+				rev++
+			}
 			if _, err := l.Eng.StopAndObserve(ctx, d.Container); err != nil {
 				return err
 			}
 		}
 		if err := l.Eng.RemoveStopped(ctx, d.Container); err != nil {
+			return err
+		}
+	}
+	if writer.Claim != "" {
+		if err := l.S.SetSetting(displayJournalPrefix+d.AppID, "", rev); err != nil {
 			return err
 		}
 	}

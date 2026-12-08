@@ -198,7 +198,7 @@ func TestVolumeIdentityAndImageRemoval(t *testing.T) {
 			t.Fatal("shared image removed")
 		}
 	}
-	e.Remove(ctx, id)
+	e.R.Run(ctx, nil, "rm", "--force", id)
 	e.RemoveImageRef(ctx, tag)
 	if _, _, err := e.ImageInfo(ctx, image); err != nil {
 		t.Fatal("the shared base reference was removed")

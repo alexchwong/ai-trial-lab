@@ -659,7 +659,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		// is kept. Turning search off revokes the search relay at once.
 		if b["search.enabled"] == "false" {
 			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-			err := l.SB.RemoveAuxiliaryRole(ctx, installer.Installer, sandbox.SearchLinkRole)
+			err := l.SB.RevokeAuxiliaryRole(ctx, installer.Installer, sandbox.SearchLinkRole)
 			cancel()
 			if err != nil {
 				return nil, fmt.Errorf("search was turned off, but its relay could not be removed: %w", err)

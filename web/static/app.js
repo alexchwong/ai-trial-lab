@@ -320,14 +320,9 @@ async function boot() {
 
 function confirmQuit() {
   const feedback = el("div", { role: "status" });
-  dialog("Quit AI Trial Lab?", [
-    el("p", {}, "This closes AI Trial Lab. Your installed apps, settings and files are kept. Apps already running may continue to run. To stop an app, use Stop in My apps before quitting. You can reopen AI Trial Lab by double-clicking Start AI Lab."),
-    state.wsl ? el("p", {}, "Windows may stop running AI apps when its Linux environment becomes idle after quitting. Your settings and files are kept.") : null,
-    el("p", { class: "muted" }, "Unfinished approvals may need review again."),
-    feedback,
-  ], [{ label: "Quit AI Trial Lab", kind: "danger", lockPending: true, run: async () => {
+  const submit = async (body) => {
     try {
-      const result = await api("POST", "/quit", {});
+      const result = await api("POST", "/quit", body);
       if (result?.state !== "shutting_down") throw new Error("AI Trial Lab did not acknowledge Quit.");
       closingLab(true);
     } catch (e) {
@@ -343,7 +338,16 @@ function confirmQuit() {
       }
       return true;
     }
-  } }], "Keep open", true);
+  };
+  dialog("Quit AI Trial Lab?", [
+    el("p", {}, "Quit closes AI Trial Lab and stops its installation assistant and search service. To keep these services running, choose Leave apps running and close ATL."),
+    state.wsl ? el("p", {}, "Windows may stop running AI apps when its Linux environment becomes idle after quitting. Your settings and files are kept.") : null,
+    el("p", { class: "muted" }, "Unfinished approvals may need review again."),
+    feedback,
+  ], [
+    { label: "Quit AI Trial Lab", kind: "danger", lockPending: true, run: () => submit({}) },
+    { label: "Leave apps running and close ATL", lockPending: true, run: () => submit({ mode: "leave_running" }) },
+  ], "Keep open", true);
 }
 
 function closingLab(acknowledged) {

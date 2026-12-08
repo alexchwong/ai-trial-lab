@@ -340,10 +340,61 @@ func (m *Manager) CheckDrift(ctx context.Context) {
 		if m.OnRevoke != nil {
 			m.OnRevoke(app)
 		}
-		_ = m.E.Stop(ctx, rt.ContainerID)
-		_ = m.SB.RemoveAuxiliary(ctx, app)
+		if err := m.containDriftedRuntime(ctx, app, rt, bad); err != nil {
+			bad = append(bad, "runtime access containment was not confirmed")
+			m.S.Audit("supervisor", "containment.incomplete", app, nil)
+		}
+		if err := m.SB.RemoveAuxiliary(ctx, app); err != nil {
+			bad = append(bad, "auxiliary access removal was not confirmed")
+		}
 		m.suspend(app, bad)
 	}
+}
+
+func (m *Manager) containDriftedRuntime(ctx context.Context, app string, rt *Runtime, reason []string) error {
+	c, err := m.E.ContainerState(ctx, rt.ContainerID)
+	if errors.Is(err, engine.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !matchesRuntime(c, app, rt) {
+		return errors.New("cannot verify drifted runtime identity")
+	}
+	receipt := struct {
+		Identity        string            `json:"identity"`
+		Reason          []string          `json:"reason"`
+		State           string            `json:"state"`
+		Result          engine.StopResult `json:"result"`
+		DataConsistency string            `json:"data_consistency,omitempty"`
+	}{Identity: c.ID, Reason: reason, State: "intent"}
+	key := "containment:" + app
+	body, _ := json.Marshal(receipt)
+	if err := m.S.SetSetting(key, string(body), -1); err != nil {
+		return err
+	}
+	receipt.Result, err = m.E.StopAndObserve(ctx, c.ID)
+	if errors.Is(err, engine.ErrStopIncomplete) {
+		current, inspectErr := m.E.ContainerState(ctx, c.ID)
+		if inspectErr == nil && matchesRuntime(current, app, rt) {
+			receipt.State = "force_intent"
+			body, _ = json.Marshal(receipt)
+			if err := m.S.SetSetting(key, string(body), -1); err != nil {
+				return err
+			}
+			receipt.Result, err = m.E.ContainRuntime(ctx, c.ID)
+			if receipt.Result.Signal == "SIGKILL" {
+				receipt.DataConsistency = "unverified"
+			}
+		}
+	}
+	receipt.State = "observed"
+	if err != nil {
+		receipt.State = "unresolved"
+	}
+	body, _ = json.Marshal(receipt)
+	return errors.Join(err, m.S.SetSetting(key, string(body), -1))
 }
 
 // RegisterBody registers an existing external app or HTTPS shortcut.
