@@ -286,7 +286,20 @@ def check_discovery_cli(env, lock, container):
         finally:
             if child.poll() is None:
                 child.kill()
-    print("PASS P2-05: pinned agent exec CLI contract and in-container discovery worker cancellation", flush=True)
+    # Verify the real paid-mode command reaches model resolution with
+    # its scratch auth scope and deny-all config. An unknown provider has no
+    # inference path. A flag parser/configuration error fails this check.
+    override = '{"tools":{"allow":[],"alsoAllow":[],"deny":["*"]},"agents":{"defaults":{"model":{"fallbacks":[]}}}}'
+    run = secrets.token_hex(12)
+    trial = subprocess.run(["docker", "exec", "-i", container, "node", "-e", wrapper, run, "--isolate-auth",
+                            *lock["cli_argv"][1:], "agent", "exec", "--message-file", "-", "--cwd", "/tmp",
+                            "--json", "--model", "atl-invalid-provider/no-model", "--code-mode", "direct",
+                            "--timeout", "10", "--config-override", override], input="Public native check.",
+                           env=env, text=True, capture_output=True, timeout=45)
+    message = trial.stdout + trial.stderr
+    assert trial.returncode != 0 and ("Unknown model" in message or "Unknown provider" in message), (
+        "isolated agent exec failed before model resolution or unexpectedly accepted the invalid provider")
+    print("PASS P2-05: pinned agent exec resolves model under isolated auth, and in-container worker cancels", flush=True)
 
 
 def check_gateway_unavailable(env, container):

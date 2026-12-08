@@ -19,18 +19,19 @@ var discoveryTurnJS string
 // DiscoveryTurn uses the pinned CLI's transient headless mode with ambient
 // route authentication and a deny-all tool policy. Search is a separate fixed
 // gateway action. The caller holds the ordinary installer lock.
-func (a *Adapter) DiscoveryTurn(ctx context.Context, containerID, model, prompt string, envOnly bool) (*TurnResult, error) {
+func (a *Adapter) DiscoveryTurn(ctx context.Context, containerID, model, prompt string, isolateAuth bool) (*TurnResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	run := rand.Text()
-	argv := append([]string{"node", "-e", discoveryTurnJS, run}, a.Lock.CLIArgv[1:]...)
+	argv := []string{"node", "-e", discoveryTurnJS, run}
+	if isolateAuth {
+		argv = append(argv, "--isolate-auth")
+	}
+	argv = append(argv, a.Lock.CLIArgv[1:]...)
 	argv = append(argv, "agent", "exec", "--message-file", "-", "--cwd", "/tmp", "--json", "--model", model,
 		"--code-mode", "direct", "--timeout", "75", "--config-override",
 		`{"tools":{"allow":[],"alsoAllow":[],"deny":["*"]},"agents":{"defaults":{"model":{"fallbacks":[]}}}}`)
-	if envOnly {
-		argv = append(argv, "--auth-env-only")
-	}
 	type turn struct {
 		output []byte
 		code   int

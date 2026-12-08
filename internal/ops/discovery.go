@@ -104,8 +104,8 @@ func (m *Manager) Discover(ctx context.Context, b DiscoveryRequest) (DiscoveryRe
 		if err != nil {
 			return err
 		}
-		envOnly := pf.Route.Kind == routes.OpenRouter
-		if envOnly {
+		isolateAuth := pf.Route.Kind == routes.OpenRouter
+		if isolateAuth {
 			value, ok, err := m.Secrets.Get(pf.Route.SecretName)
 			if err != nil || !ok || m.OC.CheckDiscoveryCredential(ctx, c.ID, value) != nil {
 				return errors.New("the installed provider key differs from the reviewed spending cap")
@@ -137,7 +137,7 @@ func (m *Manager) Discover(ctx context.Context, b DiscoveryRequest) (DiscoveryRe
 			if err := m.spendBound(ctx, req, true); err != nil {
 				return "", err
 			}
-			turn, err := m.OC.DiscoveryTurn(ctx, c.ID, m.OC.ModelID(pf.Route.Kind, pf.Route.Model), message, envOnly)
+			turn, err := m.OC.DiscoveryTurn(ctx, c.ID, m.OC.ModelID(pf.Route.Kind, pf.Route.Model), message, isolateAuth)
 			m.Routes.RecordCharge(pf.Route.ID, "installer", id, nil, "USD", pf.Route.BillingBasis)
 			if err != nil {
 				return "", err

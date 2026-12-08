@@ -18,9 +18,16 @@ if (fs.existsSync(cancellation)) {
   process.exit(130);
 }
 const scratch = fs.mkdtempSync("/tmp/atl-discovery-state-");
-const child = spawn(process.execPath, args, {
-  stdio: "inherit", detached: true, env: { ...process.env, TMPDIR: scratch },
-});
+const env = { ...process.env, TMPDIR: scratch };
+if (args[0] === "--isolate-auth") {
+  // Paid runs use the verified injected key and no ambient auth profiles.
+  // The pinned CLI refuses --auth-env-only together with --config-override.
+  args.shift();
+  for (const name of ["HOME", "OPENCLAW_STATE_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]) env[name] = scratch;
+  delete env.OPENCLAW_CONFIG_PATH;
+  delete env.OPENCLAW_WORKSPACE_DIR;
+}
+const child = spawn(process.execPath, args, { stdio: "inherit", detached: true, env });
 let force;
 function signal(name) {
   if (!child.pid) return;
