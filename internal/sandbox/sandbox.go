@@ -191,6 +191,9 @@ func (s *Sandbox) EnsureLinkRole(ctx context.Context, role, consumer, consumerAl
 		return err
 	}
 	argv := []string{"relay", "--peer", consumerAlias, "--to", providerTarget, "--port", strconv.Itoa(port)}
+	if role == SearchLinkRole {
+		argv = append(argv, "--observe-search")
+	}
 	for _, c := range from {
 		argv = append(argv, "--listen-cidr", c)
 	}

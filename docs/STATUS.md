@@ -286,6 +286,20 @@ unqualified for model/provider paths.
   passed all six Linux jobs and cancelled macOS, before the browser job was
   added. The separate macOS workflow is advisory. The Phase 2 gate remains closed.
 
+### Phase 1 acceptance follow-up to `da1c06c`
+
+The packaged checks now test the unqualified-lock acknowledgement and concurrent
+approval refusals and probe four individual model references using the pinned
+OpenClaw resolver. The transport check records a new relay connection and the
+observed upstream CONNECT allow set during a live gateway call. A loopback
+failure fixture exercises the probe's HTTP 503 response path. The native route
+check reconfigures and disables a credential-free cloud route, verifies both
+proxy policies and invokes live search in both states. It also retrieves a
+known official URL through ATL's public fetcher with the search service stopped.
+
+The Phase 1 gate requires the exact pushed SHA's CI results and independent
+audit disposition. Owner live qualification remains separate.
+
 ### Native search candidate evidence
 
 The [native preflight run](https://github.com/alexchwong/ai-trial-lab/actions/runs/47904185088)

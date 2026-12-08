@@ -17,12 +17,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/config"
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
 	"github.com/alexchwong/ai-trial-lab/internal/redact"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
+	"github.com/alexchwong/ai-trial-lab/internal/routes"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
@@ -34,8 +36,12 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 	if os.Getenv("ATL_NATIVE_PRIVATE_SEARCH") != "1" {
 		t.Fatal("requires the disposable native packaged test engine")
 	}
+	packagedPaths, err := config.Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("AILAB_HOME", t.TempDir())
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
 	l, err := New(Options{NoHelperImage: true, Devices: []resources.Device{}})
 	if err != nil {
@@ -55,16 +61,21 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 		}
 		return c
 	}
-	ordinary := state(installer.InstanceFor(installer.Installer).Container)
-	relayName := sandbox.ContainerName(installer.Installer, sandbox.SearchLinkRole+"_"+installer.SearchSubject)
-	service := state(installer.SearchContainer())
-	relay := state(relayName)
-	helper := state(sandbox.ContainerName(installer.SearchSubject, "egress")).ImageRef
-	l.OC.Image = ordinary.ImageRef
+	instance := installer.InstanceFor(installer.Installer)
+	l.OC.Image = state(instance.Container).ImageRef
+	l.OC.SearchImage = state(installer.SearchContainer()).ImageRef
+	l.OC.Search.Dir = filepath.Join(packagedPaths.Data, "infrastructure", "searxng")
 	l.OC.SetSearchApproved(true)
 	if err := l.S.SetSetting("search.enabled", "true", -1); err != nil {
 		t.Fatal(err)
 	}
+
+	checkNativeSearchRouteSwitch(t, ctx, l, instance)
+	ordinary := state(instance.Container)
+	relayName := sandbox.ContainerName(installer.Installer, sandbox.SearchLinkRole+"_"+installer.SearchSubject)
+	service := state(installer.SearchContainer())
+	relay := state(relayName)
+	helper := state(sandbox.ContainerName(installer.SearchSubject, "egress")).ImageRef
 
 	private := installer.InstanceFor(installer.PrivateInstaller)
 	defer l.Eng.RemoveNetwork(context.Background(), private.Network)
@@ -440,6 +451,78 @@ except OSError as exc:
 	}
 	t.Log("PASS stale approval refusal, retained legacy profile and browser exit recovery")
 
+}
+
+// checkNativeSearchRouteSwitch uses ATL's real route configuration and disable
+// paths, invoking only web_search and public retrieval, with no model request.
+func checkNativeSearchRouteSwitch(t *testing.T, ctx context.Context, l *Lab, inst installer.Instance) {
+	t.Helper()
+	route, err := l.Routes.Create(routes.ChatGPT, "Native search policy check", "gpt-5.1-codex", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Ops.WithInstaller(ctx, route, "native-search-cloud-route", func() error { return nil }); err != nil {
+		t.Fatalf("apply credential-free cloud-route config: %v", err)
+	}
+	check := func(phase, query string, wantProxy map[string]string) {
+		t.Helper()
+		c, err := l.OC.Observe(ctx, inst)
+		if err != nil || c == nil || !c.Running {
+			t.Fatalf("%s: installer is unavailable: %v", phase, err)
+		}
+		for _, name := range l.OC.Lock.CredentialEnv {
+			if slices.Contains(c.EnvNames, name) {
+				t.Fatalf("%s: an installer credential was injected", phase)
+			}
+		}
+		proxyCheck := `const keys = Object.keys(process.env).filter(k => /proxy$/i.test(k));
+			const actual = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+			const expected = JSON.parse(process.argv[1]);
+			process.exit(keys.length === Object.keys(expected).length &&
+				Object.entries(expected).every(([k, v]) => actual[k] === v) ? 0 : 1)`
+		policy, _ := json.Marshal(wantProxy)
+		if _, code, err := l.Eng.Exec(ctx, c.ID, []string{"node", "-e", proxyCheck, string(policy)}, nil); err != nil || code != 0 {
+			t.Fatalf("%s: unexpected proxy policy (status %d): %v", phase, code, err)
+		}
+		if err := l.OC.SearchLinkReady(ctx); err != nil {
+			t.Fatalf("%s: %v", phase, err)
+		}
+		results, err := l.OC.InvokeSearch(ctx, c.ID, "web_search", "env", query, 5)
+		if err != nil || len(results) == 0 {
+			t.Fatalf("%s: live search failed: %v", phase, err)
+		}
+		t.Logf("PASS P1-05 %s: exact proxy policy, no route credentials, %d usable live results", phase, len(results))
+	}
+	alias := l.OC.Infra.SearchRelay.Alias
+	wantProxy := sandbox.ProxyEnv()
+	wantProxy["NO_PROXY"], wantProxy["no_proxy"] = alias, alias
+	check("cloud route", "SearXNG project search engine documentation", wantProxy)
+	out, err := l.DisableRoute(ctx, route.ID)
+	if err != nil || out[installer.Installer+"_local_access_removed"] != true {
+		t.Fatalf("disable cloud route and remove its access: %v", err)
+	}
+	if _, err := l.Eng.ContainerState(ctx, sandbox.ContainerName(installer.Installer, "egress")); !errors.Is(err, engine.ErrNotFound) {
+		t.Fatalf("disabled cloud route left its proxy in place: %v", err)
+	}
+	check("route disabled", "SearXNG project user guide", map[string]string{"NO_PROXY": alias, "no_proxy": alias})
+
+	service := installer.SearchContainer()
+	if err := l.Eng.Stop(ctx, service); err != nil {
+		t.Fatalf("stop search service for public retrieval check: %v", err)
+	}
+	defer func() {
+		if err := l.Eng.Start(ctx, service); err != nil {
+			t.Errorf("restart search service after public retrieval check: %v", err)
+		}
+	}()
+	if c, err := l.Eng.ContainerState(ctx, service); err != nil || c.Running {
+		t.Fatalf("search was still running during outage check: %v", err)
+	}
+	result, err := l.Ops.Fetch.Fetch(ctx, "https://docs.searxng.org/")
+	if err != nil || result.Status != 200 || !strings.Contains(strings.ToLower(result.Text), "searxng") {
+		t.Fatalf("known official URL was unavailable with search down: %v", err)
+	}
+	t.Log("PASS P1-05: ATL's public evidence fetch retrieved the known official URL with search stopped")
 }
 
 // displayFaultRunner injects errors or a replacement command into the synthetic launch.

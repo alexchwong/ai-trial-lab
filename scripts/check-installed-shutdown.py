@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the packaged supervisor and optionally its real OpenClaw setup."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import hashlib
 import json
@@ -10,6 +11,7 @@ import re
 import signal
 import subprocess
 import tempfile
+from threading import Barrier
 import time
 from urllib.parse import urlsplit
 
@@ -56,8 +58,31 @@ const batch = process.argv[process.argv.length - 1];
 if (batch !== "-") claw("config", "set", "--batch-json", batch);
 const plugins = JSON.parse(claw("plugins", "list", "--json")).plugins;
 const models = JSON.parse(claw("models", "list", "--all", "--json")).models;
-console.log(JSON.stringify({plugins: plugins.map(p => ({id: p.id, enabled: p.enabled, version: p.version, rootDir: p.rootDir})),
-                            refs: models.map(m => m.key)}));
+// Use the real agent resolver shipped in the pinned image, without inference.
+const references = JSON.parse(process.argv[process.argv.length - 2]);
+(async () => {
+  const { n: resolveModelAsync } = await import("./dist/model-1gNFzKOL.mjs");
+  const { loadConfig } = await import("./dist/io-B9IGcmKD.mjs");
+  const config = loadConfig();
+  const resolution = {};
+  for (const [route, ref] of Object.entries(references)) {
+    const slash = ref.indexOf("/");
+    const result = await resolveModelAsync(ref.slice(0, slash), ref.slice(slash + 1), undefined, config, {
+      skipAgentDiscovery: true,
+      allowBundledStaticCatalogFallback: true,
+      deferProviderDynamicModelPreparation: true,
+    });
+    if (result.model) {
+      resolution[route] = {reference: ref, provider: result.model.provider, model: result.model.id};
+    } else if (result.error) {
+      resolution[route] = {reference: ref, status: "unqualified"};
+    } else {
+      throw Error("unexpected resolver result for " + route);
+    }
+  }
+  console.log(JSON.stringify({plugins: plugins.map(p => ({id: p.id, enabled: p.enabled, version: p.version, rootDir: p.rootDir})),
+                              refs: models.map(m => m.key), resolution}));
+})().catch(e => { console.error("pinned model resolver failed:", e.name, e.code || ""); process.exitCode = 1; });
 """
 
 MANIFEST_JS = r"""
@@ -91,20 +116,25 @@ def merged(base, overlay):
 
 def inventory(env, lock, *, container=None, image=None, batch="-"):
     """Credential-free plugin inventory and model catalog, never inference."""
+    examples = {"chatgpt_subscription": "gpt-5.1-codex", "claude_subscription": "claude-sonnet-4-6",
+                "openrouter": "openai/gpt-5.1", "local": "atl-native-sample"}
+    assert examples.keys() == lock["model_prefix"].keys()
+    refs = json.dumps({route: lock["model_prefix"][route] + model for route, model in examples.items()})
     if container:
-        out = docker(env, "exec", container, "node", "-e", INVENTORY_JS, "-", timeout=180)
+        out = docker(env, "exec", container, "node", "-e", INVENTORY_JS, refs, "-", timeout=180)
     else:
         out = docker(env, "run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
                      "--security-opt=no-new-privileges:true", "--memory=2g",
                      "--tmpfs=/tmp:rw,nosuid,nodev,size=671088640",
                      "--tmpfs=/home/node/.openclaw:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=67108864",
                      *[f"--env={k}={v}" for k, v in lock["env"].items()],
-                     "--entrypoint=node", image, "-e", INVENTORY_JS, batch, timeout=240)
+                     "--entrypoint=node", image, "-e", INVENTORY_JS, refs, batch, timeout=240)
     data = json.loads(out.splitlines()[-1])
     assert all(re.fullmatch(r"[a-zA-Z0-9_.-]+", p["id"]) and type(p["enabled"]) is bool for p in data["plugins"])
     refs = set(data["refs"])
     return {
         "enabled": sorted(p["id"] for p in data["plugins"] if p["enabled"]),
+        "resolution": data["resolution"],
         "discovered": len(data["plugins"]),
         "plugins": {p["id"]: p for p in data["plugins"]},
         "route_catalog": {route: sum(ref.startswith(prefix) for ref in refs)
@@ -127,8 +157,8 @@ def inspect(env, name):
     return json.loads(docker(env, "inspect", name))[0]
 
 
-def probe(env, lock, container, tool, token):
-    payload = json.dumps({"port": lock["gateway_port"], "tool": tool, "query": "SearXNG documentation", "count": 3, "token": token})
+def probe(env, lock, container, tool, token, query="SearXNG documentation"):
+    payload = json.dumps({"port": lock["gateway_port"], "tool": tool, "query": query, "count": 3, "token": token})
     out = subprocess.run(["docker", "exec", "-i", container, "node", "-e", PROBE_JS], input=payload, env=env,
                          capture_output=True, text=True, timeout=90).stdout
     return json.loads([line for line in out.splitlines() if line.startswith('{"atl_search_probe"')][-1])
@@ -187,6 +217,67 @@ def check_search_topology(env, lock, container, image):
           "token and an unknown tool", flush=True)
 
 
+
+GATEWAY_UNAVAILABLE_JS = r"""
+const http = require("node:http");
+const { spawn } = require("node:child_process");
+const server = http.createServer((req, res) => {
+  const expected = req.method === "POST" && req.url === "/tools/invoke" &&
+                   req.headers.authorization === "Bearer " + process.env.OPENCLAW_GATEWAY_TOKEN;
+  res.writeHead(expected ? 503 : 403, {"Content-Type": "application/json"});
+  res.end(JSON.stringify({error: {type: expected ? "unavailable" : "forbidden"}}));
+});
+server.listen(0, "127.0.0.1", () => {
+  const child = spawn(process.execPath, ["-e", process.argv[1]], {stdio: ["pipe", "inherit", "inherit"]});
+  child.stdin.end(JSON.stringify({port: server.address().port, token: "env", tool: "web_search"}));
+  child.on("exit", code => { server.close(); process.exitCode = code === 0 ? 0 : 1; });
+});
+"""
+
+
+def check_gateway_unavailable(env, container):
+    out = docker(env, "exec", container, "node", "-e", GATEWAY_UNAVAILABLE_JS, PROBE_JS)
+    report = json.loads(out)
+    assert report["status"] == 503 and report.get("error") == "unavailable" and not report.get("results")
+    print("PASS P1-03: fixed native probe preserved explicit HTTP 503 from a loopback failure fixture", flush=True)
+
+
+def check_live_search_transport(env, lock, container):
+    def observations():
+        relay = docker(env, "logs", SEARCH_LINK).splitlines()
+        proxy = docker(env, "logs", "atl_search_egress").splitlines()
+        return relay, proxy
+
+    # Reset the upstream connection pool before measuring the isolated call.
+    docker(env, "restart", SEARXNG, timeout=45)
+    alias = lock["infrastructure"]["search_relay"]["alias"]
+    port = lock["infrastructure"]["search_relay"]["port"]
+    health = ("fetch(process.argv[1],{signal:AbortSignal.timeout(3000)})"
+              ".then(r=>console.log(r.status)).catch(()=>console.log('unreachable'))")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if docker(env, "exec", container, "node", "-e", health, f"http://{alias}:{port}/healthz") == "200":
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError("search service did not recover before measuring gateway transport")
+    before_relay, before_proxy = observations()
+    report = probe(env, lock, container, "web_search", "env", "SearXNG search configuration guide")
+    assert report["status"] == 200 and report.get("provider") == "searxng", "gateway did not use SearXNG"
+    usable = sum(urlsplit(row["url"]).scheme == "https" and bool(urlsplit(row["url"]).hostname)
+                 and bool(row["title"].strip()) and bool(row["snippet"].strip()) for row in report["results"])
+    assert usable > 0, "gateway did not return a usable source URL and snippet"
+    after_relay, after_proxy = observations()
+    relayed = after_relay[len(before_relay):].count("search relay connected")
+    destinations = [line.rsplit(" ", 1)[-1] for line in after_proxy[len(before_proxy):]
+                    if " allow CONNECT " in line]
+    assert relayed > 0, "gateway search produced no observed search-relay connection"
+    allowed = lock["infrastructure"]["searxng"]["destinations"]
+    assert destinations and set(destinations) <= set(allowed), "gateway search lacked approved upstream CONNECT evidence"
+    print(json.dumps({"check": "gateway_search_transport", "source_commit": env["ATL_EXPECT_SHA"],
+                      "platform": env["ATL_EXPECT_PLATFORM"], "usable_results": usable,
+                      "relay_connections": relayed, "connect_destinations": sorted(set(destinations))}), flush=True)
+
 def openclaw_bootstrap(url, headers, env, lock):
     infra = lock["infrastructure"]
     plugin = infra["search_plugin"]
@@ -203,11 +294,35 @@ def openclaw_bootstrap(url, headers, env, lock):
         assert code == 200, f"{prefix}{path}: HTTP {code}: {result}"
         return result
 
-    def run_setup(plan, search_on=True, reuse_installer=False):
+    def run_setup(plan, search_on=True, reuse_installer=False, fresh=False):
         approval = {"digest": plan["digest"], "plan_digest": plan["plan_digest"],
                     "acknowledge_unqualified": not plan["lock_qualified"] or plan["digest_source"] != "lock"}
         expect_reject(url, headers, "/bootstrap/approve", {**approval, "plan_digest": "sha256:" + "1" * 64}, "plan_mismatch")
-        result = api("/approve", approval)
+        if fresh:
+            expect_reject(url, headers, "/bootstrap/approve",
+                          {**approval, "acknowledge_unqualified": False}, "unqualified_lock")
+            for kind in ("ps", "volume", "network", "image"):
+                args = ("-aq",) if kind == "ps" else ("ls", "-q")
+                assert docker(env, kind, *args) == pristine[kind], f"setup changed {kind} before approval"
+
+            barrier = Barrier(2, timeout=10)
+
+            def submit():
+                barrier.wait()
+                code, _, body = request(url, "POST", "/api/v1/bootstrap/approve", headers,
+                                        json.dumps(approval).encode(), timeout=12)
+                return code, json.loads(body)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first, second = pool.submit(submit), pool.submit(submit)
+                responses = sorted((first.result(), second.result()), key=lambda item: item[0])
+            assert [code for code, _ in responses] == [200, 409], "expected exactly one concurrent approval"
+            assert responses[1][1].get("code") == "bootstrap_running", "duplicate was refused for the wrong reason"
+            result = responses[0][1]
+            print("PASS P1-02: no setup effects before approval; stale, unacknowledged and concurrent duplicate approvals refused",
+                  flush=True)
+        else:
+            result = api("/approve", approval)
         deadline = time.monotonic() + 20 * 60
         last_stage = None
         while result["bootstrap"]["state"] == "running" and time.monotonic() < deadline:
@@ -264,7 +379,10 @@ def openclaw_bootstrap(url, headers, env, lock):
         # R8: no regression or unintended activation in route model resolution.
         assert after["route_catalog"] == baseline["route_catalog"], (
             f"route catalog changed: before {baseline['route_catalog']}, after {after['route_catalog']}")
+        assert after["resolution"].keys() == lock["model_prefix"].keys()
+        assert after["resolution"] == baseline["resolution"], "search plugin policy changed pinned model resolution"
         print(json.dumps({
+            "model_resolution": after["resolution"],
             "check": "openclaw_installer_search_plugin_policy", "source_commit": env["ATL_EXPECT_SHA"],
             "platform": env["ATL_EXPECT_PLATFORM"], "image": image, "search_active": active,
             "plugin": plugin["id"], "version": plugin["version"], "integrity": plugin["integrity"],
@@ -275,6 +393,8 @@ def openclaw_bootstrap(url, headers, env, lock):
             "model_inference_exercised": False,
         }, sort_keys=True), flush=True)
 
+    pristine = {kind: docker(env, kind, *(("-aq",) if kind == "ps" else ("ls", "-q")))
+                for kind in ("ps", "volume", "network", "image")}
     initial = api()
     engine_info = initial["engine"]
     assert engine_info["reachable"] and engine_info["local"] and engine_info["os"] == "linux", engine_info["problems"]
@@ -306,7 +426,7 @@ def openclaw_bootstrap(url, headers, env, lock):
         ps["destinations"] == xng["destinations"]) and ps["config_hash"].startswith("sha256:"), ps
     image = f"{repository}@{digest}"
     print(f"Approving {image} and {pp['package']}@{pp['version']} ({plan['digest_source']})", flush=True)
-    result = run_setup(plan)
+    result = run_setup(plan, fresh=True)
     record = result["record"]
     assert record["image"] == image and record["digest"] == digest, record
     assert record["version"] not in ("", "unknown"), record
@@ -351,6 +471,9 @@ def openclaw_bootstrap(url, headers, env, lock):
     assert docker(env, "volume", "inspect", "--format", "{{.CreatedAt}}", "atl_installer_state") == state_volume, (
         "search repair replaced the installer state volume")
     print("PASS: approved repair restored live search with the same running installer and start time", flush=True)
+
+    check_live_search_transport(env, lock, container)
+    check_gateway_unavailable(env, container)
 
     # Drift fails closed, and only a freshly approved plan repairs it.
     docker(env, "exec", container, "node", "-e",
@@ -429,12 +552,12 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=Fals
                 if private_search_boundary:
                     browser = approve_packaged_display(url, headers, env["ATL_EXPECT_SHA"])
                     subprocess.run(
-                        ["go", "test", "-tags", "nativesearch", "-count=1", "-timeout", "7m",
+                        ["go", "test", "-tags", "nativesearch", "-count=1", "-timeout", "9m",
                          "-run", "^TestNativePrivateSearchBoundary$", "-v", "./internal/atl"],
                         cwd=Path(__file__).resolve().parent.parent,
                         env={**env, **browser, "ATL_NATIVE_PRIVATE_SEARCH": "1",
                              "GITHUB_ACTIONS": os.environ.get("GITHUB_ACTIONS", "")},
-                        check=True, timeout=540,
+                        check=True, timeout=600,
                     )
             if resume:
                 deadline = time.monotonic() + 240

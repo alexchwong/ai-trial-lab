@@ -83,7 +83,7 @@ reported version and the configured installer settings. Setup failures fail the 
 same check with a fresh disposable Linux Docker engine and the package from this checkout:
 
 ```bash
-python3 scripts/check-installed-shutdown.py <installer.zip> --expect-commit "$(git rev-parse HEAD)" --openclaw-platform "linux/$(go env GOARCH)"
+python3 scripts/check-installed-shutdown.py <installer.zip> --expect-commit "$(git rev-parse HEAD)" --openclaw-platform "linux/$(go env GOARCH)" --private-search-boundary
 ```
 
 ## Foundational search preflight (v1.1)
@@ -122,14 +122,22 @@ acceptance still requires the combined setup and the authenticated search tool.
 Plugin pins live only in `internal/installer/infrastructure.lock.json`; both scripts
 above read them from there. The packaged check (`check-installed-shutdown.py` with
 `--openclaw-platform`) now also approves the search plugin through the setup plan,
-checks stale-plan refusal, the installed file manifest, the effective ordinary
-installer configuration, and the enabled plugin set and route catalog against a
-pre-activation baseline measured on the same image. It then modifies one plugin
+checks stale-plan and missing-acknowledgement refusals, then submits concurrent
+approvals and requires exactly one worker admission. It checks the installed file
+manifest, effective ordinary installer configuration, plugin set, route catalog
+and model resolver outcomes against a pre-activation baseline on the same image.
+An unresolved credential-free reference remains unqualified. It then modifies one plugin
 file to confirm that ATL blocks the installer, and repairs it through a fresh plan
 with search turned off.
 
 The same packaged check covers the search service:
-- the plan pins and the setup's live gateway `web_search` result count;
+- the plan pins, live gateway source URLs and snippets, and content-free observations
+  of search-relay connections and allowed upstream CONNECT destinations;
+- the fixed probe's explicit 503 handling against a local HTTP response fixture,
+  alongside the live gateway's bad-token and unknown-tool refusals;
+- live search before and after disabling a credential-free cloud-route
+  configuration, exact proxy environment in both states, and public evidence
+  fetch from a known official URL while the search service is stopped;
 - the service, relay and installer network topology and the installer's exact `NO_PROXY`;
 - refusal of a non-peer and an isolated container, and gateway refusal of a bad token and an unknown tool;
 - immediate relay removal on opt-out, and re-enable;

@@ -123,6 +123,7 @@ func relay(args []string) error {
 	fs.Var(&toNet, "to-cidr", "provider network subnet")
 	peer := fs.String("peer", "", "consumer unique alias")
 	to := fs.String("to", "", "provider unique alias")
+	observeSearch := fs.Bool("observe-search", false, "log successful search connections without request data")
 	port := fs.Int("port", 0, "provider port (also the listen port)")
 	_ = fs.Parse(args)
 	if len(listen) == 0 || len(toNet) == 0 || *peer == "" || *to == "" || *port <= 0 || *port > 65535 {
@@ -161,12 +162,12 @@ func relay(args []string) error {
 			return err
 		}
 		fmt.Fprintf(os.Stdout, "relay listening on %s → %s:%d\n", ln.Addr(), *to, *port)
-		go func() { errc <- serveRelay(ln, p) }()
+		go func() { errc <- serveRelay(ln, p, *observeSearch) }()
 	}
 	return <-errc
 }
 
-func serveRelay(ln net.Listener, p *LinkPolicy) error {
+func serveRelay(ln net.Listener, p *LinkPolicy, observeSearch bool) error {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -192,6 +193,9 @@ func serveRelay(ln net.Listener, p *LinkPolicy) error {
 				return
 			}
 			defer up.Close()
+			if observeSearch {
+				fmt.Fprintln(os.Stdout, "search relay connected")
+			}
 			go func() { _, _ = io.Copy(up, c); _ = up.(*net.TCPConn).CloseWrite() }()
 			_, _ = io.Copy(c, up)
 		}()
