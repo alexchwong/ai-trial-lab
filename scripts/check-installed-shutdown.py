@@ -156,14 +156,34 @@ def check_search_topology(env, lock, container, image):
     target = f"http://{alias}:{port}/healthz"
     ok = docker(env, "exec", container, "node", "-e", fetch, target, timeout=30)
     assert ok.startswith("status 200"), f"installer cannot reach its search relay: {ok}"
-    for network, why in (("atl_app_installer", "a non-peer on the installer network"), ("none", "an isolated container")):
-        r = subprocess.run(["docker", "run", "--rm", "--pull=never", f"--network={network}", "--read-only", "--cap-drop=ALL",
-                            "--entrypoint=node", image, "-e", fetch, target], env=env, capture_output=True, text=True, timeout=60)
-        assert r.returncode != 0 and "status" not in r.stdout, f"{why} reached the search service: {r.stdout}"
+    # Give the unrelated workload a separate, actual internal Docker network.
+    # A Docker startup error must never be counted as a successful denial.
+    unrelated = docker(env, "network", "create", "--internal", "atl-ci-unrelated-search-client")
+    try:
+        for network, why in (("atl_app_installer", "a non-peer on the installer network"),
+                             ("none", "an isolated container"), (unrelated, "an unrelated workload")):
+            r = subprocess.run(["docker", "run", "--rm", "--pull=never", f"--network={network}", "--read-only",
+                                "--cap-drop=ALL", "--entrypoint=node", image, "-e", fetch, target],
+                               env=env, capture_output=True, text=True, timeout=60)
+            assert r.returncode == 3 and r.stdout.startswith("refused "), (
+                f"the HTTP refusal probe did not complete as expected for {why} (exit {r.returncode})")
+    finally:
+        docker(env, "network", "rm", unrelated)
+    egress = inspect(env, "atl_search_egress")
+    assert set(egress["NetworkSettings"]["Networks"]) == {"atl_app_search", "atl_egress"}
+    assert json.loads(docker(env, "network", "inspect", "atl_app_search"))[0]["Internal"]
+    argv = egress["Config"]["Cmd"]
+    allowed = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--allow"]
+    assert sorted(allowed) == sorted(infra["searxng"]["destinations"]) and "--allow-internal" not in argv
+    for destination in ("outside-atl.invalid:443", "127.0.0.1:443", "[::1]:443"):
+        status = docker(env, "run", "--rm", "--pull=never", "--network=atl_app_search",
+                        "--read-only", "--cap-drop=ALL", egress["Image"],
+                        "proxy-probe", "--target", destination, timeout=30)
+        assert status == "403", f"search egress did not explicitly deny {destination}"
     for token, tool, want in (("invalid", "web_search", (401, 403)), ("env", "atl_no_such_tool", (404,))):
         got = probe(env, lock, container, tool, token)
         assert got["status"] in want, f"gateway {tool}/{token} returned {got.get('status')} {got.get('error')}"
-    print("PASS: search relay reachable only from the ordinary installer; service isolated; gateway refused a bad "
+    print("PASS: ordinary installer reached the search relay; non-peer, isolated and unrelated probes were denied; gateway refused a bad "
           "token and an unknown tool", flush=True)
 
 
@@ -309,6 +329,20 @@ def openclaw_bootstrap(url, headers, env, lock):
     names = docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()
     assert "atl_personal_openclaw" not in names and "atl_privinstaller_openclaw" not in names, names
 
+    # Exercise failure and repair through the same entry points the owner uses.
+    state_volume = docker(env, "volume", "inspect", "--format", "{{.CreatedAt}}", "atl_installer_state")
+    docker(env, "stop", SEARXNG, timeout=45)
+    outage = api()["bootstrap"]
+    assert outage["state"] == "degraded" and "known official URLs still work" in outage["error"], (
+        "a search outage did not leave the known-URL flow available in setup status")
+    failed_search = probe(env, lock, container, "web_search", "env")
+    assert failed_search["status"] > 0 and failed_search.get("error") and not failed_search.get("results"), (
+        "the reachable gateway did not return a search error while SearXNG was down")
+    run_setup(api("/plan", {}))
+    assert docker(env, "volume", "inspect", "--format", "{{.CreatedAt}}", "atl_installer_state") == state_volume, (
+        "search repair replaced the installer state volume")
+    print("PASS: search outage degraded setup and approved repair restored a live search", flush=True)
+
     # Drift fails closed, and only a freshly approved plan repairs it.
     docker(env, "exec", container, "node", "-e",
            "require('fs').appendFileSync(process.env.OPENCLAW_STATE_DIR+'/" + plugin["installed_root"] + "/README.md','x')")
@@ -333,27 +367,34 @@ def openclaw_bootstrap(url, headers, env, lock):
           f"verified its files and policy, blocked drift and repaired it through a fresh approved plan")
 
 
-def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, infrastructure=False, resume=False):
+def assert_no_credentials(content, known, source):
+    assert not any(value in content for value in known), f"{source} contains a runtime credential"
+
+
+def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=False):
+    infrastructure = openclaw_lock is not None
+    foreign_volume = None
     with log.open("a") as diagnostics:
         child = subprocess.Popen([binary, "supervise"], env=env, stdout=diagnostics, stderr=diagnostics)
+        foreign = None
         try:
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline:
                 code = child.poll()
                 if code is not None:
-                    raise RuntimeError(f"supervisor exited during launch (exit {code}):\n{log.read_text()}")
+                    raise RuntimeError(f"supervisor exited during launch (exit {code})")
                 response = subprocess.run([binary, "url"], env=env, capture_output=True, text=True, timeout=6)
                 if response.returncode == 0:
                     url = response.stdout.strip()
                     break
                 time.sleep(0.2)
             else:
-                raise RuntimeError(f"supervisor control socket did not become available:\n{log.read_text()}")
+                raise RuntimeError("supervisor control socket did not become available")
 
             headers = owner_session(url)
             code, _, body = request(url, "GET", "/api/v1/session", headers)
             assert code == 200 and json.loads(body)["source_sha"] == env["ATL_EXPECT_SHA"]
-            if openclaw_lock is not None:
+            if infrastructure and not resume:
                 openclaw_bootstrap(url, headers, env, openclaw_lock)
             if resume:
                 deadline = time.monotonic() + 240
@@ -367,17 +408,59 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, infrastruct
                 names = docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()
                 for name in ("atl_installer_openclaw", SEARXNG, SEARCH_LINK):
                     assert names.count(name) == 1, f"{name} missing or duplicated after relaunch: {names}"
-                print("PASS: relaunch resumed the approved infrastructure without duplicates or a new approval", flush=True)
+                search = probe(env, openclaw_lock, "atl_installer_openclaw", "web_search", "env")
+                assert search["status"] == 200 and search.get("provider") == "searxng" and any(
+                    urlsplit(result["url"]).scheme == "https" and result["title"]
+                    for result in search.get("results", [])
+                ), "relaunched infrastructure did not return usable results from the locked search service"
+                print("PASS: relaunch resumed live search without duplicates or a new approval", flush=True)
+            credentials = []
+            if infrastructure:
+                for name, key in (("atl_installer_openclaw", "OPENCLAW_GATEWAY_TOKEN"), (SEARXNG, "SEARXNG_SECRET")):
+                    pairs = inspect(env, name)["Config"]["Env"]
+                    value, = [item.partition("=")[2] for item in pairs if item.startswith(key + "=")]
+                    assert len(value) >= 24, f"{key} is missing or unexpectedly short"
+                    credentials.append(value.encode())
+                credentials.extend([
+                    headers["Cookie"].partition("=")[2].encode(),
+                    headers["X-CSRF-Token"].encode(),
+                    urlsplit(url).query.partition("=")[2].encode(),
+                ])
+                assert all(len(value) >= 16 for value in credentials)
+                code, _, snapshot = request(url, "GET", "/api/v1/diagnostics", headers)
+                assert code == 200 and json.loads(snapshot)["schema"] == "atl.diagnostics/1"
+                assert_no_credentials(snapshot, credentials, "diagnostics export")
+                for name in ("atl_installer_openclaw", SEARXNG):
+                    result = subprocess.run(["docker", "logs", name], env=env, capture_output=True, timeout=20)
+                    assert result.returncode == 0, f"could not read logs for {name}"
+                    assert_no_credentials(result.stdout + result.stderr, credentials, f"{name} logs")
+                image = inspect(env, "atl_installer_openclaw")["Image"]
+                foreign_volume = docker(env, "volume", "create")
+                foreign = docker(env, "run", "--detach", "--pull=never", "--network=none", "--read-only",
+                                 "--cap-drop=ALL", "--user", "0:0", "--mount", f"type=volume,source={foreign_volume},target=/foreign",
+                                 "--entrypoint=node", image, "-e",
+                                 "require('node:fs').writeFileSync('/foreign/marker', 'outside ATL'); setInterval(() => {}, 1000)")
+                assert docker(env, "exec", foreign, "node", "-e",
+                              "console.log(require('node:fs').readFileSync('/foreign/marker', 'utf8'))") == "outside ATL"
             if by_signal:
                 child.send_signal(signal.SIGTERM)
             else:
                 code, _, body = request(url, "POST", "/api/v1/quit", headers, b"{}")
                 assert code == 202 and json.loads(body) == {"state": "shutting_down"}, f"Quit returned HTTP {code}"
-            assert child.wait(timeout=45) == 0, f"supervisor shutdown failed:\n{log.read_text()}"
+            assert child.wait(timeout=45) == 0, "supervisor shutdown failed"
             if infrastructure:
+                assert_no_credentials(log.read_bytes(), credentials, "supervisor log")
                 running = docker(env, "ps", "--format", "{{.Names}}").splitlines()
                 assert not {"atl_installer_openclaw", SEARXNG, SEARCH_LINK} & set(running), f"Quit left infrastructure running: {running}"
-                print("PASS: Quit stopped the installer, its search relay and the search service", flush=True)
+                all_names = docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()
+                assert not {SEARCH_LINK, "atl_search_egress", "atl_installer_egress"} & set(all_names), (
+                    "Quit left a stateless foundational relay or egress helper")
+                assert not docker(env, "ps", "-q", "--filter", "label=atl.managed=true"), "Quit left an ATL container running"
+                assert inspect(env, foreign)["State"]["Running"], "Quit stopped an unrelated container"
+                assert docker(env, "exec", foreign, "node", "-e",
+                              "console.log(require('node:fs').readFileSync('/foreign/marker', 'utf8'))") == "outside ATL", (
+                    "Quit changed unrelated volume data")
+                print("PASS: Quit stopped ATL infrastructure, removed stateless helpers and left an unrelated container running", flush=True)
             assert subprocess.run([binary, "url"], env=env, capture_output=True, timeout=6).returncode != 0
             try:
                 request(url, "GET", "/api/v1/session")
@@ -389,6 +472,12 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, infrastruct
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=10)
+            if foreign is not None:
+                docker(env, "stop", foreign, timeout=30)
+                docker(env, "rm", foreign)
+            if foreign_volume is not None:
+                docker(env, "volume", "rm", foreign_volume)
+    return credentials
 
 
 def main():
@@ -428,10 +517,16 @@ def main():
             assert set(networks) <= {"bridge", "host", "none"}, "live OpenClaw test requires fresh Docker networks"
             assert not docker(env, "image", "ls", "-q", lock["image"]["repository"]), "OpenClaw image already cached"
         log = root / "supervisor-smoke.log"
-        installed_cycle(binary, env, log, by_signal=False, openclaw_lock=lock, infrastructure=lock is not None)
+        credentials = installed_cycle(binary, env, log, by_signal=False, openclaw_lock=lock)
         db, = data.rglob("atl.db")
         inode = db.stat().st_ino
-        installed_cycle(binary, env, log, by_signal=True, infrastructure=lock is not None, resume=lock is not None)
+        credentials += installed_cycle(binary, env, log, by_signal=True, openclaw_lock=lock, resume=lock is not None)
+        if credentials:
+            assert_no_credentials(log.read_bytes(), credentials, "combined supervisor log")
+            for file in package.rglob("*"):
+                if file.is_file():
+                    assert_no_credentials(file.read_bytes(), credentials, "package member")
+            print("PASS: diagnostics and supervisor logs omitted runtime credentials; package members contain none", flush=True)
         assert db.stat().st_ino == inode, "relaunch replaced the database"
         print("PASS: packaged supervisor accepted authenticated Quit, exited, relaunched with its existing database and drained SIGTERM")
 

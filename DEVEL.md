@@ -135,6 +135,17 @@ The same packaged check covers the search service:
 - immediate relay removal on opt-out, and re-enable;
 - Quit stopping installer, relay and service, and relaunch resuming them without duplicates.
 
+The Phase 1 browser job runs the embedded UI at desktop and 375 px with
+fixture-backed setup states. Run it locally with Node.js 22+, Go and Chrome:
+
+```bash
+CHROME=/usr/bin/google-chrome scripts/check-phase-one-browser.sh /tmp/atl-phase-one-browser
+```
+
+The browser results and screenshots are UI evidence. Native Linux amd64 and
+arm64 packaged tests still provide live infrastructure evidence. The separate
+macOS offline workflow reports advisory results.
+
 Public search engines can throttle runners. A failed live search fails the job; it is never replaced
 by a fixture.
 

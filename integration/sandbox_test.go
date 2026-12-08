@@ -132,7 +132,7 @@ func TestHardenedRuntimeEgressAndPublication(t *testing.T) {
 	}
 
 	// Egress proxy: allowlisted destination passes policy, others are refused.
-	if err := sb.EnsureEgress(ctx, app, "op_it", []sandbox.Allow{{Dest: "example.com:443"}}); err != nil {
+	if err := sb.EnsureEgress(ctx, app, "op_it", []sandbox.Allow{{Dest: "example.com:443"}, {Dest: "app:8080"}}); err != nil {
 		t.Fatal(err)
 	}
 	// The verifier reads the allowlist from the running proxy's arguments.
@@ -157,6 +157,12 @@ func TestHardenedRuntimeEgressAndPublication(t *testing.T) {
 	}
 	if o, _, _ := sb.Probe(ctx, app, []string{"proxy-probe", "--target", "host.docker.internal:443"}); strings.TrimSpace(o) != "403" {
 		t.Fatalf("host destination not refused: %q", o)
+	}
+
+	// Docker DNS resolves the allowlisted name to the running fixture.
+	// The public rule must still reject its private address after resolution.
+	if out, code, err := sb.Probe(ctx, app, []string{"proxy-probe", "--target", "app:8080"}); err != nil || code != 0 || strings.TrimSpace(out) != "403" {
+		t.Fatalf("allowlisted private DNS answer was not denied: exit=%d output=%q error=%v", code, out, err)
 	}
 
 	// Loopback publication only.

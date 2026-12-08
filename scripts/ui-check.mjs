@@ -741,6 +741,57 @@ async function runSetup() {
   check("A01 no plan POST from rendering states", (await calls(`/bootstrap\\/plan/.test(c.u)`)).length === 0);
 }
 
+async function runPhaseOne() {
+  const text = "document.querySelector('main').textContent";
+  for (const width of [1280, 375]) {
+    await viewport(width);
+    await signIn();
+    // The second sign-in should restore the already saved plan.
+    if (width === 1280) await click("Review required download", "main");
+    check("P1-08 plan discloses both services and search destination at " + width,
+      await waitFor(`${text}.includes("Installation assistant (OpenClaw)") &&
+        ${text}.includes("ATL's own SearXNG search service") && ${text}.includes("www.bing.com")`, 40000));
+    await overflow("P1-08 plan " + width);
+    await shot("phase-one-plan-" + width);
+
+    const base = await evaluate(`(async () => (await fetch("/api/v1/bootstrap")).json())()`);
+    const plan = await evaluate(`(async () => (await api("GET", "/bootstrap")).bootstrap.plan)()`);
+    const update = async (bootstrap, record = null) => {
+      const state = { ...base, bootstrap, record };
+      await evaluate(`window.__fake = ${JSON.stringify({ m: "GET", u: "/bootstrap$", status: 200, body: JSON.stringify(state) })}; showSetup(${JSON.stringify(state)})`);
+    };
+    await update({ state: "running", stage: "starting the search service" });
+    check("P1-08 search setup stage at " + width, await waitFor(`${text}.includes("starting the search service")`));
+    await overflow("P1-08 running " + width);
+    await update({ state: "failed", stage: "starting the search service", error: "Search service unavailable", plan });
+    check("P1-08 setup failure is visible at " + width, await waitFor(`${text}.includes("Search service unavailable")`));
+    await click("Try again with the same download", "main");
+    check("P1-08 Retry requires reviewing the search download again at " + width,
+      await waitFor(`${text}.includes("ATL's own SearXNG search service") &&
+        [...document.querySelectorAll("main button")].some(button => button.textContent.startsWith("Approve download"))`));
+    await overflow("P1-08 retry " + width);
+
+    const record = {
+      version: "fixture",
+      search_plugin: { package: plan.search_plugin.package, version: plan.search_plugin.version },
+      search_service: { image: plan.search_service.image, check: { outcome: "passed", results: 3, at: "2026-12-08" } },
+    };
+    const card = `document.querySelector('details[data-k="infrastructure"]')`;
+    for (const [setupState, label] of [["ready", "Ready"], ["degraded", "Working, but finding apps by name is unavailable"]]) {
+      await update({ state: setupState }, record);
+      await nav("Settings");
+      await waitFor(`!!${card}`);
+      await evaluate(`${card}.open = true`);
+      check("P1-08 Settings shows both services and " + setupState + " at " + width,
+        await evaluate(`["Installation assistant", "Search service", "Passed, 3 results", ${JSON.stringify(label)}]
+          .every(value => ${card}.textContent.includes(value))`));
+      await overflow("P1-08 Settings " + setupState + " " + width);
+      if (setupState === "degraded") await shot("phase-one-degraded-" + width);
+    }
+    await evaluate("window.__fake = null");
+  }
+}
+
 // Progress spec A04/A10 on the seeded lab: a held lifecycle operation stays
 // discoverable from every page, the app card follows it without a refresh,
 // one activity poll loop survives navigation, and stale status is shown.
@@ -815,6 +866,7 @@ try {
       await checkQuit("My apps " + width);
     }
   }
+  else if (scenario === "phase-one") await runPhaseOne();
   else if (scenario === "followup") await runFollowup();
   else await runSetup();
 } catch (e) {
@@ -822,7 +874,7 @@ try {
   try { await shot("error"); } catch (_) { /* ignore */ }
 }
 check("no console errors, exceptions or CSP violations", problems.length === 0, problems);
-writeFileSync(`${out}/results-${scenario}.json`, JSON.stringify({ results, problems }, null, 2));
+writeFileSync(`${out}/results-${scenario}.json`, JSON.stringify({ source_sha: process.env.ATL_BROWSER_SOURCE_SHA, results, problems }, null, 2));
 chrome.kill();
 await new Promise(r => { chrome.once("exit", r); setTimeout(r, 3000); });
 try { if (existsSync(profile)) rmSync(profile, { recursive: true, force: true }); } catch (_) { /* best effort */ }

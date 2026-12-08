@@ -260,6 +260,31 @@ unqualified for model/provider paths.
 | P1-08 | Not met. The setup fixture's version is fixed, and the plan shows the search service and its destination. A required CI browser check and degraded-state screenshots are absent. |
 | Phase 2 | Blocked: Phase 1 incomplete; no independent audit of the risky phase. |
 
+### Foundational spec v1.2 Phase 1 follow-up (local changes based on `63bd332`)
+
+- P1-04: the real-Docker integration suite passed with an explicit check that
+  an allowlisted name resolving to a controlled private address is denied.
+  The packaged test adds an unrelated-network client and explicit egress
+  refusals. The effective private/personal installer inventory, actual private
+  app and isolated-browser cases, and full IPv6 path remain open.
+- P1-05: the packaged test now drives a service outage, checks the gateway
+  failure and degraded status, and uses approved setup to restore live search.
+  Actual known-URL retrieval during the outage, retry of only failed components,
+  cloud/nil route transitions, and interrupted native setup remain open.
+- P1-07: the standalone packaged supervisor smoke passed locally. The expanded
+  native check covers unrelated container and volume preservation, stale
+  helpers, resumed live search, and runtime credential scans.
+- P1-08: all 23 local Chromium assertions passed at desktop and 375 px,
+  including plan, current stage, failure, Retry, ready/degraded settings, CSP,
+  console and overflow. The required browser job now records result JSON and
+  screenshots. The fixture demonstrates UI behavior only.
+- Native evidence: the local amd64 package run was stopped during the pinned
+  OpenClaw image pull after Docker's VFS storage consumed most free space.
+  The expanded packaged assertions have no native pass on either architecture.
+  [CI for `63bd332`](https://github.com/alexchwong/ai-trial-lab/actions/runs/47938533048)
+  passed all six Linux jobs and cancelled macOS, before the browser job was
+  added. The separate macOS workflow is advisory. The Phase 2 gate remains closed.
+
 ### Native search candidate evidence
 
 The [native preflight run](https://github.com/alexchwong/ai-trial-lab/actions/runs/47904185088)
