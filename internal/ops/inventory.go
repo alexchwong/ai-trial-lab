@@ -185,7 +185,7 @@ func shortRef(s string) string {
 
 // recordedVolumes returns the app's recorded volumes: the current runtime,
 // the prior runtime and the reinstall record.
-func (m *Manager) recordedVolumes(appID string) map[string]engine.VolumeMount {
+func (m *Manager) recordedVolumes(appID string) (map[string]engine.VolumeMount, error) {
 	out := map[string]engine.VolumeMount{}
 	add := func(vs []engine.VolumeMount) {
 		for _, v := range vs {
@@ -208,7 +208,19 @@ func (m *Manager) recordedVolumes(appID string) map[string]engine.VolumeMount {
 		name, id, _ := strings.Cut(v, "|")
 		add([]engine.VolumeMount{{Name: name, Identity: id}})
 	}
-	return out
+
+	v, _, err := m.S.GetSetting("display.profiles:" + appID)
+	if err != nil {
+		return nil, err
+	}
+	if v != "" {
+		var profiles []engine.VolumeMount
+		if err := json.Unmarshal([]byte(v), &profiles); err != nil {
+			return nil, err
+		}
+		add(profiles)
+	}
+	return out, nil
 }
 
 // Inventory computes the exact target set for a lifecycle action from the
@@ -352,7 +364,10 @@ func (m *Manager) collect(ctx context.Context, appID, action string, inv *Invent
 	}
 
 	// Volumes: recorded app-owned volumes, by identity.
-	vols := m.recordedVolumes(appID)
+	vols, err := m.recordedVolumes(appID)
+	if err != nil {
+		return errf(409, "inventory_unverified", false, "browser profile inventory could not be read")
+	}
 	attached := map[string]bool{}
 	if rt != nil && rt.ContainerID != "" {
 		if c, err := m.E.ContainerState(ctx, rt.ContainerID); err == nil && c.Labels[engine.LabelApp] == appID {

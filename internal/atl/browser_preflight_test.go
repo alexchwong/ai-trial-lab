@@ -16,51 +16,6 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/redact"
 )
 
-// Stock Selenium starts a network-facing automation server. This candidate
-// uses its packaged Firefox and X tools without starting the Selenium stack.
-// Keep the command constant and pass the synthetic launch URL separately.
-const seleniumBrowserCommand = `
-set -eu
-export DISPLAY=:99 XDG_RUNTIME_DIR=/tmp/atl-runtime
-mkdir -m 700 "$XDG_RUNTIME_DIR"
-Xvfb "$DISPLAY" -screen 0 1024x768x24 -nolisten tcp &
-for i in $(seq 1 30); do
-    if xdpyinfo >/dev/null 2>&1; then
-        break
-    fi
-    sleep 1
-done
-xdpyinfo >/dev/null
-mkdir -p "$HOME/atl-profile"
-firefox --no-remote --profile "$HOME/atl-profile" "$ATL_BROWSER_URL" &
-echo "$!" > /tmp/atl-firefox.pid
-exec x11vnc -display "$DISPLAY" -rfbport 5900 -rfbportv6 0 -listen 127.0.0.1 -noipv6 -forever -nopw -nosel -noremote
-`
-
-const seleniumRelay = `
-import os, selectors, socket, sys
-with socket.create_connection(("127.0.0.1", 5900), timeout=5) as conn:
-    conn.settimeout(None)
-    with selectors.DefaultSelector() as ready:
-        ready.register(conn, selectors.EVENT_READ)
-        ready.register(sys.stdin, selectors.EVENT_READ)
-        while True:
-            for key, _ in ready.select():
-                if key.fileobj is conn:
-                    data = conn.recv(65536)
-                    if not data:
-                        sys.exit(0)
-                    sys.stdout.buffer.write(data)
-                    sys.stdout.buffer.flush()
-                else:
-                    data = os.read(sys.stdin.fileno(), 65536)
-                    if data:
-                        conn.sendall(data)
-                    else:
-                        ready.unregister(sys.stdin)
-                        conn.shutdown(socket.SHUT_WR)
-`
-
 func TestBrowserCandidatePreflight(t *testing.T) {
 	if runtime.GOOS != "linux" || os.Getenv("ATL_BROWSER_PREFLIGHT") != runtime.GOARCH || os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Fatal("requires the disposable native Linux GitHub Actions runner")
@@ -69,28 +24,13 @@ func TestBrowserCandidatePreflight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Run("jlesage-documented-startup", func(t *testing.T) {
-		digest := map[string]string{
-			"amd64": "sha256:3f0f66bbc3b771e150ae4454d75f31dd1b5a5156c53309aa22ab39e18cb657c4",
-			"arm64": "sha256:57fc2332d8c1641916e854eafaf6877d151ad0fc9d8fff62fc8bf446a93ea8d4",
-		}[runtime.GOARCH]
-		lock.Env["VNC_LOCALHOST_ONLY"] = "1"
-		spec := lock.containerSpec("browserprobe", lock.Image.Repository+"@"+digest, "atl_browserprobe_profile", "about:blank")
-		probeBrowser(t, spec, lock.ReadyArgv, lock.BridgeArgv)
-	})
 	t.Run("selenium-firefox-components", func(t *testing.T) {
-		digest := map[string]string{
-			"amd64": "sha256:530acc9708d80cd2066ea3fc8db595e7fae33d202925af037c7c4fa66acdad05",
-			"arm64": "sha256:01b2918872cf225a49d180b01d944133b17913da8dd9a9f91531b3d2cbc02c3b",
-		}[runtime.GOARCH]
-		ref := "docker.io/selenium/standalone-firefox@" + digest
+		ref := lock.pinnedRef(runtime.GOARCH)
+		if ref == "" {
+			t.Fatal("no candidate digest for this platform")
+		}
 		spec := lock.containerSpec("browserprobe", ref, "atl_browserprobe_profile", "about:blank")
-		spec.User = "1200:1201"
-		spec.Volumes[0].Target = "/home/seluser"
-		spec.Env = map[string]string{"HOME": "/home/seluser", "ATL_BROWSER_URL": "about:blank"}
-		spec.Argv = []string{"/bin/sh", "-c", seleniumBrowserCommand}
-		ready := []string{"/bin/sh", "-c", `kill -0 "$(cat /tmp/atl-firefox.pid)" && /usr/bin/python3 -c 'import socket; socket.create_connection(("127.0.0.1", 5900), timeout=2).close()'`}
-		probeBrowser(t, spec, ready, []string{"/usr/bin/python3", "-u", "-c", seleniumRelay})
+		probeBrowser(t, spec, lock.ReadyArgv, lock.BridgeArgv)
 	})
 }
 
@@ -166,36 +106,4 @@ func verifyBrowserGreeting(t *testing.T, e engine.Engine, id string, bridge []st
 		t.Fatalf("invalid RFB greeting %q: %v", greeting, err)
 	}
 	t.Logf("RFB greeting: %q", greeting)
-}
-
-func verifyBrowserListeners(t *testing.T, ctx context.Context, e engine.Engine, id string) {
-	t.Helper()
-	var vnc bool
-	for _, table := range []string{"tcp", "tcp6", "udp", "udp6"} {
-		out, code, err := e.Exec(ctx, id, []string{"cat", "/proc/net/" + table}, nil)
-		if code != 0 || err != nil {
-			t.Fatalf("cannot inspect %s listeners: exit=%d error=%v output=%q", table, code, err, out)
-		}
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n")[1:] {
-			fields := strings.Fields(line)
-			if len(fields) < 4 {
-				t.Fatalf("malformed %s socket row", table)
-			}
-			// Docker's embedded DNS is engine-owned and bound to 127.0.0.11.
-			if strings.HasPrefix(fields[1], "0B00007F:") {
-				continue
-			}
-			if strings.HasPrefix(table, "tcp") && fields[3] != "0A" {
-				continue
-			}
-			t.Logf("%s listener %s", table, fields[1])
-			if table != "tcp" || fields[1] != "0100007F:170C" {
-				t.Fatalf("unexpected %s listener %s", table, fields[1])
-			}
-			vnc = true
-		}
-	}
-	if !vnc {
-		t.Fatal("expected one IPv4 loopback VNC listener")
-	}
 }

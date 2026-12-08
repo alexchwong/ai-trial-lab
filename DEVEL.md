@@ -154,6 +154,11 @@ containers against the relay and service by name and observed address. The
 browser follows its existing digest-plan acknowledgement and qualification
 policy.
 
+The native browser preflight uses the production display container arguments, a synthetic
+URL and an internal Docker network. The amd64 and arm64 runners inspect listeners and read
+an RFB greeting from the engine relay. The packaged native jobs separately verify the approval
+API, embedded lock identity, private app navigation and authenticated display transport.
+
 Public search engines can throttle runners. A failed live search fails the job; it is never replaced
 by a fixture.
 

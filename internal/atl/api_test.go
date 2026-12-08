@@ -41,6 +41,11 @@ func newClientWith(t *testing.T, opt Options) *client {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
+	return signInTestOwner(t, l)
+}
+
+func signInTestOwner(t *testing.T, l *Lab) *client {
+	t.Helper()
 	l.Port = 4321
 	srv := httptest.NewServer(l.Handler())
 	t.Cleanup(srv.Close)

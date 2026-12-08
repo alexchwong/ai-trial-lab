@@ -103,16 +103,16 @@ orchestration evidence only.
 | --- | --- |
 | §2 Managed lifecycle | Implemented: inventory from records plus observed identity; preview/confirm bound to inventory digest; per-resource journal; Cleanup incomplete and Retry cleanup; exact reinstall via existing-volume path; logical vs measured reclaim. Live A1–A3 on a real app pending (needs a registry-reachable host). |
 | §3 Private boundary | Implemented: cloud release path and synthetic chat removed (explicit 422 for stale clients); private installer `privinstaller` over a private link; `make_private` first-endpoint reconfiguration; private consumers link only to eligible private providers (rechecked at create, start and drift); private-to-Cloud copies refused. |
-| §4 Original interfaces | Implemented: Open by launch kind; isolated display with bundled noVNC v1.6.0 and authenticated WebSocket bridged through engine exec. **Browser lock unqualified** (repository, env and bridge argv not executed under ATL's hardened profile); live display support per platform not recorded. |
+| §4 Original interfaces | Implemented: Open by launch kind; isolated display with bundled noVNC v1.6.0 and authenticated WebSocket bridged through engine exec. **Browser lock unqualified.** Native preflight passed on Linux amd64 and arm64. Packaged Phase 1 acceptance and live owner qualification are separate. |
 | §5 Web Research | Implemented: broker, approvals, no-redirect fetch, headings, MCP Streamable HTTP via per-app gateway, panel and import. **Search disabled**: no ATL-managed SearXNG instance or upstream profile is pinned in this build (profile digest binding and drift checks implemented and unit-tested). Named MCP client fixture not exercised. |
 | §6 Transition | Store migration v2 (additive, transactional, snapshot before). Legacy `removed` managed apps → `inspection_required` (no creation marker, so ownership/generation cannot be proven; resources preserved, no destructive action offered). Legacy installed apps capture a reinstall record at first uninstall from volumes attached to the verified runtime. Pending disclosure approvals discarded. |
 | §8 Qualification | Schema `atl.qualification/3`: `private_native_interface` (manual), `private_to_cloud_denied` (manual UI) plus `private_to_cloud_denied_service` (automated), `private_installer_local_only` (automated observation); lifecycle receipts per app and operation; optional paired fixture for A9. |
 
 Departures and notes for the owner:
 
-- The display browser image (`internal/atl/browser.lock.json`) is a candidate, unqualified and
-  resolved at owner-approved setup like the OpenClaw lock; live qualification must confirm it starts
-  under cap-drop ALL and a read-only root, or the lock must change.
+- P1-04-01. [Native preflight 47986227046](https://github.com/alexchwong/ai-trial-lab/actions/runs/47986227046) reproduced the original jlesage init failure and observed an unexpected IPv6 loopback listener on the first alternate launch. [Native preflight 47986471013](https://github.com/alexchwong/ai-trial-lab/actions/runs/47986471013) verified the amended alternate launch and RFB greeting with the sole IPv4 loopback VNC listener on both runners. The lock records the native Selenium Firefox manifests. ATL starts Firefox, Xvfb and x11vnc under its existing hardened policy as UID 1200, GID 1201.
+- After replacement approval, an existing browser profile remains in lifecycle inventory for owner-controlled cleanup. The replacement uses a separate versioned profile. Saved browser sessions and preferences from the previous browser remain in the old volume. Reverting to a build that cannot read the new inventory calls for a forward fix to preserve visibility of both volumes.
+- Phase 2 remains gated by the complete required workflow and independent audit on the exact repaired Phase 1 SHA. Record the repaired SHA and native job outcomes with the audit evidence.
 - SearXNG provisioning is deferred (five-step audit step 4: exercise a managed app before the
   optional search provider). URL retrieval works without it.
 - Private link relays dial the provider's container name: on a real engine the provider alias

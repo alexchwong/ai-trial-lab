@@ -4,10 +4,12 @@ package atl
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -80,7 +82,7 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 	}
 	defer l.Eng.RemoveNetwork(context.Background(), network)
 	spec := &engine.Spec{Name: sandbox.ContainerName(app, "web"), Image: helper, Network: network,
-		Aliases: []string{alias}, Argv: []string{"fake-app"}, MemoryBytes: 64 << 20, PidsLimit: 64, TmpfsBytes: 1 << 20,
+		Aliases: []string{alias}, Argv: []string{"fake-app", "--log-requests"}, MemoryBytes: 64 << 20, PidsLimit: 64, TmpfsBytes: 1 << 20,
 		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelRole: "app"}}
 	id, err := l.Eng.Create(ctx, spec, "")
 	if err != nil {
@@ -93,7 +95,7 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 	ac := state(id)
 	rt := &ops.Runtime{ServiceID: "web", ContainerID: id, ContainerName: ac.Name, ImageID: ac.ImageID, Network: network,
 		Private: true, Ports: []ops.PortMap{{Name: "http", ContainerPort: 8080}}}
-	port, target := "http", "/"
+	port, target := "http", "/atl-marker-"+randomHex(12)
 	man := &contract.Manifest{AppID: app, InterfaceKind: "web", Launch: contract.Launch{Kind: "service", PortName: &port, Target: &target}}
 	record, err := json.Marshal(rt)
 	if err != nil {
@@ -170,16 +172,45 @@ s.setTimeout(2500, () => { s.destroy(); process.exit(3); });
 			fmt.Printf("::error title=P1-04 isolated browser::Failed to %s. See the native test output.\n", browserStage)
 		}
 	}()
-	plan, err := l.PlanDisplay(ctx)
+	lk, err := loadBrowserLock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	browserStage = "pull the approved browser digest"
-	if _, err := l.ApproveDisplay(ctx, plan.Digest, !plan.LockQualified); err != nil {
+	ref := os.Getenv("ATL_PACKAGED_BROWSER_REF")
+	if ref == "" || lk.pinnedRef(l.probe.Arch) != ref || browserLockHash() != os.Getenv("ATL_PACKAGED_BROWSER_LOCK") {
+		t.Fatal("packaged and native display artifact or embedded lock differs")
+	}
+	legacy := "atl_" + app + "_browser"
+	legacyLabels := map[string]string{
+		engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelRole: "state", engine.LabelCreated: store.NewID("vol"),
+	}
+	if err := l.Eng.EnsureVolume(ctx, legacy, legacyLabels); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("isolated browser artifact %s@%s (lock qualified=%t)", plan.Reference, plan.Digest, plan.LockQualified)
-	defer l.Eng.RemoveVolume(context.Background(), "atl_"+app+"_browser")
+	defer l.Eng.RemoveVolume(context.Background(), legacy)
+	withLegacyProfile(t, ctx, l, lk, app, ref, legacy, "write")
+	legacyState, err := l.Eng.InspectVolume(ctx, legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.S.SetSetting("display.volume:"+app, legacy+"|"+legacyState.Identity(), -1); err != nil {
+		t.Fatal(err)
+	}
+	oldRef := "docker.io/jlesage/firefox@sha256:c1f2a060722946329871aa2811bd0a56a97de3d5ea149089dd5a823f0800ce65"
+	if err := l.S.SetSetting("display.image", oldRef, -1); err != nil {
+		t.Fatal(err)
+	}
+	if status := l.DisplayStatus(ctx); status["installed"] != false || status["reason_code"] != "replacement_required" {
+		t.Fatalf("superseded browser status = %v", status)
+	}
+	if _, err := l.openDisplay(ctx, app, "stale", man, rt, nil); err == nil || !strings.Contains(err.Error(), "superseded") {
+		t.Fatalf("stale browser approval did not require replacement: %v", err)
+	}
+	if err := l.S.SetSetting("display.image", ref, -1); err != nil {
+		t.Fatal(err)
+	}
+	l.Ops.BrowserImage = ref
+	t.Logf("packaged isolated browser artifact %s (lock %s)", ref, browserLockHash())
 	browserStage = "launch the approved browser under the production isolation policy"
 	reportReadinessFailure := func(id string, output []byte, code int, probeErr error) {
 		diagnosticsCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -197,23 +228,218 @@ s.setTimeout(2500, () => { s.destroy(); process.exit(3); });
 			t.Logf("isolated browser startup logs: %q", redactor.String(logs))
 		}
 	}
-	if _, err := l.openDisplay(ctx, app, "native-private-search", man, rt, reportReadinessFailure); err != nil {
+	defer l.Eng.RemoveVolume(context.Background(), "atl_"+app+"_browser_"+lk.ProfileFormat)
+	owner := signInTestOwner(t, l)
+	defer l.endSession(owner.cookie.Value)
+	display, err := l.openDisplay(ctx, app, owner.cookie.Value, man, rt, reportReadinessFailure)
+	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.CloseDisplays(app)
+	receipt := display.(map[string]any)
+	path := "/api/v1/display/" + receipt["instance"].(string) + "/ws?ticket=" + receipt["ticket"].(string)
+	other := signInTestOwner(t, l)
+	defer l.endSession(other.cookie.Value)
+	for _, refusal := range []struct {
+		client *client
+		origin string
+	}{{other, l.Origin()}, {owner, "http://invalid.example"}} {
+		conn, _, code := wsDial(t, refusal.client, path, refusal.origin)
+		conn.Close()
+		if code != 403 {
+			t.Fatalf("display authorization refusal returned %d", code)
+		}
+	}
+	checkNativeFramebuffer(t, owner, path)
 	browserStage = "verify the running browser's network and probe the private app and search targets"
 	browser := state(sandbox.ContainerName(app, "display"))
 	if !slices.Equal(browser.Networks, []string{network}) || !browser.ReadonlyRootfs || len(browser.Ports) != 0 {
 		t.Fatal("unexpected isolated browser boundary")
 	}
-	nc := func(host string, port int) []string {
-		return []string{"nc", "-z", "-w", "3", host, strconv.Itoa(port)}
+	verifyBrowserListeners(t, ctx, l.Eng, browser.ID)
+	addressOutput, _, err := l.Eng.R.Run(ctx, nil, "inspect", "--format",
+		"{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.GlobalIPv6Address}} {{end}}", browser.ID)
+	addresses := strings.Fields(string(addressOutput))
+	if err != nil || len(addresses) == 0 {
+		t.Fatalf("cannot observe private browser addresses: %v", err)
 	}
-	probe("isolated browser to private app", browser, nc(alias, 8080), 0)
+	for _, address := range addresses {
+		probe("private app to browser VNC", ac, appDial(address, 5900), 1)
+	}
+	browserDial := func(host string, port int) []string {
+		return []string{"/usr/bin/python3", "-c", `
+import errno, socket, sys
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3).close()
+except (socket.gaierror, TimeoutError):
+    sys.exit(1)
+except OSError as exc:
+    sys.exit(1 if exc.errno in (errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH) else 2)
+`, host, strconv.Itoa(port)}
+	}
+	probe("isolated browser to private app", browser, browserDial(alias, 8080), 0)
 	for _, dst := range targets {
-		probe("isolated browser to "+dst.host, browser, nc(dst.host, dst.port), 1)
+		probe("isolated browser to "+dst.host, browser, browserDial(dst.host, dst.port), 1)
+	}
+	found := false
+	for range 10 {
+		logs, err := l.Eng.Logs(ctx, ac.ID, 200)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(logs, "\n") {
+			parts := strings.Fields(line)
+			if len(parts) == 3 && parts[0] == "GET" && parts[2] == target {
+				host, _, err := net.SplitHostPort(parts[1])
+				found = err == nil && slices.Contains(addresses, host)
+				if found {
+					break
+				}
+			}
+		}
+		if found {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if !found {
+		t.Fatal("synthetic marker request from browser address missing")
 	}
 	t.Logf("PASS P1-04 isolated browser denied all %d live search targets, with a private app positive control", len(targets))
+	browserStage = "verify profile preservation and recover after browser exit"
+	profile := "atl_" + app + "_browser_" + lk.ProfileFormat
+	for _, mount := range browser.Mounts {
+		if mount.Name == legacy {
+			t.Fatal("replacement browser mounted legacy profile")
+		}
+	}
+	if err := l.Eng.StopWithin(ctx, browser.ID, 2); err != nil {
+		t.Fatal(err)
+	}
+	// Mint a valid, unused ticket before attempting a display from a dead instance.
+	reopened, err := l.openDisplay(ctx, app, owner.cookie.Value, man, rt, reportReadinessFailure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.(map[string]any)["instance"] == receipt["instance"] {
+		t.Fatal("Open re-used the stopped browser")
+	}
+	oldConn, _, code := wsDial(t, owner, path, l.Origin())
+	oldConn.Close()
+	if code != 403 {
+		t.Fatalf("closed display ticket returned %d", code)
+	}
+	inventory, err := l.Ops.Inventory(ctx, app, ops.ActUninstall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved := map[string]string{}
+	for _, item := range append(append(inventory.Remove, inventory.Preserve...), inventory.Unresolved...) {
+		if item.Kind == "volume" {
+			preserved[item.Name] = item.Identity
+		}
+	}
+	if preserved[legacy] != legacyState.Identity() || preserved[profile] == "" {
+		t.Fatalf("lifecycle preview lost browser profile identities: %v", preserved)
+	}
+	withLegacyProfile(t, ctx, l, lk, app, ref, legacy, "read")
+	l.endSession(owner.cookie.Value)
+	if len(l.DisplayInstances()) != 0 {
+		t.Fatal("session revocation left a display alive")
+	}
+	t.Log("PASS stale approval refusal, retained legacy profile and browser exit recovery")
+
+}
+
+func withLegacyProfile(t *testing.T, ctx context.Context, l *Lab, lk *BrowserLock, app, ref, volume, action string) {
+	t.Helper()
+	spec := lk.containerSpec(app, ref, volume, "about:blank")
+	spec.Name += "_profile_fixture"
+	spec.Argv = []string{"/usr/bin/python3", "-c", `
+from pathlib import Path
+import sys
+p = Path.home() / "atl-legacy-profile-sentinel"
+if sys.argv[1] == "write":
+    p.write_text("legacy synthetic fixture")
+else:
+    assert p.read_text() == "legacy synthetic fixture"
+`, action}
+	id, err := l.Eng.Create(ctx, spec, filepath.Join(t.TempDir(), "profile.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Eng.Remove(context.Background(), id)
+	if err := l.Eng.Start(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	for range 30 {
+		state, err := l.Eng.ContainerState(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state.State == "exited" {
+			if state.ExitCode != 0 {
+				logs, _ := l.Eng.Logs(ctx, id, 12)
+				t.Fatalf("legacy profile fixture returned %d: %s", state.ExitCode, logs)
+			}
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("legacy profile fixture did not exit")
+}
+
+func checkNativeFramebuffer(t *testing.T, owner *client, path string) {
+	t.Helper()
+	conn, br, code := wsDial(t, owner, path, owner.l.Origin())
+	defer conn.Close()
+	if code != 101 {
+		t.Fatalf("display upgrade returned %d", code)
+	}
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	var buffered []byte
+	read := func(n int) []byte {
+		for len(buffered) < n {
+			op, data, err := wsRecv(br)
+			if err != nil || op != opBinary {
+				t.Fatalf("reading RFB response: websocket opcode=%d error=%v", op, err)
+			}
+			buffered = append(buffered, data...)
+		}
+		data := buffered[:n]
+		buffered = buffered[n:]
+		return data
+	}
+	if greeting := string(read(12)); greeting != "RFB 003.008\n" {
+		t.Fatalf("unexpected RFB greeting %q", greeting)
+	}
+	wsSend(conn, []byte("RFB 003.008\n"))
+	if !slices.Contains(read(int(read(1)[0])), byte(1)) {
+		t.Fatal("loopback VNC did not offer RFB security type None")
+	}
+	wsSend(conn, []byte{1})
+	if binary.BigEndian.Uint32(read(4)) != 0 {
+		t.Fatal("RFB negotiation failed")
+	}
+	wsSend(conn, []byte{1})
+	init := read(24)
+	nameLen := binary.BigEndian.Uint32(init[20:24])
+	if nameLen > 4096 {
+		t.Fatal("RFB desktop name is too large")
+	}
+	_ = read(int(nameLen))
+	// Request a 1×1 non-incremental update. The default raw encoding returns a pixel.
+	wsSend(conn, []byte{3, 0, 0, 0, 0, 0, 0, 1, 0, 1})
+	update := read(4)
+	if update[0] != 0 || binary.BigEndian.Uint16(update[2:4]) == 0 {
+		t.Fatalf("expected a framebuffer update, received % x", update)
+	}
+	rect := read(12)
+	if binary.BigEndian.Uint32(rect[8:12]) != 0 || init[4] == 0 || init[4] > 32 || init[4]%8 != 0 {
+		t.Fatalf("expected a raw framebuffer rectangle, received % x", rect)
+	}
+	_ = read(int(init[4] / 8))
+	t.Log("PASS authenticated RFB greeting and framebuffer update")
 }
 
 func assertNativePrivateInstaller(t *testing.T, ctx context.Context, l *Lab, c *engine.Container) {

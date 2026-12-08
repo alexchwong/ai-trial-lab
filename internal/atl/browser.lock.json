@@ -1,17 +1,23 @@
 {
   "schema": "atl.browser-lock/1",
   "qualified": false,
-  "note": "Unqualified display browser lock (amendment §4). The repository, environment and argv follow the image's public documentation but were not executed under ATL's hardened container profile. Live qualification must pin the digest per platform, confirm that the browser starts with no added capabilities, a read-only root and a private profile volume, confirm the VNC backend and bridge argv, and set qualified=true. Until then setup resolves the tag, shows size, source and permissions to the owner and records the lock as unqualified.",
+  "note": "Unqualified display browser lock. The native preflight identified a viable isolated Firefox, Xvfb and VNC launch without starting Selenium. Owner acknowledgement and full Phase 1 acceptance remain required.",
   "image": {
-    "repository": "docker.io/jlesage/firefox",
+    "repository": "docker.io/selenium/standalone-firefox",
     "tag": "latest",
-    "digests": {"linux/amd64": null, "linux/arm64": null}
+    "digests": {
+      "linux/amd64": "sha256:530acc9708d80cd2066ea3fc8db595e7fae33d202925af037c7c4fa66acdad05",
+      "linux/arm64": "sha256:01b2918872cf225a49d180b01d944133b17913da8dd9a9f91531b3d2cbc02c3b"
+    }
   },
-  "source": "https://github.com/jlesage/docker-firefox",
+  "source": "https://github.com/SeleniumHQ/docker-selenium",
   "permissions": "No added capabilities, no-new-privileges, read-only root with tmpfs /tmp, attached only to the opened app's internal network, one app-exclusive private profile volume, no host folders, no published ports, no credentials, no supervisor access. The display reaches ATL only as a byte stream through the engine.",
-  "env": {"FF_OPEN_URL": "{url}", "KEEP_APP_RUNNING": "1", "VNC_LISTENING_PORT": "5900", "WEB_LISTENING_PORT": "-1"},
-  "profile_target": "/config",
-  "ready_argv": ["nc", "-z", "127.0.0.1", "5900"],
-  "bridge_argv": ["nc", "127.0.0.1", "5900"],
-  "memory_bytes": 1610612736
+  "env": {
+    "HOME": "/home/seluser",
+    "ATL_BROWSER_URL": "{url}"
+  },
+  "profile_target": "/home/seluser",
+  "memory_bytes": 1610612736,
+  "profile_format": "selenium_firefox_1",
+  "startup": "selenium_firefox"
 }

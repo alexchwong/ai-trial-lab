@@ -21,7 +21,19 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
 
-const browserRef = "docker.io/example/browser@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+func testBrowserRef(t *testing.T, l *Lab) string {
+	t.Helper()
+	lk, err := loadBrowserLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.probe.Arch = "amd64"
+	if ref := lk.pinnedRef(l.Probe().Arch); ref != "" {
+		return ref
+	}
+	t.Fatal("test architecture has no browser pin")
+	return ""
+}
 
 // privateWebApp records a ready private web app with an observed runtime.
 func privateWebApp(t *testing.T, c *client) (string, *testutil.FakeEngine) {
@@ -121,6 +133,7 @@ func TestPrivateOpenRefusesWithoutDisplayAndNoFallback(t *testing.T) {
 func TestPrivateDisplayStreamBoundToSession(t *testing.T) {
 	c := newClient(t)
 	app, fe := privateWebApp(t, c)
+	browserRef := testBrowserRef(t, c.l)
 	fe.Images[browserRef] = "sha256:browser"
 	c.l.S.SetSetting("display.image", browserRef, -1)
 	c.l.Ops.BrowserImage = browserRef

@@ -31,6 +31,7 @@ import (
 type apiError struct {
 	Code        string `json:"code"`
 	Reason      string `json:"reason"`
+	ReasonCode  string `json:"reason_code,omitempty"`
 	Retryable   bool   `json:"retryable"`
 	OperationID string `json:"operation_id,omitempty"`
 	// ActivityID identifies the existing in-progress action a conflict

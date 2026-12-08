@@ -6,6 +6,9 @@ on:
     paths:
       - '.github/workflows/browser-preflight.yml'
       - 'internal/atl/browser_preflight_test.go'
+      - 'internal/atl/browser.lock.json'
+      - 'internal/atl/browser_listeners_native_test.go'
+      - 'internal/atl/display_firefox.go'
 
 permissions:
   contents: read

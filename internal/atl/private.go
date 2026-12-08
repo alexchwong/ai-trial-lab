@@ -2,6 +2,7 @@ package atl
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -47,9 +48,11 @@ type BrowserLock struct {
 	Source        string            `json:"source"`
 	Permissions   string            `json:"permissions"`
 	Env           map[string]string `json:"env"`
+	Startup       string            `json:"startup,omitempty"`
+	ProfileFormat string            `json:"profile_format,omitempty"`
 	ProfileTarget string            `json:"profile_target"`
-	ReadyArgv     []string          `json:"ready_argv"`
-	BridgeArgv    []string          `json:"bridge_argv"`
+	ReadyArgv     []string          `json:"-"`
+	BridgeArgv    []string          `json:"-"`
 	MemoryBytes   int64             `json:"memory_bytes"`
 }
 
@@ -60,8 +63,15 @@ func loadBrowserLock() (*BrowserLock, error) {
 	if err := dec.Decode(&lk); err != nil {
 		return nil, err
 	}
-	if lk.Schema != "atl.browser-lock/1" || lk.Image.Repository == "" || len(lk.BridgeArgv) == 0 || lk.ProfileTarget == "" {
+	if lk.Schema != "atl.browser-lock/1" || lk.Image.Repository == "" || lk.ProfileTarget == "" || lk.ProfileFormat == "" {
 		return nil, errors.New("invalid browser lock")
+	}
+	switch lk.Startup {
+	case "selenium_firefox":
+		lk.ReadyArgv = []string{"/bin/sh", "-c", seleniumReady}
+		lk.BridgeArgv = []string{"/usr/bin/python3", "-u", "-c", seleniumRelay}
+	default:
+		return nil, errors.New("unsupported browser startup")
 	}
 	return &lk, nil
 }
@@ -72,12 +82,14 @@ type display struct {
 	AppID     string
 	Session   string
 	Container string
+	boundary  engine.Expect
 	ticket    string
 	ticketExp time.Time
 	conns     map[*wsConn]context.CancelFunc
 }
 
 type displays struct {
+	open sync.Mutex
 	mu   sync.Mutex
 	byID map[string]*display
 }
@@ -90,7 +102,19 @@ type DisplayPlan struct {
 	Source        string `json:"source"`
 	Permissions   string `json:"permissions"`
 	LockQualified bool   `json:"lock_qualified"`
+	LockSHA256    string `json:"lock_sha256"`
 	LockNote      string `json:"lock_note"`
+}
+
+func browserLockHash() string {
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(browserLockJSON))
+}
+
+func (lk *BrowserLock) pinnedRef(arch string) string {
+	if digest := lk.Image.Digests["linux/"+arch]; digest != nil && *digest != "" {
+		return lk.Image.Repository + "@" + *digest
+	}
+	return ""
 }
 
 // DisplayStatus reports whether the display browser is installed.
@@ -99,6 +123,10 @@ func (l *Lab) DisplayStatus(ctx context.Context) map[string]any {
 	out := map[string]any{"image": img, "installed": false}
 	if lk, err := loadBrowserLock(); err == nil {
 		out["lock_qualified"], out["source"], out["permissions"] = lk.Qualified, lk.Source, lk.Permissions
+		if want := lk.pinnedRef(l.Probe().Arch); img != "" && want != img {
+			out["reason_code"] = "replacement_required"
+			return out
+		}
 	}
 	if img != "" {
 		if _, _, err := l.Eng.ImageInfo(ctx, img); err == nil {
@@ -115,13 +143,16 @@ func (l *Lab) PlanDisplay(ctx context.Context) (*DisplayPlan, error) {
 		return nil, err
 	}
 	arch := l.Probe().Arch
+	if lk.pinnedRef(arch) == "" {
+		return nil, &apiError{Code: "display_unavailable", Reason: "this engine architecture has no pinned display browser", HTTP: 409}
+	}
 	// Docker Hub accepts docker.io in image names, while its Distribution API
 	// is served at registry-1.docker.io. The parser uses that host for short names.
 	ref, err := registry.Parse(strings.TrimPrefix(lk.Image.Repository, "docker.io/") + ":" + lk.Image.Tag)
 	if err != nil {
 		return nil, err
 	}
-	p := &DisplayPlan{Reference: lk.Image.Repository, Source: lk.Source, Permissions: lk.Permissions, LockQualified: lk.Qualified, LockNote: lk.Note}
+	p := &DisplayPlan{Reference: lk.Image.Repository, Source: lk.Source, Permissions: lk.Permissions, LockQualified: lk.Qualified, LockNote: lk.Note, LockSHA256: browserLockHash()}
 	if d := lk.Image.Digests["linux/"+arch]; d != nil && *d != "" {
 		p.Digest, ref.Digest = *d, *d
 	}
@@ -148,6 +179,14 @@ func (l *Lab) ApproveDisplay(ctx context.Context, digest string, acknowledgeUnqu
 	var p DisplayPlan
 	if v == "" || json.Unmarshal([]byte(v), &p) != nil || p.Digest != digest {
 		return nil, &apiError{Code: "digest_mismatch", Reason: "approve the digest shown in the current display plan", HTTP: 409}
+	}
+	lk, err := loadBrowserLock()
+	if err != nil {
+		return nil, err
+	}
+	if want := lk.pinnedRef(l.Probe().Arch); want == "" ||
+		want != p.Reference+"@"+p.Digest || p.LockSHA256 != browserLockHash() || p.LockQualified != lk.Qualified {
+		return nil, &apiError{Code: "digest_mismatch", Reason: "prepare a fresh display plan for this browser lock", HTTP: 409}
 	}
 	if !p.LockQualified && !acknowledgeUnqualified {
 		return nil, &apiError{Code: "lock_unqualified", Reason: "the display browser lock is unqualified; acknowledge it explicitly to continue", HTTP: 409}
@@ -204,7 +243,7 @@ func (lk *BrowserLock) containerSpec(appID, img, vol, origin string) *engine.Spe
 	for k, v := range lk.Env {
 		env[k] = strings.ReplaceAll(v, "{url}", origin)
 	}
-	return &engine.Spec{Name: sandbox.ContainerName(appID, "display"), Image: img, Env: env, Network: sandbox.AppNetwork(appID),
+	return &engine.Spec{Name: sandbox.ContainerName(appID, "display"), Image: img, Env: env, User: "1200:1201", Argv: []string{"/bin/sh", "-c", seleniumBrowserCommand}, Network: sandbox.AppNetwork(appID),
 		Volumes: []engine.VolumeMount{{Name: vol, Target: lk.ProfileTarget}}, MemoryBytes: lk.MemoryBytes, PidsLimit: 1024, TmpfsBytes: 512 << 20,
 		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "display"}}
 }
@@ -220,7 +259,11 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 	if img == "" || !strings.Contains(img, "@sha256:") {
 		return nil, &apiError{Code: "display_unavailable", Reason: "the isolated display browser is not installed: set it up in Settings (its digest, size, source and permissions are shown first). The app is not published as a fallback.", HTTP: 409}
 	}
-	if _, _, err := l.Eng.ImageInfo(ctx, img); err != nil {
+	if want := lk.pinnedRef(l.Probe().Arch); img != want {
+		return nil, &apiError{Code: "display_unavailable", ReasonCode: "replacement_required", Reason: "the installed display browser has been superseded; approve the replacement in Settings. Any previous profile is retained and may require a fresh profile.", HTTP: 409}
+	}
+	imageID, _, err := l.Eng.ImageInfo(ctx, img)
+	if err != nil {
 		return nil, &apiError{Code: "display_unavailable", Reason: "the pinned display browser image is missing locally; set it up again in Settings", HTTP: 409}
 	}
 	port := 0
@@ -233,28 +276,46 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 		return nil, &apiError{Code: "launch_unverified", Reason: "the verified web port is not in the runtime record", HTTP: 409}
 	}
 	origin := fmt.Sprintf("http://%s:%d%s", resources.UniqueAlias(appID, rt.ServiceID), port, deref(man.Launch.Target))
-	l.dmu().Lock()
+	mu := l.dmu()
+	l.disp.open.Lock()
+	defer l.disp.open.Unlock()
+	if !l.sessionValid(sessionID) {
+		return nil, &apiError{Code: "display_refused", Reason: "sign in before opening a private display", HTTP: 403}
+	}
+	mu.Lock()
+	var existing *display
 	for _, d := range l.disp.byID {
 		if d.AppID == appID && d.Session == sessionID {
-			d.ticket, d.ticketExp = randomHex(24), time.Now().Add(2*time.Minute)
-			out := map[string]any{"kind": "display", "instance": d.ID, "ticket": d.ticket, "page": "/display.html"}
-			l.dmu().Unlock()
-			return out, nil
+			existing = d
+			break
 		}
 	}
-	l.dmu().Unlock()
+	mu.Unlock()
+	if existing != nil && existing.boundary.ImageID == imageID && l.displayRunning(ctx, existing) {
+		mu.Lock()
+		if l.disp.byID[existing.ID] == existing {
+			existing.ticket, existing.ticketExp = randomHex(24), time.Now().Add(2*time.Minute)
+			out := displayResponse(existing)
+			mu.Unlock()
+			return out, nil
+		}
+		mu.Unlock()
+	}
+	if err := l.closeDisplays(ctx, func(d *display) bool { return d.AppID == appID }); err != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the previous display could not be stopped", HTTP: 502}
+	}
 	name := sandbox.ContainerName(appID, "display")
-	_ = l.Eng.Remove(ctx, name)
-	vol := "atl_" + appID + "_browser"
-	lbl := map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "state", engine.LabelCreated: store.NewID("vol")}
-	if err := l.Eng.EnsureVolume(ctx, vol, lbl); err != nil {
-		return nil, err
+	if prev, err := l.Eng.ContainerState(ctx, name); err == nil {
+		if !ownsDisplay(prev, appID) || l.Eng.Remove(ctx, prev.ID) != nil {
+			return nil, &apiError{Code: "display_unavailable", Reason: "the previous display could not be safely removed", HTTP: 502}
+		}
+	} else if !errors.Is(err, engine.ErrNotFound) {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the previous display could not be inspected", HTTP: 502}
 	}
-	obs, err := l.Eng.InspectVolume(ctx, vol)
-	if err != nil || obs.Labels[engine.LabelApp] != appID {
-		return nil, &apiError{Code: "display_unavailable", Reason: "the browser profile volume is not this app's", HTTP: 409}
+	vol, err := l.ensureDisplayProfile(ctx, appID, lk.ProfileFormat)
+	if err != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the browser profile could not be verified and recorded", HTTP: 409}
 	}
-	_ = l.S.SetSetting("display.volume:"+appID, vol+"|"+obs.Identity(), -1)
 	spec := lk.containerSpec(appID, img, vol, origin)
 	id, err := l.Eng.Create(ctx, spec, l.Paths.Run+"/display-"+appID+".env")
 	if err != nil {
@@ -264,37 +325,124 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 		_ = l.Eng.Remove(context.Background(), id)
 		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not start: " + err.Error(), HTTP: 502}
 	}
-	// Launch verification: isolation observed, then the VNC backend ready.
-	c, err := l.Eng.ContainerState(ctx, id)
-	if err != nil || len(c.Networks) != 1 || c.Networks[0] != sandbox.AppNetwork(appID) || len(c.Ports) != 0 || c.Privileged || len(c.CapAdd) > 0 {
-		_ = l.Eng.Remove(context.Background(), id)
-		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser's isolation could not be verified", HTTP: 502}
-	}
-	ready := false
+	boundary := engine.Expect{ImageID: imageID, Networks: []string{spec.Network}, Volumes: spec.Volumes}
+	reason := "the display browser's VNC backend did not become ready (launch verification failed)"
 	var probeOutput []byte
 	var probeCode int
 	var probeErr error
-	for i := 0; i < 30 && !ready; i++ {
-		probeOutput, probeCode, probeErr = l.Eng.Exec(ctx, id, lk.ReadyArgv, nil)
-		ready = probeErr == nil && probeCode == 0
-		if !ready {
-			time.Sleep(time.Second)
+	ready := false
+	for range 30 {
+		c, err := l.Eng.ContainerState(ctx, id)
+		if err != nil || !ownsDisplay(c, appID) || len(engine.Verify(*c, boundary)) != 0 {
+			reason = "the display browser's isolation could not be verified"
+			break
 		}
+		if !c.Running {
+			reason = fmt.Sprintf("the display browser exited before VNC was ready (exit %d)", c.ExitCode)
+			break
+		}
+		probeOutput, probeCode, probeErr = l.Eng.Exec(ctx, id, lk.ReadyArgv, nil)
+		if probeErr == nil && probeCode == 0 {
+			ready = true
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+	if ready && !l.sessionValid(sessionID) {
+		ready = false
+		reason = "the owner session ended during display startup"
 	}
 	if !ready {
 		if onReadinessFailure != nil {
 			onReadinessFailure(id, probeOutput, probeCode, probeErr)
 		}
+		l.S.Audit("supervisor", "app.display_start_failed", appID, map[string]any{"reason": reason, "probe_exit": probeCode})
 		_ = l.Eng.Remove(context.Background(), id)
-		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser's VNC backend did not become ready (launch verification failed)", HTTP: 502}
+		return nil, &apiError{Code: "display_unavailable", Reason: reason, HTTP: 502}
 	}
-	d := &display{ID: randomHex(12), AppID: appID, Session: sessionID, Container: id, ticket: randomHex(24), ticketExp: time.Now().Add(2 * time.Minute),
+	d := &display{ID: randomHex(12), AppID: appID, Session: sessionID, Container: id, boundary: boundary, ticket: randomHex(24), ticketExp: time.Now().Add(2 * time.Minute),
 		conns: map[*wsConn]context.CancelFunc{}}
 	l.dmu().Lock()
 	l.disp.byID[d.ID] = d
 	l.dmu().Unlock()
 	l.S.Audit("owner", "app.display_open", appID, map[string]any{"instance": d.ID})
-	return map[string]any{"kind": "display", "instance": d.ID, "ticket": d.ticket, "page": "/display.html"}, nil
+	return displayResponse(d), nil
+}
+
+// Versioned profiles have a separate inventory key so the legacy record remains
+// readable and purge can account for both volumes.
+func (l *Lab) ensureDisplayProfile(ctx context.Context, appID, format string) (string, error) {
+	vol := "atl_" + appID + "_browser"
+	labels := map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "state", engine.LabelCreated: store.NewID("vol")}
+
+	vol += "_" + format
+	const formatLabel = "atl.browser-profile-format"
+	labels[formatLabel] = format
+	key := "display.profiles:" + appID
+	raw, version, err := l.S.GetSetting(key)
+	if err != nil {
+		return "", err
+	}
+	var profiles []engine.VolumeMount
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &profiles); err != nil {
+			return "", err
+		}
+	}
+	index := len(profiles)
+	for i, profile := range profiles {
+		if profile.Name == vol {
+			index = i
+			break
+		}
+	}
+	_, inspectErr := l.Eng.InspectVolume(ctx, vol)
+	if inspectErr != nil && !errors.Is(inspectErr, engine.ErrNotFound) {
+		return "", inspectErr
+	}
+	if errors.Is(inspectErr, engine.ErrNotFound) {
+		if err := l.Eng.EnsureVolume(ctx, vol, labels); err != nil {
+			return "", err
+		}
+	}
+	obs, err := l.Eng.InspectVolume(ctx, vol)
+	if err != nil || obs.Labels[engine.LabelManaged] != "true" || obs.Labels[engine.LabelApp] != appID ||
+		obs.Labels[engine.LabelRole] != "state" || obs.Labels[formatLabel] != format || obs.Labels[engine.LabelCreated] == "" {
+		return "", errors.New("versioned browser profile ownership mismatch")
+	}
+	if index < len(profiles) && inspectErr == nil {
+		if profiles[index].Identity != obs.Identity() {
+			return "", errors.New("browser profile generation mismatch")
+		}
+		return vol, nil
+	}
+	mount := engine.VolumeMount{Name: vol, Identity: obs.Identity()}
+	if index == len(profiles) {
+		profiles = append(profiles, mount)
+	} else {
+		profiles[index] = mount
+	}
+	record, err := json.Marshal(profiles)
+	if err != nil {
+		return "", err
+	}
+	return vol, l.S.SetSetting(key, string(record), version)
+}
+
+func displayResponse(d *display) map[string]any {
+	return map[string]any{"kind": "display", "instance": d.ID, "ticket": d.ticket, "page": "/display.html"}
+}
+
+func ownsDisplay(c *engine.Container, appID string) bool {
+	return c != nil && c.Labels[engine.LabelManaged] == "true" && c.Labels[engine.LabelApp] == appID && c.Labels[engine.LabelRole] == "display"
+}
+
+func (l *Lab) displayRunning(ctx context.Context, d *display) bool {
+	c, err := l.Eng.ContainerState(ctx, d.Container)
+	return err == nil && ownsDisplay(c, d.AppID) && c.Running && len(engine.Verify(*c, d.boundary)) == 0
 }
 
 func (l *Lab) dmu() *sync.Mutex {
@@ -330,6 +478,11 @@ func (l *Lab) serveDisplay(w http.ResponseWriter, r *http.Request) {
 	if _, err := l.Ops.PrivateEligible(r.Context(), d.AppID); err != nil {
 		l.CloseDisplays(d.AppID)
 		fail(w, err)
+		return
+	}
+	if !l.displayRunning(r.Context(), d) {
+		_ = l.closeDisplays(r.Context(), func(other *display) bool { return other == d })
+		writeAPIErr(w, &apiError{Code: "display_unavailable", Reason: "the isolated display stopped; open the app again", HTTP: 409})
 		return
 	}
 	lk, err := loadBrowserLock()
@@ -464,6 +617,10 @@ func (l *Lab) sweepDisplays(ctx context.Context) {
 	for _, d := range ds {
 		if !l.sessionValid(d.Session) {
 			l.closeSessionDisplays(d.Session)
+			continue
+		}
+		if !l.displayRunning(ctx, d) {
+			_ = l.closeDisplays(ctx, func(other *display) bool { return other == d })
 			continue
 		}
 		if _, err := l.Ops.PrivateEligible(ctx, d.AppID); err != nil {

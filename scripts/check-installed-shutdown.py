@@ -380,6 +380,27 @@ def assert_no_credentials(content, known, source):
     assert not any(value in content for value in known), f"{source} contains a runtime credential"
 
 
+def approve_packaged_display(url, headers, source_sha):
+    def post(endpoint, payload, timeout):
+        code, _, body = request(url, "POST", "/api/v1/display/" + endpoint, headers,
+                                json.dumps(payload).encode(), timeout=timeout)
+        result = json.loads(body)
+        assert code == 200, f"display/{endpoint}: HTTP {code}: {result}"
+        return result
+
+    plan = post("plan", {}, 45)
+    digest = plan["digest"]
+    assert plan["lock_qualified"] is False
+    expect_reject(url, headers, "/display/approve", {"digest": "sha256:" + "1" * 64}, "digest_mismatch")
+    expect_reject(url, headers, "/display/approve", {"digest": digest}, "lock_unqualified")
+    status = post("approve", {"digest": digest, "acknowledge_unqualified": True}, 180)
+    ref = plan["reference"] + "@" + digest
+    assert status["installed"] is True and status["image"] == ref
+    print(json.dumps({"source_sha": source_sha, "browser_artifact": ref, "lock_sha256": plan["lock_sha256"]}),
+          flush=True)
+    return {"ATL_PACKAGED_BROWSER_REF": ref, "ATL_PACKAGED_BROWSER_LOCK": plan["lock_sha256"]}
+
+
 def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=False, private_search_boundary=False):
     infrastructure = openclaw_lock is not None
     foreign_volume = None
@@ -406,11 +427,12 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=Fals
             if infrastructure and not resume:
                 openclaw_bootstrap(url, headers, env, openclaw_lock)
                 if private_search_boundary:
+                    browser = approve_packaged_display(url, headers, env["ATL_EXPECT_SHA"])
                     subprocess.run(
                         ["go", "test", "-tags", "nativesearch", "-count=1", "-timeout", "7m",
                          "-run", "^TestNativePrivateSearchBoundary$", "-v", "./internal/atl"],
                         cwd=Path(__file__).resolve().parent.parent,
-                        env={**env, "ATL_NATIVE_PRIVATE_SEARCH": "1",
+                        env={**env, **browser, "ATL_NATIVE_PRIVATE_SEARCH": "1",
                              "GITHUB_ACTIONS": os.environ.get("GITHUB_ACTIONS", "")},
                         check=True, timeout=540,
                     )

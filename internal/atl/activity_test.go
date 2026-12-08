@@ -83,8 +83,8 @@ func (c *client) second() *client {
 func TestDisplayPullProgressConflictAndReadBack(t *testing.T) {
 	fe := testutil.NewFakeEngine()
 	c := newClientWith(t, Options{Engine: fe})
-	digest := "sha256:" + strings.Repeat("4", 64)
-	plan, _ := json.Marshal(DisplayPlan{Reference: "ghcr.io/example/browser", Digest: digest, LockQualified: true})
+	ref, digest, _ := strings.Cut(testBrowserRef(t, c.l), "@")
+	plan, _ := json.Marshal(DisplayPlan{Reference: ref, Digest: digest, LockSHA256: browserLockHash()})
 	c.l.S.SetSetting("display.plan", string(plan), -1)
 	release := make(chan struct{})
 	var rel sync.Once
@@ -96,13 +96,15 @@ func TestDisplayPullProgressConflictAndReadBack(t *testing.T) {
 	}
 	done := make(chan int, 1)
 	var st map[string]any
-	go func() { done <- c.do("POST", "/api/v1/display/approve", map[string]any{"digest": digest}, nil, &st) }()
+	go func() {
+		done <- c.do("POST", "/api/v1/display/approve", map[string]any{"digest": digest, "acknowledge_unqualified": true}, nil, &st)
+	}()
 	a := c.waitActivity("display_download", func(a *Activity) bool { return a.Stage == "downloading the approved display browser image" })
 	if a.State != "running" || a.FinishedAt != nil || a.Page != "settings" {
 		t.Fatalf("running summary: %+v", a)
 	}
 	var e apiError
-	if code := c.do("POST", "/api/v1/display/approve", map[string]any{"digest": digest}, nil, &e); code != 409 || e.Code != "activity_conflict" || e.ActivityID != a.ID {
+	if code := c.do("POST", "/api/v1/display/approve", map[string]any{"digest": digest, "acknowledge_unqualified": true}, nil, &e); code != 409 || e.Code != "activity_conflict" || e.ActivityID != a.ID {
 		t.Fatalf("competing approve: %d %+v", code, e)
 	}
 	if code := c.do("POST", "/api/v1/display/plan", nil, nil, &e); code != 409 || e.Code != "activity_conflict" {
@@ -110,7 +112,7 @@ func TestDisplayPullProgressConflictAndReadBack(t *testing.T) {
 	}
 	other := c.second()
 	var oe apiError
-	if code := other.do("POST", "/api/v1/display/approve", map[string]any{"digest": digest}, nil, &oe); code != 409 || oe.ActivityID != "" {
+	if code := other.do("POST", "/api/v1/display/approve", map[string]any{"digest": digest, "acknowledge_unqualified": true}, nil, &oe); code != 409 || oe.ActivityID != "" {
 		t.Fatalf("other session must be refused without the activity identity: %d %+v", code, e)
 	}
 	if b := other.findActivity("display_download"); b != nil {
@@ -137,12 +139,12 @@ func TestDisplayPullProgressConflictAndReadBack(t *testing.T) {
 func TestDisplayPullFailureSettles(t *testing.T) {
 	fe := testutil.NewFakeEngine()
 	c := newClientWith(t, Options{Engine: fe})
-	digest := "sha256:" + strings.Repeat("5", 64)
-	plan, _ := json.Marshal(DisplayPlan{Reference: "ghcr.io/example/browser", Digest: digest, LockQualified: true})
+	ref, digest, _ := strings.Cut(testBrowserRef(t, c.l), "@")
+	plan, _ := json.Marshal(DisplayPlan{Reference: ref, Digest: digest, LockSHA256: browserLockHash()})
 	c.l.S.SetSetting("display.plan", string(plan), -1)
 	fe.FailPull = true
 	var e apiError
-	if code := c.do("POST", "/api/v1/display/approve", map[string]any{"digest": digest}, nil, &e); code == 200 {
+	if code := c.do("POST", "/api/v1/display/approve", map[string]any{"digest": digest, "acknowledge_unqualified": true}, nil, &e); code == 200 {
 		t.Fatal("failed pull reported success")
 	}
 	a := c.findActivity("display_download")
@@ -155,7 +157,7 @@ func TestDisplayPullFailureSettles(t *testing.T) {
 		t.Fatal("installed after a failed pull")
 	}
 	fe.FailPull = false
-	if code := c.do("POST", "/api/v1/display/approve", map[string]any{"digest": digest}, nil, &e); code != 200 {
+	if code := c.do("POST", "/api/v1/display/approve", map[string]any{"digest": digest, "acknowledge_unqualified": true}, nil, &e); code != 200 {
 		t.Fatalf("lock not released after failure: %d %+v", code, e)
 	}
 }

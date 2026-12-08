@@ -402,8 +402,12 @@ func proxyProbe(args []string) error {
 func fakeApp(args []string) error {
 	fs := flag.NewFlagSet("fake-app", flag.ExitOnError)
 	listen := fs.String("listen", ":8080", "")
+	logRequests := fs.Bool("log-requests", false, "log synthetic fixture requests")
 	_ = fs.Parse(args)
 	return http.ListenAndServe(*listen, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if *logRequests {
+			fmt.Printf("%s %s %s\n", r.Method, r.RemoteAddr, r.URL.Path)
+		}
 		h, _ := os.Hostname()
 		fmt.Fprintf(w, "Hostname: %s\nPath: %s\n", h, r.URL.Path)
 	}))
