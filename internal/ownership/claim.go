@@ -30,6 +30,7 @@ type sidecar struct {
 	RootDigest     string `json:"root_digest"`
 	EngineID       string `json:"engine_id"`
 	SnapshotDigest string `json:"snapshot_sha256,omitempty"`
+	PreviewDigest  string `json:"migration_preview_sha256,omitempty"`
 }
 
 type binding struct {
@@ -209,7 +210,8 @@ func readIdentity(root, metadata, intendedEngine string) (sidecar, error) {
 	d := json.NewDecoder(f)
 	d.DisallowUnknownFields()
 	if d.Decode(&record) != nil || !errors.Is(d.Decode(new(any)), io.EOF) ||
-		record.Schema != 3 || !labUUID.MatchString(record.LabID) || !secretToken.MatchString(record.Token) {
+		record.Schema != 3 || !labUUID.MatchString(record.LabID) || !secretToken.MatchString(record.Token) ||
+		record.PreviewDigest != "" && !migrationDigestPattern.MatchString(record.PreviewDigest) {
 		return sidecar{}, errors.New("lab identity sidecar is invalid")
 	}
 	if record.RootDigest != digest([]byte(root)) || record.EngineID == "" || intendedEngine != "" && record.EngineID != intendedEngine {

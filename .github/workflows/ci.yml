@@ -44,6 +44,22 @@ jobs:
       - name: Real-Docker sandbox suite (no registry, no model)
         run: scripts/with-ci-test-engine.sh go test -tags integration -count=1 ./integration -v
 
+  lifecycle-writer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev
+      - name: Verify real shared-volume and bind writer interruption
+        run: scripts/with-ci-test-engine.sh go test -tags integration -count=1 ./internal/ops -run '^TestNativeUpdateWriterExclusion$' -v
+
   openclaw-install:
     strategy:
       fail-fast: false

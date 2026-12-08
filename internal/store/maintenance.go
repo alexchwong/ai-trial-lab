@@ -73,11 +73,11 @@ func maintenanceRow(row sqlite.Row) Maintenance {
 
 func (s *Store) CreateMaintenancePreview(action, parent string, inventoryRevision int64, inventory []byte) (Maintenance, error) {
 	switch action {
-	case "cleanup_unused", "cleanup_legacy_cache", "reconnect_lab", "start_new_lab", "remove_lab", "force_stop":
+	case "cleanup_unused", "cleanup_legacy_cache", "reconnect_lab", "start_new_lab", "remove_lab", "retry_retirement", "force_stop":
 	default:
 		return Maintenance{}, ErrMaintenancePreview
 	}
-	if !json.Valid(inventory) || inventoryRevision < 0 || action == "force_stop" && parent == "" {
+	if !json.Valid(inventory) || inventoryRevision < 0 || (action == "force_stop" || action == "retry_retirement") && parent == "" {
 		return Maintenance{}, ErrMaintenancePreview
 	}
 	evidence, err := json.Marshal(struct {
@@ -221,8 +221,14 @@ func reserveMaintenance(tx *sqlite.Tx, m Maintenance) error {
 		rows[0].Str("state") != MaintenanceAttention {
 		return ErrMaintenanceBusy
 	}
-	if (m.Action == "force_stop" && rows[0].Str("action") != "stop_all") ||
-		(m.Action != "force_stop" && m.Action != rows[0].Str("action")) {
+	parentAction := m.Action
+	switch m.Action {
+	case "force_stop":
+		parentAction = "stop_all"
+	case "retry_retirement":
+		parentAction = "remove_lab"
+	}
+	if parentAction != rows[0].Str("action") {
 		return ErrMaintenancePreview
 	}
 	return nil

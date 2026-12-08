@@ -115,8 +115,26 @@ func TestMigrationApprovalBindsExactPackageEngineRootAndSnapshot(t *testing.T) {
 	if err := ConfirmMigration(ctx, e, path, candidate, "wrong"); !errors.Is(err, ErrMigrationApproval) {
 		t.Fatalf("wrong challenge was approved: %v", err)
 	}
+	prepared, err := newIdentity(root, path, runner.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedPreview, err := json.Marshal(preview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared.PreviewDigest = digest(encodedPreview)
+	if err := publishPrivateRecord(root, identityFile, prepared, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenApprovedMigration(ctx, e, path, candidate); err == nil {
+		t.Fatal("interrupted approval allowed migration before the durable receipt")
+	}
 	if err := ConfirmMigration(ctx, e, path, candidate, preview.Challenge); err != nil {
 		t.Fatal(err)
+	}
+	if observed, err := readIdentity(root, path, runner.id); err != nil || observed != prepared {
+		t.Fatal("resuming interrupted approval changed the prepared identity")
 	}
 	if err := ConfirmMigration(ctx, e, path, candidate, preview.Challenge); !errors.Is(err, ErrMigrationApproval) {
 		t.Fatalf("challenge replay was approved: %v", err)

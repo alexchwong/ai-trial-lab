@@ -344,7 +344,10 @@ func (l *Lab) Startup(ctx context.Context) []string {
 			if retirement == "retired" && err == nil {
 				return append(notes, "the previous lab is retired; a new claim requires a separate approval")
 			}
-			if active, err := l.S.ActiveMaintenance(); err == nil {
+			if active, readErr := l.S.ActiveMaintenance(); readErr == nil {
+				if err == nil && active.Action == "remove_lab" {
+					_ = l.observeInterruptedLabCleanup(ctx, active)
+				}
 				l.shutdown.mu.Lock()
 				l.shutdown.maintenance = active.ID
 				l.shutdown.mu.Unlock()

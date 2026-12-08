@@ -13,12 +13,13 @@ import (
 )
 
 type labCleanupResult struct {
-	State       string            `json:"state"`
-	Message     string            `json:"message"`
-	Targets     []labCleanupItem  `json:"targets"`
-	HostPaths   map[string]string `json:"host_paths"`
-	DataDeleted bool              `json:"delete_data_requested"`
-	Retired     bool              `json:"retired"`
+	State             string            `json:"state"`
+	Message           string            `json:"message"`
+	Targets           []labCleanupItem  `json:"targets"`
+	HostPaths         map[string]string `json:"host_paths"`
+	DataDeleted       bool              `json:"delete_data_requested"`
+	Retired           bool              `json:"retired"`
+	RetirementPending bool              `json:"retirement_pending,omitempty"`
 }
 
 type labCleanupItem struct {
@@ -165,6 +166,7 @@ func (l *Lab) runLabCleanup(ctx context.Context, admission store.MaintenanceAdmi
 	}
 	if err := ownership.RetireLab(ctx, l.claimEngine(), l.S, admission.ID, seq, body); err != nil {
 		result.State, result.Message, result.Retired = store.MaintenanceAttention, "Lab marker finalisation requires review.", false
+		result.RetirementPending = true
 		return result, errors.Join(err, l.finishLabCleanup(admission.ID, result))
 	}
 	return result, nil

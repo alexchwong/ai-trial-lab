@@ -15,7 +15,7 @@ const maintenancePath = "/api/v1/maintenance/lab"
 
 func knownLabMaintenance(action string) bool {
 	switch action {
-	case "cleanup_unused", ownership.LegacyCacheAction, "remove_lab", "reconnect_lab", "start_new_lab":
+	case "cleanup_unused", ownership.LegacyCacheAction, "remove_lab", ownership.RetirementRetryAction, "reconnect_lab", "start_new_lab":
 		return true
 	}
 	return false
@@ -96,6 +96,12 @@ func (l *Lab) observeMaintenance(w http.ResponseWriter, r *http.Request, cancelR
 		err = ownership.RunLegacyCache(ctx, l.claimEngine(), l.S, m, true)
 	case "remove_lab":
 		err = l.observeInterruptedLabCleanup(ctx, m)
+	case ownership.RetirementRetryAction:
+		var status string
+		status, err = ownership.ObserveLabRetirement(ctx, l.claimEngine(), l.S)
+		if err == nil && status != "retired" {
+			err = store.ErrMaintenanceUnreconciled
+		}
 	case "reconnect_lab":
 		err = ownership.ObserveInterruptedReconnect(ctx, l.claimEngine(), l.S, m)
 	default:
@@ -133,6 +139,7 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		DeleteData bool     `json:"delete_data,omitempty"`
 		LegacyRefs []string `json:"legacy_image_references,omitempty"`
+		Parent     string   `json:"parent,omitempty"`
 	}
 	if err := decode(r, &request); err != nil {
 		fail(w, err)
@@ -141,7 +148,7 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 	s := &l.shutdown
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || s.maintenance != "" {
+	if s.closing || s.labWorker || s.maintenance != "" && (action != ownership.RetirementRetryAction || s.maintenance != request.Parent) {
 		fail(w, maintenanceBusy())
 		return
 	}
@@ -160,6 +167,8 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 		m, err = ownership.PreviewLegacyCache(ctx, l.claimEngine(), l.S, request.LegacyRefs, l.legacyCacheLocks())
 	case "remove_lab":
 		m, _, err = l.previewLabCleanup(ctx, request.DeleteData)
+	case ownership.RetirementRetryAction:
+		m, err = ownership.PreviewRetirementRetry(ctx, l.claimEngine(), l.S, request.Parent)
 	case "reconnect_lab":
 		m, _, err = ownership.PreviewReconnect(ctx, l.claimEngine(), l.S)
 	case "start_new_lab":
@@ -206,7 +215,7 @@ func (l *Lab) confirmMaintenance(w http.ResponseWriter, r *http.Request) {
 	}
 	s := &l.shutdown
 	s.mu.Lock()
-	if s.closing || s.maintenance != "" && s.maintenance != m.ID || s.maintenance == "" && l.quitBusy() {
+	if s.closing || s.maintenance != "" && s.maintenance != m.ID && s.maintenance != m.ParentID || s.maintenance == "" && l.quitBusy() {
 		s.mu.Unlock()
 		fail(w, maintenanceBusy())
 		return
@@ -255,6 +264,8 @@ func (l *Lab) startLabMaintenanceLocked(admitted store.MaintenanceAdmission) {
 			err = ownership.RunLegacyCache(l.ctx, l.claimEngine(), l.S, admitted.Maintenance, false)
 		case "remove_lab":
 			_, err = l.runLabCleanup(l.ctx, admitted)
+		case ownership.RetirementRetryAction:
+			err = ownership.RunRetirementRetry(l.ctx, l.claimEngine(), l.S, admitted)
 		}
 		if err != nil {
 			l.S.Audit("supervisor", "maintenance.interrupted", admitted.ID, nil)
@@ -266,6 +277,9 @@ func (l *Lab) startLabMaintenanceLocked(admitted store.MaintenanceAdmission) {
 		if readErr == nil && (current.State == store.MaintenanceSucceeded || current.State == store.MaintenanceCancelled) {
 			if s.maintenance == admitted.ID {
 				s.maintenance = ""
+				if current.State == store.MaintenanceCancelled && admitted.ParentID != "" {
+					s.maintenance = admitted.ParentID
+				}
 			}
 		}
 	}()

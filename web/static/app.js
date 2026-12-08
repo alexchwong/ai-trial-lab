@@ -2594,7 +2594,8 @@ function labMaintenanceCard() {
     ...(receipt?.targets || receipt?.Targets || (Array.isArray(receipt) ? receipt : [])).map(item =>
       el("p", {}, (item.Locator || item.object_id) + " · " + (item.Outcome || item.outcome) + " " + (item.Reason || item.reason || ""))),
     active ? el("div", { class: "row" }, button("Check recorded effects", () => follow("wait")),
-      button("Cancel remaining work", () => follow("cancel"))) : null, feedback);
+      receipt?.retirement_pending ? button("Review marker removal", () => previewAction("retry_retirement", "Remove the retired lab marker", current.id)) :
+        button("Cancel remaining work", () => follow("cancel"))) : null, feedback);
     if (current.state === "running") {
       setTimeout(async () => {
         if (epoch !== monitorEpoch || !result.isConnected) return;
@@ -2607,7 +2608,8 @@ function labMaintenanceCard() {
     const path = "/maintenance/lab/" + action;
     try {
       const request = action === "remove_lab" ? { delete_data: deleteData.checked }
-        : action === "cleanup_legacy_cache" ? { legacy_image_references: selected } : {};
+        : action === "cleanup_legacy_cache" ? { legacy_image_references: selected }
+          : action === "retry_retirement" ? { parent: selected } : {};
       const draft = await api("POST", path + "/preview", request);
       const p = draft.preview || {};
       const reset = p.Action === "acknowledge_engine_reset";
@@ -2627,7 +2629,8 @@ function labMaintenanceCard() {
         ...(p.Objects || []).map(item => el("li", {}, item.Kind + " · " + item.Locator + " · " + item.State)));
       const d = dialog(label + "?", [
         el("p", {}, summary),
-        (p.ObservedEngine || p.engine) ? el("p", {}, "Selected engine " + (p.ObservedEngine || p.engine)) : null,
+        (p.ObservedEngine || p.Engine || p.engine) ? el("p", {}, "Selected engine " + (p.ObservedEngine || p.Engine || p.engine)) : null,
+        p.MarkerCreated ? el("p", {}, "Marker creation time " + p.MarkerCreated) : null,
         targets.length || p.Objects?.length ? showItems : null,
         p.Images?.length ? el("ul", {}, ...p.Images.map(image => el("li", {}, legacyCacheLabel(image)))) : null,
         ...loss.map(([ref, input]) => el("label", { class: "check" }, input, "I understand that removing " + ref + " may permanently delete the image.")),

@@ -108,26 +108,30 @@ func ConfirmMigration(ctx context.Context, e engine.Engine, path string, build r
 	if actual, err := e.ID(ctx); err != nil || actual != selected {
 		return ErrMigrationApproval
 	}
-	if _, err := os.Lstat(filepath.Join(root, identityFile)); !errors.Is(err, os.ErrNotExist) {
-		return ErrMigrationApproval
-	}
-	identity, err := newIdentity(root, path, selected)
-	if err != nil {
-		return err
-	}
-	if identity.SnapshotDigest != preview.Snapshot.Digest {
-		return ErrMigrationApproval
-	}
 	encoded, err := json.Marshal(preview)
 	if err != nil {
 		return err
 	}
-	if err := publishPrivateRecord(root, migrationApprovalFile, migrationApproval{
-		PreviewDigest: digest(encoded), IdentityDigest: identityDigest(identity), ConfirmedAt: store.Now(),
-	}, false); err != nil {
+	previewDigest := digest(encoded)
+	identity, err := readIdentity(root, path, selected)
+	if errors.Is(err, os.ErrNotExist) {
+		identity, err = newIdentity(root, path, selected)
+		if err == nil {
+			identity.PreviewDigest = previewDigest
+			err = publishPrivateRecord(root, identityFile, identity, false)
+		}
+	}
+	if err != nil {
 		return err
 	}
-	return publishPrivateRecord(root, identityFile, identity, false)
+	// After a crash before the approval receipt, only the exact original
+	// challenge can finish publishing the approval for this private identity.
+	if identity.SnapshotDigest != preview.Snapshot.Digest || identity.PreviewDigest != previewDigest {
+		return ErrMigrationApproval
+	}
+	return publishPrivateRecord(root, migrationApprovalFile, migrationApproval{
+		PreviewDigest: previewDigest, IdentityDigest: identityDigest(identity), ConfirmedAt: store.Now(),
+	}, false)
 }
 
 func (p MigrationPreview) matches(build release.Identity, root, selected string) bool {
@@ -198,7 +202,8 @@ func approvedMigrationEvidence(ctx context.Context, e engine.Engine, path string
 	if err != nil {
 		return preview, sidecar{}, err
 	}
-	if approval.IdentityDigest != identityDigest(identity) || identity.SnapshotDigest != preview.Snapshot.Digest {
+	if approval.IdentityDigest != identityDigest(identity) || identity.SnapshotDigest != preview.Snapshot.Digest ||
+		identity.PreviewDigest != "" && identity.PreviewDigest != approval.PreviewDigest {
 		return preview, sidecar{}, ErrMigrationApproval
 	}
 	if actual, err := e.ID(ctx); err != nil || actual != selected {

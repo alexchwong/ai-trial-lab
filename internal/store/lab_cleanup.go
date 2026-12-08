@@ -196,6 +196,20 @@ WHERE id=? AND action='remove_lab' AND state IN ('running','interrupted','attent
 		if n != 1 {
 			return ErrMaintenanceBusy
 		}
+		// A confirmed retry is a child of the original removal. The same
+		// absence observation closes both receipts atomically.
+		if _, _, err := tx.Exec(`UPDATE lifecycle_effect SET state='done',detail='marker observed absent',at=?
+WHERE effect='retry_retirement' AND state IN ('intent','unresolved') AND identity=(
+SELECT identity FROM lifecycle_effect WHERE maintenance_id=? AND seq=? AND effect='retire_marker')
+AND maintenance_id IN (SELECT id FROM maintenance WHERE action='retry_retirement' AND parent_maintenance_id=?)`, now, id, seq, id); err != nil {
+			return err
+		}
+		_, _, err = tx.Exec(`UPDATE maintenance SET state='succeeded',result_json=?,updated_at=?
+WHERE action='retry_retirement' AND parent_maintenance_id=? AND state IN ('running','interrupted','attention_required')`,
+			string(receipt), now, id)
+		if err != nil {
+			return err
+		}
 		return nil
 	})
 }

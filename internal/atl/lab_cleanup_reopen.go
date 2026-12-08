@@ -22,7 +22,8 @@ func (l *Lab) observeInterruptedLabCleanup(ctx context.Context, attempt store.Ma
 		return err
 	}
 	if retirement == "pending" {
-		return store.ErrMaintenanceUnreconciled
+		return l.finishLabCleanup(attempt.ID, labCleanupResult{State: store.MaintenanceAttention,
+			RetirementPending: true, Message: "The last ownership marker remains. Review its exact removal before retrying."})
 	}
 	var plan store.LabCleanupPreview
 	if json.Unmarshal(attempt.Preview, &plan) != nil {

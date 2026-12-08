@@ -100,6 +100,10 @@ def hold_removal(root, env, exact_ref, kind="image"):
     marker = bindir / "target-removed"
     wrapper = bindir / "docker"
     wrapper.write_text('''#!/bin/sh
+if [ "$ATL_FIXTURE_REMOVE_KIND" = marker ] && [ "$#" = 3 ] && [ "$1" = volume ] && [ "$2" = rm ] && [ "$3" = "$ATL_FIXTURE_REMOVED_REF" ]; then
+    touch "$ATL_FIXTURE_REMOVE_MARKER"
+    exec sleep 15
+fi
 if { [ "$ATL_FIXTURE_REMOVE_KIND" = image ] && [ "$#" = 4 ] && [ "$1" = image ] && [ "$2" = rm ] && [ "$3" = --no-prune ] && [ "$4" = "$ATL_FIXTURE_REMOVED_REF" ]; } ||
    { [ "$ATL_FIXTURE_REMOVE_KIND" = container ] && [ "$#" = 2 ] && [ "$1" = rm ] && [ "$2" = "$ATL_FIXTURE_REMOVED_REF" ]; }; then
     "$ATL_FIXTURE_REAL_DOCKER" "$@" || exit "$?"
@@ -247,6 +251,7 @@ VALUES(?,?,?,?,'active',datetime('now'),datetime('now'))""", [
             ("qualification-volume", "container", "qualification-writer", "runtime"),
         ])
     launch_env, marker = hold_removal(root, env, writer, "container")
+    final_env, before_marker = hold_removal(root, env, "atl_lab_owner", "marker")
     preflight(env, "checkpoint")
     with (root / "whole-lab-cleanup.log").open("w") as log:
         child = subprocess.Popen([binary, "supervise"], env=launch_env, stdout=log, stderr=log)
@@ -258,8 +263,8 @@ VALUES(?,?,?,?,'active',datetime('now'),datetime('now'))""", [
             child.kill()
             child.wait(timeout=15)
             preflight(env, "checkpoint")
-            child = subprocess.Popen([binary, "supervise"], env=env, stdout=log, stderr=log)
-            url = installed.wait_for_supervisor(binary, env, child)
+            child = subprocess.Popen([binary, "supervise"], env=final_env, stdout=log, stderr=log)
+            url = installed.wait_for_supervisor(binary, final_env, child)
             headers = installed.owner_session(url)
             result = cleanup_receipt(url, headers, keep)
             assert result["state"] == "attention_required", result
@@ -273,6 +278,20 @@ VALUES(?,?,?,?,'active',datetime('now'),datetime('now'))""", [
             assert kept["state"] == "succeeded" and not kept["result"]["retired"], kept
             assert volume_identity(env, volume) == original_data and read_retained_volume(env, foreign_image, volume) == content
             purge = approval(url, headers, "remove_lab", {"delete_data": True}, "discard-managed-data")
+            await_file(before_marker, child)
+            assert volume_identity(env, "atl_lab_owner") == marker_identity
+            assert volume not in installed.docker(env, "volume", "ls", "--format", "{{.Name}}").splitlines()
+            child.kill()
+            child.wait(timeout=15)
+            preflight(env, "checkpoint")
+            child = subprocess.Popen([binary, "supervise"], env=env, stdout=log, stderr=log)
+            url = installed.wait_for_supervisor(binary, env, child)
+            headers = installed.owner_session(url)
+            pending = cleanup_receipt(url, headers, purge)
+            assert pending["state"] == "attention_required" and pending["result"]["retirement_pending"], pending
+            assert volume_identity(env, "atl_lab_owner") == marker_identity
+            retry = approval(url, headers, "retry_retirement", {"parent": purge}, "explicit-marker-retry")
+            assert cleanup_receipt(url, headers, retry)["state"] == "succeeded"
             removed = cleanup_receipt(url, headers, purge)
             assert removed["state"] == "succeeded" and removed["result"]["retired"] and claim_absent(env), removed
             assert volume not in installed.docker(env, "volume", "ls", "--format", "{{.Name}}").splitlines()
@@ -286,7 +305,7 @@ VALUES(?,?,?,?,'active',datetime('now'),datetime('now'))""", [
             assert volume_identity(env, foreign) == foreign_identity
             owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, "quit-fresh-lab")
             assert child.wait(timeout=50) == 0
-            print("PASS A25 real lab cleanup recovered an interrupted removal, kept and then discarded the exact volume, and retired the marker last", flush=True)
+            print("PASS A25 real lab cleanup recovered interrupted writer removal, retained and discarded the exact volume, and retried the last marker removal only after fresh confirmation", flush=True)
         finally:
             if child.poll() is None:
                 child.terminate()
