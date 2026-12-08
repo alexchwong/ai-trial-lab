@@ -163,6 +163,14 @@ def check_build_cycles(root, env, candidates, preview):
     for cycle in range(1, 11):
         binary, manifest = candidates[cycle % len(candidates)]
         current, helper_digest = helper_ref(manifest)
+        if cycle == 4:
+            saved_db = digest_file(Path(env["AILAB_HOME"]) / "config" / "atl.db")
+            partial = root / "incomplete-extraction"
+            shutil.copytree(binary.parent, partial, ignore=shutil.ignore_patterns("ailab-helper-" + manifest["target"]))
+            require(command(partial / binary.name, env, "supervise"), False)
+            preflight(env, "resume")
+            assert digest_file(Path(env["AILAB_HOME"]) / "config" / "atl.db") == saved_db
+            print("PASS A27 incomplete extraction refused before lab metadata or daemon changes", flush=True)
         launch_env, marker = (hold_removal(root, env, previous) if cycle == 2 else (env, None))
         with (root / f"cycle-{cycle}.log").open("w") as log:
             child = subprocess.Popen([binary, "supervise"], env=launch_env, stdout=log, stderr=log)
