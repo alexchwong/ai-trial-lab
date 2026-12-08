@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -93,13 +94,14 @@ def await_file(marker, child):
     raise RuntimeError("Docker removal did not reach the interruption boundary")
 
 
-def hold_removal(root, env, exact_ref):
-    bindir = root / "interruption-bin"
+def hold_removal(root, env, exact_ref, kind="image"):
+    bindir = root / f"{kind}-interruption-bin"
     bindir.mkdir()
-    marker = bindir / "image-removed"
+    marker = bindir / "target-removed"
     wrapper = bindir / "docker"
     wrapper.write_text('''#!/bin/sh
-if [ "$#" = 4 ] && [ "$1" = image ] && [ "$2" = rm ] && [ "$3" = --no-prune ] && [ "$4" = "$ATL_FIXTURE_REMOVED_REF" ]; then
+if { [ "$ATL_FIXTURE_REMOVE_KIND" = image ] && [ "$#" = 4 ] && [ "$1" = image ] && [ "$2" = rm ] && [ "$3" = --no-prune ] && [ "$4" = "$ATL_FIXTURE_REMOVED_REF" ]; } ||
+   { [ "$ATL_FIXTURE_REMOVE_KIND" = container ] && [ "$#" = 2 ] && [ "$1" = rm ] && [ "$2" = "$ATL_FIXTURE_REMOVED_REF" ]; }; then
     "$ATL_FIXTURE_REAL_DOCKER" "$@" || exit "$?"
     touch "$ATL_FIXTURE_REMOVE_MARKER"
     exec sleep 15
@@ -111,7 +113,7 @@ exec "$ATL_FIXTURE_REAL_DOCKER" "$@"
     assert real_docker, "Docker unavailable for removal interruption"
     return {**env, "PATH": str(bindir) + os.pathsep + env["PATH"],
             "ATL_FIXTURE_REAL_DOCKER": real_docker, "ATL_FIXTURE_REMOVED_REF": exact_ref,
-            "ATL_FIXTURE_REMOVE_MARKER": str(marker)}, marker
+            "ATL_FIXTURE_REMOVE_MARKER": str(marker), "ATL_FIXTURE_REMOVE_KIND": kind}, marker
 
 
 def digest_file(path):
@@ -181,6 +183,115 @@ def check_legacy_cache(root, env, url, headers, legacy_identity):
             return
         time.sleep(0.2)
     raise RuntimeError("legacy cache cleanup did not finish")
+
+
+def approval(url, headers, action, body, key):
+    path = MAINTENANCE + "/" + action
+    plan = owner_request(url, headers, "POST", path + "/preview", 200, body)
+    owner_request(url, headers, "POST", path + "/confirm", 202, {"id": plan["id"], "digest": plan["digest"]}, key)
+    return plan["id"]
+
+
+def cleanup_receipt(url, headers, id):
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        status = owner_request(url, headers, "GET", f"{MAINTENANCE}/status/{id}", 200)
+        if status["state"] != "running":
+            return status
+        time.sleep(0.2)
+    raise RuntimeError("lab maintenance did not settle")
+
+
+def read_retained_volume(env, foreign_image, volume):
+    verifier = installed.docker(env, "run", "--detach", "--pull=never", "--network=none", "--read-only",
+                                "--mount", f"type=volume,source={volume},target=/data,readonly", foreign_image, "fake-app")
+    try:
+        contents = subprocess.check_output(["docker", "cp", verifier + ":/data/marker", "-"], env=env, timeout=20)
+        with tarfile.open(fileobj=io.BytesIO(contents)) as archive:
+            return archive.extractfile("marker").read()
+    finally:
+        installed.docker(env, "kill", "--signal", "TERM", verifier)
+        installed.docker(env, "wait", verifier)
+        installed.docker(env, "rm", verifier)
+
+
+def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity):
+    # Seed one already-recorded application boundary while the supervisor is closed.
+    image, _ = helper_ref(manifest)
+    foreign_image = "qualification/foreign:keep"
+    lab = installed.docker(env, "volume", "inspect", "--format", '{{index .Labels "atl.lab"}}', "atl_lab_owner")
+    marker_identity = volume_identity(env, "atl_lab_owner")
+    db = Path(env["AILAB_HOME"]) / "config" / "atl.db"
+    name, volume, app = "atl_qualification_writer", "atl_qualification_data", "qualification-writer"
+    content = b"Verified retained data from a real Docker volume.\n"
+    installed.docker(env, "volume", "create", "--label", "atl.created=qualification-volume", volume)
+    boundary = json.loads(installed.docker(env, "volume", "inspect", "--format", "{{json .}}", volume))
+    original_data = volume_identity(env, volume)
+    installed.docker(env, "run", "--rm", "--pull=never", "--network=none", "--read-only", "--user", "0:0",
+                     "--mount", f"type=volume,source={volume},target=/data", image, "write-file", "/data/marker", content.decode().strip())
+    writer = installed.docker(env, "run", "--detach", "--pull=never", "--init", "--network=none", "--read-only",
+                              "--name", name, "--label", "atl.managed=true", "--label", f"atl.app={app}",
+                              "--label", "atl.role=app", "--label", "atl.step=qualification-writer",
+                              "--mount", f"type=volume,source={volume},target=/data", image, "fake-app")
+    with sqlite3.connect(db) as sql:
+        sql.executemany("""INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,creation_token,observed_identity,
+provenance,state,owner_scope,owner_id,expected_config_digest,created_at,updated_at)
+VALUES(?,?,?,?,?,?,?,'created','present','app',?,'qualification-fixture',datetime('now'),datetime('now'))""", [
+            ("qualification-writer", lab, env["ATL_TEST_ENGINE_ID"], "container", name, "qualification-writer", writer, app),
+            ("qualification-volume", lab, env["ATL_TEST_ENGINE_ID"], "volume", volume, "qualification-volume",
+             boundary["CreatedAt"] + "|" + boundary["Labels"]["atl.created"], app),
+        ])
+        sql.executemany("""INSERT INTO owned_object_reference(object_id,owner_type,owner_id,role,state,created_at,updated_at)
+VALUES(?,?,?,?,'active',datetime('now'),datetime('now'))""", [
+            ("qualification-volume", "app", app, "data"),
+            ("qualification-volume", "container", "qualification-writer", "runtime"),
+        ])
+    launch_env, marker = hold_removal(root, env, writer, "container")
+    preflight(env, "checkpoint")
+    with (root / "whole-lab-cleanup.log").open("w") as log:
+        child = subprocess.Popen([binary, "supervise"], env=launch_env, stdout=log, stderr=log)
+        try:
+            url = installed.wait_for_supervisor(binary, launch_env, child)
+            headers = installed.owner_session(url)
+            keep = approval(url, headers, "remove_lab", {}, "keep-lab-data")
+            await_file(marker, child)
+            child.kill()
+            child.wait(timeout=15)
+            preflight(env, "checkpoint")
+            child = subprocess.Popen([binary, "supervise"], env=env, stdout=log, stderr=log)
+            url = installed.wait_for_supervisor(binary, env, child)
+            headers = installed.owner_session(url)
+            result = cleanup_receipt(url, headers, keep)
+            assert result["state"] == "attention_required", result
+            assert any(item["Locator"] == name and item["Outcome"] == "absent" for item in result["result"]["targets"]), result
+            assert volume_identity(env, volume) == original_data and read_retained_volume(env, foreign_image, volume) == content
+            assert volume_identity(env, "atl_lab_owner") == marker_identity
+            status = f"{MAINTENANCE}/status/{keep}"
+            assert owner_request(url, headers, "POST", status + "/cancel", 200, {})["state"] == "cancelled"
+            keep = approval(url, headers, "remove_lab", {}, "keep-confirmed-remaining")
+            kept = cleanup_receipt(url, headers, keep)
+            assert kept["state"] == "succeeded" and not kept["result"]["retired"], kept
+            assert volume_identity(env, volume) == original_data and read_retained_volume(env, foreign_image, volume) == content
+            purge = approval(url, headers, "remove_lab", {"delete_data": True}, "discard-managed-data")
+            removed = cleanup_receipt(url, headers, purge)
+            assert removed["state"] == "succeeded" and removed["result"]["retired"] and claim_absent(env), removed
+            assert volume not in installed.docker(env, "volume", "ls", "--format", "{{.Name}}").splitlines()
+            with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as sql:
+                order = sql.execute("SELECT name FROM lifecycle_effect WHERE maintenance_id=? ORDER BY seq", (purge,)).fetchall()
+                assert order[-2:] == [(volume,), ("atl_lab_owner",)], order
+            assert volume_identity(env, foreign) == foreign_identity
+            fresh = approval(url, headers, "start_new_lab", {}, "explicit-new-lab")
+            assert cleanup_receipt(url, headers, fresh)["state"] == "succeeded"
+            assert volume_identity(env, "atl_lab_owner") != marker_identity
+            assert volume_identity(env, foreign) == foreign_identity
+            owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, "quit-fresh-lab")
+            assert child.wait(timeout=50) == 0
+            print("PASS A25 real lab cleanup recovered an interrupted removal, kept and then discarded the exact volume, and retired the marker last", flush=True)
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=65)
+    preflight(env, "checkpoint")
 
 
 def check_build_cycles(root, env, candidates, preview):
@@ -257,6 +368,7 @@ def check_build_cycles(root, env, candidates, preview):
                     child.terminate()
                     child.wait(timeout=65)
         previous = current
+    check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity)
 
 
 def main():
