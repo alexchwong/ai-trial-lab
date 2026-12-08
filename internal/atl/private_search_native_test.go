@@ -181,6 +181,7 @@ s.setTimeout(2500, () => { s.destroy(); process.exit(3); });
 	if ref == "" || lk.pinnedRef(l.probe.Arch) != ref || browserLockHash() != os.Getenv("ATL_PACKAGED_BROWSER_LOCK") {
 		t.Fatal("packaged and native display artifact or embedded lock differs")
 	}
+	checkFreshDisplayProfile(t, ctx, l, app+"fresh", lk.ProfileFormat)
 	legacy := "atl_" + app + "_browser"
 	legacyLabels := map[string]string{
 		engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelRole: "state", engine.LabelCreated: store.NewID("vol"),
@@ -282,30 +283,26 @@ except OSError as exc:
 	for _, dst := range targets {
 		probe("isolated browser to "+dst.host, browser, browserDial(dst.host, dst.port), 1)
 	}
-	found := false
-	for range 10 {
-		logs, err := l.Eng.Logs(ctx, ac.ID, 200)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, line := range strings.Split(logs, "\n") {
-			parts := strings.Fields(line)
-			if len(parts) == 3 && parts[0] == "GET" && parts[2] == target {
-				host, _, err := net.SplitHostPort(parts[1])
-				found = err == nil && slices.Contains(addresses, host)
-				if found {
-					break
+	checkNavigation := func(addresses []string) {
+		for range 10 {
+			logs, err := l.Eng.Logs(ctx, ac.ID, 200)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(logs, "\n") {
+				parts := strings.Fields(line)
+				if len(parts) == 3 && parts[0] == "GET" && parts[2] == target {
+					host, _, err := net.SplitHostPort(parts[1])
+					if err == nil && slices.Contains(addresses, host) {
+						return
+					}
 				}
 			}
+			time.Sleep(time.Second)
 		}
-		if found {
-			break
-		}
-		time.Sleep(time.Second)
-	}
-	if !found {
 		t.Fatal("synthetic marker request from browser address missing")
 	}
+	checkNavigation(addresses)
 	t.Logf("PASS P1-04 isolated browser denied all %d live search targets, with a private app positive control", len(targets))
 	browserStage = "verify profile preservation and recover after browser exit"
 	profile := "atl_" + app + "_browser_" + lk.ProfileFormat
@@ -314,16 +311,34 @@ except OSError as exc:
 			t.Fatal("replacement browser mounted legacy profile")
 		}
 	}
-	unused, err := l.openDisplay(ctx, app, owner.cookie.Value, man, rt, reportReadinessFailure)
-	if err != nil {
-		t.Fatal(err)
+	openPath := func() string {
+		t.Helper()
+		result, err := l.openDisplay(ctx, app, owner.cookie.Value, man, rt, reportReadinessFailure)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := result.(map[string]any)
+		return "/api/v1/display/" + r["instance"].(string) + "/ws?ticket=" + r["ticket"].(string)
 	}
-	unusedReceipt := unused.(map[string]any)
-	oldPath := "/api/v1/display/" + unusedReceipt["instance"].(string) + "/ws?ticket=" + unusedReceipt["ticket"].(string)
-	if err := l.Eng.StopWithin(ctx, browser.ID, 2); err != nil {
-		t.Fatal(err)
+	active, reader, status := wsDial(t, owner, openPath(), l.Origin())
+	defer active.Close()
+	_ = active.SetDeadline(time.Now().Add(20 * time.Second))
+	if _, err := reader.Peek(1); status != 101 || err != nil {
+		t.Fatalf("active display stream did not receive VNC data: HTTP %d, %v", status, err)
 	}
-	// Open after the browser exits must create a new instance.
+	oldPath := openPath()
+	probe("terminate only Firefox", browser, []string{"/bin/sh", "-c", "kill -KILL \"$(cat /tmp/atl-firefox.pid)\""}, 0)
+	// Drain the greeting and require EOF or a reset, never a read deadline.
+	for {
+		_, err := reader.ReadByte()
+		if err != nil {
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+				t.Fatal("Firefox exit left the display stream open")
+			}
+			break
+		}
+	}
+	target = "/atl-marker-" + randomHex(12)
 	reopened, err := l.openDisplay(ctx, app, owner.cookie.Value, man, rt, reportReadinessFailure)
 	if err != nil {
 		t.Fatal(err)
@@ -336,6 +351,15 @@ except OSError as exc:
 	if code != 403 {
 		t.Fatalf("closed display ticket returned %d", code)
 	}
+	replacement := state(sandbox.ContainerName(app, "display"))
+	newAddresses, _, err := l.Eng.R.Run(ctx, nil, "inspect", "--format",
+		"{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.GlobalIPv6Address}} {{end}}", replacement.ID)
+	if err != nil || len(strings.Fields(string(newAddresses))) == 0 {
+		t.Fatalf("cannot observe replacement browser addresses: %v", err)
+	}
+	checkNavigation(strings.Fields(string(newAddresses)))
+	checkNativeFramebuffer(t, owner, openPath())
+	t.Log("PASS Firefox-only exit closed the stream and revoked the ticket, and the replacement navigated")
 	inventory, err := l.Ops.Inventory(ctx, app, ops.ActUninstall)
 	if err != nil {
 		t.Fatal(err)
@@ -351,6 +375,21 @@ except OSError as exc:
 	}
 	withLegacyProfile(t, ctx, l, lk, app, ref, legacy, "read")
 	l.CloseDisplays(app)
+	for _, command := range []string{"create", "start"} {
+		runner := l.Eng.R
+		l.Eng.R = &displayFaultRunner{Runner: runner, image: ref, failCommand: command}
+		got, err := l.openDisplay(ctx, app, owner.cookie.Value, man, rt, nil)
+		l.Eng.R = runner
+		want := map[string]string{"create": "the display browser could not be created", "start": "the display browser could not start"}[command]
+		var failure *apiError
+		if got != nil || !errors.As(err, &failure) || failure.Code != "display_unavailable" || failure.HTTP != 502 || failure.Reason != want {
+			t.Fatalf("unexpected public %s failure: %v", command, err)
+		}
+		if _, err := l.Eng.ContainerState(ctx, sandbox.ContainerName(app, "display")); !errors.Is(err, engine.ErrNotFound) {
+			t.Fatalf("failed display was not cleaned up: %v", err)
+		}
+	}
+	t.Log("PASS create/start failures suppressed synthetic private paths")
 	for _, fault := range []struct {
 		argv []string
 		want string
@@ -403,21 +442,61 @@ except OSError as exc:
 
 }
 
-// displayFaultRunner changes only the command of the synthetic browser container.
-// Docker still creates, starts, inspects and removes the real isolated container.
+// displayFaultRunner injects errors or a replacement command into the synthetic launch.
 type displayFaultRunner struct {
 	engine.Runner
-	image string
-	argv  []string
+	image       string
+	argv        []string
+	failCommand string
 }
 
 func (r *displayFaultRunner) Run(ctx context.Context, stdin []byte, args ...string) ([]byte, []byte, error) {
+	if len(args) > 0 && args[0] == r.failCommand {
+		return nil, nil, errors.New("engine failure at /synthetic/private/path/display.env")
+	}
 	if len(args) > 0 && args[0] == "create" {
-		if image := slices.Index(args, r.image); image >= 0 {
+		if image := slices.Index(args, r.image); image >= 0 && r.argv != nil {
 			args = append(slices.Clone(args[:image+1]), r.argv...)
 		}
 	}
 	return r.Runner.Run(ctx, stdin, args...)
+}
+
+func checkFreshDisplayProfile(t *testing.T, ctx context.Context, l *Lab, app, format string) {
+	t.Helper()
+	name, err := l.ensureDisplayProfile(ctx, app, format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Eng.RemoveVolume(context.Background(), name)
+	key := "display.profiles:" + app
+	record, version, err := l.S.GetSetting(key)
+	var profiles []engine.VolumeMount
+	if err != nil || json.Unmarshal([]byte(record), &profiles) != nil || len(profiles) != 1 || profiles[0].Name != name || profiles[0].Identity == "" {
+		t.Fatalf("expected one recorded profile generation: %v", err)
+	}
+	retry, err := l.ensureDisplayProfile(ctx, app, format)
+	if err != nil || retry != name {
+		t.Fatalf("fresh profile retry did not reuse the same volume: %v", err)
+	}
+	volumes, _, err := l.Eng.R.Run(ctx, nil, "volume", "ls", "-q", "--filter", "label="+engine.LabelApp+"="+app)
+	if err != nil || !slices.Equal(strings.Fields(string(volumes)), []string{name}) {
+		t.Fatalf("fresh profile and retry did not leave exactly one engine volume: %q, %v", volumes, err)
+	}
+	if err := l.Eng.RemoveVolume(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ensureDisplayProfile(ctx, app, format); !errors.Is(err, engine.ErrNotFound) {
+		t.Fatalf("expected missing profile refusal: %v", err)
+	}
+	after, afterVersion, err := l.S.GetSetting(key)
+	if err != nil || after != record || afterVersion != version {
+		t.Fatalf("missing profile refusal changed the recorded generation: %v", err)
+	}
+	if _, err := l.Eng.InspectVolume(ctx, name); !errors.Is(err, engine.ErrNotFound) {
+		t.Fatalf("missing profile refusal allocated a replacement: %v", err)
+	}
+	t.Log("PASS fresh profile allocated once across retry and missing generation stayed recorded")
 }
 
 func withLegacyProfile(t *testing.T, ctx context.Context, l *Lab, lk *BrowserLock, app, ref, volume, action string) {

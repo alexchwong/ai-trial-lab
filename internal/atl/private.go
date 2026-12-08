@@ -243,7 +243,7 @@ func (lk *BrowserLock) containerSpec(appID, img, vol, origin string) *engine.Spe
 	for k, v := range lk.Env {
 		env[k] = strings.ReplaceAll(v, "{url}", origin)
 	}
-	return &engine.Spec{Name: sandbox.ContainerName(appID, "display"), Image: img, Env: env, User: "1200:1201", Argv: []string{"/bin/sh", "-c", seleniumBrowserCommand}, Network: sandbox.AppNetwork(appID),
+	return &engine.Spec{Name: sandbox.ContainerName(appID, "display"), Image: img, Env: env, User: "1200:1201", Argv: []string{"/bin/bash", "-c", seleniumBrowserCommand}, Network: sandbox.AppNetwork(appID),
 		Volumes: []engine.VolumeMount{{Name: vol, Target: lk.ProfileTarget}}, MemoryBytes: lk.MemoryBytes, PidsLimit: 1024, TmpfsBytes: 512 << 20,
 		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "display"}}
 }
@@ -313,17 +313,20 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 		return nil, &apiError{Code: "display_unavailable", Reason: "the previous display could not be inspected", HTTP: 502}
 	}
 	vol, err := l.ensureDisplayProfile(ctx, appID, lk.ProfileFormat)
+	if errors.Is(err, engine.ErrNotFound) {
+		return nil, &apiError{Code: "display_unavailable", ReasonCode: "profile_missing", Reason: "the recorded browser profile is missing", HTTP: 409}
+	}
 	if err != nil {
 		return nil, &apiError{Code: "display_unavailable", Reason: "the browser profile could not be verified and recorded", HTTP: 409}
 	}
 	spec := lk.containerSpec(appID, img, vol, origin)
 	id, err := l.Eng.Create(ctx, spec, l.Paths.Run+"/display-"+appID+".env")
 	if err != nil {
-		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not be created: " + err.Error(), HTTP: 502}
+		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not be created", HTTP: 502}
 	}
 	if err := l.Eng.Start(ctx, id); err != nil {
 		_ = l.Eng.Remove(context.Background(), id)
-		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not start: " + err.Error(), HTTP: 502}
+		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not start", HTTP: 502}
 	}
 	boundary := engine.Expect{ImageID: imageID, Networks: []string{spec.Network}, Volumes: spec.Volumes}
 	reason := "the display browser's VNC backend did not become ready (launch verification failed)"
@@ -401,32 +404,27 @@ func (l *Lab) ensureDisplayProfile(ctx context.Context, appID, format string) (s
 			break
 		}
 	}
-	_, inspectErr := l.Eng.InspectVolume(ctx, vol)
-	if inspectErr != nil && !errors.Is(inspectErr, engine.ErrNotFound) {
-		return "", inspectErr
-	}
-	if errors.Is(inspectErr, engine.ErrNotFound) {
+	obs, err := l.Eng.InspectVolume(ctx, vol)
+	if errors.Is(err, engine.ErrNotFound) && index == len(profiles) {
 		if err := l.Eng.EnsureVolume(ctx, vol, labels); err != nil {
 			return "", err
 		}
+		obs, err = l.Eng.InspectVolume(ctx, vol)
 	}
-	obs, err := l.Eng.InspectVolume(ctx, vol)
-	if err != nil || obs.Labels[engine.LabelManaged] != "true" || obs.Labels[engine.LabelApp] != appID ||
+	if err != nil {
+		return "", err
+	}
+	if obs.Labels[engine.LabelManaged] != "true" || obs.Labels[engine.LabelApp] != appID ||
 		obs.Labels[engine.LabelRole] != "state" || obs.Labels[formatLabel] != format || obs.Labels[engine.LabelCreated] == "" {
 		return "", errors.New("versioned browser profile ownership mismatch")
 	}
-	if index < len(profiles) && inspectErr == nil {
+	if index < len(profiles) {
 		if profiles[index].Identity != obs.Identity() {
 			return "", errors.New("browser profile generation mismatch")
 		}
 		return vol, nil
 	}
-	mount := engine.VolumeMount{Name: vol, Identity: obs.Identity()}
-	if index == len(profiles) {
-		profiles = append(profiles, mount)
-	} else {
-		profiles[index] = mount
-	}
+	profiles = append(profiles, engine.VolumeMount{Name: vol, Identity: obs.Identity()})
 	record, err := json.Marshal(profiles)
 	if err != nil {
 		return "", err

@@ -26,7 +26,9 @@ user_pref("network.protocol-handler.external.snews", false);
 PREFS
 firefox --no-remote --profile "$HOME/atl-profile" "$ATL_BROWSER_URL" &
 echo "$!" > /tmp/atl-firefox.pid
-exec x11vnc -display "$DISPLAY" -rfbport 5900 -rfbportv6 0 -listen 127.0.0.1 -noipv6 -forever -nopw -nosel -noremote
+x11vnc -display "$DISPLAY" -rfbport 5900 -rfbportv6 0 -listen 127.0.0.1 -noipv6 -forever -nopw -nosel -noremote &
+# Exiting the launch shell stops the container and its relay on any child exit.
+wait -n
 `
 
 const seleniumRelay = `
