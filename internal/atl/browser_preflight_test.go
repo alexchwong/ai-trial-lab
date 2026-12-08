@@ -34,7 +34,7 @@ xdpyinfo >/dev/null
 mkdir -p "$HOME/atl-profile"
 firefox --no-remote --profile "$HOME/atl-profile" "$ATL_BROWSER_URL" &
 echo "$!" > /tmp/atl-firefox.pid
-exec x11vnc -display "$DISPLAY" -rfbport 5900 -localhost -noipv6 -forever -nopw
+exec x11vnc -display "$DISPLAY" -rfbport 5900 -rfbportv6 0 -listen 127.0.0.1 -noipv6 -forever -nopw -nosel -noremote
 `
 
 const seleniumRelay = `
