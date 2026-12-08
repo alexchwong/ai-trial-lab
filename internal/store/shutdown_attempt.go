@@ -23,9 +23,10 @@ type ShutdownPlan struct {
 }
 
 type ShutdownObservation struct {
-	Outcome string `json:"outcome"`
-	Signal  string `json:"signal,omitempty"`
-	Reason  string `json:"reason,omitempty"`
+	Outcome         string `json:"outcome"`
+	Signal          string `json:"signal,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	DataConsistency string `json:"data_consistency,omitempty"`
 }
 
 // RecordShutdownPlan binds a complete inventory to the newly acquired gate
@@ -118,6 +119,9 @@ func (s *Store) ShutdownPlan(id string) (ShutdownPlan, error) {
 		return ShutdownPlan{}, err
 	}
 	var plan ShutdownPlan
+	if row.Str("shutdown_continuation") == "" {
+		return plan, ErrMaintenancePreview
+	}
 	if err := json.Unmarshal([]byte(row.Str("shutdown_continuation")), &plan); err != nil {
 		return ShutdownPlan{}, err
 	}
@@ -234,6 +238,140 @@ AND identity=? AND owned_object_id=? AND effect='stop' AND state IN ('intent','u
 			return err
 		}
 		_, _, err = tx.Exec("UPDATE operation SET recovery_json=?,updated_at=? WHERE id=?", string(updated), Now(), target.InterruptedOp)
+		return err
+	})
+}
+
+// CancelObservedShutdown releases a non-destructive gate only when all
+// dispatched signals have a determinate observation. It starts no runtime.
+func (s *Store) CancelObservedShutdown(id string) error {
+	return s.DB.Tx(func(tx *sqlite.Tx) error {
+		m, err := tx.QueryRow("SELECT result_json FROM maintenance WHERE id=? AND action='stop_all' AND state='attention_required'", id)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.QueryRow(`SELECT 1 FROM maintenance WHERE parent_maintenance_id=? AND state IN ('running','attention_required','interrupted') LIMIT 1`, id); err == nil {
+			return ErrMaintenanceBusy
+		} else if !errors.Is(err, sqlite.ErrNoRows) {
+			return err
+		}
+		effects, err := tx.Query("SELECT seq,state,detail FROM lifecycle_effect WHERE maintenance_id=?", id)
+		if err != nil {
+			return err
+		}
+		for _, row := range effects {
+			if row.Str("state") == "done" || row.Str("state") == "preserved" {
+				continue
+			}
+			var observed ShutdownObservation
+			if row.Str("state") != "unresolved" || json.Unmarshal([]byte(row.Str("detail")), &observed) != nil || observed.Outcome != "stop_incomplete" {
+				return ErrMaintenanceUnreconciled
+			}
+			if _, _, err := tx.Exec("UPDATE lifecycle_effect SET state='preserved',at=? WHERE maintenance_id=? AND seq=?", Now(), id, row.Int("seq")); err != nil {
+				return err
+			}
+		}
+		receipt := map[string]json.RawMessage{"state": json.RawMessage(`"cancelled"`), "observed": json.RawMessage(m.Str("result_json"))}
+		body, err := json.Marshal(receipt)
+		if err != nil {
+			return err
+		}
+		_, _, err = tx.Exec("UPDATE maintenance SET state='cancelled',result_json=?,updated_at=? WHERE id=?", string(body), Now(), id)
+		return err
+	})
+}
+
+// RecordShutdownLeave persists the owner's review of the exact shutdown
+// result before the supervisor closes. Recovery keeps any unfinished effects.
+func (s *Store) RecordShutdownLeave(id, reviewDigest string) error {
+	return s.DB.Tx(func(tx *sqlite.Tx) error {
+		row, err := tx.QueryRow("SELECT result_json FROM maintenance WHERE id=? AND action='stop_all' AND state='attention_required'", id)
+		if err != nil {
+			return err
+		}
+		raw := row.Str("result_json")
+		if !json.Valid([]byte(raw)) || maintenanceDigest([]byte(raw)) != reviewDigest {
+			return ErrMaintenancePreview
+		}
+		receipt, err := json.Marshal(struct {
+			Mode       string          `json:"mode"`
+			State      string          `json:"state"`
+			Attempt    string          `json:"maintenance_id"`
+			StoppedAll bool            `json:"stopped_all"`
+			Reviewed   json.RawMessage `json:"reviewed"`
+		}{"leave_running", "accepted", id, false, json.RawMessage(raw)})
+		if err != nil {
+			return err
+		}
+		if _, _, err := tx.Exec(`INSERT INTO settings(key,value,version) VALUES('shutdown.receipt',?,1)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value,version=settings.version+1`, string(receipt)); err != nil {
+			return err
+		}
+		_, _, err = tx.Exec("UPDATE maintenance SET state='interrupted',updated_at=? WHERE id=?", Now(), id)
+		return err
+	})
+}
+
+func (s *Store) ActiveShutdown() (Maintenance, error) {
+	row, err := s.DB.QueryRow("SELECT * FROM maintenance WHERE action='stop_all' AND state IN ('running','attention_required','interrupted')")
+	return maintenanceRow(row), err
+}
+
+// RecoverShutdownReceipt closes an interrupted non-destructive attempt after
+// observation. Unknown exact container identities stay excluded from use.
+func (s *Store) RecoverShutdownReceipt(id string, observations []ShutdownObservation, receipt []byte) error {
+	if !json.Valid(receipt) {
+		return ErrMaintenancePreview
+	}
+	return s.DB.Tx(func(tx *sqlite.Tx) error {
+		row, err := tx.QueryRow(`SELECT shutdown_continuation FROM maintenance WHERE id=? AND action='stop_all'
+AND state IN ('running','attention_required','interrupted')`, id)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.QueryRow(`SELECT id FROM maintenance WHERE parent_maintenance_id=? AND state IN ('running','attention_required','interrupted') LIMIT 1`, id); err == nil {
+			return ErrMaintenanceBusy
+		} else if !errors.Is(err, sqlite.ErrNoRows) {
+			return err
+		}
+		var plan ShutdownPlan
+		if raw := row.Str("shutdown_continuation"); raw != "" && json.Unmarshal([]byte(raw), &plan) != nil {
+			return ErrMaintenancePreview
+		}
+		if len(plan.Targets) != len(observations) {
+			return ErrMaintenancePreview
+		}
+		now := Now()
+		for i, observed := range observations {
+			target := plan.Targets[i]
+			effect := "preserved"
+			switch observed.Outcome {
+			case "stopped", "stopped_externally":
+				effect = "done"
+			case "still_running":
+			case "stop_outcome_unknown":
+				effect = "unresolved"
+				if _, _, err := tx.Exec(`UPDATE owned_object SET state='unresolved',revision=revision+1,updated_at=?
+WHERE id=? AND observed_identity=? AND state='present'`, now, target.ObjectID, target.Identity); err != nil {
+					return err
+				}
+			default:
+				return ErrMaintenancePreview
+			}
+			body, err := json.Marshal(observed)
+			if err != nil {
+				return err
+			}
+			if _, _, err := tx.Exec(`UPDATE lifecycle_effect SET state=?, detail=?, at=? WHERE maintenance_id=? AND seq=?
+AND identity=? AND effect='stop' AND state IN ('intent','unresolved')`, effect, string(body), now, id, i, target.Identity); err != nil {
+				return err
+			}
+		}
+		if _, _, err := tx.Exec(`INSERT INTO settings(key,value,version) VALUES('shutdown.receipt',?,1)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value,version=settings.version+1`, string(receipt)); err != nil {
+			return err
+		}
+		_, _, err = tx.Exec("UPDATE maintenance SET state='cancelled',result_json=?,updated_at=? WHERE id=?", string(receipt), now, id)
 		return err
 	})
 }

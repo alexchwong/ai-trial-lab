@@ -63,6 +63,8 @@ Choose **Quit AI Trial Lab** in the header. **Keep open** returns you to the cur
 
 Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to reopen it with your saved settings.
 
+**Leave apps running and close ATL** also keeps the current installation assistant and search service running. ATL closes its management sessions. Windows can stop the workloads when the WSL environment becomes idle.
+
 ## 2. Connect an AI provider
 
 **My apps** shows **Connect AI** until the installation assistant has a usable provider. It opens

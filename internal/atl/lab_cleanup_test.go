@@ -1,0 +1,124 @@
+package atl
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/ownership"
+	"github.com/alexchwong/ai-trial-lab/internal/store"
+	"github.com/alexchwong/ai-trial-lab/internal/testutil"
+)
+
+func TestLabCleanupRetainsDataByDefaultAndRetiresMarkerLast(t *testing.T) {
+	ctx := t.Context()
+	s, err := store.Open(filepath.Join(t.TempDir(), "config", "atl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	fake := testutil.NewFakeEngine()
+	l := &Lab{S: s, Eng: engine.Engine{R: fake}}
+	claim, err := ownership.AcquireFresh(ctx, l.Eng, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup, err := s.BeginBootstrapMaintenance("app-setup", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const data = "atl_fixture_data"
+	id := strings.Repeat("d", 64)
+	for i, object := range []store.OwnedObject{
+		{Kind: "container", Locator: "atl_fixture_writer", Creation: "fixture-step"},
+		{Kind: "volume", Locator: data, Creation: "fixture-volume"},
+	} {
+		object.LabID, object.EngineID, object.Scope, object.OwnerID, object.Provenance, object.ConfigDigest = claim.LabID, claim.EngineID, "app", "fixture", "created", "approved"
+		role := "runtime"
+		if object.Kind == "volume" {
+			role = "data"
+		}
+		if _, err := s.BeginObjectAcquisition(setup.ID, i, object, store.ObjectReference{OwnerType: "app", OwnerID: "fixture", Role: role}); err != nil {
+			t.Fatal(err)
+		}
+		identity := id
+		if object.Kind == "container" {
+			fake.Containers[id] = &testutil.FakeContainer{ID: id, Name: object.Locator, Networks: []string{"none"}, Running: true,
+				Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: "fixture", engine.LabelRole: "app", engine.LabelStep: object.Creation}}
+		} else {
+			if err := l.Eng.EnsureVolume(ctx, data, map[string]string{engine.LabelCreated: object.Creation}); err != nil {
+				t.Fatal(err)
+			}
+			volume, err := l.Eng.InspectVolume(ctx, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity = volume.Identity()
+		}
+		if err := s.ObserveObjectAcquisition(setup.ID, i, identity, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.FinishMaintenance(setup.ID, store.MaintenanceSucceeded, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	run := func(deleteData bool, key string) labCleanupResult {
+		t.Helper()
+		m, _, err := l.previewLabCleanup(ctx, deleteData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admitted, err := s.ConfirmMaintenance(m.ID, m.Digest, key, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := l.runLabCleanup(ctx, admitted)
+		if err != nil || result.State != store.MaintenanceSucceeded {
+			t.Fatalf("cleanup outcome: %+v %v", result, err)
+		}
+		return result
+	}
+	if result := run(false, "keep"); result.Retired || fake.Containers[id] != nil || fake.Volumes[data] == nil || fake.Volumes[engine.LabOwnerVolume] == nil {
+		t.Fatalf("default cleanup changed retained data or marker: %+v", result)
+	}
+	if result := run(true, "delete"); !result.Retired {
+		t.Fatalf("observed full cleanup did not retire: %+v", result)
+	}
+	if _, err := l.Eng.InspectVolume(ctx, data); !errors.Is(err, engine.ErrNotFound) {
+		t.Fatalf("confirmed app data survived: %v", err)
+	}
+	var removed []string
+	for _, cmd := range fake.Calls {
+		if len(cmd) == 3 && cmd[0] == "volume" && cmd[1] == "rm" {
+			removed = append(removed, cmd[2])
+		}
+	}
+	if strings.Join(removed, ",") != data+","+engine.LabOwnerVolume {
+		t.Fatalf("retirement marker was not removed last: %v", removed)
+	}
+	if _, err := ownership.AcquireFresh(ctx, l.Eng, s); err == nil {
+		t.Fatal("retired metadata silently reclaimed the engine")
+	}
+	if err := s.SetSetting("historical.fixture", "kept", -1); err != nil {
+		t.Fatal(err)
+	}
+	fresh, preview, err := ownership.PreviewFreshLab(ctx, l.Eng, s)
+	if err != nil || preview.PreviousLab != claim.LabID {
+		t.Fatalf("fresh lab preview lost prior identity: %+v %v", preview, err)
+	}
+	if fake.Volumes[engine.LabOwnerVolume] != nil {
+		t.Fatal("preview created a claim")
+	}
+	if _, err := ownership.ConfirmFreshLab(ctx, l.Eng, s, fresh.ID, fresh.Digest, "fresh-lab"); err != nil {
+		t.Fatal(err)
+	}
+	current, err := ownership.VerifyEstablished(ctx, l.Eng, s)
+	if err != nil || current.LabID == claim.LabID || fake.Volumes[data] != nil {
+		t.Fatalf("fresh approval reused the previous lab or recreated its data: %+v %v", current, err)
+	}
+	if history, _, err := s.GetSetting("historical.fixture"); err != nil || history != "kept" {
+		t.Fatalf("fresh claim changed prior metadata: %q %v", history, err)
+	}
+}

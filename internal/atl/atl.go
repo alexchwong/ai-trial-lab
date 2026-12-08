@@ -27,6 +27,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/models"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
+	"github.com/alexchwong/ai-trial-lab/internal/ownership"
 	"github.com/alexchwong/ai-trial-lab/internal/registry"
 	"github.com/alexchwong/ai-trial-lab/internal/release"
 	"github.com/alexchwong/ai-trial-lab/internal/research"
@@ -34,6 +35,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 	"github.com/alexchwong/ai-trial-lab/internal/secrets"
+	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 	"github.com/alexchwong/ai-trial-lab/internal/transfer"
 )
@@ -42,8 +44,8 @@ import (
 var (
 	Version   = "0.1.0-dev"
 	SourceSHA = "unknown"
-	// SafetyDisposition is set on packaged builds. Schema 3 and engine
-	// claims cannot be admitted by this intermediate implementation.
+	// SafetyDisposition is set on packaged builds. Unfinished packages
+	// declare safety_test_only and retain the legacy supervisor admission.
 	SafetyDisposition = ""
 	PackageTarget     = ""
 )
@@ -95,20 +97,22 @@ type Lab struct {
 	mu    sync.RWMutex
 	probe engine.Probe
 	// healthID/healthAt cache the last successful search health check.
-	healthID string
-	healthAt time.Time
-	boot     bootState
-	bootGen  uint64 // incremented when a bootstrap approval is admitted
-	actStore *activityStore
-	actInit  sync.Once
-	siStore  *signIns
-	siInit   sync.Once
-	sessions sessionStore
-	shutdown shutdownState
-	disp     *displays
-	dispInit sync.Once
-	gws      *gateways
-	gwInit   sync.Once
+	healthID        string
+	healthAt        time.Time
+	boot            bootState
+	bootGen         uint64 // incremented when a bootstrap approval is admitted
+	actStore        *activityStore
+	actInit         sync.Once
+	siStore         *signIns
+	siInit          sync.Once
+	sessions        sessionStore
+	shutdown        shutdownState
+	safetyStore     bool
+	engineAuthority engine.Engine
+	disp            *displays
+	dispInit        sync.Once
+	gws             *gateways
+	gwInit          sync.Once
 	// Research is the Web Research broker (amendment §5).
 	Research *research.Broker
 	lock     *os.File
@@ -118,6 +122,10 @@ type Lab struct {
 
 // New opens (or initialises) the supervisor for the current user.
 func New(opt Options) (*Lab, error) {
+	return newLab(opt, nil)
+}
+
+func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, error) {
 	p, err := config.Resolve()
 	if err != nil {
 		return nil, err
@@ -134,14 +142,44 @@ func New(opt Options) (*Lab, error) {
 		lockF.Close()
 		return nil, err
 	}
-	s, err := store.OpenLegacy(p.DB)
+	run := opt.Engine
+	if run == nil {
+		run = engine.CLI{}
+	}
+	rawEngine := engine.Engine{R: run}
+	if openStore == nil {
+		openStore = store.OpenLegacy
+		if build.Disposition == "safety_rollout_candidate" {
+			openStore = func(path string) (*store.Store, error) {
+				version, err := store.MetadataSchema(path)
+				if err != nil {
+					return nil, err
+				}
+				if version == store.SchemaVersion {
+					return store.OpenExistingSafety(path)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if !rawEngine.Probe(ctx).Reachable {
+					return nil, errors.New("select the approved local engine before migrating ATL metadata")
+				}
+				return ownership.OpenApprovedMigration(ctx, rawEngine, path, build)
+			}
+		}
+	}
+	s, err := openStore(p.DB)
 	if err != nil {
 		lockF.Close()
 		return nil, err
 	}
-	run := opt.Engine
-	if run == nil {
-		run = engine.CLI{}
+	schema, err := s.DB.QueryRow("PRAGMA user_version")
+	if err != nil {
+		s.Close()
+		lockF.Close()
+		return nil, err
+	}
+	if build.Disposition == "safety_rollout_candidate" {
+		run = ownership.ClaimedRunner{Underlying: run, Store: s}
 	}
 	h := opt.Host
 	if h == nil {
@@ -152,7 +190,8 @@ func New(opt Options) (*Lab, error) {
 		arch = runtime.GOARCH
 	}
 	l := &Lab{Paths: p, S: s, Eng: engine.Engine{R: run}, Host: h, lock: lockF, helperPath: opt.HelperPath, noHelper: opt.NoHelperImage,
-		HelperImage: "atl/helper:" + Version, buildIdentity: build, startedAt: time.Now()}
+		HelperImage: "atl/helper:" + Version, buildIdentity: build, startedAt: time.Now(), safetyStore: schema.Int("user_version") == store.SchemaVersion,
+		engineAuthority: rawEngine}
 	l.Secrets = &secrets.Store{Path: p.Secrets}
 	l.Reg = &resources.Registry{S: s, Protected: []string{p.Config, p.Staging, p.Run}}
 	devs := opt.Devices
@@ -265,6 +304,29 @@ func (l *Lab) Startup(ctx context.Context) []string {
 	l.probe = pr
 	l.mu.Unlock()
 	notes = append(notes, pr.Problems...)
+	if l.buildIdentity.Disposition == "safety_rollout_candidate" {
+		if !pr.Reachable {
+			return append(notes, "lifecycle ownership could not be observed on the selected engine")
+		}
+		if _, err := ownership.ActivateApprovedClaim(ctx, l.engineAuthority, l.S, l.buildIdentity); err != nil {
+			return append(notes, "lifecycle ownership requires reconciliation before runtime effects")
+		}
+	}
+	if err := l.recoverShutdown(ctx); err != nil {
+		return append(notes, "previous lifecycle shutdown still requires attention")
+	}
+	if l.safetyStore {
+		current, err := l.S.ActiveMaintenance()
+		if err == nil {
+			l.shutdown.mu.Lock()
+			l.shutdown.maintenance = current.ID
+			l.shutdown.mu.Unlock()
+			return append(notes, "an earlier lifecycle maintenance attempt requires observation")
+		}
+		if !errors.Is(err, sqlite.ErrNoRows) {
+			return append(notes, "lifecycle maintenance records could not be read")
+		}
+	}
 	if pr.Reachable {
 		recovery, cancel := context.WithTimeout(ctx, engine.StopObservationWindow+5*time.Second)
 		notes = append(notes, l.recoverDisplayWriters(recovery)...)
@@ -276,7 +338,7 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		}
 	}
 	notes = append(notes, l.Ops.Reconcile(ctx)...)
-	if pr.Reachable {
+	if pr.Reachable && !l.safetyStore {
 		l.shutdown.workers.Add(1)
 		go func() {
 			defer l.shutdown.workers.Done()

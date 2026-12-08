@@ -14,6 +14,7 @@ import (
 type stopAttemptResult struct {
 	State   string              `json:"state"`
 	Quit    bool                `json:"quit"`
+	Reason  string              `json:"reason,omitempty"`
 	Targets []stopAttemptTarget `json:"targets"`
 }
 
@@ -83,6 +84,7 @@ func (l *Lab) runShutdownAttempt(ctx context.Context, attempt string) (stopAttem
 	if result.State == store.MaintenanceSucceeded {
 		if err := l.verifyShutdownInventory(ctx, plan, true); err != nil {
 			result.State = store.MaintenanceAttention
+			result.Reason = err.Error()
 		}
 	}
 	return result, l.finishShutdownAttempt(attempt, result)
@@ -148,7 +150,7 @@ func (l *Lab) stopShutdownTarget(ctx context.Context, attempt string, plan store
 		unknown.Reason = "the recorded container could not be inspected"
 		return unknown, engine.ErrStopUnknown, nil
 	}
-	if hasIntent && (previous.Outcome == "stopped" || previous.Outcome == "already_stopped" || previous.Outcome == "stopped_externally") {
+	if hasIntent && (previous.Outcome == "stopped" || previous.Outcome == "already_stopped" || previous.Outcome == "stopped_externally" || previous.Outcome == "forced") {
 		if errors.Is(inspectErr, engine.ErrNotFound) || !container.Running && (container.State == "exited" || container.State == "dead" || container.State == "created") {
 			return previous, nil, nil
 		}

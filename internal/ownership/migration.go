@@ -138,38 +138,88 @@ func (p MigrationPreview) matches(build release.Identity, root, selected string)
 // OpenApprovedMigration applies only the metadata transaction. Binding the
 // engine or adopting legacy resources are separate checked lifecycle steps.
 func OpenApprovedMigration(ctx context.Context, e engine.Engine, path string, build release.Identity) (*store.Store, error) {
-	root, path, selected, err := migrationTarget(ctx, e, path)
+	preview, _, err := approvedMigrationEvidence(ctx, e, path, build)
 	if err != nil {
 		return nil, err
+	}
+	return store.OpenWithMigrationSnapshot(filepath.Join(preview.Root, filepath.Base(path)), preview.Snapshot)
+}
+
+func approvedMigrationEvidence(ctx context.Context, e engine.Engine, path string, build release.Identity) (MigrationPreview, sidecar, error) {
+	root, path, selected, err := migrationTarget(ctx, e, path)
+	if err != nil {
+		return MigrationPreview{}, sidecar{}, err
 	}
 	var preview MigrationPreview
 	if err := readMigrationRecord(filepath.Join(root, migrationPreviewFile), &preview); err != nil {
-		return nil, err
+		return preview, sidecar{}, err
 	}
 	var approval migrationApproval
 	if err := readMigrationRecord(filepath.Join(root, migrationApprovalFile), &approval); err != nil {
-		return nil, err
+		return preview, sidecar{}, err
 	}
 	data, err := json.Marshal(preview)
 	if err != nil {
-		return nil, err
+		return preview, sidecar{}, err
 	}
 	confirmed, err := time.Parse(time.RFC3339Nano, approval.ConfirmedAt)
 	if err != nil || !confirmed.Before(preview.ExpiresAt) || !preview.matches(build, root, selected) ||
 		approval.PreviewDigest != digest(data) {
-		return nil, ErrMigrationApproval
+		return preview, sidecar{}, ErrMigrationApproval
 	}
 	identity, err := readIdentity(root, path, selected)
 	if err != nil {
-		return nil, err
+		return preview, sidecar{}, err
 	}
 	if approval.IdentityDigest != identityDigest(identity) || identity.SnapshotDigest != preview.Snapshot.Digest {
-		return nil, ErrMigrationApproval
+		return preview, sidecar{}, ErrMigrationApproval
 	}
 	if actual, err := e.ID(ctx); err != nil || actual != selected {
-		return nil, ErrMigrationApproval
+		return preview, sidecar{}, ErrMigrationApproval
 	}
-	return store.OpenWithMigrationSnapshot(path, preview.Snapshot)
+	return preview, identity, nil
+}
+
+// ActivateApprovedClaim completes the approved first binding for a clean lab.
+// Existing legacy objects require reconciliation before they can be managed.
+func ActivateApprovedClaim(ctx context.Context, e engine.Engine, s *store.Store, build release.Identity) (Claim, error) {
+	_, rev, err := s.GetSetting(bindingKey)
+	if err != nil {
+		return Claim{}, err
+	}
+	if rev != 0 {
+		// Observe an existing or interrupted intent. AcquireFresh never
+		// repeats a durable but unobserved creation effect.
+		return AcquireFresh(ctx, e, s)
+	}
+	preview, identity, err := approvedMigrationEvidence(ctx, e, s.DB.Path(), build)
+	if err != nil {
+		return Claim{}, err
+	}
+	if preview.Snapshot.Schema != 0 {
+		apps, err := s.DB.QueryRow("SELECT COUNT(*) AS managed FROM app WHERE management_kind='managed'")
+		if err != nil {
+			return Claim{}, err
+		}
+		bootstrap, _, err := s.GetSetting("bootstrap")
+		if err != nil {
+			return Claim{}, err
+		}
+		if apps.Int("managed") != 0 || bootstrap != "" {
+			return Claim{}, errors.New("legacy app or setup records require ownership reconciliation before a claim can be created")
+		}
+	}
+	if err := e.RequireUnclaimedEngine(ctx); err != nil {
+		return Claim{}, err
+	}
+	if err := writeBinding(s, 0, binding{IdentityDigest: identityDigest(identity), State: "claim_intent"}); err != nil {
+		return Claim{}, err
+	}
+	marker, err := e.CreateLabClaim(ctx, identity.EngineID, identity.LabID, identity.Token, identity.RootDigest)
+	if err != nil {
+		return Claim{}, err
+	}
+	return establish(s, 1, identity, marker)
 }
 
 func migrationTarget(ctx context.Context, e engine.Engine, database string) (root, path, selected string, err error) {

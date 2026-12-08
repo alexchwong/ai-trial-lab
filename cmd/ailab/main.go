@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -54,6 +55,8 @@ func main() {
 		err = installDesktopEntry()
 	case "preflight":
 		err = preflight()
+	case "lifecycle-migration":
+		err = lifecycleMigration(os.Args[2:])
 	case "version":
 		fmt.Println(atl.Version, runtime.GOOS+"/"+runtime.GOARCH, atl.SourceSHA)
 	default:
@@ -66,6 +69,26 @@ func main() {
 		}
 		os.Exit(1)
 	}
+}
+
+func lifecycleMigration(args []string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if len(args) == 1 && args[0] == "preview" {
+		report, err := atl.MigrationApproval(ctx, "")
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(report)
+	}
+	if len(args) == 2 && args[0] == "approve" && strings.TrimSpace(args[1]) != "" {
+		_, err := atl.MigrationApproval(ctx, args[1])
+		if err == nil {
+			fmt.Println("Lifecycle migration approval recorded. Start AI Trial Lab with this same package to apply it.")
+		}
+		return err
+	}
+	return errors.New("use lifecycle-migration preview or lifecycle-migration approve with the reviewed challenge")
 }
 
 func controlClient() (*http.Client, error) {

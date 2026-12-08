@@ -42,8 +42,12 @@ The [Part A specification](docs/ATL_Installation_Lifecycle_Safety_Shared_Spec_v1
 [unified checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt) govern this work.
 Intermediate packages declare `safety_test_only`. Run destructive acceptance only after the
 checklist's disposable-engine preflight, including when invoking tests and packages directly.
-Schema-3 migration tests use isolated metadata fixtures in `internal/store`. The intermediate
-supervisor continues to use schema 2 until the migration and engine admission checks are present.
+Schema-3 migration, maintenance, and control tests use isolated metadata and engine-runner
+fixtures. The production build script continues to stamp `safety_test_only` pending shared
+lifecycle qualification. These packages continue to open schema 2 and refuse ordinary
+schema-3 migration. The Linux migration command for a verified rollout candidate is
+`ailab lifecycle-migration preview`, followed by `ailab lifecycle-migration approve CHALLENGE`
+after the owner has reviewed the exact package, engine and snapshot.
 
 ## Checks
 

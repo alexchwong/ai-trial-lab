@@ -878,6 +878,38 @@ async function runPhaseOne() {
   }
 }
 
+async function runShutdownAttention() {
+  for (const width of [1280, 375]) {
+    await viewport(width);
+    await signIn();
+    await waitFor('!document.querySelector("#stop-managed").hidden');
+    await click("Stop all managed apps", "header");
+    check("A16 shows live shutdown attention at " + width,
+      await waitFor('document.querySelector("#dialog").textContent.includes("Still running")'));
+    const actions = await evaluate(`[...document.querySelectorAll("#dialog button")].map(b => b.textContent)`);
+    check("A16 offers Wait, Cancel, and leave-running at " + width,
+      ["Wait", "Cancel shutdown", "Leave these running and close ATL"].every(label => actions.includes(label)));
+    await overflow("A16 shutdown attention " + width);
+    await shot("shutdown-attention-" + width);
+    await evaluate('document.querySelector("#dialog input[type=checkbox]").click()');
+    await click("Review Force stop", "#dialog");
+    check("A08 Force warning and target at " + width,
+      await waitFor('document.querySelector("#dialog").textContent.includes("Force stop can lose unsaved changes or damage application data.") && document.querySelector("#dialog").textContent.includes("atl_fixture_writer")'));
+    await overflow("A08 Force confirmation " + width);
+    await shot("shutdown-force-" + width);
+    if (width === 1280) {
+      await click("Keep open", "#dialog");
+      continue;
+    }
+    await click("Confirm Force stop", "#dialog");
+    check("A08 Force reports unverified consistency",
+      await waitFor('document.querySelector("#dialog").textContent.includes("Data consistency not verified.")'));
+    await click("Wait", "#dialog");
+    check("A15 Wait finishes the existing attempt after observing the stop",
+      await waitFor('document.querySelector("#dialog").textContent.includes("Managed apps are stopped.")'));
+  }
+}
+
 // Progress spec A04/A10 on the seeded lab: a held lifecycle operation stays
 // discoverable from every page, the app card follows it without a refresh,
 // one activity poll loop survives navigation, and stale status is shown.
@@ -954,6 +986,7 @@ try {
   }
   else if (scenario === "phase-one") await runPhaseOne();
   else if (scenario === "phase-two") await runPhaseTwo();
+  else if (scenario === "shutdown") await runShutdownAttention();
   else if (scenario === "followup") await runFollowup();
   else await runSetup();
 } catch (e) {

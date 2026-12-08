@@ -302,12 +302,16 @@ async function boot() {
     const s = await api("GET", "/session");
     state.csrf = s.csrf;
     state.wsl = s.wsl;
+    state.lifecycleSafety = s.lifecycle_safety;
     document.getElementById("version").textContent = "v" + s.version + " · " + s.platform;
   } catch (e) {
     main().replaceChildren(status("Not signed in. Double-click Start AI Trial Lab to open the lab.", "bad"));
     return;
   }
   document.getElementById("quit-lab").addEventListener("click", confirmQuit);
+  const stopManaged = document.getElementById("stop-managed");
+  stopManaged.hidden = !state.lifecycleSafety;
+  stopManaged.addEventListener("click", () => openShutdown(false));
   for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => go(b.dataset.page));
   // One activity poller for every page (also flags pending Web Research reviews).
   startActivity();
@@ -319,6 +323,10 @@ async function boot() {
 }
 
 function confirmQuit() {
+  if (state.lifecycleSafety) {
+    openShutdown(true);
+    return;
+  }
   const feedback = el("div", { role: "status" });
   const submit = async (body) => {
     try {
@@ -350,6 +358,137 @@ function confirmQuit() {
   ], "Keep open", true);
 }
 
+function openShutdown(quit) {
+  const feedback = el("div", { role: "status" });
+  let attempt = null, monitor = 0;
+  const path = "/maintenance/shutdown";
+  const controls = el("div", { class: "row" });
+  const stopLabel = quit ? "Stop all managed apps and Quit" : "Stop all managed apps";
+  const showAttempt = (next) => {
+    attempt = next.id || attempt;
+    controls.replaceChildren();
+    if (next.state === "running") {
+      setKids(feedback, status("Waiting for managed apps to stop."));
+      monitor = setTimeout(refresh, 700);
+    } else if (next.state === "attention_required") {
+      const result = next.result || {};
+      setKids(feedback, status(result.reason || "Some managed apps still need attention.", "warn"),
+        el("ul", {}, ...(result.targets || []).map(target =>
+          el("li", {}, target.name + " — " + ({
+            stopped: "Stopped", already_stopped: "Already stopped", stopped_externally: "Stopped externally",
+            stop_incomplete: "Still running", stop_outcome_unknown: "Unknown", not_yet_stopped: "Waiting for a dependent app",
+            forced: "Force stopped. Data consistency not verified.",
+          }[target.observed.outcome] || "Unknown")))));
+      controls.append(button("Wait", async () => continueAttempt("wait")),
+        button("Cancel shutdown", async () => continueAttempt("cancel")));
+      if (next.review_digest) {
+        controls.append(button("Leave these running and close ATL", async () => {
+          try {
+            await api("POST", path + "/" + encodeURIComponent(attempt) + "/leave", { digest: next.review_digest });
+            closingLab(true);
+          } catch (e) { setKids(feedback, errorView(e)); }
+        }));
+      }
+      const survivors = (result.targets || []).filter(target => target.observed.outcome === "stop_incomplete");
+      if (survivors.length) {
+        const options = survivors.map(target => ({
+          id: target.identity, check: el("input", { type: "checkbox" }), name: target.name,
+        }));
+        const review = async () => {
+          const selected = options.filter(option => option.check.checked).map(option => option.id);
+          if (!selected.length) {
+            announce("Select at least one running app before reviewing Force stop.");
+            return;
+          }
+          try {
+            const prepared = await api("POST", path + "/" + encodeURIComponent(attempt) + "/force-preview", { targets: selected });
+            controls.replaceChildren(
+              el("p", {}, prepared.preview.warning),
+              el("ul", {}, ...prepared.preview.targets.map(target => el("li", {}, target.name,
+                target.storage.length ? el("ul", {}, ...target.storage.map(location => el("li", {}, location))) : null))),
+              button("Confirm Force stop", async () => {
+                try {
+                  const child = await api("POST", path + "/" + encodeURIComponent(attempt) + "/force/" + encodeURIComponent(prepared.id),
+                    { digest: prepared.digest }, { "Idempotency-Key": idem() });
+                  showForceResult(child);
+                } catch (e) {
+                  setKids(feedback, errorView(e));
+                }
+              }, "danger"),
+              button("Back", refresh),
+            );
+          } catch (e) { setKids(feedback, errorView(e)); }
+        };
+        controls.append(el("fieldset", {}, el("legend", {}, "Apps eligible for Force stop"),
+          ...options.map(option => el("label", {}, option.check, option.name)),
+          button("Review Force stop", review)));
+      }
+    } else if (next.state === "succeeded") {
+      if (next.result?.quit) closingLab(true);
+      else setKids(feedback, status("Managed apps are stopped."));
+    } else if (next.state === "cancelled") {
+      setKids(feedback, status("Shutdown cancelled. Apps already stopped stay stopped."));
+    }
+  };
+  const refresh = async () => {
+    if (!document.getElementById("dialog").open) return;
+    try { showAttempt(await api("GET", attempt ? path + "/" + encodeURIComponent(attempt) : path)); }
+    catch (e) {
+      if (quit && attempt && e.uncertain) closingLab(false);
+      else setKids(feedback, errorView(e));
+    }
+  };
+  const continueAttempt = async (action) => {
+    try { showAttempt(await api("POST", path + "/" + encodeURIComponent(attempt) + "/" + action, {})); }
+    catch (e) { setKids(feedback, errorView(e)); }
+  };
+  const showForceResult = (child) => {
+    if (!document.getElementById("dialog").open) return;
+    if (child.state === "running") {
+      controls.replaceChildren();
+      setKids(feedback, status("Waiting to observe Force stop."));
+      monitor = setTimeout(async () => {
+        try { showForceResult(await api("GET", path + "/" + encodeURIComponent(child.id))); }
+        catch (e) { setKids(feedback, errorView(e)); }
+      }, 700);
+    } else if (child.state === "succeeded") {
+      void refresh();
+    } else if (child.state === "attention_required") {
+      setKids(feedback, status("The Force stop outcome is unknown.", "warn"));
+    } else {
+      setKids(feedback, status(child.result?.reason || "Force stop requires a fresh preview.", "warn"));
+      controls.replaceChildren(button("Back", refresh));
+    }
+  };
+  const actions = [{ label: stopLabel, kind: "danger", lockPending: true, run: async () => {
+    clearTimeout(monitor);
+    if (attempt) { await refresh(); return true; }
+    try {
+      showAttempt(await api("POST", quit ? "/quit" : path, {}, { "Idempotency-Key": idem() }));
+    } catch (e) {
+      if (e.code === "maintenance_busy") await refresh();
+      else if (e.code === "quit_busy") {
+        setKids(feedback, errorView(e), button("View activity", () => {
+          document.getElementById("dialog").close();
+          openActivity();
+        }));
+      } else setKids(feedback, errorView(e));
+    }
+    return true;
+  } }];
+  if (quit) actions.push({ label: "Leave apps running and close ATL", lockPending: true, run: async () => {
+    try {
+      await api("POST", "/quit", { mode: "leave_running" });
+      closingLab(true);
+    } catch (e) { setKids(feedback, errorView(e)); }
+    return true;
+  } });
+  dialog(stopLabel + "?", [state.wsl && quit ? el("p", {}, "Windows may stop running apps when its Linux environment becomes idle.") : null,
+    feedback, controls], actions, "Keep open", true);
+  document.getElementById("dialog").addEventListener("close", () => clearTimeout(monitor), { once: true });
+  void refresh();
+}
+
 function closingLab(acknowledged) {
   if (state.closing) return;
   state.closing = true;
@@ -357,7 +496,7 @@ function closingLab(acknowledged) {
   stopPolling();
   clearTimeout(poller.timer);
   document.getElementById("dialog").close();
-  for (const node of document.querySelectorAll("nav, #activity, #quit-lab")) node.hidden = true;
+  for (const node of document.querySelectorAll("nav, #activity, #quit-lab, #stop-managed")) node.hidden = true;
   const reopen = "You can close this tab. Double-click Start AI Lab to reopen.";
   const gone = () => {
     main().replaceChildren(status((acknowledged ? "AI Trial Lab has been closed or is no longer reachable. " :
@@ -2374,12 +2513,85 @@ async function pageSettings() {
   eps = state.resources.filter(r => r.kind === "endpoint");
   const resume = state.resumeRoute; state.resumeRoute = null;
   const connect = connectProvider(routes, eps, s, resume);
-  const rest = [await privateSetupCard(), await infrastructureCard(), policyCard(s), diagnosticsCard(), await evidenceCard(routes)];
+  const rest = [await privateSetupCard(), await infrastructureCard(), state.lifecycleSafety ? labMaintenanceCard() : null,
+    policyCard(s), diagnosticsCard(), await evidenceCard(routes)];
   if (!alive(g)) return;
   setKids(m, el("h2", {}, "Settings"), el("h3", {}, "AI providers"),
     el("p", { class: "muted" }, "The installation assistant and each app use providers you connect here. Nothing falls back to another provider. Turning a provider off blocks its AI work at once; Start, Stop and Uninstall keep working."),
     ...routes.map(r => routeCard(r, s)), connect, ...rest);
   if (state.focusConnect || resume) { state.focusConnect = false; connect.scrollIntoView && connect.scrollIntoView({ block: "start" }); const f = connect.querySelector("button, input, select"); if (f) f.focus(); }
+}
+
+function labMaintenanceCard() {
+  const result = el("div", { role: "status" });
+  const deleteData = el("input", { type: "checkbox" });
+  const controls = [
+    ["cleanup_unused", "Clean unused cache"],
+    ["remove_lab", "Remove this lab’s managed apps and services"],
+    ["reconnect_lab", "Reconnect this lab to its engine"],
+    ["start_new_lab", "Start a new lab here"],
+  ];
+  const previewAction = async (action, label) => {
+    const path = "/maintenance/lab/" + action;
+    try {
+      const draft = await api("POST", path + "/preview", action === "remove_lab" ? { delete_data: deleteData.checked } : {});
+      const p = draft.preview || {};
+      const reset = p.Action === "acknowledge_engine_reset";
+      const acknowledgement = reset ? el("input", { type: "checkbox" }) : null;
+      const targets = Array.isArray(p) ? p.map(object => ({ object, disposition: "remove" })) : p.targets || [];
+      const summary = action === "remove_lab"
+        ? (p.delete_data ? "This review includes permanent deletion of the listed managed app data." : "Keep app data is selected.")
+        : action === "cleanup_unused" ? "Reinstalling previously retained apps may require downloading the same image digest again."
+          : p.warning || (reset ? "Previous data remains missing. Resources on the former engine may still be there." : "Only the recorded lab identity will reconnect.");
+      const feedback = el("div", { role: "status" });
+      const showItems = el("ul", {}, ...targets.map(item =>
+        el("li", {}, item.object.Kind + " · " + item.object.Locator + " · " + item.disposition +
+          (item.reason ? " · " + item.reason : ""))),
+        ...(p.Objects || []).map(item => el("li", {}, item.Kind + " · " + item.Locator + " · " + item.State)));
+      const monitor = async (current) => {
+        if (!result.isConnected) return;
+        const receipt = current.result;
+        setKids(result, status(receipt?.message || receipt?.reason || ({
+          running: "Maintenance is running.", succeeded: "Maintenance finished.",
+          attention_required: "Some maintenance outcomes need attention.",
+          cancelled: "The preview changed or was cancelled.",
+        }[current.state] || current.state), current.state === "attention_required" ? "warn" : null),
+        ...(receipt?.Targets || (Array.isArray(receipt) ? receipt : [])).map(item =>
+          el("p", {}, (item.Locator || item.object_id) + " · " + (item.Outcome || item.outcome) + " " + (item.Reason || item.reason || ""))));
+        if (current.state === "running") {
+          setTimeout(async () => {
+            try { await monitor(await api("GET", "/maintenance/lab/status/" + encodeURIComponent(current.id))); }
+            catch (e) { setKids(result, errorView(e)); }
+          }, 700);
+        }
+      };
+      const d = dialog(label + "?", [
+        el("p", {}, summary),
+        (p.ObservedEngine || p.engine) ? el("p", {}, "Selected engine " + (p.ObservedEngine || p.engine)) : null,
+        targets.length || p.Objects?.length ? showItems : null,
+        action === "cleanup_unused" && !targets.length ? el("p", {}, "No unused owned images are eligible for removal.") : null,
+        reset ? el("label", { class: "check" }, acknowledgement, "I understand the old app data is missing and the previous engine may still hold resources.") : null,
+        feedback,
+      ], [{ label, kind: action === "remove_lab" ? "danger" : "primary", lockPending: true,
+        sync: () => (!acknowledgement || acknowledgement.checked) && (action !== "cleanup_unused" || targets.length > 0),
+        run: async () => {
+          try {
+            const current = await idemCall("maintenance:" + draft.id, "POST", path + "/confirm", {
+              id: draft.id, digest: draft.digest, acknowledged_reset: Boolean(acknowledgement?.checked),
+            });
+            await monitor(current);
+          } catch (e) {
+            setKids(feedback, errorView(e));
+            return true;
+          }
+        } }], "Cancel", true);
+      if (acknowledgement) acknowledgement.addEventListener("change", d.resync);
+    } catch (e) { setKids(result, errorView(e)); }
+  };
+  return el("section", { class: "card" }, el("h3", {}, "Lab maintenance"),
+    el("label", { class: "check" }, deleteData, "Also permanently delete managed app data"),
+    el("div", { class: "row" }, controls.map(([action, label]) => button(label, () => previewAction(action, label)))),
+    result);
 }
 
 const CHECK_TEXT = { verified: "connection verified", failed: "connection test failed", needs_sign_in: "needs sign-in", not_checked: "not checked yet" };

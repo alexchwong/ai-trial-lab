@@ -2,24 +2,31 @@ package atl
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"sync"
 	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/ownership"
 )
 
 const ClosingMessage = "AI Trial Lab is closing. Please wait a moment, then open it again."
 
 type shutdownState struct {
-	mu           sync.Mutex
-	closing      bool
-	leaveRunning bool
-	effects      int
-	quit         chan struct{}
-	workers      sync.WaitGroup
-	drain        sync.Once
-	attempt      sync.Mutex
+	mu                    sync.Mutex
+	closing               bool
+	leaveRunning          bool
+	infrastructureSettled bool
+	effects               int
+	quit                  chan struct{}
+	workers               sync.WaitGroup
+	drain                 sync.Once
+	attempt               sync.Mutex
+	maintenance           string
+	stopping              bool
 }
 
 func shuttingDown() *apiError {
@@ -35,6 +42,17 @@ func (l *Lab) beginEffect() (func(), error) {
 	if s.closing {
 		return nil, shuttingDown()
 	}
+	if s.maintenance != "" {
+		return nil, maintenanceBusy()
+	}
+	if l.buildIdentity.Disposition == "safety_rollout_candidate" {
+		ctx, cancel := context.WithTimeout(l.ctx, 5*time.Second)
+		_, err := ownership.VerifyEstablished(ctx, l.claimEngine(), l.S)
+		cancel()
+		if err != nil {
+			return nil, &apiError{Code: "lab_engine_conflict", Reason: "The recorded engine connection must be reconciled before changing the lab.", HTTP: http.StatusConflict}
+		}
+	}
 	s.effects++
 	return func() {
 		s.mu.Lock()
@@ -49,7 +67,7 @@ func (l *Lab) startSessionWorker() bool {
 	s := &l.shutdown
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing {
+	if s.closing || s.maintenance != "" {
 		return false
 	}
 	s.workers.Add(1)
@@ -68,10 +86,19 @@ func (l *Lab) quit(w http.ResponseWriter, r *http.Request) {
 		fail(w, &apiError{Code: "malformed", Reason: "unknown Quit mode", HTTP: http.StatusBadRequest})
 		return
 	}
+	if l.safetyStore && body.Mode == "" {
+		l.requestShutdown(w, r, true)
+		return
+	}
 
 	s := &l.shutdown
 	s.mu.Lock()
 	first := !s.closing
+	if s.maintenance != "" {
+		s.mu.Unlock()
+		fail(w, maintenanceBusy())
+		return
+	}
 	if first && l.quitBusy() {
 		s.mu.Unlock()
 		fail(w, &apiError{Code: "quit_busy", HTTP: http.StatusConflict, Retryable: true,
@@ -142,15 +169,29 @@ func (l *Lab) drainSessions() {
 	clear(l.sessions.bootstrap)
 	l.sessions.mu.Unlock()
 
-	displayErr := l.closeDisplays(ctx, func(*display) bool { return true })
-	researchErr := l.closeGateways(ctx)
+	l.shutdown.mu.Lock()
+	leave, settled, active := l.shutdown.leaveRunning, l.shutdown.infrastructureSettled, l.shutdown.maintenance
+	l.shutdown.mu.Unlock()
+	var displayErr, researchErr error
+	if l.safetyStore && active != "" {
+		l.freezeShutdownSessions()
+		l.dmu().Lock()
+		displays := len(l.disp.byID) + len(l.disp.pending)
+		l.dmu().Unlock()
+		l.gw().mu.Lock()
+		gateways := len(l.gw().byID)
+		l.gw().mu.Unlock()
+		if displays+gateways != 0 {
+			displayErr = errors.New("session runtime observations remain with the shutdown attempt")
+		}
+	} else {
+		displayErr = l.closeDisplays(ctx, func(*display) bool { return true })
+		researchErr = l.closeGateways(ctx)
+	}
 	l.shutdown.workers.Wait()
 	// Consumers before providers: the installer and its relay stop before
 	// the search service (spec v1.1 §3.5).
-	l.shutdown.mu.Lock()
-	leave := l.shutdown.leaveRunning
-	l.shutdown.mu.Unlock()
-	if !leave {
+	if !leave && !settled && !l.safetyStore {
 		_ = l.stopInfrastructure()
 	}
 	if displayErr != nil || researchErr != nil {
@@ -158,11 +199,20 @@ func (l *Lab) drainSessions() {
 		fmt.Fprintln(os.Stderr, "AI Trial Lab closed. Temporary engine sessions could not be verified or cleaned up.")
 	}
 	if leave {
-		receipt := `{"mode":"leave_running","state":"closed","stopped_all":false}`
-		if displayErr != nil || researchErr != nil {
-			receipt = `{"mode":"leave_running","state":"temporary_cleanup_unknown","stopped_all":false}`
+		var receipt map[string]json.RawMessage
+		raw, _, _ := l.S.GetSetting("shutdown.receipt")
+		_ = json.Unmarshal([]byte(raw), &receipt)
+		if receipt == nil {
+			receipt = map[string]json.RawMessage{}
 		}
-		if err := l.S.SetSetting("shutdown.receipt", receipt, -1); err != nil {
+		receipt["mode"] = json.RawMessage(`"leave_running"`)
+		receipt["stopped_all"] = json.RawMessage(`false`)
+		receipt["state"] = json.RawMessage(`"closed"`)
+		if displayErr != nil || researchErr != nil {
+			receipt["state"] = json.RawMessage(`"temporary_cleanup_unknown"`)
+		}
+		data, _ := json.Marshal(receipt)
+		if err := l.S.SetSetting("shutdown.receipt", string(data), -1); err != nil {
 			fmt.Fprintln(os.Stderr, "AI Trial Lab could not record the leave-running outcome.")
 		}
 	}

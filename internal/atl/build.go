@@ -20,10 +20,13 @@ func LocalBuildIdentity() (release.Identity, error) {
 		identity.Disposition = "source_dev"
 		return identity, nil
 	}
-	if SafetyDisposition != "safety_test_only" {
+	if SafetyDisposition != "safety_test_only" && SafetyDisposition != "safety_rollout_candidate" {
 		return release.Identity{}, errors.New("package_integrity_failed: unsupported safety disposition for this build")
 	}
 	if !strings.HasPrefix(PackageTarget, "linux-") {
+		if SafetyDisposition != "safety_test_only" {
+			return release.Identity{}, errors.New("package_integrity_failed: this platform has no approved lifecycle rollout path")
+		}
 		if (&Lab{}).candidateIdentity("")["manifest_safety_disposition"] != SafetyDisposition {
 			return release.Identity{}, errors.New("package_integrity_failed: package safety disposition does not match the compiled supervisor")
 		}

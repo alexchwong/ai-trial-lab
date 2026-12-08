@@ -100,9 +100,14 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	const p = "/api/v1"
 	l.researchRoutes(h)
 	mux.HandleFunc("POST "+p+"/quit", l.quit)
+	if l.safetyStore {
+		l.shutdownRoutes(mux)
+		l.labMaintenanceRoutes(mux)
+	}
 	h("GET "+p+"/session", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		s, _ := l.sessionFor(r)
-		return map[string]any{"csrf": s.csrf, "version": Version, "source_sha": SourceSHA, "platform": Platform(), "wsl": os.Getenv("WSL_DISTRO_NAME") != ""}, nil
+		return map[string]any{"csrf": s.csrf, "version": Version, "source_sha": SourceSHA, "platform": Platform(), "wsl": os.Getenv("WSL_DISTRO_NAME") != "",
+			"lifecycle_safety": l.safetyStore}, nil
 	})
 
 	// --- first launch and OpenClaw bootstrap ---

@@ -69,6 +69,20 @@ func (e Engine) ObserveStop(ctx context.Context, id string) (StopResult, error) 
 // ContainRuntime enforces an already-existing access revocation against an
 // exact ID its caller has independently verified. It never removes objects.
 func (e Engine) ContainRuntime(ctx context.Context, id string) (StopResult, error) {
+	return e.sendForcedSignal(ctx, id)
+}
+
+// ForceStop dispatches the signal for an owner-confirmed exact target. The
+// caller binds authority to the current preview and records intent first.
+func (e Engine) ForceStop(ctx context.Context, id string) (StopResult, error) {
+	result, err := e.sendForcedSignal(ctx, id)
+	if err == nil && result.Outcome == "stopped" && result.Signal == "SIGKILL" {
+		result.Outcome = "forced"
+	}
+	return result, err
+}
+
+func (e Engine) sendForcedSignal(ctx context.Context, id string) (StopResult, error) {
 	result := StopResult{Outcome: ErrStopUnknown.Error()}
 	before, err := e.exactContainer(ctx, id)
 	if err != nil {

@@ -195,26 +195,48 @@ func openAtSchemaWithSnapshot(path string, target int, approved *MigrationSnapsh
 // writable connection can change the journal mode. Supervisor access holds
 // the lifetime lock. The migration rechecks user_version on its connection.
 func checkExistingSchema(path string, target int) error {
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	current, err := MetadataSchema(path)
 	if err != nil {
 		return err
 	}
+	return checkSchemaVersion(current, target)
+}
+
+// MetadataSchema inspects a database without opening a writable connection.
+// A missing database reports schema zero.
+func MetadataSchema(path string) (int, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
 	if !info.Mode().IsRegular() || info.Size() == 0 {
-		return fmt.Errorf("cannot open existing metadata: %s is not a nonempty regular file", path)
+		return 0, fmt.Errorf("cannot open existing metadata: %s is not a nonempty regular file", path)
 	}
 	db, err := sqlite.OpenReadOnly(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer db.Close()
 	row, err := db.QueryRow("PRAGMA user_version")
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return checkSchemaVersion(int(row.Int("user_version")), target)
+	return int(row.Int("user_version")), nil
+}
+
+// OpenExistingSafety only opens an already migrated store.
+func OpenExistingSafety(path string) (*Store, error) {
+	version, err := MetadataSchema(path)
+	if err != nil {
+		return nil, err
+	}
+	if version != SchemaVersion {
+		return nil, fmt.Errorf("existing schema %d is not the admitted safety schema", version)
+	}
+	return openAtSchema(path, SchemaVersion)
 }
 
 func checkSchemaVersion(current, target int) error {

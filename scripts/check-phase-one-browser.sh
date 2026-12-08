@@ -7,6 +7,7 @@ scenario=${2:-phase-one}
 case "$scenario" in
   phase-one) fixture_scenario=setup ;;
   phase-two) fixture_scenario=phase-two ;;
+  shutdown) fixture_scenario=shutdown ;;
   *) echo "Unknown scenario: $scenario" >&2; exit 2 ;;
 esac
 export ATL_UI_SCENARIO="$fixture_scenario" ATL_UI_URLFILE="$tmp/url" ATL_UI_STOPFILE="$tmp/stop"
@@ -25,7 +26,7 @@ for ((i=0; i<1200; i++)); do
 done
 if [[ ! -s "$ATL_UI_URLFILE" ]]; then
   echo 'Setup fixture did not become ready' >&2
-  tail -n 30 "$tmp/fixture.log" >&2
+  tail -n 30 "$tmp/fixture.log" | sed -E 's/(bootstrap\?t=)[^[:space:]]+/\1[redacted]/g' >&2
   exit 1
 fi
 ATL_BROWSER_SOURCE_SHA="$(git rev-parse HEAD)" node scripts/ui-check.mjs "$ATL_UI_URLFILE" "$scenario" "$out"

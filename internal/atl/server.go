@@ -212,7 +212,7 @@ func (l *Lab) guard(next http.Handler) http.Handler {
 					writeAPIErr(w, &apiError{Code: "csrf_refused", Reason: "missing or wrong CSRF token", HTTP: 403})
 					return
 				}
-				if r.URL.Path != "/api/v1/quit" || r.Method != http.MethodPost {
+				if r.Method != http.MethodPost || (r.URL.Path != "/api/v1/quit" && !l.shutdownControlPath(r.URL.Path) && !l.labControlPath(r.URL.Path)) {
 					done, err := l.beginEffect()
 					if err != nil {
 						fail(w, err)

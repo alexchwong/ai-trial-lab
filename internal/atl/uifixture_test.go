@@ -32,11 +32,14 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/catalogue"
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/fetch"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
+	"github.com/alexchwong/ai-trial-lab/internal/ownership"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
+	"github.com/alexchwong/ai-trial-lab/internal/store"
 	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
 
@@ -76,16 +79,25 @@ func TestUIFixture(t *testing.T) {
 		fmt.Fprint(w, `{"data":{"limit":5,"limit_remaining":4.5,"usage":0.5}}`)
 	}))
 	defer orAPI.Close()
-	l, err := New(Options{Engine: fe, NoHelperImage: true, Devices: []resources.Device{}, Port: 4321, Fetcher: f, OpenRouterBase: orAPI.URL})
+	options := Options{Engine: fe, NoHelperImage: true, Devices: []resources.Device{}, Port: 4321, Fetcher: f, OpenRouterBase: orAPI.URL}
+	open := store.OpenLegacy
+	if scenario == "shutdown" {
+		open = store.Open
+	}
+	l, err := newLab(options, open)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	fe.Images[l.HelperImage] = "sha256:fixturehelper"
+	if scenario != "shutdown" {
+		fe.Images[l.HelperImage] = "sha256:fixturehelper"
+	}
 	l.Port = 4321
 	l.Startup(context.Background())
 	switch scenario {
 	case "setup", "down":
+	case "shutdown":
+		seedShutdownAttention(t, l, fe)
 	case "planned":
 		// The approved pull is held until the browser check creates
 		// <urlfile>.release, so the real POST → running → ready transition
@@ -179,6 +191,56 @@ func TestUIFixture(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+func seedShutdownAttention(t *testing.T, l *Lab, fe *testutil.FakeEngine) {
+	t.Helper()
+	ctx := t.Context()
+	claim, err := ownership.AcquireFresh(ctx, l.Eng, l.S)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup, err := l.S.BeginBootstrapMaintenance("fixture", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 64)
+	name := "atl_fixture_writer"
+	fe.Containers[id] = &testutil.FakeContainer{ID: id, Name: name, Networks: []string{"none"}, Running: true,
+		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: "fixture", engine.LabelRole: "app", engine.LabelStep: "fixture-step"}}
+	object, err := l.S.BeginObjectAcquisition(setup.ID, 0, store.OwnedObject{LabID: claim.LabID, EngineID: claim.EngineID,
+		Kind: "container", Locator: name, Creation: "fixture-step", ConfigDigest: "approved", Provenance: "created", Scope: "app",
+		OwnerID: "fixture"}, store.ObjectReference{OwnerType: "app", OwnerID: "fixture", Role: "runtime"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.S.ObserveObjectAcquisition(setup.ID, 0, id, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.S.FinishMaintenance(setup.ID, store.MaintenanceSucceeded, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := l.S.BeginStopAll("fixture-attention", []byte(`{"quit":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := store.ShutdownTarget{ObjectID: object.ID, Name: name, Identity: id}
+	plan := store.ShutdownPlan{Lab: claim.LabID, Engine: claim.EngineID, Targets: []store.ShutdownTarget{target}}
+	if err := l.S.RecordShutdownPlan(attempt.ID, plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.S.BeginShutdownSignal(attempt.ID, 0, target, plan); err != nil {
+		t.Fatal(err)
+	}
+	observed := store.ShutdownObservation{Outcome: "stop_incomplete", Signal: "SIGTERM"}
+	if err := l.S.ObserveShutdownEffect(attempt.ID, 0, observed); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.finishShutdownAttempt(attempt.ID, stopAttemptResult{State: store.MaintenanceAttention,
+		Targets: []stopAttemptTarget{{Identity: id, Name: name, Observed: observed}}}); err != nil {
+		t.Fatal(err)
+	}
+	l.shutdown.maintenance = attempt.ID
 }
 
 // seedLab builds deterministic controlled state through the real managers.

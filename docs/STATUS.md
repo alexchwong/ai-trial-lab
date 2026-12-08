@@ -468,3 +468,8 @@ The following checkpoint adds schema-3 snapshot-bound approval, corroborated
 legacy app inventory, reference-aware image cleanup, exact app network removal
 and the isolated Stop all/Wait worker. The browser fixture now seeds its test
 helper image. See the unified checklist for lifecycle and rollout gates still open.
+
+The owner-control checkpoint adds isolated schema-3 management controls for Stop all,
+Wait, Force stop, Cancel, and leave-running, plus the exact whole-lab cleanup and
+fresh-lab worker. Local Chromium exercises the shutdown attention and Force dialogs
+at desktop and 375 px. The build script continues to issue test-only packages.

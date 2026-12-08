@@ -79,6 +79,31 @@ func (e Engine) CreateLabClaim(ctx context.Context, expectedEngine, lab, token, 
 	return marker, nil
 }
 
+// RemoveLabClaim removes only the last, independently verified marker after
+// the caller has committed retirement and its exact removal intent.
+func (e Engine) RemoveLabClaim(ctx context.Context, expectedEngine, lab, token, root, createdAt string) error {
+	id, err := e.ID(ctx)
+	if err != nil || id != expectedEngine {
+		return errors.New("lab engine changed before marker retirement")
+	}
+	observed, err := e.VerifyLabClaim(ctx, lab, token, root)
+	if err != nil || observed.CreatedAt != createdAt {
+		return errors.New("recorded lab marker could not be verified for retirement")
+	}
+	users, _, err := e.R.Run(ctx, nil, "ps", "-aq", "--no-trunc", "--filter", "volume="+LabOwnerVolume)
+	if err != nil || strings.TrimSpace(string(users)) != "" {
+		return errors.New("lab marker attachments could not be verified absent")
+	}
+	_, _, removeErr := e.R.Run(ctx, nil, "volume", "rm", LabOwnerVolume)
+	if _, err := e.InspectVolume(ctx, LabOwnerVolume); !errors.Is(err, ErrNotFound) {
+		return errors.Join(removeErr, errors.New("marker removal could not be observed"))
+	}
+	if id, err := e.ID(ctx); err != nil || id != expectedEngine {
+		return errors.New("lab engine changed while observing marker retirement")
+	}
+	return nil
+}
+
 // RequireUnclaimedEngine checks for legacy ATL resources before a fresh lab
 // attempts to claim. Reconnect and legacy adoption have a separate authority.
 func (e Engine) RequireUnclaimedEngine(ctx context.Context) error {

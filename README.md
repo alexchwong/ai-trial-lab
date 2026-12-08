@@ -35,6 +35,8 @@ supervisor. Run `ailab preflight` to inspect the package identity and resolved p
 
 Choose **Quit AI Trial Lab** in the header. ATL closes its management sessions and keeps your settings and files. Apps may continue to run. To stop one first, choose **Stop** in My apps. If ATL is working, open Activity and wait or use the task's existing cancel control.
 
+Choose **Leave apps running and close ATL** to retain the running installation assistant and search service when closing the controller.
+
 Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to open a fresh browser session. On Windows, running AI apps may stop when the ATL WSL environment becomes idle.
 
 ## Pages
@@ -46,7 +48,7 @@ Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to ope
 
 ## Uninstall, reinstall and delete
 
-- **Uninstall (keep data)** removes the app's container, helpers, network and its image when no other app needs it. It keeps its settings, databases, history, private volumes and outputs, and the exact verified version, so the app moves to *uninstalled · data retained*.
+- **Uninstall (keep data)** removes the app's verified container, helpers and network. It can also remove a verified ATL-acquired image when no app, container or unfinished operation needs it. It keeps settings, data, and the exact verified version for reinstall.
 - **Reinstall** recreates the app under the same ID from that exact digest and attaches the original data volumes. It never substitutes a newer version or creates an empty store; a missing digest, volume or grant is shown as a blocked reason.
 - **Uninstall** and **Delete retained data** first show the exact targets, what is preserved (shared images, model files, named folders, anything ATL cannot prove is the app's own) and an estimate of reclaimable space. You confirm by typing the app's name; the confirmation is single-use, expires after 15 minutes and is refused if anything changed.
 - Results report logical bytes removed separately from measured storage reclaimed (or “unknown”). If a removal stops part-way, the app shows **Cleanup incomplete** with what remains and one **Retry cleanup** action; nothing is replayed blindly.

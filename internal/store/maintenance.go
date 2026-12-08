@@ -57,6 +57,13 @@ func (s *Store) Maintenance(id string) (Maintenance, error) {
 	return maintenanceRow(row), err
 }
 
+// ActiveMaintenance returns the durable gate owner after a restart.
+func (s *Store) ActiveMaintenance() (Maintenance, error) {
+	row, err := s.DB.QueryRow(`SELECT * FROM maintenance
+WHERE state IN ('running','attention_required','interrupted') AND parent_maintenance_id IS NULL ORDER BY created_at,id LIMIT 1`)
+	return maintenanceRow(row), err
+}
+
 func maintenanceRow(row sqlite.Row) Maintenance {
 	body, _ := row["preview_body"].([]byte)
 	return Maintenance{ID: row.Str("id"), Action: row.Str("action"), State: row.Str("state"),

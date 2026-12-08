@@ -35,10 +35,14 @@ and leaves the original intent and any already published destination files avail
 
 The schema-3 store migration creates the ownership, live-reference and maintenance tables,
 extends the existing journals and carries forward the legacy bootstrap attempt as interrupted
-evidence. The supervisor uses schema 2 until migration and engine admission are implemented.
+evidence. Test-only packages continue to use schema 2 for ordinary launches. The Linux rollout
+entry point consumes an approval bound to the manifest, engine and migration snapshot. The
+schema-3 runtime rechecks the established claim before Docker mutations and attached streams.
 Installation and lifecycle execution stop when a journal write fails. Unfinished install
 steps require reconciliation before reuse. Interrupted reinstall reserves the app and preserves
-the observed resources for recovery.
+the observed resources for recovery. Whole-lab maintenance holds one durable gate. Stop all
+records exact targets before signals, observes them in dependency order, and preserves the
+linked operation when its app already has an interrupted mutation.
 
 The isolated schema-3 claim path preserves a private identity sidecar, binds it to the canonical
 metadata root and engine ID, and journals an intent before attempting the reserved

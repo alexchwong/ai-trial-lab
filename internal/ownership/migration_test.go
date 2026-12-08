@@ -79,4 +79,11 @@ func TestMigrationApprovalBindsExactPackageEngineRootAndSnapshot(t *testing.T) {
 	if _, err := OpenApprovedMigration(ctx, e, path, candidate); err == nil {
 		t.Fatal("the consumed approval authorized a second migration")
 	}
+	claim, err := ActivateApprovedClaim(ctx, e, upgraded, candidate)
+	if err != nil || runner.creates != 1 || claim.EngineID != runner.id {
+		t.Fatalf("approved clean metadata did not bind the selected engine: %+v %v", claim, err)
+	}
+	if again, err := ActivateApprovedClaim(ctx, e, upgraded, candidate); err != nil || again != claim || runner.creates != 1 {
+		t.Fatalf("reopening repeated claim creation: %+v %v", again, err)
+	}
 }
