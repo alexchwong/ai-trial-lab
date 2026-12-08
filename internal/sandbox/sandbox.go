@@ -124,7 +124,8 @@ func (s *Sandbox) EnsureEgress(ctx context.Context, subject, op string, allow []
 		return err
 	}
 	argv := []string{"egress", "--listen", ":" + strconv.Itoa(EgressPort)}
-	extra := map[string]bool{}
+	appNet := AppNetwork(subject)
+	extra := map[string]bool{appNet: true}
 	sort.Slice(allow, func(i, j int) bool { return allow[i].Dest < allow[j].Dest })
 	for _, a := range allow {
 		if a.Internal {
@@ -142,12 +143,10 @@ func (s *Sandbox) EnsureEgress(ctx context.Context, subject, op string, allow []
 	}
 	sort.Strings(nets)
 	spec := &engine.Spec{Name: name, Image: s.HelperImage, Argv: argv, Network: EgressNetwork, ExtraNetworks: nets,
-		MemoryBytes: 64 << 20, PidsLimit: 64, TmpfsBytes: 1 << 20, Labels: labels(subject, "egress", op)}
+		ExtraAliases: map[string][]string{appNet: {EgressAlias}},
+		MemoryBytes:  64 << 20, PidsLimit: 64, TmpfsBytes: 1 << 20, Labels: labels(subject, "egress", op)}
 	id, err := s.createRecordedHelper(ctx, spec)
 	if err != nil {
-		return err
-	}
-	if err := s.E.NetworkConnect(ctx, AppNetwork(subject), id, EgressAlias); err != nil {
 		return err
 	}
 	return s.E.Start(ctx, id)
@@ -165,15 +164,12 @@ func (s *Sandbox) EnsurePublish(ctx context.Context, subject, op, portName, serv
 	if err := s.E.EnsureNetwork(ctx, EdgeNetwork, false, map[string]string{engine.LabelManaged: "true", engine.LabelApp: "atl"}); err != nil {
 		return err
 	}
-	spec := &engine.Spec{Name: name, Image: s.HelperImage, Network: EdgeNetwork,
+	spec := &engine.Spec{Name: name, Image: s.HelperImage, Network: EdgeNetwork, ExtraNetworks: []string{AppNetwork(subject)},
 		Argv:        []string{"forward", "--listen", ":" + strconv.Itoa(port), "--to", service + ":" + strconv.Itoa(port)},
 		Publish:     []engine.Publish{{HostPort: hostPort, ContainerPort: port}},
 		MemoryBytes: 64 << 20, PidsLimit: 64, TmpfsBytes: 1 << 20, Labels: labels(subject, "publish", op)}
 	id, err := s.createRecordedHelper(ctx, spec)
 	if err != nil {
-		return err
-	}
-	if err := s.E.NetworkConnect(ctx, AppNetwork(subject), id); err != nil {
 		return err
 	}
 	return s.E.Start(ctx, id)

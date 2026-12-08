@@ -341,6 +341,14 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		if _, err := ownership.ActivateApprovedClaim(ctx, l.engineAuthority, l.S, l.buildIdentity); err != nil {
 			return append(notes, "lifecycle ownership requires reconciliation before runtime effects")
 		}
+		ledger := ownership.Ledger{Engine: l.engineAuthority, Store: l.S}
+		recovered, preserved, err := ledger.ReconcilePending(ctx)
+		if err != nil {
+			return append(notes, "interrupted engine ownership receipts could not be reconciled")
+		}
+		if recovered != 0 || preserved != 0 {
+			notes = append(notes, fmt.Sprintf("engine creation receipts: %d recovered, %d preserved for inspection", recovered, preserved))
+		}
 	}
 	if err := l.recoverShutdown(ctx); err != nil {
 		return append(notes, "previous lifecycle shutdown still requires attention")

@@ -44,7 +44,7 @@ func (l Ledger) Begin(ctx context.Context, p engine.PlannedObject) (engine.Objec
 			dependencies = append(dependencies, store.OwnedObject{Kind: "volume", Locator: name})
 		}
 		if p.Image != "" {
-			dependencies = append(dependencies, store.OwnedObject{Kind: "image_ref", Locator: p.Image})
+			dependencies = append(dependencies, store.OwnedObject{Kind: "image_ref", Locator: p.Image, Identity: p.ImageIdentity})
 		}
 		if p.Network != "" && p.Network != "none" {
 			dependencies = append(dependencies, store.OwnedObject{Kind: "network", Locator: p.Network})
@@ -78,8 +78,112 @@ func (l Ledger) CanStart(ctx context.Context, id string) error {
 		if err != nil || state != "present" {
 			return store.ErrOwnershipChanged
 		}
+		if object.Kind == "container" && object.Provenance == "created" {
+			actual, err := engine.ObservedContainerOwnership(*observed)
+			if err != nil || actual != object.ConfigDigest || observed.Labels[engine.LabelLab] != claim.LabID {
+				return store.ErrOwnershipChanged
+			}
+		}
 	}
 	return nil
+}
+
+// ReconcilePending observes crash gaps without replaying them. Images have no
+// creation claim on the daemon, so an interrupted pull remains unresolved.
+func (l Ledger) ReconcilePending(ctx context.Context) (recovered, preserved int, err error) {
+	claim, err := VerifyEstablished(ctx, l.Engine, l.Store)
+	if err != nil {
+		return 0, 0, err
+	}
+	objects, err := l.Store.OwnedObjects(claim.LabID)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, object := range objects {
+		if object.State != "planned" {
+			continue
+		}
+		if object.EngineID != claim.EngineID || object.Provenance != "created" {
+			preserved++
+			continue
+		}
+		identity, err := l.observePending(ctx, object)
+		if err != nil || identity == "" {
+			preserved++
+			continue
+		}
+		if again, err := VerifyEstablished(ctx, l.Engine, l.Store); err != nil || again != claim {
+			return recovered, preserved, store.ErrOwnershipChanged
+		}
+		if err := l.Store.ObserveClaimedObject(object.ID, claim.LabID, claim.EngineID, identity); err != nil {
+			return recovered, preserved, err
+		}
+		recovered++
+	}
+	return recovered, preserved, nil
+}
+
+func (l Ledger) observePending(ctx context.Context, object store.OwnedObject) (identity string, err error) {
+	var labels map[string]string
+	var config string
+	claimLabel := engine.LabelCreated
+	switch object.Kind {
+	case "container":
+		c, err := l.Engine.ContainerState(ctx, object.Locator)
+		if err != nil {
+			return "", err
+		}
+		// No managed start may precede the creation receipt. A running
+		// container with a copied claim may have been started elsewhere.
+		if c.Name != object.Locator || c.Running || c.State != "created" {
+			return "", store.ErrOwnershipChanged
+		}
+		dependencies, err := l.Store.ContainerLedgerObjects(object.ID)
+		if err != nil {
+			return "", err
+		}
+		for _, dependency := range dependencies {
+			if dependency.ID == object.ID {
+				continue
+			}
+			state, err := observeEngineObject(ctx, l.Engine, dependency)
+			if err != nil || state != "present" || dependency.State != "present" {
+				return "", store.ErrOwnershipChanged
+			}
+		}
+		identity, labels, claimLabel = c.ID, c.Labels, engine.LabelStep
+		config, err = engine.ObservedContainerOwnership(*c)
+		if err != nil {
+			return "", err
+		}
+	case "network":
+		n, err := l.Engine.InspectNetwork(ctx, object.Locator)
+		if err != nil || n.Name != object.Locator {
+			return "", store.ErrOwnershipChanged
+		}
+		identity, labels = n.ID, n.Labels
+		config, err = engine.ObservedNetworkOwnership(n)
+		if err != nil {
+			return "", err
+		}
+	case "volume":
+		v, err := l.Engine.InspectVolume(ctx, object.Locator)
+		if err != nil || v.Name != object.Locator {
+			return "", store.ErrOwnershipChanged
+		}
+		identity, labels = v.Identity(), v.Labels
+		config, err = engine.ObservedVolumeOwnership(v)
+		if err != nil {
+			return "", err
+		}
+	default:
+		return "", store.ErrOwnershipChanged
+	}
+	if labels[engine.LabelLab] != object.LabID || labels[engine.LabelApp] != object.OwnerID || labels[engine.LabelManaged] != "true" ||
+		labels[claimLabel] != object.Creation || config != object.ConfigDigest {
+		return "", store.ErrOwnershipChanged
+	}
+	return identity, nil
 }
 
 func (l Ledger) CanChange(ctx context.Context, kind, locator, identity string) error {

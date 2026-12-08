@@ -74,22 +74,23 @@ var userRe = regexp.MustCompile(`^[1-9][0-9]{0,9}:[1-9][0-9]{0,9}$`)
 // can express privileged mode, host namespaces, engine sockets, added
 // capabilities, arbitrary host mounts or host command strings.
 type Spec struct {
-	Name          string            `json:"name"`
-	Image         string            `json:"image"` // repo@sha256:… or a local ATL image
-	Argv          []string          `json:"argv"`  // replaces CMD; entrypoint unchanged
-	Env           map[string]string `json:"-"`     // written to an owner-only env file
-	EnvNames      []string          `json:"env_names"`
-	Network       string            `json:"network"`
-	Aliases       []string          `json:"aliases"`
-	ExtraNetworks []string          `json:"extra_networks"`
-	Binds         []Bind            `json:"binds"`
-	Volumes       []VolumeMount     `json:"volumes"`
-	Devices       []Device          `json:"devices"`
-	Publish       []Publish         `json:"publish"`
-	MemoryBytes   int64             `json:"memory_bytes"`
-	CPUMillis     int64             `json:"cpu_millis"`
-	PidsLimit     int64             `json:"pids_limit"`
-	TmpfsBytes    int64             `json:"tmpfs_bytes"`
+	Name          string              `json:"name"`
+	Image         string              `json:"image"` // repo@sha256:… or a local ATL image
+	Argv          []string            `json:"argv"`  // replaces CMD; entrypoint unchanged
+	Env           map[string]string   `json:"-"`     // written to an owner-only env file
+	EnvNames      []string            `json:"env_names"`
+	Network       string              `json:"network"`
+	Aliases       []string            `json:"aliases"`
+	ExtraNetworks []string            `json:"extra_networks"`
+	ExtraAliases  map[string][]string `json:"extra_aliases,omitempty"`
+	Binds         []Bind              `json:"binds"`
+	Volumes       []VolumeMount       `json:"volumes"`
+	Devices       []Device            `json:"devices"`
+	Publish       []Publish           `json:"publish"`
+	MemoryBytes   int64               `json:"memory_bytes"`
+	CPUMillis     int64               `json:"cpu_millis"`
+	PidsLimit     int64               `json:"pids_limit"`
+	TmpfsBytes    int64               `json:"tmpfs_bytes"`
 	// User runs the container as a fixed numeric uid:gid (never root).
 	User        string `json:"user,omitempty"`
 	Interactive bool   `json:"interactive,omitempty"`
@@ -320,6 +321,7 @@ func encodeEnvFile(env map[string]string) (string, error) {
 // Create creates a container from a spec and returns its ID.
 func (e Engine) Create(ctx context.Context, s *Spec, envFile string) (created string, result error) {
 	var receipt ObjectPlanReceipt
+	var shape containerOwnershipSpec
 	if e.Ownership != nil {
 		if _, err := e.ContainerState(ctx, s.Name); !errors.Is(err, ErrNotFound) {
 			if err == nil {
@@ -327,8 +329,12 @@ func (e Engine) Create(ctx context.Context, s *Spec, envFile string) (created st
 			}
 			return "", err
 		}
-		record, labels, err := e.planObject(ctx, "container", s.Name, s.Labels, containerOwnershipSpec{Image: s.Image,
-			Network: s.Network, ExtraNetworks: s.ExtraNetworks, Volumes: s.Volumes, Binds: s.Binds})
+		var err error
+		shape, err = e.expectedContainerOwnership(ctx, s)
+		if err != nil {
+			return "", err
+		}
+		record, labels, err := e.planObject(ctx, "container", s.Name, s.Labels, shape)
 		if err != nil {
 			return "", err
 		}
@@ -392,13 +398,21 @@ func (e Engine) Create(ctx context.Context, s *Spec, envFile string) (created st
 		return id, errors.New("created container does not have the expected logging policy")
 	}
 	for _, n := range s.ExtraNetworks {
-		if _, _, err := e.R.Run(ctx, nil, "network", "connect", n, id); err != nil {
+		if err := e.NetworkConnect(ctx, n, id, s.ExtraAliases[n]...); err != nil {
 			return id, err
 		}
 	}
 	if e.Ownership != nil {
 		if observed[0].Labels[LabelLab] != receipt.LabID || observed[0].Labels[LabelStep] != s.Labels[LabelStep] {
 			return id, fmt.Errorf("%w: the created container has different ownership evidence", ErrOwnershipJournal)
+		}
+		actual, err := e.ContainerState(ctx, id)
+		if err != nil {
+			return id, fmt.Errorf("%w: container configuration could not be verified", ErrOwnershipJournal)
+		}
+		want, _ := objectConfigDigest(shape)
+		if got, err := ObservedContainerOwnership(*actual); err != nil || got != want {
+			return id, fmt.Errorf("%w: the created container configuration differs from its receipt", ErrOwnershipJournal)
 		}
 		if err := e.observeOwned(ctx, receipt, id); err != nil {
 			return id, err
@@ -467,7 +481,7 @@ func (e Engine) EnsureNetwork(ctx context.Context, name string, internal bool, l
 		if existing.Internal != internal || existing.Driver != "bridge" || existing.Scope != "local" {
 			return fmt.Errorf("network %s exists with different isolation. It was preserved", name)
 		}
-		return nil
+		return e.canChangeOwned(ctx, "network", name, existing.ID)
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
 	}
@@ -489,7 +503,8 @@ func (e Engine) EnsureNetwork(ctx context.Context, name string, internal bool, l
 		return nil
 	}
 	n, err := e.InspectNetwork(ctx, name)
-	if err != nil || n.Labels[LabelLab] != receipt.LabID || n.Labels[LabelCreated] != labels[LabelCreated] {
+	if err != nil || n.Name != name || n.Labels[LabelLab] != receipt.LabID || n.Labels[LabelCreated] != labels[LabelCreated] ||
+		n.Driver != "bridge" || n.Scope != "local" || n.Internal != internal {
 		return fmt.Errorf("%w: the created network could not be verified", ErrOwnershipJournal)
 	}
 	return e.observeOwned(ctx, receipt, n.ID)
@@ -721,8 +736,8 @@ func (e Engine) EnsureVolume(ctx context.Context, name string, labels map[string
 	if !strings.HasPrefix(name, "atl_") {
 		return fmt.Errorf("volume %q is not an ATL volume", name)
 	}
-	if _, err := e.InspectVolume(ctx, name); err == nil {
-		return nil
+	if existing, err := e.InspectVolume(ctx, name); err == nil {
+		return e.canChangeOwned(ctx, "volume", name, existing.Identity())
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
 	}
@@ -741,8 +756,11 @@ func (e Engine) EnsureVolume(ctx context.Context, name string, labels map[string
 		return nil
 	}
 	v, err := e.InspectVolume(ctx, name)
-	if err != nil || v.Labels[LabelLab] != receipt.LabID || v.Labels[LabelCreated] != labels[LabelCreated] {
+	if err != nil || v.Name != name || v.Labels[LabelLab] != receipt.LabID || v.Labels[LabelCreated] != labels[LabelCreated] {
 		return fmt.Errorf("%w: the created volume could not be verified", ErrOwnershipJournal)
+	}
+	if _, err := ObservedVolumeOwnership(v); err != nil {
+		return fmt.Errorf("%w: %v", ErrOwnershipJournal, err)
 	}
 	return e.observeOwned(ctx, receipt, v.Identity())
 }

@@ -48,7 +48,7 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 	// The packaged supervisor left its existing infrastructure running and
 	// released the lifetime lock. This fixture takes that same lock and uses
 	// the same disposable metadata, including the recorded helper identities.
-	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	l, err := New(Options{NoHelperImage: true, Devices: []resources.Device{}})
 	if err != nil {
@@ -95,24 +95,6 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 	pc := state(private.Container)
 	defer l.Eng.R.Run(context.Background(), nil, "rm", "--force", pc.ID)
 	assertNativePrivateInstaller(t, ctx, l, pc)
-	checkNativeOpenClawSettings(t, ctx, l, instance, ordinary.ID, "warn")
-	checkNativeOpenClawSettings(t, ctx, l, private, pc.ID, "error")
-	personal := installer.InstanceFor(installer.Personal)
-	defer l.Eng.RemoveNetwork(context.Background(), personal.Network)
-	defer l.Eng.RemoveVolume(context.Background(), personal.Volume)
-	if err := l.OC.Ensure(ctx, personal, nil, "native-personal-persistence"); err != nil {
-		var startup *installer.StartupError
-		if errors.As(err, &startup) {
-			t.Log(startup.Detail)
-		}
-		t.Fatal(err)
-	}
-	person := state(personal.Container)
-	defer l.Eng.R.Run(context.Background(), nil, "rm", "--force", person.ID)
-	if _, err := l.personalBrowserHandoff(ctx, installer.PersonalPort); err != nil {
-		t.Fatal(err)
-	}
-	checkNativeOpenClawSettings(t, ctx, l, personal, person.ID, "info")
 
 	app := store.NewID("app")
 	network, alias := sandbox.AppNetwork(app), resources.UniqueAlias(app, "web")
@@ -491,18 +473,62 @@ except OSError as exc:
 		t.Fatal("session revocation left a display alive")
 	}
 	t.Log("PASS stale approval refusal, retained legacy profile and browser exit recovery")
-	checkNativeManagedApp(t, ctx, l, owner)
+	t.Run("managed_app", func(t *testing.T) {
+		checkNativeManagedApp(t, ctx, l, signInTestOwner(t, l))
+	})
+	t.Run("ordinary_configuration", func(t *testing.T) {
+		checkNativeOpenClawSettings(t, ctx, l, instance, "warn")
+	})
+	t.Run("private_configuration", func(t *testing.T) {
+		checkNativeOpenClawSettings(t, ctx, l, private, "error")
+	})
+	t.Run("personal_configuration", func(t *testing.T) {
+		personal := installer.InstanceFor(installer.Personal)
+		defer l.Eng.RemoveNetwork(context.Background(), personal.Network)
+		defer l.Eng.RemoveVolume(context.Background(), personal.Volume)
+		if err := l.OC.Ensure(ctx, personal, nil, "native-personal-persistence"); err != nil {
+			var startup *installer.StartupError
+			if errors.As(err, &startup) {
+				t.Log(startup.Detail)
+			}
+			t.Fatal(err)
+		}
+		person, err := l.OC.Observe(ctx, personal)
+		if err != nil || !person.Running {
+			t.Fatalf("personal runtime could not be observed: %v", err)
+		}
+		defer func() {
+			clean, stop := context.WithTimeout(context.Background(), engine.StopObservationWindow+5*time.Second)
+			defer stop()
+			if _, err := l.Eng.StopAndObserve(clean, person.ID); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := l.Eng.RemoveStopped(clean, person.ID); err != nil {
+				t.Error(err)
+			}
+		}()
+		if _, err := l.personalBrowserHandoff(ctx, installer.PersonalPort); err != nil {
+			t.Error(err)
+		}
+		checkNativeOpenClawSettings(t, ctx, l, personal, "info")
+	})
 
 }
 
-func checkNativeOpenClawSettings(t *testing.T, ctx context.Context, l *Lab, inst installer.Instance, id, setting string) {
+func checkNativeOpenClawSettings(t *testing.T, ctx context.Context, l *Lab, inst installer.Instance, setting string) {
 	t.Helper()
+	c, err := l.OC.Observe(ctx, inst)
+	if err != nil || !c.Running {
+		t.Fatalf("%s runtime could not be observed: %v", inst.Name, err)
+	}
+	id, image := c.ID, c.ImageRef
 	cli := func(args ...string) ([]byte, int, error) {
 		return l.Eng.Exec(ctx, id, append(slices.Clone(l.OC.Lock.CLIArgv), args...), nil)
 	}
 	old, oldCode, oldErr := cli("config", "get", "logging.level", "--json")
-	if oldErr != nil {
-		t.Fatalf("%s read initial configuration: %v", inst.Name, oldErr)
+	if oldErr != nil || (oldCode != 0 && oldCode != 1) {
+		t.Fatalf("%s read initial configuration: status %d, %v", inst.Name, oldCode, oldErr)
 	}
 	batch, _ := json.Marshal([]installer.ConfigEntry{{Path: "logging.level", Value: setting}})
 	output, code, err := cli(append(slices.Clone(l.OC.Lock.ConfigArgv), string(batch))...)
@@ -521,6 +547,7 @@ func checkNativeOpenClawSettings(t *testing.T, ctx context.Context, l *Lab, inst
 	if c, err := l.OC.Observe(ctx, inst); err != nil || c.ID != id || !c.Running {
 		t.Fatalf("%s verified runtime was not reused: %v", inst.Name, err)
 	}
+	waitNativeOpenClawReady(t, ctx, l, id)
 	output, code, err = cli("config", "get", "logging.level", "--json")
 	var actual string
 	if err != nil || code != 0 || json.Unmarshal(bytes.TrimSpace(output), &actual) != nil || actual != setting {
@@ -532,10 +559,40 @@ func checkNativeOpenClawSettings(t *testing.T, ctx context.Context, l *Lab, inst
 	} else {
 		restore = []string{"config", "unset", "logging.level"}
 	}
-	if out, code, err := cli(restore...); err != nil || code != 0 {
+	if _, err := l.Eng.StopAndObserve(ctx, id); err != nil {
+		t.Fatalf("%s could not stop before restoring fixture config: %v", inst.Name, err)
+	}
+	worker := &engine.Spec{Name: inst.Container + "_fixture_restore", Image: image, Network: "none",
+		Argv: append(slices.Clone(l.OC.Lock.CLIArgv), restore...), Env: l.OC.Lock.Env,
+		Volumes:     []engine.VolumeMount{{Name: inst.Volume, Target: l.OC.Lock.StateTarget}},
+		MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: 640 << 20,
+		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: inst.Name, engine.LabelRole: installer.OfflineConfigRole}}
+	if out, code, err := l.Eng.RunOfflineOnce(ctx, worker, filepath.Join(l.Paths.Run, inst.Name+"-fixture-restore.env")); err != nil || code != 0 {
 		t.Fatalf("%s restore fixture configuration: status %d, %v, %s", inst.Name, code, err, out)
 	}
+	if err := l.Eng.Start(ctx, id); err != nil {
+		t.Fatalf("%s restart with restored configuration: %v", inst.Name, err)
+	}
+	waitNativeOpenClawReady(t, ctx, l, id)
 	t.Logf("PASS A13 %s retained native OpenClaw configuration across graceful stop and exact restart", inst.Name)
+}
+
+func waitNativeOpenClawReady(t *testing.T, ctx context.Context, l *Lab, id string) {
+	t.Helper()
+	wait, stop := context.WithTimeout(ctx, 25*time.Second)
+	defer stop()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for wait.Err() == nil {
+		if c, err := l.Eng.ContainerState(wait, id); err == nil && l.OC.Ready(wait, c) {
+			return
+		}
+		select {
+		case <-wait.Done():
+		case <-ticker.C:
+		}
+	}
+	t.Fatal("the restarted OpenClaw gateway did not become ready")
 }
 
 // checkNativeOfflineWorkerRecovery reproduces the Docker objects left

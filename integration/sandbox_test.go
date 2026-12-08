@@ -59,6 +59,14 @@ func setup(t *testing.T) (context.Context, engine.Engine, *sandbox.Sandbox) {
 	if p := e.Probe(ctx); !p.Reachable {
 		t.Fatalf("docker engine not reachable: %v", p.Problems)
 	}
+	if _, _, err := e.R.Run(ctx, fixtureImageArchive(t), "import", "--change", `ENTRYPOINT ["/atl-helper"]`, "--change", "USER 65534:65534", "-", image); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, e, &sandbox.Sandbox{E: e, HelperImage: image}
+}
+
+func fixtureImageArchive(t *testing.T) []byte {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "atl-helper")
 	cmd := exec.Command("go", "build", "-o", bin, "../cmd/ailab-helper")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
@@ -72,10 +80,7 @@ func setup(t *testing.T) (context.Context, engine.Engine, *sandbox.Sandbox) {
 	tw.WriteHeader(&tar.Header{Name: "atl-helper", Mode: 0o755, Size: int64(len(b)), Typeflag: tar.TypeReg})
 	tw.Write(b)
 	tw.Close()
-	if _, _, err := e.R.Run(ctx, buf.Bytes(), "import", "--change", `ENTRYPOINT ["/atl-helper"]`, "--change", "USER 65534:65534", "-", image); err != nil {
-		t.Fatal(err)
-	}
-	return ctx, e, &sandbox.Sandbox{E: e, HelperImage: image}
+	return buf.Bytes()
 }
 
 func cleanupApp(e engine.Engine, app string) {

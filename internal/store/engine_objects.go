@@ -60,18 +60,24 @@ AND state='intent' AND owned_object_id IS NULL`, id, op, step); err != nil {
 			}
 		}
 		for _, dependency := range related {
-			known, err := tx.QueryRow(`SELECT id FROM owned_object WHERE lab_id=? AND engine_id=? AND kind=? AND locator=? AND state='present'`,
+			known, err := tx.QueryRow(`SELECT id,state,observed_identity FROM owned_object WHERE lab_id=? AND engine_id=? AND kind=? AND locator=? AND state<>'absent'`,
 				object.LabID, object.EngineID, dependency.Kind, dependency.Locator)
-			if errors.Is(err, sqlite.ErrNoRows) {
-				if dependency.Kind == "image_ref" {
-					continue // unverified images stay outside deletion authority
+			var key string
+			if errors.Is(err, sqlite.ErrNoRows) && dependency.Kind == "image_ref" && dependency.Identity != "" {
+				key = NewID("obj")
+				if _, _, err := tx.Exec(`INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,observed_identity,
+provenance,state,owner_scope,owner_id,created_at,updated_at) VALUES(?,?,?,?,?,?,'borrowed','present',?,?,?,?)`,
+					key, object.LabID, object.EngineID, dependency.Kind, dependency.Locator, dependency.Identity, object.Scope, object.OwnerID, now, now); err != nil {
+					return err
 				}
-				return ErrOwnershipChanged
-			}
-			if err != nil {
+			} else if err != nil {
 				return err
+			} else {
+				if known.Str("state") != "present" || (dependency.Identity != "" && known.Str("observed_identity") != dependency.Identity) {
+					return ErrOwnershipChanged
+				}
+				key = known.Str("id")
 			}
-			key := known.Str("id")
 			if err := setObjectReference(tx, key, ObjectReference{OwnerType: "container", OwnerID: id, Role: "runtime"}, "active"); err != nil {
 				return err
 			}
@@ -141,9 +147,13 @@ AND observed_identity=? AND locator=? AND state='present' AND provenance IN ('cr
 	if err != nil {
 		return nil, err
 	}
+	return s.ContainerLedgerObjects(container.Str("id"))
+}
+
+func (s *Store) ContainerLedgerObjects(objectID string) ([]OwnedObject, error) {
 	rows, err := s.DB.Query(`SELECT o.* FROM owned_object o WHERE o.id=? OR o.id IN (
 SELECT object_id FROM owned_object_reference WHERE owner_type='container' AND owner_id=? AND state='active')
-ORDER BY o.kind, o.locator`, container.Str("id"), container.Str("id"))
+ORDER BY o.kind, o.locator`, objectID, objectID)
 	if err != nil {
 		return nil, err
 	}

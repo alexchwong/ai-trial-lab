@@ -630,6 +630,17 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 	if err := m.recordWriteExposure(st.op, st.prior, rt); err != nil {
 		return nil, err
 	}
+	if m.E.Ownership != nil {
+		intent, err := json.Marshal(map[string]any{"runtime": rt})
+		if err != nil {
+			return nil, fmt.Errorf("%w: encode approved runtime intent: %v", errJournalUnavailable, err)
+		}
+		_, written, err := m.S.DB.Exec(`UPDATE operation_step SET observation_json=?
+WHERE operation_id=? AND revision=? AND step_id=? AND state='intent'`, string(intent), st.op.ID, st.rev, st.stepID)
+		if err != nil || written != 1 {
+			return nil, fmt.Errorf("%w: record approved runtime intent: %v", errJournalUnavailable, err)
+		}
+	}
 	id, err := m.E.Create(ctx, spec, filepath.Join(m.Paths.Run, "env-"+app))
 	if err != nil {
 		return nil, err

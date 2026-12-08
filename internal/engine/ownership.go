@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
+	"strings"
 )
 
 const LabelLab = "atl.lab"
@@ -18,6 +20,7 @@ var ErrOwnershipJournal = errors.New("engine ownership journal could not be comm
 type PlannedObject struct {
 	Kind, Name, Owner, Role, Operation, Step, Creation, ConfigDigest string
 	Image, Network                                                   string
+	ImageIdentity                                                    string
 	Volumes                                                          []string
 	ExtraNetworks                                                    []string
 	Existing                                                         string
@@ -94,15 +97,14 @@ func (e Engine) planObject(ctx context.Context, kind, name string, labels map[st
 		claim = rand.Text()
 		result[LabelCreated] = claim
 	}
-	body, err := json.Marshal(expected)
+	digest, err := objectConfigDigest(expected)
 	if err != nil {
 		return ObjectPlanReceipt{}, nil, err
 	}
-	h := sha256.Sum256(body)
 	object := PlannedObject{Kind: kind, Name: name, Owner: owner, Role: result[LabelRole],
-		Operation: result[LabelOperation], Step: result[LabelStep], Creation: claim, ConfigDigest: hex.EncodeToString(h[:])}
+		Operation: result[LabelOperation], Step: result[LabelStep], Creation: claim, ConfigDigest: digest}
 	if spec, ok := expected.(containerOwnershipSpec); ok {
-		object.Image, object.Network = spec.Image, spec.Network
+		object.Image, object.ImageIdentity, object.Network = spec.Image, spec.ImageID, spec.Network
 		object.ExtraNetworks = spec.ExtraNetworks
 		for _, v := range spec.Volumes {
 			object.Volumes = append(object.Volumes, v.Name)
@@ -137,8 +139,87 @@ func (e Engine) observedRemoved(ctx context.Context, kind, locator, identity str
 }
 
 type containerOwnershipSpec struct {
-	Image, Network string
-	Volumes        []VolumeMount
-	Binds          []Bind
-	ExtraNetworks  []string
+	Image, ImageID, Network string
+	Volumes                 []VolumeMount
+	Binds                   []Bind
+	ExtraNetworks           []string
+	Devices, Ports          []string
+	WritableRoot            bool
+}
+
+func objectConfigDigest(expected any) (string, error) {
+	body, err := json.Marshal(expected)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256(body)
+	return hex.EncodeToString(h[:]), nil
+}
+
+func (s *containerOwnershipSpec) normalise() {
+	for i := range s.Volumes {
+		s.Volumes[i].Identity = "" // verified separately against the volume generation receipt
+	}
+	slices.SortFunc(s.Volumes, func(a, b VolumeMount) int { return strings.Compare(a.Target, b.Target) })
+	slices.SortFunc(s.Binds, func(a, b Bind) int { return strings.Compare(a.Target, b.Target) })
+	slices.Sort(s.ExtraNetworks)
+	slices.Sort(s.Devices)
+	slices.Sort(s.Ports)
+}
+
+func (e Engine) expectedContainerOwnership(ctx context.Context, s *Spec) (containerOwnershipSpec, error) {
+	id, _, err := e.ImageInfo(ctx, s.Image)
+	if err != nil || id == "" {
+		return containerOwnershipSpec{}, errors.New("container image identity could not be verified")
+	}
+	shape := containerOwnershipSpec{Image: s.Image, ImageID: id, Network: s.Network, WritableRoot: s.WritableRoot,
+		Binds: append([]Bind(nil), s.Binds...), Volumes: append([]VolumeMount(nil), s.Volumes...), ExtraNetworks: append([]string(nil), s.ExtraNetworks...)}
+	for _, d := range s.Devices {
+		shape.Devices = append(shape.Devices, d.Path)
+	}
+	for _, p := range s.Publish {
+		shape.Ports = append(shape.Ports, fmt.Sprintf("127.0.0.1:%d->%d/tcp", p.HostPort, p.ContainerPort))
+	}
+	shape.normalise()
+	return shape, nil
+}
+
+// ObservedContainerOwnership verifies the safety policy and computes the
+// same identity digest as the recorded create specification.
+func ObservedContainerOwnership(c Container) (string, error) {
+	shape := containerOwnershipSpec{Image: c.ImageRef, ImageID: c.ImageID, Network: c.NetworkMode, WritableRoot: !c.ReadonlyRootfs,
+		Devices: append([]string(nil), c.Devices...), Ports: append([]string(nil), c.Ports...)}
+	for _, network := range c.Networks {
+		if network != c.NetworkMode {
+			shape.ExtraNetworks = append(shape.ExtraNetworks, network)
+		}
+	}
+	for _, m := range c.Mounts {
+		switch m.Type {
+		case "bind":
+			shape.Binds = append(shape.Binds, Bind{Source: m.Source, Target: m.Destination, ReadOnly: !m.RW})
+		case "volume":
+			shape.Volumes = append(shape.Volumes, VolumeMount{Name: m.Name, Target: m.Destination, ReadOnly: !m.RW})
+		}
+	}
+	expect := Expect{Binds: shape.Binds, Volumes: shape.Volumes, Devices: shape.Devices, Ports: shape.Ports, WritableRoot: shape.WritableRoot}
+	if !c.HasBoundedLogs() || len(Verify(c, expect)) != 0 {
+		return "", errors.New("container create policy could not be verified")
+	}
+	shape.normalise()
+	return objectConfigDigest(shape)
+}
+
+func ObservedNetworkOwnership(n NetworkInfo) (string, error) {
+	if n.Driver != "bridge" || n.Scope != "local" {
+		return "", errors.New("network create policy could not be verified")
+	}
+	return objectConfigDigest(map[string]any{"internal": n.Internal, "driver": n.Driver})
+}
+
+func ObservedVolumeOwnership(v VolumeInfo) (string, error) {
+	if v.Driver != "local" || v.Scope != "local" || len(v.Options) != 0 || v.CreatedAt == "" {
+		return "", errors.New("volume create policy could not be verified")
+	}
+	return objectConfigDigest("default-local-volume")
 }

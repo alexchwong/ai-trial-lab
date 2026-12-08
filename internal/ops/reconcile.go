@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
@@ -62,9 +63,12 @@ func (m *Manager) Reconcile(ctx context.Context) []string {
 		}
 		rec["actions"] = actions
 		rj, _ := json.Marshal(rec)
-		_ = m.S.DB.Tx(func(tx *sqlite.Tx) error {
+		if err := m.S.DB.Tx(func(tx *sqlite.Tx) error {
 			return setStateTx(tx, op.ID, Interrupted, map[string]any{"recovery_json": string(rj), "current_step": nil})
-		})
+		}); err != nil {
+			notes = append(notes, fmt.Sprintf("operation %s interruption could not be recorded", op.ID))
+			continue
+		}
 		notes = append(notes, fmt.Sprintf("operation %s interrupted while %s", op.ID, op.State))
 	}
 	return notes
@@ -81,7 +85,17 @@ func (m *Manager) classifySteps(ctx context.Context, op *Op) (uncertain, observe
 	for _, r := range rows {
 		id, action := r.Str("step_id"), r.Str("action")
 		switch action {
+		case "create_service":
+			if m.recoverRecordedCreate(ctx, op, r) {
+				observed = append(observed, id)
+			} else {
+				uncertain = append(uncertain, id)
+			}
 		case "pull_image":
+			if p == nil || m.E.Ownership != nil {
+				uncertain = append(uncertain, id)
+				continue
+			}
 			var x contract.PullImage
 			if s := stepByID(p, id); s != nil {
 				_ = json.Unmarshal(s.Params, &x)
@@ -105,6 +119,37 @@ func (m *Manager) classifySteps(ctx context.Context, op *Op) (uncertain, observe
 		}
 	}
 	return uncertain, observed
+}
+
+func (m *Manager) recoverRecordedCreate(ctx context.Context, op *Op, step sqlite.Row) bool {
+	key := step.Str("owned_object_id")
+	if m.E.Ownership == nil || key == "" {
+		return false
+	}
+	var planned struct{ Runtime *Runtime }
+	if json.Unmarshal([]byte(step.Str("observation_json")), &planned) != nil || planned.Runtime == nil {
+		return false
+	}
+	runtime := planned.Runtime
+	if runtime.OperationID != op.ID || runtime.ContainerID != "" {
+		return false
+	}
+	owned, err := m.S.DB.QueryRow(`SELECT observed_identity FROM owned_object
+WHERE id=? AND kind='container' AND state='present' AND provenance='created' AND owner_id=?
+AND source_operation_id=? AND locator=? AND creation_token=?`, key, op.AppID, op.ID, runtime.ContainerName, step.Str("step_id"))
+	if err != nil {
+		return false
+	}
+	runtime.ContainerID = owned.Str("observed_identity")
+	if err := m.E.Ownership.CanStart(ctx, runtime.ContainerID); err != nil {
+		return false
+	}
+	c, err := m.E.ContainerState(ctx, runtime.ContainerID)
+	if err != nil || c.Running || c.State != "created" || !matchesRuntime(c, op.AppID, runtime) || len(engine.Verify(*c, runtime.Expect())) != 0 {
+		return false
+	}
+	obs, err := json.Marshal(planned)
+	return err == nil && m.markDone(op, step.Str("step_id"), string(obs))
 }
 
 func stepByID(p *contract.Proposal, id string) *contract.Step {

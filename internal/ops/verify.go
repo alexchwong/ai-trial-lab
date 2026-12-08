@@ -252,6 +252,7 @@ func (m *Manager) commit(ctx context.Context, st *execState, rep *contract.Repor
 	man := m.manifest(st, rep)
 	mb, _ := contract.Encode(man)
 	rtb, _ := json.Marshal(st.rt)
+	var privateEndpoint resources.Resource
 	err := m.S.DB.Tx(func(tx *sqlite.Tx) error {
 		r, err := tx.QueryRow("SELECT state, approved_digest FROM operation WHERE id=?", st.op.ID)
 		if err != nil || r.Str("state") != Verifying || r.Str("approved_digest") != st.digest {
@@ -271,22 +272,28 @@ observed_version=?, prior_manifest_json=?, runtime_json=?, prior_runtime_json=?,
 		if err := putRecordTx(tx, recordFromExecution(st, man, man.Name)); err != nil {
 			return err
 		}
+		if launch := st.p.Launch; launch.Interface == "api" && launch.PortName != nil {
+			for _, p := range st.rt.Ports {
+				if p.Name == *launch.PortName {
+					resource, becamePrivate, err := m.Reg.RegisterEndpointTx(tx, st.op.AppID, st.rt.ServiceID, p.Name, p.ContainerPort, st.rt.Private)
+					if err != nil {
+						return err
+					}
+					if becamePrivate {
+						privateEndpoint = resource
+					}
+					break
+				}
+			}
+		}
 		return setStateTx(tx, st.op.ID, Succeeded, map[string]any{"current_step": nil})
 	})
 	if err != nil {
 		m.recordJournalFailure(st.op.ID, fmt.Errorf("%w: commit verified runtime: %v", errJournalUnavailable, err))
 		return
 	}
-	// v1.4 §4: the declared API launch port is the app's consumable endpoint.
-	if l := st.p.Launch; l.Interface == "api" && l.PortName != nil {
-		for _, p := range st.rt.Ports {
-			if p.Name == *l.PortName {
-				res, becamePrivate, err := m.Reg.RegisterEndpoint(st.op.AppID, st.rt.ServiceID, p.Name, p.ContainerPort, st.rt.Private)
-				if err == nil && becamePrivate {
-					m.reconcileEndpointConsumers(res)
-				}
-			}
-		}
+	if privateEndpoint.ID != "" {
+		m.reconcileEndpointConsumers(privateEndpoint)
 	}
 	if st.prior != nil {
 		m.relinkConsumers(ctx, st.op.AppID)

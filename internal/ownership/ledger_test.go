@@ -96,4 +96,25 @@ WHEN NEW.kind='container' AND NEW.state='present' BEGIN SELECT RAISE(ABORT, 'sto
 	if err := e.Start(ctx, candidate); err == nil || fake.CallsWith("start") != starts {
 		t.Fatal("a candidate with uncommitted ownership was started")
 	}
+	if err := s.DB.Script(`DROP TRIGGER fail_container_ownership`); err != nil {
+		t.Fatal(err)
+	}
+	ledger := Ledger{Engine: raw, Store: s}
+	container := fake.Containers[candidate]
+	if container == nil {
+		t.Fatal("engine fixture lost the candidate")
+	}
+	mounts := container.Mounts
+	container.Mounts = nil
+	if recovered, preserved, err := ledger.ReconcilePending(ctx); err != nil || recovered != 0 || preserved != 1 {
+		t.Fatalf("mismatched candidate was adopted: recovered %d, preserved %d, error %v", recovered, preserved, err)
+	}
+	container.Mounts = mounts
+	creates := fake.CallsWith("create")
+	if recovered, preserved, err := ledger.ReconcilePending(ctx); err != nil || recovered != 1 || preserved != 0 {
+		t.Fatalf("matching candidate was not adopted: recovered %d, preserved %d, error %v", recovered, preserved, err)
+	}
+	if fake.CallsWith("create") != creates || fake.CallsWith("start") != starts {
+		t.Fatal("crash-gap recovery replayed a daemon mutation")
+	}
 }

@@ -743,11 +743,11 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=Fals
                     assert child.wait(timeout=45) == 0, "leave-running shutdown failed"
                     preflight(env, "checkpoint")
                     subprocess.run(
-                        [native_check, "-test.timeout=9m", "-test.run=^TestNativePrivateSearchBoundary$", "-test.v"],
+                        [native_check, "-test.timeout=11m", "-test.run=^TestNativePrivateSearchBoundary$", "-test.v"],
                         cwd=Path(__file__).resolve().parent.parent / "internal/atl",
                         env={**env, **browser, "ATL_NATIVE_PRIVATE_SEARCH": "1",
                              "GITHUB_ACTIONS": os.environ.get("GITHUB_ACTIONS", "")},
-                        check=True, timeout=600,
+                        check=True, timeout=720,
                     )
                     child = subprocess.Popen([binary, "supervise"], env=env, stdout=diagnostics, stderr=diagnostics)
                     url = wait_for_supervisor(binary, env, child)

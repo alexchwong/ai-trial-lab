@@ -117,3 +117,96 @@ func TestFreshLabClaimRaceOnDisposableEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestClaimedContainerCrashGapOnDisposableEngine(t *testing.T) {
+	requireDisposableEngine(t)
+	root, err := os.MkdirTemp(os.Getenv("ATL_TEST_ROOT"), "creation-gap-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "atl.db")
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	raw := engine.Engine{R: engine.CLI{}}
+	claim, err := ownership.AcquireFresh(ctx, raw, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// All cleanup uses a separate live context, exact fixture IDs and verified claim.
+	defer func() {
+		clean, stop := context.WithTimeout(context.Background(), 20*time.Second)
+		defer stop()
+		if winner, err := ownership.VerifyEstablished(clean, raw, s); err != nil || winner != claim {
+			t.Errorf("fixture claim changed; kept marker: %v", err)
+			return
+		}
+		if _, _, err := raw.R.Run(clean, nil, "volume", "rm", engine.LabOwnerVolume); err != nil {
+			t.Error(err)
+		}
+	}()
+	const ref = "atl/helper:creation-gap"
+	if _, _, err := raw.R.Run(ctx, fixtureImageArchive(t), "import", "--change", `ENTRYPOINT ["/atl-helper"]`, "--change", "USER 65534:65534", "-", ref); err != nil {
+		t.Fatal(err)
+	}
+	imageID, _, err := raw.ImageInfo(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		clean, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		if actual, _, err := raw.ImageInfo(clean, ref); err == nil && actual == imageID {
+			if err := raw.RemoveImageRef(clean, ref); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	e := engine.Engine{R: ownership.ClaimedRunner{Underlying: raw.R, Store: s}, Ownership: ownership.Ledger{Engine: raw, Store: s}}
+	if err := s.DB.Script(`CREATE TRIGGER crash_gap BEFORE UPDATE ON owned_object
+WHEN NEW.kind='container' AND NEW.state='present' BEGIN SELECT RAISE(ABORT, 'simulated supervisor loss'); END`); err != nil {
+		t.Fatal(err)
+	}
+	name := "atl_creation_gap_fixture"
+	id, err := e.Create(ctx, &engine.Spec{Name: name, Image: ref, Network: "none", Argv: []string{"fake-app"},
+		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: "app_fixture", engine.LabelRole: "app"}}, "")
+	if id != "" {
+		defer func() {
+			clean, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			if observed, err := raw.ContainerState(clean, id); err == nil && observed.ID == id && observed.Name == name && observed.Labels[engine.LabelLab] == claim.LabID {
+				if err := raw.RemoveStopped(clean, id); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	if id == "" || !errors.Is(err, engine.ErrOwnershipJournal) {
+		t.Fatalf("fixture did not stop at its uncommitted creation receipt: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := store.OpenExistingSafety(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = opened
+	if err := s.DB.Script(`DROP TRIGGER crash_gap`); err != nil {
+		t.Fatal(err)
+	}
+	ledger := ownership.Ledger{Engine: raw, Store: s}
+	if recovered, preserved, err := ledger.ReconcilePending(ctx); err != nil || recovered != 1 || preserved != 0 {
+		t.Fatalf("exact stopped candidate was not reconciled: recovered %d, preserved %d, error %v", recovered, preserved, err)
+	}
+	if err := ledger.CanStart(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if observed, err := raw.ContainerState(ctx, name); err != nil || observed.ID != id || observed.Running {
+		t.Fatalf("reconciliation replayed or started the workload: %v", err)
+	}
+}

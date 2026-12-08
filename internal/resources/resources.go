@@ -119,8 +119,20 @@ func gidOf(p string) int {
 }
 
 func (r *Registry) put(res Resource) error {
-	d, _ := json.Marshal(res.Detail)
-	_, _, err := r.S.DB.Exec(`INSERT INTO resource(id,owner,kind,label,location,sensitivity,detail_json,created_at) VALUES(?,?,?,?,?,?,?,?)
+	return putResource(r.S.DB, res)
+}
+
+type resourceDB interface {
+	Exec(string, ...any) (int64, int64, error)
+	QueryRow(string, ...any) (sqlite.Row, error)
+}
+
+func putResource(db resourceDB, res Resource) error {
+	d, err := json.Marshal(res.Detail)
+	if err != nil {
+		return err
+	}
+	_, _, err = db.Exec(`INSERT INTO resource(id,owner,kind,label,location,sensitivity,detail_json,created_at) VALUES(?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET label=excluded.label, location=excluded.location, detail_json=excluded.detail_json,
   sensitivity=excluded.sensitivity,
   version=version + CASE WHEN sensitivity<>excluded.sensitivity OR location<>excluded.location THEN 1 ELSE 0 END`,
@@ -222,19 +234,33 @@ func (r *Registry) RegisterCredential(routeID, secretName string) (Resource, err
 // becamePrivate reports a normal → private transition so callers can
 // reconcile existing consumers.
 func (r *Registry) RegisterEndpoint(appID, service, portName string, port int, private bool) (res Resource, becamePrivate bool, err error) {
+	return registerEndpoint(r.S.DB, appID, service, portName, port, private)
+}
+
+// RegisterEndpointTx records API reachability in the same transaction as
+// the app and operation states that make the endpoint visible to owners.
+func (r *Registry) RegisterEndpointTx(tx *sqlite.Tx, appID, service, portName string, port int, private bool) (Resource, bool, error) {
+	return registerEndpoint(tx, appID, service, portName, port, private)
+}
+
+func registerEndpoint(db resourceDB, appID, service, portName string, port int, private bool) (res Resource, becamePrivate bool, err error) {
 	sens := "normal"
 	if private {
 		sens = "private"
 	}
 	id := "res_ep_" + appID + "_" + service + "_" + portName
-	prev, perr := r.Get(id)
+	prev, err := db.QueryRow("SELECT sensitivity FROM resource WHERE id=?", id)
+	if err != nil && !errors.Is(err, sqlite.ErrNoRows) {
+		return Resource{}, false, err
+	}
+	existed := err == nil
 	res = Resource{ID: id, Owner: appID, Kind: "endpoint", Label: fmt.Sprintf("%s service %s port %s (%d)", appID, service, portName, port),
 		Location: fmt.Sprintf("%s:%d", UniqueAlias(appID, service), port), Sensitivity: sens,
 		Detail: map[string]any{"app_id": appID, "service": service, "port_name": portName, "port": port}}
-	if err = r.put(res); err != nil {
+	if err = putResource(db, res); err != nil {
 		return res, false, err
 	}
-	return res, perr == nil && prev.Sensitivity != "private" && private, nil
+	return res, existed && prev.Str("sensitivity") != "private" && private, nil
 }
 
 // UniqueAlias is an app service's network alias that is unique across apps.
