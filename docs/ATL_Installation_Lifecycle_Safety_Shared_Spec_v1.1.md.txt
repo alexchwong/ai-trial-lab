@@ -1,0 +1,502 @@
+# ATL — Shared installation, lifecycle and cleanup safety
+
+**Technical specification v1.1 · 8 December 2026 · ADP REVISE SPEC · Part A**
+
+**Status: complete revised specification for approval; no code or repository changes authorised by this revision. Product VERSION remains 0.1.0.**
+
+Repository: `alexchwong/ai-trial-lab`; branch `devel`; baseline `ffeb9213d7ce2c8227f57f157ed5e8478c06b816`, rechecked via GitHub on 8 December 2026. Supersedes v1.0 together with companion Part B (`ATL_Installation_Lifecycle_Safety_Windows_Spec_v1.1.md.txt`) and the single normative acceptance checklist `ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt`. Section numbers inherited from v1.0 where useful; absent numbers belong to the companion or checklist. No requirement is optional merely because it is assigned to the other part. 🟦 requirement · 🟩 verification · 🟨 decision · 🟥 risk.
+
+## 🟦 1. Outcome and the eight fixes
+
+This revision delivers all eight original outcomes through **two sequential specifications**. Part A owns shared runtime fixes 1–3 and 5–8; Part B owns Windows fix 4 plus Windows-specific portions of 5–8. The companion checklist is the single acceptance and review-disposition record. Do not treat Part A completion as Windows qualification.
+
+The owner frequently replaces development builds on Linux and Windows 11 WSL2. Replacing ATL's executable must reuse one stable lab, preserve recorded app data, recover interrupted work conservatively, and make disposable leftovers easy to remove. A successful cleanup must describe what was actually removed and what remains.
+
+See the companion checklist for the original eight-fix mapping and exact gates.
+
+The ranking describes user impact, not coding order. Ownership and durable intent must exist before broader cleanup. Stop semantics must be correct before removal or replacement uses them.
+
+### 1.1 Binding product choices in this proposal
+
+1. **One ATL lab per selected Docker engine.** Unrelated Docker workloads are allowed. Multiple independent ATL metadata roots sharing that engine are refused; this assignment does not add a multi-lab environment manager.
+2. **Docker remains the app isolation boundary.** Managed apps, listed or unlisted, use the same existing digest-pinned, single-container installation contract. No conda environment, host Python/npm installation, native app installer or new backend is added.
+3. **Default Quit stops ATL-managed apps and services.** An explicit alternative leaves ordinary app runtimes running subject to existing grants and the host/engine lifetime. Closing a browser tab alone does neither.
+4. **Ordinary force stop is explicit for state-writing workloads.** A graceful-stop timeout must not secretly escalate to SIGKILL. Force stop never automatically continues an update or deletion. Existing fail-closed access/privacy enforcement retains a narrowly routed containment force path (§5.1), without a privacy redesign.
+5. **Whole-lab removal is one bounded runtime-cleanup action.** It covers recorded app and ATL infrastructure resources. It does not uninstall Docker, unregister WSL, erase a distro, compact its virtual disk, or delete user folders/model libraries. It is not a general host uninstaller.
+6. **Unused engine-cache cleanup is manual and previewed.** Reuse one “Clean unused cache” action. Do not add an automatic Docker garbage collector, consent-policy engine or cleanup daemon. Package-generation retention, log rotation and recovery of proven abandoned temporary files are bounded housekeeping inside their owning modules.
+7. **No universal application-backup system.** Preserve the existing refusal of known irreversible migrations. An approved update with unknown data compatibility may proceed, but must disclose that automatic rollback is unavailable after possible writes. A failed update must not run the old version against possibly changed data without independently established compatibility or verified recovery; no warning-only downgrade.
+8. **Reopen restores management, not an entire desktop session.** Reconnect to verified running objects; leave stopped apps stopped. Existing Start and Open actions are sufficient. Do not add Restore all, browser-tab replay or process-memory restoration.
+
+These choices are retained from v1.0, amended by the six owner decisions recorded in the companion checklist. Approval of the exact revised specs remains the implementation gate; none is a claim about current behaviour.
+
+## 🟦 Delivery, authority and rollout (binding on both parts)
+
+Implement Part A first on devel; Part B starts from the independently audited Part A commit plus confirmed fixes, not the original baseline or a separate branch. Record that exact SHA and reconcile intervening work before coding. Each part is a separate ADP IMPLEMENT SPEC assignment with internal gates; no new approval between its internal checkpoints unless material scope changes. One writer on devel, isolated checkout, disposable test environments. No task branch, history rewrite, force push, main, tag, merge, publication, version bump or PR by implication. The owner's standing project instruction authorises commit and push to devel when the owner invokes ADP IMPLEMENT SPEC; this document cannot independently grant that authority. No PR is required. A spec/review/revision call is read-only. Explicit narrower owner instructions and repository rules prevail. Use `Alex Chit Hei Wong <80015046+alexchwong@users.noreply.github.com>` as author and committer, accurate AI co-authorship, no session URLs/trailers, inspect outgoing raw metadata and verify remote SHA after push.
+
+**Rollout gate (B2):** coherent intermediate source commits, pushes and packages for CI/disposable testing are permitted. Add one explicit package/build disposition to the existing manifest/qualification interface: `safety_test_only` (default for unfinished shared-safety work) or `safety_rollout_candidate` for the platform whose full relevant implementation is present. Validate and propagate it in the compiled entry point and manifest; mismatches refuse migration. An unfinished/test-only build must refuse normal schema-3 migration and engine claim creation, including on a fresh root; its real integration paths may run only after the disposable-engine preflight in the checklist. Pure store unit tests use isolated temporary roots and no engine. A complete rollout candidate is still unqualified until its exact SHA/manifest passes applicable tests and independent audit. Test the same immutable candidate on a disposable engine first, then explicitly approve that identity for normal use; no package rebuild just to change a qualification flag. Never recommend a partial/test-only candidate as the owner's normal upgrade. Part A may create a native Linux rollout candidate; its Windows builds remain test-only until Part B implements the activation contract. Part B creates the Windows rollout candidate and must pass the actual WSL gates before ordinary use. Do not infer qualification from a build label, green unrelated CI, or a push. No new remote attestation or general consent service is needed.
+
+Before first normal schema-3 migration/claim creation, the existing local launcher/management entry point must refuse by default and provide a deterministic pre-migration approval path (no model, no DB migration). Under the lifetime lock, inspect read-only metadata/schema, verify the actual package identity, take the checked consistent v2 snapshot if applicable, and show the exact snapshot and identity record locations, target engine/root, manifest and irreversible migration/claim warning. Confirm with a typed single-use local owner approval bound to the package, snapshot identity, root and intended engine; changed evidence invalidates approval. This is the owner's confirmation of the exact independently qualified candidate, not ATL's independent proof that CI ran. Reuse existing local auth/confirmation mechanisms where possible; if normal UI cannot start before migration, use a documented local launcher confirmation before store.Open, not an AI call. Missing or declined approval leaves original metadata and engine untouched (apart from the non-destructive snapshot/receipt). The disposable test path still requires explicit isolation, and cannot be used to authorise the working lab. The schema transaction itself remains engine-independent; normal engine binding/claim requires verified engine access before any engine effect. No ordinary migration/claim while an incompatible supervisor is active.
+
+Warn that older ATL does not understand schema 3/claim or respect the new writer barrier, and that app data is NOT backed up. Do not use old ATL on the same engine after claim establishment. Before migration/claim is committed, rollback to the unchanged prior package is possible only after verifying no new effects or data writes occurred. After a committed migration or established claim there is **no in-product downgrade to an old-schema release**; preserve current records and forward-repair. The v2 snapshot and matching identity record support controlled restoration in a disposable isolated recovery environment; restoring it loses subsequent metadata changes and does not undo app data writes. Any return to the old release against real data requires a separately verified matching application-data recovery and explicit owner authorisation, not a claim-removal shortcut. Do not remove a live claim merely to let an old binary run. Prevent old-binary concurrent activation where possible via existing locks; external old binaries can bypass new controls. Normal rollout approval is distinct from Git push authority.
+
+## 🟦 2. Baseline, authority and evidence
+
+The v1.0 inspection used a clean devel checkout. This revision reopened the exact v1.0 spec and review, and rechecked the devel head and relevant source via the GitHub connector (including AGENTS.md, DEVEL.md, store, SQLite, engine runtime, execute, reconcile, removal, lifecycle, inventory, sandbox, private/display, helper identity, installer, infrastructure, Windows launcher/bootstrap, integration fixtures and check script). Current CI was successful, including offline, package, browser-fixture, real Docker and native Linux OpenClaw jobs. It does **not** establish the new crash-recovery requirements or native Windows 11 WSL2 qualification. [S01, S02]
+
+The governing documents are the redo v1.4 design, lifecycle/private amendment, OpenClaw/graceful-Quit v1.1 amendment, and repository AGENTS.md/DEVEL.md. Preserve current progress/activity behaviour and existing search/private boundaries. The earlier AgentWiz project plans do not define ATL's runtime semantics. [S03]
+
+### 2.1 Established source findings
+
+| Finding at the inspected baseline | Required correction |
+|---|---|
+| Engine.Stop uses a finite Docker stop timeout; Engine.Remove uses rm --force. Replacement and some stop paths discard errors. | Separate graceful signal/observation, non-force removal and explicitly approved force stop. [S04, S05] |
+| Failed first installs remain pending, while ordinary uninstall inventory requires managed status. Interrupted cleanup covers only part of the attempt's resources. | Inventory ownership from the first effect, independent of successful installation. [S06] |
+| Infrastructure names are fixed; AILAB_HOME changes metadata paths but does not isolate Docker identities. Optional personal/private instances are absent from the ordinary infrastructure stop list. | Stable lab ownership claim; complete component inventory. [S07, S08] |
+| Historical runtime JSON can retain images after both sharing apps are purged; superseded helper images have no complete retirement path. | Explicit live references and scoped cache cleanup. [S06, S08] |
+| Windows copies the supervisor before companions, then can skip repair based on only version/commit. Bootstrap checkpoint errors are ignored; root Docker access can bypass normal-user setup. | Whole-package integrity, immutable generations, checked checkpoints and actual-user readiness. [S09] |
+| Changed OpenClaw/helper identities can cause existing owned objects to fail observation against the new build's desired identity. | Observe recorded old identity before comparing/replacing. [S08, S10] |
+| Rollback checks shared named volumes but omit writable bind overlap. | Persist possible write exposure and include every writable persistent location. [S05] |
+| Host/container logs lack ATL-enforced rotation; model/transfer staging can survive abrupt exit. Some lifecycle and transfer journal writes discard errors. | Bound logs, track temporary artifacts and check critical writes. [S11, S12] |
+| ATL uses SQLite WAL with synchronous=NORMAL; migration snapshots already exist. | Use FULL for the safety journal; preserve migration snapshots without calling them app-data backups. [S13] |
+
+These are source findings, not claims that this author reproduced every failure on hardware. Docker's finite stop timeout escalates to SIGKILL; signal-only termination is a distinct operation. SQLite documents the durability difference between WAL/NORMAL and WAL/FULL. [D01–D03]
+
+### 2.2 Explicit amendments and unchanged requirements
+
+This specification takes precedence only for the safety behaviours it defines:
+
+- Replace the old Quit default and incomplete stop scope with §8. Preserve browser-close/reopen semantics, authentication, busy-operation refusal and no WSL shutdown.
+- Extend the previous limited failed-bootstrap recovery to conservative migration of verifiable existing successful installations. This does not authorise volume substitution, permission repair or label-only adoption.
+- Extend lifecycle inventory to incomplete installations and lab-level maintenance. Keep exact previews for permanent data deletion and manual cache cleanup.
+- A retained reinstall recipe preserves the exact image digest, but **does not permanently pin its downloaded image cache**. The cleanup preview must say that reinstall may need that exact image downloaded again and may be blocked if unavailable. No substitution with latest.
+- Add the narrow ownership/journal migration here and complete package activation rules in Part B. Do not reinterpret the earlier progress spec's “no new job system” as a reason to leave destructive effects unjournalled; this is a small maintenance record, not a second workflow engine.
+
+Keep all other approval, sandbox, privacy, provider, billing, release and qualification requirements. Private mode remains subject to the existing “ATL 0.1.0 is not fully private” disclosure. No app gains engine access, host execution, broader mounts, cloud access or new model authority through cleanup or recovery.
+
+### 2.3 Access and verification limits
+
+The original specification was authored from repository/document inspection and primary technical documentation. This revision uses those pinned source references and the attached independent review; it does not claim a fresh full-tree checkout or new primary documentation search. No owner-machine install, WSL bootstrap, app teardown or force-stop experiment was performed. No local test pass is claimed. Git clone was unavailable in this revision environment (DNS failure); targeted connector source inspection succeeded. Existing CI is historical baseline evidence only. Recheck the current devel head before implementation; preserve intervening work and revise material conflicts rather than silently using an outdated baseline.
+
+## 🟨 3. Five-step audit and scope control
+
+| Step | Decision |
+|---|---|
+| Question requirements | Keep predictable shutdown, data preservation, interruption recovery and low-bloat updates. Reject the assumption that deleting an executable folder removes Docker volumes or shared prerequisites. |
+| Remove unnecessary work | No general environment manager, automatic host uninstaller, WSL deletion, backup service, new daemon, bulk desktop restoration or broader application-install method. |
+| Simplify | Reuse ops.Manager, engine.Spec, existing lifecycle previews/results, app locks, activity UI, store migration, config paths and package manifest. Add only durable object/reference records and a narrow lab-maintenance record. |
+| Shorten feedback | Prove ownership/refusal and safe stop before connecting whole-lab cleanup; test package activation independently before native WSL qualification. |
+| Automate justified checks | Add targeted fault injection and real packaged acceptance to existing checks. Keep the user-facing engine-cache cleanup explicit; automate only bounded local housekeeping with proven ownership. |
+
+Protected assets include app databases/history/auth, retained volumes, private browser profiles, approved writable output folders, model libraries, ATL metadata and credentials, unrelated Docker resources, existing WSL distributions and the last complete package. Scope covers ordinary/private/personal OpenClaw, configuration workers, search, displays, relays/proxies/publishers, approved app containers, ATL-launched subprocesses, package generations and ATL temporary/log files.
+
+A catalogue entry confers no special trust. Listed and unlisted managed apps receive identical controls. External registrations and shortcuts remain unmanaged: unregistering them does not stop their process, remove their installation or revoke credentials they retain.
+
+## 🟦 4. Ownership, identity and durable records
+
+### 4.1 Stable lab and engine binding
+
+Create a random lab UUID and independent random claim token once, bound to a canonical metadata root and the selected engine's `docker info --format '{{.ID}}'` value (nonempty, exact engine ID, not context name or hostname). Persist UUID, token, canonical-root binding digest and intended engine ID **before** creating a marker. Preserve the same identity across builds. Engine ID corroborates ownership; matching lab/token/root is primary. Path spelling changes through symlinks must resolve to the same root. Root relocation is out of scope.
+
+Reserve the never-mounted local Docker volume `atl_lab_owner`, with lab ID, claim token and root digest labels, local driver and no driver options. Inspect after creation (Docker may return an existing same-name volume). Only the exact token/root/lab ID match admits mutation; marker `CreatedAt` is diagnostic, not primary identity. This special rule applies only to the claim marker, not app data volumes. Two roots racing for the claim have one winner and the loser makes no other engine mutations. Keep the lifetime supervisor lock; recheck the selected engine and claim before effects. Inspect failures are not absence. Do not auto-rebind, recreate an established missing marker, or adopt via name/labels alone. Fresh labs claim before pulling/building helpers, and reconcile legacy objects under §4.4 before destructive work.
+
+**Identity recovery record:** before migrating v2 or creating a claim, write a checked, atomic, owner-only identity sidecar under the canonical metadata root (e.g. `lab-identity.json`), tied to the verified v2 snapshot digest (if applicable) and root digest, with UUID, claim token, engine ID when first bound and schema/attempt information. Retain it across snapshot restoration, preserve it with the migration snapshot, and never overwrite it with a new identity merely because the restored v2 DB has no identity. Reconcile matching v3 metadata, sidecar, snapshot and marker before use; inconsistent/missing proof blocks mutation. Do not expose the token in previews/logs/exports. If an older snapshot already lacks this proof and the marker exists, root digest alone is insufficient: refuse recovery, preserve evidence and require restoration of matching identity records or supported manual recovery; no guessed adoption. A fresh empty store with an existing claim is not a recovery proof.
+
+**Reconnect this lab to its engine** is an authenticated, deterministic, owner-confirmed maintenance preview, available while normal engine mutations are blocked. It uses the recorded lab identity/root and exact engine observations and checks every recorded object including stopped containers, networks, data volumes, image references and unresolved attempts. A different claim, unknown inspection, contradictory identity, partial reset or foreign ATL-pattern objects refuse automatic mutation; show preserved conflicts and instructions to select the original engine or restore matching records. The following are the only allowed outcomes:
+
+1. Claim present with matching UUID/token/root and valid local-driver configuration but engine ID differs (or claim creation timestamp changed): preview and durably rebind observed engine identity/marker diagnostics; verify current object identities, preserve mismatches and do not adopt or delete anything. Missing data remains missing. No rebinding to a different root. If restoring v2, reuse the matching sidecar identity; reconcile rather than minting a second token.
+2. Claim missing; exact persisted container/network IDs and matching creation evidence corroborate this lab on the selected engine (volume-only labels/root/name are not sufficient). No contradictory or competing claim/objects; preview and recreate the same claim, inspect result and commit observed engine identity. Preserve unresolved objects and exclude them from further mutation. All data identities still need their own verification.
+3. Claim missing and all recorded engine objects observed absent, including data volumes; no foreign ATL resources or unresolved daemon effects. Preview explicit engine-reset/fresh-setup acknowledgement. Mark engine objects absent and old data references **missing**, never recovered; preserve historical/reinstall records. Rebind same lab identity, acquire marker, then allow ordinary fresh infrastructure setup. Old app data remains missing; creating empty app state needs a distinct approved fresh install, not automatic recovery. Never delete anything on an old engine. Selecting another empty engine is an explicit abandonment of the former engine association, with old resources possibly still there disclosed; if their absence cannot be proven on the selected engine, refuse this path. Do not use this as a multi-engine manager.
+
+Use single-use 15-minute preview, Idempotency-Key, durable intent and re-observation before marker creation/rebind. Recovery is allowed only under exclusive maintenance admission with no in-flight effects. Failed commit leaves prior intent for reconciliation. If proof is insufficient, show read-only diagnosis and safe next actions, not a destructive override. Marker pruning or Docker reset must not silently initialise a new lab. After full retirement only the separate fresh-lab action in §7.3 is eligible.
+
+### 4.2 Minimal schema migration
+
+Use the existing transactional migration mechanism for store schema **2 → 3**. Application VERSION and model contract schema remain unchanged. Preserve the existing consistent pre-migration snapshot; check snapshot creation, space and migration errors. Do not delete the original database or open a newer unsupported schema as empty.
+
+Add three narrowly scoped records and extend existing journals rather than duplicate effect state; exact indexes/helper names are implementation choices, but their semantics are mandatory:
+
+| Record | Required contents and purpose |
+|---|---|
+| `owned_object` | Object/claim ID; lab ID; engine identity when applicable; kind (`container`, `network`, `volume`, `image_ref`, `local_path`); exact locator; expected creation token; observed identity; provenance; state; owner scope/ID; source operation/setup attempt; expected configuration digest; revision and timestamps. Includes recorded temporary artifacts without repurposing the model artifact tables. |
+| `owned_object_reference` | Object ID; owner type/ID; role (`attempt`, `runtime`, `data`, `recovery`, `infrastructure`); active/retired state. Unique by object, owner and role. Acquire before use; retire transactionally when no longer needed. |
+| `maintenance` | ID; action; state; request/idempotency hash; exact preview/digest/expiry when required; observed inventory revision; references to existing journal effects and aggregated results (not a second effect ledger); optional server-issued parent_maintenance_id and shutdown continuation; timestamps. Reuses inventory/removal helpers. No fake app row and no weakening operation.app_id foreign keys. |
+
+**Single-source mapping (M2):**
+
+| Existing mechanism | Required revision |
+|---|---|
+| `operation_step` | Authoritative per-operation step intent/done/failed; add ownership IDs and checked result commits. Do not mirror effect status in a separate journal. |
+| `lifecycle_effect` | Authoritative typed lifecycle intent/result, extended to maintenance parent IDs (preserve exactly one valid owner; do not make fake apps) and ownership IDs; existing app operations continue to work. |
+| `atl.operation`, `atl.step`, existing per-step `ownership_label` | Durable container creation claim; extend to infrastructure/helper creates with lab identity and recorded attempt/step. Reuse rather than invent a parallel random label. |
+| `atl.created` | Existing volume creation token (extend to resources where applicable); keep app volume generation check. |
+| `bootstrap.attempt` | Migrate existing setup attempt into maintenance and retire the setting only after checked migration; retain unresolved evidence. |
+| `owned_object` / `owned_object_reference` | Single object identity/provenance and live-reference truth. Effect journals reference these IDs; state derived transactionally from observed results, not another independent effect record. |
+
+Object states: `planned`, `present`, `removing`, `absent`, `unresolved`. Provenance: `created`, `borrowed`, `legacy_verified`, `unresolved`. Only `created` and `legacy_verified` objects can become deletion candidates. `borrowed` resources remain outside deletion even when currently unused.
+
+Identity means full container ID; network ID; or, for a volume, exact name plus creation time and recorded ATL creation token/generation. An image reference records its exact repository digest or ATL-produced reference, resolved image ID and whether it existed before acquisition. A local artifact records its canonical location inside a permitted root, file/directory identity and type, and the creation claim; a pathname alone is insufficient.
+
+Keep runtime_json, prior_runtime_json and reinstall_record for compatibility, display and recovery provenance. Historical JSON and retired operations must not count as active cache-retention references. A retained data volume has a live data reference; a retained image digest alone is not a live cache reference.
+
+### 4.3 Effect protocol and admission
+
+Every resource acquisition, start/write exposure, replacement, publish or deletion follows this sequence:
+
+1. Acquire the shared admission boundary and the existing app/resource locks in a consistent order. Whole-lab maintenance excludes app/setup/repair/create work; an app operation still excludes competing mutations to that app and shared writable resources.
+2. Inspect current identity and preexistence. An inspection error is not absence.
+3. Commit the intended effect, ownership/reference and expected identity **before** the external call. Check the commit error.
+4. Perform only that effect, through the existing typed engine/filesystem interface.
+5. Observe the actual result, then commit it. If recording fails, stop the workflow; leave the prior durable intent for reconciliation. Never proceed to dependent effects or report success.
+
+New containers, networks and volumes carry lab ID and the existing creation-claim labels extended per the mapping in §4.2. After a crash between create and recording its returned ID, adopt only the exact persisted claim on the same engine with matching configuration. A different object with the same name is preserved. Images have no equivalent creation token: an interrupted acquisition whose provenance cannot be established remains unresolved, rather than becoming deletable because the desired digest now exists.
+
+Reserve references before checking/using cached images and local stages. Reference creation/retirement and collection use the same serialization. Recheck all references and engine consumers immediately before deletion; do not delete through an earlier stale snapshot.
+
+| Lifecycle event | Mandatory reference transition |
+|---|---|
+| Stop or Force stop | Keep runtime, software and data references: a stopped installed app is still installed. |
+| Verified replacement | Promote the new current references atomically. Retire old runtime/software references only after old-container removal is observed; otherwise keep recovery references. |
+| Failed/interrupted attempt | Remaining effects retain or acquire recovery references; failure alone does not make them garbage. |
+| Keep-data uninstall or failed-install cleanup | Retire software/attempt references after observed runtime removal; retain data references. Reinstall digest remains provenance only. |
+| Discard/full purge | Retire corresponding references as each confirmed effect is observed complete; preserve failed/unresolved references. |
+| Abandon recovery | Retire only references covered by the confirmed cleanup and reconciled result. |
+
+A confirmed removal may discharge its own explicitly targeted references; unrelated live references still block deletion. A failed post-effect commit keeps conservative references until reconciliation. Do not retire all references at admission just to make collection possible.
+
+The maintenance gate persists through interrupted/attention-required recovery. Wait, Force and remaining-target cleanup are typed continuations of the exact parent attempt, admitted under its existing gate rather than competing for a second gate. At most one parent/continuation worker issues effects. A fresh destructive retry preview supersedes only the parent's remaining authorised set after confirmation. Cancel releases the gate only after all its workers have stopped issuing effects **and** daemon-side intents have been observed/resolved. If a killed CLI may still complete an effect, keep the affected targets excluded from admission and retain the recovery record; do not infer cancellation from process exit. Non-destructive stop-all interruption is reconciled under §8.4. Force updates the parent's observed result but never automatically resumes deletion/update; Quit likewise requires a fresh continue/quit action after force completes. Unrelated mutations stay blocked throughout.
+
+For local temporary files, persist observed file identity before writing bulk or secret bytes. Use exclusive creation, verified ancestors and no-follow handling. A crash gap that lacks sufficient identity evidence remains visible and preserved; never sweep by filename pattern to conceal it. Fixed log rotation and pre-database bootstrap checkpoints use their own bounded, atomic metadata under verified owning roots.
+
+### 4.4 Legacy adoption
+
+Schema migration itself must not require a running Docker daemon. Subsequent reconciliation adopts only objects supported by existing saved records and current observation:
+
+- App runtime: exact saved container ID, compatible labels, image, mounts and networks.
+- App volume/profile: saved generation plus matching observed identity and attachments.
+- Infrastructure: saved setup/instance/container identity or durable creation-attempt evidence, verified against its **historic** approved image/configuration. A verified old container can establish its attached volume's observed generation only when the complete ownership chain and exclusive intended use are proven.
+- Image: record a current exact reference/ID, but preserve as borrowed/unresolved if acquisition ownership is unknown.
+- Network/helper: saved identity or persisted creation claim plus observed match.
+
+Commit adoption before enabling destructive actions. An unattached legacy volume without generation evidence, a same-name foreign object, a forged label or a missing metadata chain remains **Unverified — preserved**. Owner confirmation does not turn an unproven resource into an owned one. Provide a report, not a relabel/adopt-everything button.
+
+## 🟦 5. Stop, force stop and exclusive writers
+
+### 5.1 One stop-and-observe primitive
+
+Replace the normal use of finite `docker stop` and `rm --force` with a common primitive:
+
+1. Verify the exact recorded container identity and current ownership.
+2. Persist stop intent. Read the exact container inspect `.Config.StopSignal` (including image STOPSIGNAL); request that signal, default SIGTERM if empty. Normalize symbolic/numeric values; SIGKILL and SIGSTOP are never acceptable ordinary-stop signals. Preserve `--init` in CreateArgs. An unsafe/unknown configured signal falls back to SIGTERM with the reason recorded. Do not execute app-supplied shell stop hooks.
+3. Send the signal once with an explicit signal-only engine call; observe the exact ID for up to **30 seconds**. No daemon request may have a hidden later forced-kill deadline.
+4. Return observed `stopped`/`already_stopped`, `stop_incomplete` if still running, or `stop_outcome_unknown` if inspection fails. Successful command dispatch alone is not a successful stop. A stop request does not prove that an app saved every change.
+5. Normal container removal is non-force and occurs only after observed exit. A running race must be refused by the engine. Do not use automatic anonymous-volume deletion.
+
+Use this path for app Stop, replacement, keep-data uninstall, full uninstall, failed-install cleanup, cancellation cleanup, offline configuration workers, private browsers and stateful infrastructure. Check every stop/removal error, including rollback helpers. On incomplete stop, preserve the runtime and its data; do not start a replacement or claim stopped.
+
+**Emergency containment (preserve existing security enforcement, not a redesign):** Retain existing fail-closed grant/privacy revocation and enforcement-only teardown semantics. Route the existing necessary force paths through one named exact-target containment function, separate from ordinary shutdown and explicit owner-confirmed force stop. Check observed ownership/target, preserve existing access revocation order and authority, record reason and outcome with forced-data-consistency-unverified status; do not claim effective revocation if access remains or engine outcome is unknown. If an existing containment obligation cannot be completed, retain existing fail-closed refusal and expose the incomplete outcome; never make ordinary operation failure a reason to widen force authority. Do not add new quarantine, revocation policy, privilege or containment subsystem. Disclose existing emergency forced-stop data risk. No ordinary Stop/Quit/update/cancel/cache path may use it. Explicit owner Force uses exact-ID signal-only SIGKILL; no `rm --force` required there. All residual `rm --force` call paths, if necessary to retain baseline enforcement, must be reachable only through the named containment function, justified by the original enforcement requirement and audited under A28.
+
+### 5.2 Explicit force stop
+
+Expose Force stop only after a stop attempt has left a verified owned workload running. Generate an exact single-use preview of the remaining selected container IDs and storage at risk; use the existing **15-minute** preview lifetime. Unknown/unobservable ownership cannot be force-confirmed.
+
+The confirmation says: **“Force stop can lose unsaved changes or damage application data. ATL cannot verify that the app has finished saving.”** Bind it to the stop attempt, inventory revision, exact IDs and selected targets. Recheck before sending SIGKILL. A replacement with the same name invalidates the preview.
+
+Force stop only stops. It does not delete data, replace a runtime, restart another version or automatically continue a previously interrupted uninstall/update. Record the observed outcome and `last_stop_outcome=forced`; display **Data consistency not verified** until appropriate app-native validation or owner review. Do not label data corrupt without evidence. The owner retries the intended operation separately against a fresh inventory.
+
+Waiting again observes for another 30 seconds and continues still-eligible dependency stops; it does not repeatedly signal an already-signalled state writer. Cancelling a stop attempt does not restart containers that already stopped.
+
+### 5.3 Writer exclusion and child processes
+
+Before container creation can initialise/copy into persistent storage, offline configuration, an Exec that writes, or starting a replacement, identify overlapping writable persistence and verify the previous writer has exited. Cover named volumes and canonical writable bind paths, including parent/child overlaps and uncertain canonical identity. A configuration worker mounting real state is a writer even when short-lived.
+
+Apply three cases: (1) old and new versions of the same app or configuration/profile worker: old writer must be observed stopped before any candidate write-capable effect; no sharing exception; (2) a different verified ATL app with a currently committed, explicit shared grant covering the same resource may coexist within that grant (not two versions of one app); (3) any other container using the same managed volume or overlapping granted writable path blocks the effect, never stop it. Compare grant resource IDs and named volume identities first; use canonical path/parent-child analysis only for distinct folder grants. Uncertain overlap between distinct resources is conservative, not a blanket refusal of known identical approved grants on drvfs. Preserve existing explicitly approved shared-folder functionality, but do not claim exclusive access to folders that external host programs can modify. This fix prevents ATL's own old/new replacement writers from overlapping; it is not a lock on every host process.
+
+Track and wait for ATL-launched host subprocesses through their original process handles/verified child process groups. Bound command I/O and cancellation. Never kill by executable name, PID alone after a restart, or a global process search. Killing a Docker client does not establish cancellation of the daemon-side effect; reconcile the engine. The detached ATL supervisor retains its existing control-socket/instance-lock identity. The user's general browser and unrelated WSL sessions are never owned child processes.
+
+Fix the Firefox wrapper so termination reaches Firefox and it waits for browser/profile flush before stopping its remaining display helpers. Revoke the display stream/ticket immediately; do not treat closing the WebSocket or killing Xvfb as proof that Firefox closed safely. [S14]
+
+## 🟦 6. Incomplete installation, upgrade and corruption behaviour
+
+### 6.1 Failed first installations
+
+Inventory all attempts from the first effect, even without a verified manifest. A first install that leaves resources is `management_kind=pending`, with state `install_incomplete`; never mark it managed just to enable cleanup.
+
+Expose **Clean up failed installation** (keep partial data) and **Discard failed installation and its managed data** (exact permanent-delete preview). Include every recorded attempt's owned containers, helpers, networks, image references, volumes and local staging. Partial data is not a verified reinstall record.
+
+| Reconciled result | Required state/actions |
+|---|---|
+| Runtime cleanup succeeds, partial data remains | Install incomplete / Partial data retained. Fresh planning or explicit discard; no verified Reinstall claim. |
+| Cleanup succeeds, no owned runtime/data remains | Terminal failed/cancelled history and fresh Retry installation. |
+| Explicit discard removes every eligible target | Purged record with minimal history/receipt. |
+| Any required effect fails or identity is uncertain | Cleanup incomplete, remaining inventory, Retry cleanup. Block Start/update/reinstall until resolved. |
+
+Keep `/operations/{id}/cleanup` as a compatibility route to this same keep-data implementation. Accept failed/cancelled attempts with recorded effects as well as interrupted ones. Retire the old interrupted operation's authority and admit cleanup in the same transaction so the active-operation uniqueness rule remains valid. No original worker may still create new effects.
+
+Inspect image-declared VOLUME destinations after pull and **before create**. Require explicit approved tracked mounts for all of them; otherwise return a corrected-plan requirement. Inspect actual mounts again before start. Unexpected mounts block startup and enter reconciled cleanup; do not adopt anonymous volumes using names alone. This prevents ordinary plans from silently creating untracked storage. [S04]
+
+### 6.2 Recorded old identity versus desired new identity
+
+Record separate observed-current and approved-target identities for each transition. Changing an image pin or helper hash does not make the old verified object foreign. Stop/remove the old object against its recorded image/container identity; create the new one against the new approved identity. Reconcile every component even when the installer gateway already runs.
+
+Apply this to ordinary, private and personal OpenClaw; offline workers; search; browsers; local helpers; proxies/publishers and local-model links. Keep their state and credentials separate. Do not create personal OpenClaw merely because startup now inventories it.
+
+### 6.3 Data exposure and rollback
+
+Durably record `persistent_write_possible` before the earliest candidate effect that could write shared persistent data, including container-create copy-up, offline configuration and Exec. Record the affected volume generations/bind identities. Missing or uncertain evidence is treated as possible exposure.
+
+| Situation | Required recovery |
+|---|---|
+| Candidate has not possibly written persistent state; previous identity/config/grants remain valid | A recorded code/runtime rollback may restart the previous version after candidate stop is observed. |
+| Candidate may have written shared named volumes or writable binds | Stop it safely if possible; keep the previous runtime stopped; preserve both records and all data; enter Needs review. No automatic old-version restart. |
+| Candidate stop is incomplete/unknown | Keep the writer barrier held. No second writer, reset, replacement volume or rollback. |
+| Update declares irreversible migration | Preserve the current contract refusal. The baseline has no verified-backup facility; an asserted backup ID is not authorisation. [S15] |
+| Approved forward update has unknown data compatibility | Disclose absence of guaranteed rollback. The owner may approve the forward update under existing rules; failure after possible writes requires review/forward repair. |
+
+Cleanup of a failed candidate removes only its eligible runtime objects, never shared persistent data. Keeping an old image, a package generation or an ATL metadata snapshot is not an application-data backup.
+
+**Typed local recovery actions (M4):** expose **Roll back safely** when the recorded candidate has `persistent_write_possible=false`, all candidate writers are observed stopped (including after explicit Force), and previous exact identity/configuration/grants still validate. Recheck under the writer/admission barrier, journal intent and observed result, and start only that prior version; no provider or research call needed. If previous bytes are missing, exact reacquisition requires existing approval/verification; no substitution. Force alone never triggers this action. **Retry same approved version** is available when reconciled effect state and validation establish that the next action is safe, using the same exact candidate identity; never blindly replay an uncertain write/create. Otherwise offer existing fresh plan/forward repair, or verified app-compatible backup/restore under separate authorisation. If possible writes occurred, no `Start previous version anyway` endpoint or warning-only override. Missing compatibility or backup remains a visible Needs review blocker. Generic repair or backup service is out of scope.
+
+### 6.4 Corruption and incomplete artifacts
+
+| Observed problem | Safe behaviour |
+|---|---|
+| Truncated/mismatched package, helper, pinned plugin or download | Do not execute/activate it. Re-stage or reacquire the exact authorised bytes, revalidate, then retry the applicable approved step. |
+| Corrupt ATL-generated disposable config | Rebuild from the existing approved source through staged atomic publication; do not reset user state. |
+| Corrupt/missing ATL metadata with evidence of an existing lab | Preserve original files; enter diagnostic/recovery state. No silent fresh database and no label-based reconstruction. |
+| Missing recorded volume, changed generation, incompatible or corrupt app data | Preserve evidence, block automatic restart/mutation and explain the failed check. Do not create an empty replacement and report recovery. |
+| Newer unsupported ATL schema | Refuse opening/migration with a clear compatible-build requirement. |
+
+Do not invent generic data repair. Existing app-native checks may establish limited readiness/integrity for that app. No blanket chmod/chown, maintenance-lock deletion, data-directory reset or inferred data-schema downgrade is permitted.
+
+## 🟦 7. Cleanup, retention and whole-lab removal
+
+### 7.1 One scoped cache action
+
+Add **Clean unused cache** in Settings/Storage using the ownership ledger and existing preview/result components. Show removable, shared/borrowed, retained-data and unresolved categories separately. Eligible targets include stopped retired attempt objects, unreferenced owned image references, superseded infrastructure cache and recorded disposable local stages. Failed-install resources still needed for recovery are not automatically reclassified as garbage.
+
+An exact image digest may be referenced by history or a retained reinstall recipe without pinning its local cache. Disclose the need for a future exact re-download before cache removal. Active runtime, active attempt and unresolved recovery references remain protected. When sharing apps A and B are both purged, their historical JSON must not keep the image falsely active.
+
+**Separate opt-in legacy-cache category (M3):** show exact unattributed `atl/helper:` references and exact image digest references recorded in ATL history or prior/current locks, with resolved image IDs. This is owner-authorised removal of named cache references, not ownership adoption. Exclude images used by any current/stopped container, active attempt or unresolved recovery, and references with uncertain identity. Show other aliases; preserve unrelated aliases and refuse an operation that would remove them. Preview whether exact re-download is established, unknown or unavailable; local builds/unique unavailable references are excluded unless explicit per-reference acknowledgement of possible permanent loss is included in the confirmation. No default selection of legacy images, no prefix-only blanket consent, no expansion to volumes or networks. Recheck all engine consumers/identity/aliases immediately before non-force reference removal. Record exact outcome and any remaining references.
+
+Immediately before removal, inspect **all** engine containers, including stopped and non-ATL ones. Preserve borrowed/shared/ambiguous images and volumes except the narrowly confirmed unattributed legacy-image reference category above. Remove only the exact eligible image reference without force. Never call global image/system/volume prune or directly delete Docker's storage directory. Shared layers and interrupted daemon downloads may not be individually attributable; report unknown rather than deleting broadly.
+
+Offer this action after successful build changes when eligible cache exists, without forcing it into every launch. No model call is needed. The assignment does not guarantee automatic zero growth if the owner never clears unused engine cache.
+
+### 7.2 Exact retention rules
+
+| Resource | Retention / deletion rule |
+|---|---|
+| Running apps and infrastructure | Retain until explicit lifecycle/stop/cleanup action; observe before change. |
+| Current or active-attempt software | Protected by a live reference. |
+| Software required by unresolved recovery | Protected until that recovery is resolved or explicitly abandoned through cleanup. |
+| Retained data/auth/browser profiles | Never cache; keep until explicit exact data-deletion confirmation. |
+| Superseded, owned, unused engine images | Eligible for manual Clean unused cache; old audit records do not pin them. |
+| WSL installed package generations | Part B: prune older proven-owned generations at the next safe activation under exclusive locks; current plus previous, at most three complete generations transiently absent unresolved evidence. |
+| Abandoned recorded staging/env files | Remove only after ownership, unchanged identity and lack of a live owner/reference are proven. |
+| Metadata migration snapshots | Preserve the current migration's snapshot; keep at most the two most recent verified snapshots after successful later migration. Never delete an unresolved recovery snapshot. |
+| ATL logs | Bounds in §10; logs are not a backup. |
+| User-selected folders, outputs and model libraries | Outside automatic cache/data deletion, including ATL-imported models and folders under the default data root. |
+
+Retention limits apply only when the records prove safe deletion. An ambiguity remains visible and may exceed a nominal bound; do not delete it just to satisfy a quota.
+
+### 7.3 One whole-lab action, with bounded meaning
+
+Label it **Remove this lab's managed apps and services**. Default: **Keep app data**. A separate clearly labelled option, **Also permanently delete managed app data**, changes the exact preview and requires explicit confirmation. No collection of per-app prompts is necessary after one valid lab-wide preview.
+
+The preview enumerates ordinary/private/personal OpenClaw and their state, configuration workers, managed user apps, isolated browsers/profiles, search, relays/proxies/publishers, networks and eligible image references. It separates software from data and lists exclusions. Persist the maintenance gate and consume confirmation atomically. Refuse admission while real operations are executing; the owner finishes or uses their existing supported Cancel first.
+
+Sequence:
+
+1. Revoke relevant sessions/exposures and safely stop consumers before providers. Preserve dependencies of any survivor.
+2. Observe exit, then remove eligible runtime containers, unused networks and software references.
+3. Delete only confirmed exclusive data targets if the data-delete option was selected. Shared/user resources survive.
+4. Persist per-item outcomes, re-observe the final inventory and save a receipt. If any required target is unresolved, show **Cleanup incomplete** with Retry cleanup.
+5. With retained managed data, a shared owned object or unresolved lab-owned resources, keep the lab claim and sufficient metadata for later cleanup/reinstall. With no remaining managed engine resources/data, durably mark the lab `retired`, then remove its exact ownership-marker generation last. The retired database must not automatically reclaim the engine on reopen. Once retirement and marker removal are verified, offer **Start a new lab here**: explicit preview/confirmation with old history preserved, no remaining claim, no unresolved resources or daemon effects, and no conflicting ATL resources. Archive prior identity and mint a new lab UUID/token/root binding under the same claim protocol, acquire marker before fresh infrastructure. Never reuse old data as new or silently clear credentials/history. A foreign claim or pending marker-removal intent blocks this action; reconcile retirement first. A crash between retirement and marker removal permits only that journalled finalisation/recovery, not fresh setup.
+
+After interruption, reopen into maintenance recovery and inventory; do not restart apps, repair infrastructure or replay uncertain deletions. Renew the preview if any remaining destructive target has changed. An object confirmed absent is complete; a reused name/different identity or failed inspection is an unresolved conflict.
+
+**Completion wording:** “ATL runtime cleanup complete,” followed by kept data, unverified leftovers and remaining host components. Never say “everything removed” when they remain.
+
+### 7.4 What remains on the host
+
+This action deliberately leaves the controller/package files, ATL metadata and stored provider configuration/credentials, user folder/model libraries, shared Docker/Compose and the WSL distribution. The final receipt identifies exact resolved paths and says which are still required by retained data. Preserve the sole inventory until all intended engine cleanup is confirmed.
+
+Do not add self-uninstall code that deletes the running executable or recursively erases an arbitrary extraction folder. After a full successful runtime-and-data purge and Quit, the owner can remove identified ATL-only program/configuration folders through the file manager if desired. The data root may contain valuable models/outputs and is **not** categorically safe to delete. Windows-installed `/opt/ailab` generations and bootstrap metadata are explicitly listed as retained installation files; no claim that deleting the downloaded Windows ZIP removes them.
+
+Uninstalling shared prerequisites, deleting a dedicated distro or erasing the remaining management configuration is outside this assignment. Microsoft documents that unregistering a distro deletes its associated data; that operation must never be hidden inside ATL runtime cleanup. [D05]
+
+## 🟦 8. Quit, Stop all and reopening
+
+### 8.1 Owner-facing actions
+
+The shared header offers **Stop all managed apps and Quit** as the default Quit choice, plus **Leave apps running and close ATL**. Keep an explicit **Stop all managed apps** action that leaves ATL open. Both are local deterministic actions, available without an AI provider.
+
+Closing an ATL browser tab/window only closes that view. The existing supervisor and authorised background work continue according to their current request/session lifetimes. Relaunch while running opens a fresh authenticated management URL after checking complete build identity; it does not duplicate the supervisor or install again. Do not close the user's browser or unrelated tabs.
+
+### 8.2 Admission and completion
+
+Preserve the existing global busy check and worker-registration synchronization. If bootstrap, install/update/remove, transfer, sign-in, dispatched research or another actual effectful job is executing, UI Stop all/Quit returns `409 quit_busy` with safe activity labels and View activity/Keep open. Offer Cancel only for existing safely cancellable actions. Idle approval drafts and historical failed/interrupted records do not block Quit.
+
+On idle admission, persist a shutdown/stop-all maintenance record and freeze new effects. **Keep authenticated read/status, Wait, Force stop, Cancel shutdown and explicit leave-running confirmation available while stopping.** Do not close HTTP/control or cancel the only UI before the owner can review a stop timeout.
+
+Stop-all may stop verified runtime targets of an interrupted app operation under the maintenance gate without inserting a conflicting active per-app operation. Record exact stop result in that operation’s `recovery_json` and linked maintenance journal; do not resolve, consume or restart that operation. No competing worker/effect may still be active.
+
+Inventory every owned runtime, including optional personal/private instances. Stop display browsers and consumers before their providers, then unneeded runtime helpers and foundational services. Independent consumers may be signalled concurrently. Use the existing recorded dependency links; do not introduce a generic scheduler. Within a dependency cycle, signal the members together and report a partially stopped cycle if some survive. Retain external providers of surviving consumers/cycle members. The dependency guarantee cannot keep an already-stopped member of a cycle alive; never restart it automatically to conceal a partial shutdown.
+
+Each signalled container gets its own **30-second observation window** starting when signalled. Independent consumers and cycle members may be signalled together; advance to providers only after required consumers are observed stopped. Bound each attempt by dependency depth (condense cycles) × 30 seconds plus bounded inspection/journal overhead; do not starve later providers. Wait grants another bounded observation window, not repeated signals to an already-signalled writer. At the applicable deadlines, record stopped, still running, unknown and not-yet-stopped dependency items. Return attention-required with Wait, explicit Force stop for eligible verified survivors, Cancel shutdown, or Leave these running and close ATL. Wait gives another bounded observation attempt. Already stopped apps stay stopped if the owner cancels.
+
+Only after every requested managed process is observed stopped may the normal stop-all Quit enter `closing`, drain management workers/streams, close the store, release locks and exit. An explicit leave-running choice may exit with listed survivors, but its receipt must not claim stop-all succeeded. Preserve a bounded durable shutdown receipt for the next launch.
+
+### 8.3 Leave-running mode and OS termination
+
+Leave-running mode starts no work. It retains existing running ordinary apps and every verified dependency they need under existing grants; it may retain already-running personal/installer services. Revoke management sessions, research approvals and private display tickets. Gracefully close session-owned browsers/research workers; if they cannot stop, show the survivor before accepting close-anyway. Keep their identity/profile writer barrier for recovery.
+
+On Windows, warn that WSL may stop apps after its launcher session ends. Do not add a keep-alive process, change idle policy, stop Docker, invoke WSL shutdown/terminate, or affect another distribution/session. Leave-running mode is not an uptime guarantee.
+
+SIGTERM/OS shutdown cannot require an interactive confirmation: close admissions, cancel tracked work, persist interruption, drain ATL workers and non-forcing stop of session-owned browsers, research workers and tracked child processes within a bounded 30-second handler window; **leave ordinary apps running** unless an explicit recorded Stop all is already underway. Do not infer a stop-all intent from SIGTERM. Record partial/unknown outcomes if engine or OS teardown intervenes. All child I/O must have bounded contexts; join workers before closing SQLite. Do not release locks while workers can write. Exit with an incomplete-shutdown indication if full cleanup was not observed; no silent forced termination of data-writing containers. Abrupt SIGKILL/power loss bypasses this handler and is handled by restart reconciliation.
+
+### 8.4 Reopen
+
+Reconcile ownership, maintenance, attempts, writes and every component before enabling mutations. Interrupted non-destructive stop_all/quit records close automatically after observation with a receipt (e.g. Quit interrupted: N stopped, M still running, U unknown); do not replay stops or hold the whole lab gate solely for this record. Preserve the original explicit stop intent in the receipt. Only destructive or still-uncertain daemon effects retain their exclusion; unknown target state blocks that target and dependants. An engine-stopped workload after host shutdown is `stopped_externally` with consistency unknown, never described as ATL-forced. Verified running containers are reused by exact identity; a new executable alone is not a reason to recreate them. Stopped user apps and intentionally stopped optional services remain stopped. Ordinary foundational services may be started on the next action that needs them under still-valid prior authorisation; do not auto-resume them during cleanup/recovery or merely to manufacture a ready status.
+
+Existing Open regenerates the current URL or a fresh private display session. Persist no bearer URL, CSRF token, old display ticket or browser-tab list for replay. A browser left running after an interrupted session must be safely reconciled/stopped before another browser can write the same profile. Preserve the profile, but do not promise unsaved page form data, old windows, terminal sessions or in-memory process state.
+
+## 🟦 9. Shared package identity and Part B interface
+
+Native Linux uses separate completed extraction directories, stable lab root and lifetime supervisor lock. Validate all package bytes using the existing manifest and SHA256SUMS, exact manifest digest, version/source SHA/target/arch, reject missing/extra, duplicate normalized paths/JSON keys, traversal, absolute paths and symlink escapes; clean-source is reporting only, not a ban on dirty dev builds. A source checkout is explicitly a dev build and cannot satisfy packaged reuse. Do not require root-owned /opt or Windows installation locks for Linux. Implement full manifest identity in control/start/reconnect and a non-mutating typed path/preflight command callable by Part B under the actual normal supervisor user. It reports canonical root and lock paths and manifest identity without opening the DB, creating a claim or starting work. Define the existing compatible lifetime lock acquisition before store.Open; Part B extends the order with the WSL installation lock. Preserve direct Linux launches, existing API authentication and normal errors. Part B will own generation admission and Windows launcher activation, not duplicate runtime ownership or schema logic. On Windows, retain and report existing limitations until Part B; block normal v3 migration through the rollout gate above. macOS remains unchanged in support scope and advisory offline CI; Linux native jobs remain mandatory.
+
+## 🟦 10. Durability, temporary files, logs and space
+
+### 10.1 Metadata and publication
+
+Use SQLite WAL with **synchronous=FULL**, set and read back on every ATL database connection. Do not downgrade durability during a lifecycle effect. Check errors from intent, ownership, reference, preview-consumption, observed-result and final state commits. Diagnostic audit logging may remain best-effort only when it is not the sole safety record. [S13, D03]
+
+Use the existing safe staged-write patterns with checked file flush, same-filesystem rename/link and required parent metadata flush for checkpoints, generated configuration, package selection and completed artifact publication. A successful rename is not, by itself, proof of power-loss durability. Hardware/filesystem flush behaviour remains a platform qualification limit.
+
+Disk-full before intent means zero subsequent engine effects. Disk-full after an effect means outcome unresolved, no next effect, and recovery from the preceding intent. Never bypass the journal to free space. Explain which filesystem needs space and preserve local deterministic recovery actions when they can be journalled.
+
+### 10.2 Temporary-file reconciliation
+
+Register model-import partials, transfer staging, cross-filesystem publish temporaries, engine env files and plugin/download stages (Windows package stages use Part B’s pre-database journal) with their owning attempt. Install cleanup and startup reconciliation use the same records. Fix the cross-filesystem error path that can return before cleanup is registered. [S11]
+
+An incomplete copy is not a completed import/transfer. Preserve existing destination files; do not resume an uncertain published file by overwriting it. Confirm completed publication by exact recorded identity/hash and receipt. Remove an abandoned temporary only when its owning activity is terminal or reconciled abandoned, no process/reference can use it, and its current identity matches. Recovery may delete the owned temporary, not an adjacent user file. Never sweep /tmp, arbitrary user directories, secret stores or model libraries by prefix/age. Unrecorded legacy leftovers are reported for inspection.
+
+### 10.3 Log limits
+
+Set per-container `json-file` logging with `max-size=10m`, `max-file=3` for every newly created ATL-owned app/helper/installer/browser container. Do not modify the host daemon's global configuration. Verify the observed logging config after create. Docker's default has no rotation; configuring the container explicitly avoids depending on an unknown host default. [D06]
+
+Bound supervisor logs (Part B applies the same limits to Windows launcher logs) to **5 MiB per file, three files including the active file**. Rotate within their verified owning log directory; bound/truncate oversized diagnostic messages and preserve redaction. These are logging retention settings, not a hard quota on all app storage.
+
+Existing containers without the policy are reported as requiring a controlled recreate. Do not force-recreate them on launch. Their next approved same-identity recreate/update applies the policy after safe stop; reused data/grants remain verified. Qualification cannot claim bounded logs for an unchanged legacy container. App-internal logs/databases inside volumes remain app data; ATL does not truncate them generically.
+
+### 10.4 Space admission and reporting
+
+Preserve existing size/unknown-size admission and reporting; defer universal 256 MiB headroom and cross-volume Windows measurement (M13). Known actual shortfalls and failed writes block the affected operation; stop/cleanup remain available only when checked journals can be written. Record logical bytes removed separately from measured free-space change, with units/source; shared-layer reclamation and Windows VHD shrink are not guaranteed. No automatic VHD compaction. [D07]
+
+## 🟦 11. API, state and UI integration
+
+All mutations retain existing session, Host/Origin/CSRF, strict JSON, idempotency and resource-authority checks. No maintenance/force action is added to the model's execution vocabulary. Names and paths displayed to the owner are not accepted back as raw deletion authority.
+
+| Interface | Required change |
+|---|---|
+| Existing app lifecycle preview/confirmation | Add `cleanup_failed_install`, `discard_failed_install`; retain existing action forms and 15-minute single-use digest previews. Both use pending-app attempt inventory. Add typed `rollback_safely` and `retry_same_version` actions bound to exact recovery records and current identities (§6.3); no unsafe downgrade endpoint. |
+| `POST /api/v1/maintenance/preview` | Actions `cleanup_unused` (optional explicitly selected legacy image references), `reconnect_lab`, `start_new_lab`, `remove_lab` with explicit `delete_managed_data` boolean, or `force_stop` with a prior stop-attempt ID and selected server-issued item IDs. Return exact inventory/digest/expiry and preserved/unresolved items. |
+| `POST /api/v1/maintenance/{id}/confirm` | Require digest and Idempotency-Key. Atomically consume valid preview, reserve the shared maintenance gate for a new action or inherit the exact parent gate for an authorised continuation, and journal the action. Same key/body returns the same result; changed body conflicts. |
+| `GET /api/v1/maintenance/{id}` | Authenticated read-only stage, per-item outcomes, remaining targets and permitted actions. Never infer completion from loss of connection. |
+| `POST /api/v1/maintenance` | Direct non-destructive `stop_all` admission, with Idempotency-Key. Uses the same gate and durable result. |
+| `POST /api/v1/maintenance/{id}/wait` or `/cancel` | Wait observes/continues the existing stop attempt; cancel releases an incomplete stop/cleanup gate only after no worker can still issue effects and daemon outcomes are reconciled; exclude unresolved targets. Cancel does not undo completed stops/deletions. A destructive retry requires a fresh remaining-target preview. |
+| Existing `POST /api/v1/quit` | Accept explicit `mode: stop_all` or `mode: leave_running`. Empty legacy body maps to stop_all. Return 202 with mode, maintenance ID and truthful state. Continuing a prior stop-all uses `stop_attempt_id` and its latest `result_digest` under the parent gate. Leaving its survivors additionally requires `acknowledge_survivors: true`; stale results conflict. |
+| Existing control/build identity | Include full manifest digest for packaged builds; distinguish closing, running-other-build and corrupt package; Part B adds superseded generation. Never open an error body as a URL. |
+
+Maintenance states are `preview`, `running`, `attention_required`, `interrupted`, `succeeded`, `cancelled`. A failed effect returns attention_required with its error; shutdown progress additionally exposes `stopping` versus final `closing`. Persist and reconcile before a retry; an incomplete resource outcome is never collapsed into success.
+
+Add stable errors as needed: `ownership_unverified`, `lab_engine_conflict`, `stop_incomplete`, `stop_outcome_unknown`, `cleanup_incomplete`, `update_blocked_running`, `package_integrity_failed`, `generation_superseded`, `another_build_started`, `update_recovery_required`, `bootstrap_state_corrupt`, `distro_ownership_unverified`, `journal_unavailable`. Use existing HTTP status conventions; report retryability and operation/maintenance ID. Reuse `quit_busy` and `shutting_down` where their meanings still apply.
+
+Use existing cards, activity rows and dialogs; no new management dashboard. Show counts only when observed, never invented percentages. Desktop and 375 px layouts must retain keyboard focus, readable preserved/deleted categories and actionable incomplete states. A network disconnect after Quit says ATL closed **or became unreachable**, unless a durable result proves more.
+
+## 🟥 12. Failure controls and staged verification
+
+### 12.1 Mandatory safety properties
+
+| Failure / threat | Required containment and blast radius |
+|---|---|
+| Stale preview, changed name, forged labels, alternate metadata root | Preserve foreign/uncertain objects; no broadened deletion or adoption. |
+| Crash between intent/effect/receipt | Inspect exact identity and reconcile; no blind launch, write or delete replay. |
+| Stop timeout, child ignores TERM | No implicit state-writer SIGKILL and no replacement writer. Explicit force preview is separate. |
+| Candidate writes then fails | Old version remains stopped; data preserved for review/forward repair. |
+| Incomplete package or wrong architecture | No activation/execution; old complete generation or recovery-required state. |
+| Missing/corrupt metadata or disk full | No fresh ownership claim over existing resources; no unjournalled side effects. |
+| Cancellation/Quit races creation or collection | One shared admission boundary and durable references prevent post-admission effects/use-after-cleanup. |
+| Privacy/grant revocation during failed stop | Revoke exposures first; preserve the existing enforcement path routed through the named exact-target containment function in §5.1 where needed. Report actual enforcement/uncertainty, never equate a DB flag with revoked runtime access. |
+| Shared Docker/WSL or user folders | Never global prune, host uninstall, distro deletion or user-file recursive deletion. |
+
+### 12.2 Part A internal checkpoints
+
+- A1: checked schema/identity/ownership, migration/claim guard, disposable test preflight, reference/journal mapping; A01–A05, A30–A31 and recovery negatives pass before destructive UI enabled.
+- A2: safe stop, failed-install and cache/lab cleanup, rollback, process/grant boundaries, shutdown/reopen and logs/staging. Pass relevant real engine and browser cases; no unresolved destructive-safety failure advances to qualification.
+- A3: packaged Linux native amd64/arm64, repeated-cycle and final diff checks, independent audit/fix; complete Part A rows in the companion checklist. Windows portions stay open. Source delivery may be partial/blocked when real tests unavailable; no qualification claim or ordinary migration rollout in that case. The exact final candidate may be independently audited while still awaiting local rollout approval.
+
+## 🟦 13. Deliverables and authority
+
+Follow the common Git/rollout contract. Update affected existing docs, README, Owner Guide, architecture, DEVEL, STATUS, NEWS and approved spec under docs; preserve historical specs. Expected shared modules: engine, ops, installer, atl, store, sqlite, models, transfer, config, sandbox, shared launcher/UI/packaging/tests. Do not implement Windows generation/bootstrap changes here beyond the stable interface and migration refusal boundary. Version stays 0.1.0. Return exact commits/diff bundle, manifests, checklist evidence, obsolete routines, failures and platform limits. No repo changes on this revision call.
+
+**Mandatory force-path inventory (M11):** enumerate all production callers (not just the examples in v1.0) of Engine.Remove, Stop, StopWithin, raw docker rm/stop/kill, aliases/wrappers and host child termination across `internal/ops` (execute, lifecycle, removal, reconcile, research), `internal/atl` (infrastructure, private, shutdown, bootstrap, helper paths), `internal/sandbox` (IsolationProbe including `atl_atl_isolation_target` and RemoveAuxiliary*), `internal/installer`, and any additional source paths. Record path:line, old behaviour, target identity proof, replacement/disposition and test. IsolationProbe must never remove an existing same-name foreign target; use uniquely recorded probe identity and checked stop/remove. Fix discarded errors including private.go. Remove or make inaccessible old finite Stop/StopWithin and force-removal wrappers outside the named containment path; no force-by-label or name-only removal. A28 must trace actual callers and exercise negative paths, not rely solely on grep. Explicit owner Force is signal-only exact-ID; preserve existing access containment without widening its use. Deliver the complete call-site list, not an assertion that all approximately 35 calls were changed.
+
+**Baseline call-site dispositions (pinned ffeb9213, verified targeted source reads):** line numbers are historical anchors; locate every equivalent caller on implementation SHA. These are not a substitute for the full census required above.
+
+| Source / line(s) | Required disposition |
+|---|---|
+| `internal/engine/runtime.go` 326, 332, 338 | Replace finite Stop/StopWithin and force Remove normal API with signal/observe + exact-ID non-force removal. Keep force accessible only via explicit owner signal-only action or existing named containment route. |
+| `internal/ops/execute.go` 305, 351 | Checked ordinary planned stop/removal, observed exit and exact recorded target. |
+| `execute.go` 593, 597, 640 | Replacement and link cleanup: stop old writer, check result, no later effect on failure; exact helper proof. |
+| `execute.go` 826, 851, 857, 861 | Candidate stop/rollback: checked observed exit and persistent-write barrier; no unsafe old restart. |
+| `internal/ops/lifecycle.go` 150, 154 | Lifecycle stop and auxiliary stop through same barrier, no success from a string alone. |
+| `lifecycle.go` 332, 333 | Existing grant revocation path: preserve effective enforcement, exact-target containment only when baseline obligation requires it; check errors/observed outcome. |
+| `internal/ops/removal.go` 248 | Ordinary keep-data/full/failed-install removal uses observed graceful exit and non-force deletion. |
+| `internal/installer/installer.go` 405, 409, 450, 460 | Stop/replacement and link teardown with verified historic identity; check errors, no duplicate configuration writer. |
+| `internal/atl/infrastructure.go` 100, 104 | Complete inventory, normal non-forcing stop/removal; containment exception only on actual existing access enforcement path. |
+| `internal/atl/private.go` 309, 328, 362, 370, 597 | Profile/session cleanup and failures: graceful browser flush, checked observed exit/identity; no second writer or discarded removal error. |
+| `internal/atl/api.go` 660 | Search link removal: exact recorded helper; preserve existing revocation enforcement without label-only authority. |
+| `internal/sandbox/sandbox.go` 73, 259, 273, 288 | Auxiliary/role cleanup: exact recorded identities, non-force ordinary cleanup, named containment only for justified baseline enforcement. |
+| `sandbox.go` 371, 378 | IsolationProbe: remove name-only pre-cleanup; unique recorded probe, observed exact ID, checked deferred result/reconciliation. |
+
+Full-tree audit also includes raw CLI invocations, indirect wrappers, helper termination, and remaining production callers, not only these directly observed lines. If an identified call is an existing containment path, preserve its effective access revocation rather than silently substituting a timeout that permits prohibited access. Record the concrete reason and test in the implementation census.
+
+## 🟥 14. Risk and recovery limits
+
+Part A still changes schema, concurrency, ownership and destructive paths. Reversible source commits do not reverse metadata or app writes. Unknown legacy resources, old binary bypasses, manual Docker changes, lost ownership records, unrecoverable images and host shutdown may prevent safe recovery. Never promise force-stop integrity, complete folder deletion, absolute space bounds, or external-process ownership. Legacy data and user models/folders remain protected. Part B is required for Windows activation safety. No generic backup, privacy redesign, host uninstaller or new Go module. Evidence gaps are explicitly blocked, not passed. No application was run during this revision.
+
+## 🟦 15. Source record
+
+Repository sources below are pinned to the inspected SHA. They substantiate baseline findings; the normative proposed behaviours above are design decisions, not claims that those behaviours already exist.
+
+- **S01 — baseline:** [Inspected devel source](https://github.com/alexchwong/ai-trial-lab/tree/ffeb9213d7ce2c8227f57f157ed5e8478c06b816)
+- **S02 — baseline CI:** [Baseline CI run](https://github.com/alexchwong/ai-trial-lab/actions/runs/48002124553) ; macOS advisory [macOS advisory run](https://github.com/alexchwong/ai-trial-lab/actions/runs/48002124573)
+- **S03 — authority:** `AGENTS.md`, `DEVEL.md`, `docs/ATL_Redo_Technical_Specification_v1.4.md.txt`, `docs/ATL_Lifecycle_and_Private_Parity_Spec_0.1.0.md.txt`, `docs/ATL_OpenClaw_Installation_CI_and_Graceful_Quit_Spec_v1.1.md.txt`, progress spec, architecture and STATUS in S01. Process: supplied **AI Development Playbook v1.2.1**, §§6–8, 14. Prior review: **ATL_Installation_Lifecycle_Safety_Audit_ffeb9213_v1.0.md.txt**.
+- **S04 — engine stop/remove/create/mounts:** [runtime.go](https://github.com/alexchwong/ai-trial-lab/blob/ffeb9213d7ce2c8227f57f157ed5e8478c06b816/internal/engine/runtime.go)
+- **S05 — replacement/rollback/write exposure:** [execute.go](https://github.com/alexchwong/ai-trial-lab/blob/ffeb9213d7ce2c8227f57f157ed5e8478c06b816/internal/ops/execute.go) ; same tree `internal/ops/verify.go`.
+- **S06 — lifecycle inventory/removal/reconciliation:** same tree `internal/ops/inventory.go`, `removal.go`, `lifecycle.go`, `reconcile.go`, `ops.go` and `internal/atl/api.go`.
+- **S07 — config/fixed names:** same tree `internal/config/config.go`, `internal/sandbox/sandbox.go`, `internal/installer/installer.go`.
+- **S08 — infrastructure/shutdown/helper identity:** same tree `internal/atl/infrastructure.go`, `shutdown.go`, `atl.go`, `private.go`, `internal/ops/research.go`.
+- **S09 — Windows installation:** [main_windows.go](https://github.com/alexchwong/ai-trial-lab/blob/ffeb9213d7ce2c8227f57f157ed5e8478c06b816/cmd/ailab-win/main_windows.go) ; same tree `cmd/ailab-win/bootstrap.sh`.
+- **S10 — OpenClaw configuration/startup:** same tree `internal/atl/bootstrap.go` and `internal/installer/installer.go`.
+- **S11 — temporary files and transfers:** same tree `internal/models/models.go`, `internal/transfer/transfer.go`, `internal/engine/runtime.go`.
+- **S12 — host logs:** same tree `cmd/ailab/main.go`, `cmd/ailab-win/main_windows.go`.
+- **S13 — store/durability:** [store.go](https://github.com/alexchwong/ai-trial-lab/blob/ffeb9213d7ce2c8227f57f157ed5e8478c06b816/internal/store/store.go) ; same tree `internal/sqlite/sqlite.go`.
+- **S14 — browser wrapper:** same tree `internal/atl/display_firefox.go` and `private.go`.
+- **S15 — existing migration refusal:** same tree `internal/contract/contract.go` and `semantic.go` (Recovery/irreversible migration validation).
+- **S16 — package structure/identity:** same tree `scripts/build-release.sh`, `scripts/check_artifact.py`, `internal/atl/qual.go`.
+- **D01 — Docker stop and automatic escalation:** [Docker stop](https://docs.docker.com/reference/cli/docker/container/stop/)
+- **D02 — Docker explicit signals and shell forwarding:** [Docker signals](https://docs.docker.com/reference/cli/docker/container/kill/)
+- **D03 — SQLite synchronous/WAL durability:** [SQLite synchronous](https://www.sqlite.org/pragma.html#pragma_synchronous)
+- **D04 — existing volume-name reuse:** [Docker volume creation](https://docs.docker.com/reference/cli/docker/volume/create/)
+- **D05 — WSL unregister semantics:** [WSL commands](https://learn.microsoft.com/en-us/windows/wsl/basic-commands)
+- **D06 — Docker logging configuration:** [Docker logging](https://docs.docker.com/engine/logging/configure/)
+- **D07 — WSL virtual-disk space:** [WSL disk space](https://learn.microsoft.com/en-us/windows/wsl/disk-space)
+- **D08 — hosted-runner virtualization limitations:** [GitHub hosted runners](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners)
+
+Primary documentation references inherited from v1.0 (checked by its author on 8 December 2026). This revision rechecked the devel ref and targeted repository source (including the call sites listed in §13), not every external document or indirect caller. Derive actual dependency digests, installed OS/engine identities and filesystem capabilities during implementation/qualification; do not invent or hardcode an owner's machine configuration.
+
+## 🟨 Recommended next step
+
+After owner approval of this exact v1.1 set: **ADP IMPLEMENT SPEC: ATL Installation Lifecycle Safety v1.1 Part A (shared safety) and companion checklist; commit and push to devel under existing policy; do not implement Part B yet.** Deep. Follow with independent ADP AUDIT IMPLEMENTATION before Part B. Re-review only if a remaining material blocker is found.

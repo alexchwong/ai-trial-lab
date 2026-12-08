@@ -36,6 +36,13 @@ Update the owning document in the same change as the behaviour it describes.
   and specification departures to the owner. **No third-party Go modules** without owner approval.
 - Never weaken a check to obtain a pass; report checks as passed, failed, blocked or not run.
 
+## Installation lifecycle safety
+
+The [Part A specification](docs/ATL_Installation_Lifecycle_Safety_Shared_Spec_v1.1.md.txt) and
+[unified checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt) govern this work.
+Intermediate packages declare `safety_test_only`. Run destructive acceptance only after the
+checklist's disposable-engine preflight, including when invoking tests and packages directly.
+
 ## Checks
 
 Go 1.24, gcc and the system SQLite development library (`libsqlite3-dev` on Debian/Ubuntu).

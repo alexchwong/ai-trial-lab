@@ -25,6 +25,18 @@ Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt` as amended by
 | Progress and activity | `internal/atl/activity.go`, `signin.go`, header **Activity** in `web/static/app.js` | Read-only `GET /api/v1/activity`: every active durable operation (plus recent outcomes), bootstrap while running or recently settled, and bounded in-memory summaries of long request-bound actions (at most 32 active, 20 settled per session for 10 minutes, session-scoped, conflict key held until the worker exits). Summaries carry no payloads, instructions or secrets and confer no authority. One browser poller (1 s busy, 3 s idle, backoff to 10 s). Sign-in instructions are served only by `GET /routes/{id}/sign-in/status` to the initiating session, sanitised, links only for verified provider hosts, cleared when the attempt or session ends. |
 | Reused 1.x | `sqlite`, `secrets`, `redact`, `registry`, `storage`, `models`, `host`, `hostact`, `config` | See `docs/STATUS.md` for provenance. |
 
+## Storage and logging during lifecycle safety development
+
+The SQLite connection uses WAL and verifies FULL synchronous mode. Before an existing schema is
+upgraded, the store creates an owner-only consistent snapshot, flushes it and publishes it by
+rename in the metadata filesystem before applying migrations. The snapshot contains ATL metadata.
+Transfer item intent must commit before copying. A journal error after publication stops the attempt
+and leaves the original intent and any already published destination files available for inspection.
+
+Managed container creation requests Docker's per-container `json-file` driver with `max-size=10m`
+and `max-file=3`. The normal create path checks the returned container's policy before attaching
+additional networks. Existing containers may require a separately approved recreate to obtain it.
+
 ## Operation states
 
 `researching → awaiting_approval → applying → verifying → succeeded`, with `blocked`, `failed`,

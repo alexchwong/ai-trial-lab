@@ -155,3 +155,65 @@ func TestConfirmProgressCountsPublishedFilesOnly(t *testing.T) {
 		t.Fatal("existing destination overwritten")
 	}
 }
+
+func TestTransferJournalFailureStopsPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name, trigger, first string
+	}{
+		{"before intent", "BEFORE INSERT ON transfer_item", ""},
+		{"after publication", "AFTER UPDATE ON transfer_item WHEN NEW.state='complete'", "hello"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, src, dst := setup(t)
+			if err := os.WriteFile(filepath.Join(src.Location, "z.txt"), []byte("later"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p, err := m.NewPreview(src.ID, dst.ID, []string{"a.txt", "z.txt"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.S.DB.Script("CREATE TRIGGER fail_item " + tc.trigger + " BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END"); err != nil {
+				t.Fatal(err)
+			}
+			if receipt, err := m.Confirm(p.ID, p.Digest); err == nil || receipt != nil {
+				t.Fatalf("unexpected confirmation: %+v, %v", receipt, err)
+			}
+			first, err := os.ReadFile(filepath.Join(dst.Location, "a (1).txt"))
+			if tc.first == "" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected first publication: %q, %v", first, err)
+				}
+			} else if err != nil || string(first) != tc.first {
+				t.Fatalf("first publication missing: %q, %v", first, err)
+			}
+			if _, err := os.Stat(filepath.Join(dst.Location, "z.txt")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("later file published after journal failure: %v", err)
+			}
+			row, err := m.S.DB.QueryRow("SELECT state FROM transfer WHERE preview_id=?", p.ID)
+			if err != nil || row.Str("state") != "copying" {
+				t.Fatalf("transfer recorded as completed: %v, %v", row, err)
+			}
+		})
+	}
+}
+
+func TestCopyHashRemovesIncompleteCopyAndPreservesExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "partial")
+	// The directory opens successfully but reading it as a file fails.
+	if _, err := copyHash(dir, dest); err == nil {
+		t.Fatal("directory copy unexpectedly succeeded")
+	}
+	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("incomplete copy leaked: %v", err)
+	}
+	if err := os.WriteFile(dest, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copyHash(dir, dest); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("existing file was not refused: %v", err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "keep" {
+		t.Fatalf("existing file changed: %q, %v", got, err)
+	}
+}

@@ -4,6 +4,11 @@ AI Trial Lab (ATL) lets you try AI applications on your own computer without a t
 
 Version 0.1.0 is a clean redo of the 1.x lab. It keeps its state in a new location and leaves any 1.x state untouched.
 
+## Installation lifecycle safety development builds
+
+Packages marked `safety_test_only` in `MANIFEST.json` are for development and qualification work
+in an isolated test environment. See the [unified acceptance checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
+
 ## Install and launch
 
 Prerequisites:

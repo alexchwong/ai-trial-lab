@@ -294,35 +294,54 @@ func (m *Manager) ConfirmWith(previewID, digest string, progress func(stage stri
 		report("copying and publishing files", len(rc.Copied), len(p.Items))
 		sp, _ := SafeJoin(src.Location, it.Source)
 		tmp := filepath.Join(stage, fmt.Sprintf("%d", i))
-		_, _, _ = m.S.DB.Exec("INSERT INTO transfer_item(transfer_id,seq,dest,sha256,staging,state) VALUES(?,?,?,?,?,'pending')", rc.ID, i, it.Dest, it.SHA256, tmp)
+		if _, _, err := m.S.DB.Exec("INSERT INTO transfer_item(transfer_id,seq,dest,sha256,staging,state) VALUES(?,?,?,?,?,'pending')", rc.ID, i, it.Dest, it.SHA256, tmp); err != nil {
+			return nil, fmt.Errorf("record transfer intent: %w", err)
+		}
 		sum, err := copyHash(sp, tmp)
 		if err != nil || sum != it.SHA256 {
-			m.itemState(rc.ID, i, "failed", "content changed while copying")
+			if journalErr := m.itemState(rc.ID, i, "failed", "content changed while copying"); journalErr != nil {
+				return nil, journalErr
+			}
 			rc.State = "partial"
 			continue
 		}
-		m.itemState(rc.ID, i, "staged", "")
+		if journalErr := m.itemState(rc.ID, i, "staged", ""); journalErr != nil {
+			return nil, journalErr
+		}
 		dp, err := SafeJoin(dst.Location, it.Dest)
 		if err == nil {
 			err = publish(tmp, dp)
 		}
 		if err != nil {
-			m.itemState(rc.ID, i, "failed", err.Error())
+			if journalErr := m.itemState(rc.ID, i, "failed", err.Error()); journalErr != nil {
+				return nil, journalErr
+			}
 			rc.State = "partial"
 			continue
 		}
-		m.itemState(rc.ID, i, "complete", "")
+		if journalErr := m.itemState(rc.ID, i, "complete", ""); journalErr != nil {
+			return nil, journalErr
+		}
 		rc.Copied = append(rc.Copied, it.Dest)
 	}
 	report("recording the receipt", len(rc.Copied), len(p.Items))
 	rj, _ := json.Marshal(rc)
-	_, _, _ = m.S.DB.Exec("UPDATE transfer SET state=?, receipt_json=?, updated_at=? WHERE id=?", rc.State, string(rj), store.Now(), rc.ID)
+	if _, _, err := m.S.DB.Exec("UPDATE transfer SET state=?, receipt_json=?, updated_at=? WHERE id=?", rc.State, string(rj), store.Now(), rc.ID); err != nil {
+		return nil, fmt.Errorf("record transfer receipt: %w", err)
+	}
 	m.S.Audit("owner", "transfer.copy", rc.ID, map[string]any{"preview": previewID, "files": len(rc.Copied), "private": p.Private})
 	return rc, nil
 }
 
-func (m *Manager) itemState(id string, seq int, st, e string) {
-	_, _, _ = m.S.DB.Exec("UPDATE transfer_item SET state=?, error=? WHERE transfer_id=? AND seq=?", st, nullable(e), id, seq)
+func (m *Manager) itemState(id string, seq int, st, e string) error {
+	_, changed, err := m.S.DB.Exec("UPDATE transfer_item SET state=?, error=? WHERE transfer_id=? AND seq=?", st, nullable(e), id, seq)
+	if err != nil {
+		return fmt.Errorf("record transfer item %s: %w", st, err)
+	}
+	if changed != 1 {
+		return errors.New("transfer item journal entry is missing")
+	}
+	return nil
 }
 
 func nullable(s string) any {
@@ -342,34 +361,52 @@ func copyHash(src, dst string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	complete := false
+	defer func() {
+		if !complete {
+			out.Close()
+			os.Remove(dst)
+		}
+	}()
 	h := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(out, h), in); err != nil {
-		out.Close()
 		return "", err
 	}
 	if err := out.Sync(); err != nil {
-		out.Close()
 		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), out.Close()
+	if err := out.Close(); err != nil {
+		return "", err
+	}
+	complete = true
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // publish places a staged file at dst without overwriting: a hard link
 // fails if the name exists; across filesystems it copies to a temporary
 // sibling and links that.
 func publish(staged, dst string) error {
-	_ = os.Chmod(staged, 0o644)
+	if err := os.Chmod(staged, 0o644); err != nil {
+		return err
+	}
 	if err := os.Link(staged, dst); err == nil {
 		return nil
 	} else if os.IsExist(err) {
 		return fmt.Errorf("%s appeared at the destination; preserved", filepath.Base(dst))
 	}
-	tmp := filepath.Join(filepath.Dir(dst), ".atl-partial-"+filepath.Base(dst))
+	dir, err := os.MkdirTemp(filepath.Dir(dst), ".atl-publish-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(dir)
+	tmp := filepath.Join(dir, "file")
 	if _, err := copyHash(staged, tmp); err != nil {
 		return err
 	}
 	defer os.Remove(tmp)
-	_ = os.Chmod(tmp, 0o644)
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		return err
+	}
 	return os.Link(tmp, dst)
 }
 

@@ -30,6 +30,8 @@ type FakeContainer struct {
 	Running         bool
 	Exited          bool
 	ExitCode        int
+	LogDriver       string
+	LogOptions      map[string]string
 	ReadOnly        bool
 	Privileged      bool
 	CapAdd          []string
@@ -461,7 +463,7 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 }
 
 func (f *FakeEngine) parseCreate(args []string) (*FakeContainer, string, []string, error) {
-	c := &FakeContainer{Args: args, Labels: map[string]string{}}
+	c := &FakeContainer{Args: args, Labels: map[string]string{}, LogOptions: map[string]string{}}
 	i := 1
 	if args[0] == "run" {
 		i = 2
@@ -486,6 +488,11 @@ func (f *FakeEngine) parseCreate(args []string) (*FakeContainer, string, []strin
 		switch a {
 		case "--name":
 			c.Name = v
+		case "--log-driver":
+			c.LogDriver = v
+		case "--log-opt":
+			k, val, _ := strings.Cut(v, "=")
+			c.LogOptions[k] = val
 		case "--network":
 			c.Networks = append(c.Networks, v)
 		case "--label":
@@ -568,6 +575,6 @@ func (f *FakeEngine) inspect(c *FakeContainer) map[string]any {
 		"State":  map[string]any{"Status": status, "Running": c.Running, "ExitCode": c.ExitCode},
 		"HostConfig": map[string]any{"Privileged": c.Privileged, "CapAdd": c.CapAdd, "CapDrop": []string{"ALL"},
 			"SecurityOpt": []string{"no-new-privileges:true"}, "ReadonlyRootfs": c.ReadOnly, "NetworkMode": c.Networks[0],
-			"Devices": devs, "PortBindings": pb},
+			"Devices": devs, "PortBindings": pb, "LogConfig": map[string]any{"Type": c.LogDriver, "Config": c.LogOptions}},
 		"Mounts": c.Mounts, "NetworkSettings": map[string]any{"Networks": nets}}
 }

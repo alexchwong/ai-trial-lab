@@ -184,6 +184,12 @@ func checkTarget(t string, seen map[string]bool) error {
 	return nil
 }
 
+const (
+	containerLogDriver   = "json-file"
+	containerLogMaxSize  = "10m"
+	containerLogMaxFiles = "3"
+)
+
 // CreateArgs converts a validated spec into `docker create` arguments. envFile
 // is an owner-only file holding the environment (values never appear in argv).
 func CreateArgs(s *Spec, envFile string) ([]string, error) {
@@ -192,7 +198,9 @@ func CreateArgs(s *Spec, envFile string) ([]string, error) {
 	}
 	a := []string{"create", "--name", s.Name,
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-		"--network", s.Network, "--restart", "no", "--init"}
+		"--network", s.Network, "--restart", "no", "--init",
+		"--log-driver", containerLogDriver, "--log-opt", "max-size=" + containerLogMaxSize,
+		"--log-opt", "max-file=" + containerLogMaxFiles}
 	if !s.WritableRoot {
 		a = append(a, "--read-only")
 	}
@@ -308,6 +316,16 @@ func (e Engine) Create(ctx context.Context, s *Spec, envFile string) (string, er
 		return "", err
 	}
 	id := strings.TrimSpace(string(out))
+	if id == "" {
+		return "", errors.New("container create returned no ID")
+	}
+	observed, err := e.Inspect(ctx, id)
+	if err != nil {
+		return id, fmt.Errorf("verify container logging: %w", err)
+	}
+	if len(observed) != 1 || observed[0].ID != id || !observed[0].HasBoundedLogs() {
+		return id, errors.New("created container does not have the expected logging policy")
+	}
 	for _, n := range s.ExtraNetworks {
 		if _, _, err := e.R.Run(ctx, nil, "network", "connect", n, id); err != nil {
 			return id, err
@@ -577,6 +595,7 @@ func (e Engine) ListContainers(ctx context.Context, labels map[string]string) ([
 
 // Container is an independently observed container.
 type Container struct {
+	boundedLogs    bool
 	ID             string            `json:"id"`
 	Name           string            `json:"name"`
 	ImageID        string            `json:"image_id"`
@@ -601,6 +620,11 @@ type Container struct {
 	Ports          []string          `json:"ports"`     // hostIP:hostPort->containerPort
 	Args           []string          `json:"args"`      // command arguments after the entrypoint
 	EnvNames       []string          `json:"env_names"` // names only; values are never returned
+}
+
+// HasBoundedLogs reports whether the engine configured ATL's log policy.
+func (c Container) HasBoundedLogs() bool {
+	return c.boundedLogs
 }
 
 // Mount is an observed container mount.
@@ -635,6 +659,10 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 			OOMKilled bool   `json:"OOMKilled"`
 		} `json:"State"`
 		HostConfig struct {
+			LogConfig struct {
+				Type   string            `json:"Type"`
+				Config map[string]string `json:"Config"`
+			} `json:"LogConfig"`
 			Privileged     bool     `json:"Privileged"`
 			CapAdd         []string `json:"CapAdd"`
 			CapDrop        []string `json:"CapDrop"`
@@ -674,6 +702,10 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 			SecurityOpt: r.HostConfig.SecurityOpt, ReadonlyRootfs: r.HostConfig.ReadonlyRootfs,
 			NetworkMode: r.HostConfig.NetworkMode, PidMode: r.HostConfig.PidMode, IpcMode: r.HostConfig.IpcMode,
 			UsernsMode: r.HostConfig.UsernsMode}
+		logs := r.HostConfig.LogConfig
+		c.boundedLogs = logs.Type == containerLogDriver &&
+			logs.Config["max-size"] == containerLogMaxSize &&
+			logs.Config["max-file"] == containerLogMaxFiles
 		for _, m := range r.Mounts {
 			c.Mounts = append(c.Mounts, Mount{m.Type, m.Source, m.Destination, m.RW, m.Name})
 		}

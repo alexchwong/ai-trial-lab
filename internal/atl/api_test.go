@@ -344,10 +344,10 @@ func TestCandidateIdentityFindsPackageManifest(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(root, "MANIFEST.json"), []byte(`{"kind":"pr","target":"macos-arm64","source":{"commit":"abc123","dirty":false}}`), 0o644)
+	os.WriteFile(filepath.Join(root, "MANIFEST.json"), []byte(`{"kind":"pr","target":"macos-arm64","safety_disposition":"safety_test_only","source":{"commit":"abc123","dirty":false}}`), 0o644)
 	l := &Lab{ManifestDir: bin}
 	id := l.candidateIdentity("")
-	if id["manifest_sha256"] == nil || id["manifest_commit"] != "abc123" || id["manifest_target"] != "macos-arm64" {
+	if id["manifest_sha256"] == nil || id["manifest_commit"] != "abc123" || id["manifest_target"] != "macos-arm64" || id["manifest_safety_disposition"] != "safety_test_only" {
 		t.Fatalf("%v", id)
 	}
 }

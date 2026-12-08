@@ -27,7 +27,8 @@ SIGNLOG="$DIST/SIGNING.txt"; : >> "$SIGNLOG"
 KIND="${AILAB_KIND:-dev}"
 SHA="${AILAB_SOURCE_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
 SHORT="${SHA:0:7}"
-LDV="-X github.com/alexchwong/ai-trial-lab/internal/atl.Version=$VERSION -X github.com/alexchwong/ai-trial-lab/internal/atl.SourceSHA=$SHA"
+SAFETY_DISPOSITION=safety_test_only
+LDV="-X github.com/alexchwong/ai-trial-lab/internal/atl.SafetyDisposition=$SAFETY_DISPOSITION -X github.com/alexchwong/ai-trial-lab/internal/atl.Version=$VERSION -X github.com/alexchwong/ai-trial-lab/internal/atl.SourceSHA=$SHA"
 DIRTY=false; [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ] && DIRTY=true
 EPOCH="$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 1700000000)"
 export SOURCE_DATE_EPOCH="$EPOCH"
@@ -59,6 +60,7 @@ for root, _, names in os.walk(d):
         if rel in ("MANIFEST.json", "SHA256SUMS"): continue
         files[rel] = hashlib.sha256(open(p, "rb").read()).hexdigest()
 m = {"schema": "ailab.release/1", "name": "AI Trial Lab", "version": "$VERSION", "kind": "$KIND", "target": target,
+     "safety_disposition": "$SAFETY_DISPOSITION",
      "source": {"commit": "$SHA", "dirty": $( [ "$DIRTY" = true ] && echo True || echo False ), "pr": os.environ.get("AILAB_PR_NUMBER"),
                 "pr_head": os.environ.get("AILAB_PR_HEAD_SHA")},
      "provenance": {"repository": os.environ.get("GITHUB_REPOSITORY"), "workflow": os.environ.get("GITHUB_WORKFLOW"),

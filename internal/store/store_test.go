@@ -97,3 +97,50 @@ func TestMigrationV2MapsLegacyRecordsConservatively(t *testing.T) {
 		t.Fatalf("no metadata snapshot before migration: %v", err)
 	}
 }
+
+func TestMigrationSnapshotFailurePreservesOriginal(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "atl.db")
+	current := SchemaVersion
+	SchemaVersion = 1
+	s, err := Open(p)
+	SchemaVersion = current
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSetting("before", "kept", 0); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// An occupied publication path must stop migration and preserve its contents.
+	snap := p + ".v1.snapshot"
+	if err := os.Mkdir(snap, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(snap, "keep")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := Open(p); err == nil {
+		s.Close()
+		t.Fatal("migration proceeded without a published snapshot")
+	}
+	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "keep" {
+		t.Fatalf("publication changed existing contents: %q, %v", got, err)
+	}
+
+	SchemaVersion = 1
+	s, err = Open(p)
+	SchemaVersion = current
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	row, err := s.DB.QueryRow("PRAGMA user_version")
+	if err != nil || row.Int("user_version") != 1 {
+		t.Fatalf("original schema changed: %v, %v", row, err)
+	}
+	if got, _, err := s.GetSetting("before"); err != nil || got != "kept" {
+		t.Fatalf("original data changed: %q, %v", got, err)
+	}
+}

@@ -12,6 +12,10 @@ func TestExecQueryTx(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	durability, err := db.QueryRow("PRAGMA synchronous")
+	if err != nil || durability.Int("synchronous") != 2 {
+		t.Fatalf("expected FULL synchronous setting, got %v, %v", durability, err)
+	}
 	if err := db.Script("CREATE TABLE x(a INTEGER, b TEXT, c BLOB, d REAL)"); err != nil {
 		t.Fatal(err)
 	}

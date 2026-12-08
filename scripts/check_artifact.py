@@ -70,6 +70,8 @@ def check(path: Path, expect_commit: str | None) -> list[str]:
         man = json.loads(files["MANIFEST.json"])
         if man.get("version") != version or man.get("target") != f"{osname}-{arch}":
             problems.append("manifest version/target do not match the file name")
+        if man.get("safety_disposition") != "safety_test_only":
+            problems.append("manifest must declare safety_test_only for this implementation")
         commit = man.get("source", {}).get("commit", "")
         if not commit.startswith(short):
             problems.append(f"manifest commit {commit} does not match {short}")

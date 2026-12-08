@@ -75,11 +75,20 @@ func Open(path string) (*DB, error) {
 	}
 	C.sqlite3_busy_timeout(h, 5000)
 	d := &DB{db: h, path: path}
-	for _, p := range []string{"PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON", "PRAGMA synchronous=NORMAL"} {
+	for _, p := range []string{"PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON", "PRAGMA synchronous=FULL"} {
 		if _, err := d.Query(p); err != nil {
 			d.Close()
 			return nil, err
 		}
+	}
+	row, err := d.QueryRow("PRAGMA synchronous")
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	if row.Int("synchronous") != 2 {
+		d.Close()
+		return nil, errors.New("sqlite: synchronous FULL was not applied")
 	}
 	return d, nil
 }

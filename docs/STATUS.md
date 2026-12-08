@@ -413,3 +413,11 @@ relaunch resumes existing approved components. Evidence is in
 [run 47930903963](https://github.com/alexchwong/ai-trial-lab/actions/runs/47930903963).
 Single-engine dependence remains a gate risk: if Bing refuses runner
 addresses, P1-03 fails until the lock is revised.
+
+## Installation Lifecycle Safety v1.1 Part A
+
+Incremental source delivery from `ffeb9213d7ce2c8227f57f157ed5e8478c06b816`.
+SQLite durability, migration snapshot publication, selected transfer journal checks and
+container log configuration are implemented. Packages are test-only. See the
+[unified acceptance checklist](ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt)
+for evidence and open requirements. Schema 3, lab claims and lifecycle maintenance are pending.

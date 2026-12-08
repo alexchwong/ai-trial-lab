@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -22,6 +23,7 @@ func TestCreateArgsHardening(t *testing.T) {
 	}
 	j := strings.Join(a, " ")
 	for _, want := range []string{"--cap-drop ALL", "--security-opt no-new-privileges:true", "--read-only", "--network atl_app_app1",
+		"--log-driver json-file", "--log-opt max-size=10m", "--log-opt max-file=3",
 		"readonly", "--device /dev/dri/renderD129:/dev/dri/renderD129:rw", "--group-add 44", "--publish 127.0.0.1:41000:80/tcp", "--env-file /run/env"} {
 		if !strings.Contains(j, want) {
 			t.Errorf("missing %q in %s", want, j)
@@ -69,5 +71,44 @@ func TestVerifyDetectsDrift(t *testing.T) {
 		if !strings.Contains(bad, want) {
 			t.Errorf("missing %q in %s", want, bad)
 		}
+	}
+}
+
+type loggingRunner struct {
+	calls   []string
+	inspect string
+}
+
+func (r *loggingRunner) Run(_ context.Context, _ []byte, args ...string) ([]byte, []byte, error) {
+	r.calls = append(r.calls, args[0])
+	switch args[0] {
+	case "create":
+		return []byte("new-id"), nil, nil
+	case "container":
+		return []byte(r.inspect), nil, nil
+	default:
+		return nil, nil, nil
+	}
+}
+
+func TestCreateChecksObservedLogPolicyBeforeAddingNetworks(t *testing.T) {
+	for _, tc := range []struct {
+		name, inspect, calls string
+		ok                   bool
+	}{
+		{"matching", `[{"Id":"new-id","HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-file":"3","max-size":"10m"}}}}]`, "create,container,network", true},
+		{"unbounded", `[{"Id":"new-id","HostConfig":{"LogConfig":{"Type":"json-file","Config":{}}}}]`, "create,container", false},
+		{"different target", `[{"Id":"other-id","HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-file":"3","max-size":"10m"}}}}]`, "create,container", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &loggingRunner{inspect: tc.inspect}
+			s := spec()
+			s.Env = nil
+			s.ExtraNetworks = []string{"atl_additional"}
+			id, err := (Engine{R: r}).Create(context.Background(), s, "")
+			if id != "new-id" || (err == nil) != tc.ok || strings.Join(r.calls, ",") != tc.calls {
+				t.Fatalf("got ID %q, error %v, calls %v", id, err, r.calls)
+			}
+		})
 	}
 }

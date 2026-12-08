@@ -153,7 +153,7 @@ type Store struct {
 var ErrStale = errors.New("stale version: the resource changed since it was read")
 
 // Open opens the store and applies migrations. Before a schema upgrade it
-// checkpoints and keeps one previous snapshot next to the database.
+// keeps one consistent previous snapshot next to the database.
 func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
@@ -187,11 +187,7 @@ func (s *Store) migrate() error {
 	}
 	if cur > 0 {
 		snap := s.path + fmt.Sprintf(".v%d.snapshot", cur)
-		_ = os.Remove(snap)
-		if _, err := s.DB.Query("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-			return err
-		}
-		if _, _, err := s.DB.Exec("VACUUM INTO ?", snap); err != nil {
+		if err := s.snapshot(snap); err != nil {
 			return fmt.Errorf("snapshot before migration: %w", err)
 		}
 	}
@@ -213,6 +209,43 @@ func (s *Store) migrate() error {
 		}
 	}
 	return nil
+}
+
+// snapshot builds a consistent copy on the same filesystem and publishes it
+// only after its contents are durable. A failed copy preserves a prior snapshot.
+func (s *Store) snapshot(dest string) error {
+	parent := filepath.Dir(dest)
+	stage, err := os.MkdirTemp(parent, ".snapshot-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	path := filepath.Join(stage, "metadata.db")
+	// VACUUM INTO reads a consistent database view, including committed WAL
+	// pages. Pre-create the empty file with owner-only permissions.
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if _, _, err := s.DB.Exec("VACUUM INTO ?", path); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	dir, err := os.Open(parent)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := os.Rename(path, dest); err != nil {
+		return err
+	}
+	return dir.Sync()
 }
 
 func runScript(tx *sqlite.Tx, script string) error {

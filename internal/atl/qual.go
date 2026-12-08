@@ -172,7 +172,7 @@ func (l *Lab) ObserveQualification(b QualObservation) (any, error) {
 // (its digest binds every packaged file) and, when the tester supplies the
 // downloaded archive, that archive's SHA-256.
 func (l *Lab) candidateIdentity(archivePath string) map[string]any {
-	out := map[string]any{"manifest_sha256": nil, "archive_sha256": nil}
+	out := map[string]any{"manifest_sha256": nil, "archive_sha256": nil, "safety_disposition": "safety_test_only"}
 	dir := l.ManifestDir
 	if dir == "" {
 		if exe, err := os.Executable(); err == nil {
@@ -201,14 +201,16 @@ func (l *Lab) candidateIdentity(archivePath string) map[string]any {
 			sum := sha256.Sum256(b)
 			out["manifest_sha256"] = hex.EncodeToString(sum[:])
 			var man struct {
-				Kind   string `json:"kind"`
-				Target string `json:"target"`
-				Source struct {
+				Kind              string `json:"kind"`
+				Target            string `json:"target"`
+				SafetyDisposition string `json:"safety_disposition"`
+				Source            struct {
 					Commit string `json:"commit"`
 					Dirty  bool   `json:"dirty"`
 				} `json:"source"`
 			}
 			if json.Unmarshal(b, &man) == nil {
+				out["manifest_safety_disposition"] = man.SafetyDisposition
 				out["manifest_commit"], out["manifest_kind"], out["manifest_target"], out["manifest_dirty"] = man.Source.Commit, man.Kind, man.Target, man.Source.Dirty
 				if man.Source.Commit != "" && SourceSHA != "unknown" && man.Source.Commit != SourceSHA {
 					out["manifest_note"] = "the package manifest names a different commit than the running supervisor"

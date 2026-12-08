@@ -41,6 +41,9 @@ import (
 var (
 	Version   = "0.1.0-dev"
 	SourceSHA = "unknown"
+	// SafetyDisposition is set on packaged builds. Schema 3 and engine
+	// claims cannot be admitted by this intermediate implementation.
+	SafetyDisposition = ""
 )
 
 // MgmtHost is the management UI hostname.
@@ -122,6 +125,13 @@ func New(opt Options) (*Lab, error) {
 	lockF, err := acquireInstanceLock(filepath.Join(p.Run, "supervisor.lock"))
 	if err != nil {
 		return nil, err
+	}
+	if SafetyDisposition != "" {
+		candidate := (&Lab{}).candidateIdentity("")
+		if SafetyDisposition != "safety_test_only" || candidate["manifest_safety_disposition"] != SafetyDisposition {
+			lockF.Close()
+			return nil, errors.New("package_integrity_failed: package safety disposition does not match the compiled supervisor")
+		}
 	}
 	s, err := store.Open(p.DB)
 	if err != nil {
