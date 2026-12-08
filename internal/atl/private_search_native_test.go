@@ -18,6 +18,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
+	"github.com/alexchwong/ai-trial-lab/internal/redact"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
@@ -180,7 +181,23 @@ s.setTimeout(2500, () => { s.destroy(); process.exit(3); });
 	t.Logf("isolated browser artifact %s@%s (lock qualified=%t)", plan.Reference, plan.Digest, plan.LockQualified)
 	defer l.Eng.RemoveVolume(context.Background(), "atl_"+app+"_browser")
 	browserStage = "launch the approved browser under the production isolation policy"
-	if _, err := l.openDisplay(ctx, app, "native-private-search", man, rt); err != nil {
+	reportReadinessFailure := func(id string, output []byte, code int, probeErr error) {
+		diagnosticsCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		redactor := redact.Redactor{Paths: map[string]string{alias: "<private-app>"}}
+		t.Logf("isolated browser VNC probe exit=%d error=%q output=%q", code, redactor.String(fmt.Sprint(probeErr)), redactor.String(string(output)))
+		if browser, err := l.Eng.ContainerState(diagnosticsCtx, id); err != nil {
+			t.Logf("isolated browser state unavailable: %q", redactor.String(err.Error()))
+		} else {
+			t.Logf("isolated browser running=%t", browser.Running)
+		}
+		if logs, err := l.Eng.Logs(diagnosticsCtx, id, 40); err != nil {
+			t.Logf("isolated browser startup logs unavailable: %q", redactor.String(err.Error()))
+		} else {
+			t.Logf("isolated browser startup logs: %q", redactor.String(logs))
+		}
+	}
+	if _, err := l.openDisplay(ctx, app, "native-private-search", man, rt, reportReadinessFailure); err != nil {
 		t.Fatal(err)
 	}
 	defer l.CloseDisplays(app)

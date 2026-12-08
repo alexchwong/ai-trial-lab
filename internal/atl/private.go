@@ -186,7 +186,7 @@ func (l *Lab) openPrivate(ctx context.Context, r *http.Request, appID string, ma
 			return nil, &apiError{Code: "launch_unverified", Reason: "the verified API port is not in the runtime record", HTTP: 409}
 		}
 		sid, _ := l.sessionID(r)
-		return l.openDisplay(ctx, appID, sid, man, rt)
+		return l.openDisplay(ctx, appID, sid, man, rt, nil)
 	}
 	return nil, &apiError{Code: "unsupported", Reason: "no verified launch target", HTTP: 422}
 }
@@ -200,7 +200,7 @@ func deref(s *string) string {
 
 // openDisplay starts (or reuses) the app's isolated browser and issues a
 // single-use ticket for the display stream, bound to the owner session.
-func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *contract.Manifest, rt *ops.Runtime) (any, error) {
+func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *contract.Manifest, rt *ops.Runtime, onReadinessFailure func(id string, output []byte, code int, err error)) (any, error) {
 	lk, err := loadBrowserLock()
 	if err != nil {
 		return nil, &apiError{Code: "display_unavailable", Reason: "the display helper lock is invalid: " + err.Error(), HTTP: 503}
@@ -266,14 +266,20 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser's isolation could not be verified", HTTP: 502}
 	}
 	ready := false
+	var probeOutput []byte
+	var probeCode int
+	var probeErr error
 	for i := 0; i < 30 && !ready; i++ {
-		if _, code, err := l.Eng.Exec(ctx, id, lk.ReadyArgv, nil); err == nil && code == 0 {
-			ready = true
-		} else {
+		probeOutput, probeCode, probeErr = l.Eng.Exec(ctx, id, lk.ReadyArgv, nil)
+		ready = probeErr == nil && probeCode == 0
+		if !ready {
 			time.Sleep(time.Second)
 		}
 	}
 	if !ready {
+		if onReadinessFailure != nil {
+			onReadinessFailure(id, probeOutput, probeCode, probeErr)
+		}
 		_ = l.Eng.Remove(context.Background(), id)
 		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser's VNC backend did not become ready (launch verification failed)", HTTP: 502}
 	}
