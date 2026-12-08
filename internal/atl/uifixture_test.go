@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/catalogue"
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/fetch"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
@@ -149,7 +150,11 @@ func TestUIFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: l.Handler()}
+	handler := l.Handler()
+	if scenario == "phase-two" {
+		handler = shopUIFixture(l, handler)
+	}
+	srv := &http.Server{Handler: handler}
 	go srv.Serve(ln)
 	defer srv.Close()
 	url := fmt.Sprintf("http://%s:%d/bootstrap?t=%s", MgmtHost, l.Port, l.MintBootstrap())
@@ -325,6 +330,41 @@ func seedLab(t *testing.T, l *Lab, fe *testutil.FakeEngine, base string) {
 }
 
 // fxProposal returns a valid proposal for the named fixture app.
+// shopUIFixture replaces only the model-backed discovery call. The real
+// session, Save endpoint, catalogue API and install form remain in use.
+func shopUIFixture(l *Lab, ordinary http.Handler) http.Handler {
+	discover := l.guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request ops.DiscoveryRequest
+		if err := decode(r, &request); err != nil || !request.Approved || request.RouteID == "" {
+			http.Error(w, "missing research confirmation", http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(request.Query, "cancel fixture") {
+			<-r.Context().Done()
+			return
+		}
+		item := catalogue.Entry{ID: "fixture-document-tool", Name: "Fixture Document Tool",
+			OfficialURL: "https://example.com/project", LinkVerified: true, Category: "Other", Description: "Organises public documents.",
+			LogoCandidate: "https://example.com/never-fetch-image.png",
+			AccessOptions: []catalogue.Option{{Kinds: []string{"claude_subscription", "openrouter_api"},
+				Evidence: catalogue.Evidence{Status: "documented", URLs: []string{"https://example.com/project"}, Date: "2026-12-08"}}}}
+		id, _ := l.sessionID(r)
+		l.sessions.mu.Lock()
+		s := l.sessions.sessions[id]
+		s.discovered, s.discoveryExpiry = []catalogue.Entry{item}, time.Now().Add(time.Minute)
+		l.sessions.sessions[id] = s
+		l.sessions.mu.Unlock()
+		writeJSON(w, ops.DiscoveryResult{Candidates: []catalogue.Entry{item}, SearchCount: 1})
+	}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/catalogue/discover" {
+			discover.ServeHTTP(w, r)
+			return
+		}
+		ordinary.ServeHTTP(w, r)
+	})
+}
+
 func fxProposal(prompt, src, base, appID, inboxID string) string {
 	rid := "req_x"
 	if r := fxReq.FindStringSubmatch(prompt); r != nil {

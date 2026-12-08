@@ -24,7 +24,7 @@ chrome.on("error", error => { launchError = error; });
 chrome.stderr.on("data", data => { chromeLog = (chromeLog + data).slice(-1800); });
 
 let ws, seq = 0;
-const pending = new Map(), problems = [], results = [];
+const pending = new Map(), problems = [], results = [], externalRequests = [];
 async function connect() {
   const deadline = Date.now() + 30000;
   let lastError;
@@ -55,6 +55,8 @@ ${chromeLog}`);
   ws.addEventListener("message", ev => {
     const m = JSON.parse(ev.data);
     if (m.id && pending.has(m.id)) { const { res, rej } = pending.get(m.id); pending.delete(m.id); m.error ? rej(new Error(m.error.message)) : res(m.result); return; }
+    if (m.method === "Network.requestWillBeSent" && /^https?:/.test(m.params.request.url) &&
+        !m.params.request.url.startsWith("http://lab.localhost:4321/")) externalRequests.push(new URL(m.params.request.url).hostname);
     if (m.method === "Runtime.exceptionThrown") problems.push("exception: " + JSON.stringify(m.params.exceptionDetails.exception && m.params.exceptionDetails.exception.description || m.params.exceptionDetails.text));
     if (m.method === "Runtime.consoleAPICalled" && (m.params.type === "error" || m.params.type === "warning")) problems.push("console." + m.params.type + ": " + m.params.args.map(a => a.value || a.description).join(" "));
     if (m.method === "Log.entryAdded" && (m.params.entry.level === "error" || /Content Security Policy/i.test(m.params.entry.text))) {
@@ -162,7 +164,7 @@ async function runLab() {
     primary: [...c.querySelectorAll(":scope > .row button")].map(b => b.textContent), more: [...c.querySelectorAll("details .row button")].map(b => b.textContent) }))`);
   writeFileSync(`${out}/cards.json`, JSON.stringify(cards, null, 2));
   const card = n => cards.find(c => c.name === n) || { primary: [], more: [], text: "" };
-  check("A13 ready web app: Open primary, Stop visible; Configure/Repair/Update in More", card("Whoami").primary.join() === "Open,Stop" && ["Configure…", "Repair…", "Update…", "Uninstall (keep data)…"].every(x => card("Whoami").more.includes(x)), card("Whoami"));
+  check("A13 ready web app: Open primary; Stop and management in More", card("Whoami").primary.join() === "Open" && ["Stop", "Configure…", "Repair…", "Update…", "Uninstall (keep data)…"].every(x => card("Whoami").more.includes(x)), card("Whoami"));
   check("A13 ready CLI app: Run primary", card("Toolbox").primary[0] === "Run", card("Toolbox"));
   check("A13 failed app: Repair primary", card("Broken").primary[0] === "Repair…", card("Broken"));
   check("A13 stopped app: Start primary", card("Stopper").primary[0] === "Start", card("Stopper"));
@@ -484,7 +486,7 @@ async function runLab() {
   for (const r of rs.filter(r => r.enabled)) await apiJSON("POST", "/routes/" + r.id + "/disable");
   await appsPage();
   await evaluate(`window.__calls = []`);
-  await evaluate(`[...${cardOf("Toolbox")}.querySelectorAll(":scope > .row button")].find(b => b.textContent === "Stop").click()`);
+  await evaluate(`[...${cardOf("Toolbox")}.querySelectorAll("button")].find(b => b.textContent === "Stop").click()`);
   const stopped = await waitFor(`(${cardOf("Toolbox")}.querySelector(":scope > .row button")||{}).textContent === "Start"`, 15000);
   const lc = (await posts(`/lifecycle$/`))[0];
   check("A12 Stop with providers off: idempotency key, operation followed, card refreshed from server state", stopped && lc && lc.h["Idempotency-Key"] && (await evaluate(`document.getElementById("op-panel").textContent`)).includes("Stop Toolbox"), lc);
@@ -763,6 +765,68 @@ async function runSetup() {
   check("A01 no plan POST from rendering states", (await calls(`/bootstrap\\/plan/.test(c.u)`)).length === 0);
 }
 
+async function runPhaseTwo() {
+  await send("Network.enable");
+  for (const width of [1280, 375]) {
+    await viewport(width);
+    await signIn();
+    await waitFor('document.querySelector("#app-list [data-key]")');
+    check("P2-07 launcher cards at " + width, await waitFor(`document.querySelectorAll("#app-list .shop-mark").length >= 4`));
+    const launch = await evaluate(`(() => {
+      const card = ${cardOf("Whoami")};
+      if (!card) return false;
+      const primary = [...card.querySelectorAll(":scope > .row button")].map(b => b.textContent);
+      const more = [...card.querySelectorAll("details button")].map(b => b.textContent);
+      return primary.includes("Open") && !primary.includes("Stop") && more.includes("Stop");
+    })()`);
+    check("P2-07 Open and existing More actions at " + width, launch);
+    await overflow("Phase 2 My apps " + width);
+    await shot("phase-two-apps-" + width);
+    await nav("Discover");
+    check("P2-02 all starters at " + width, await waitFor(`document.querySelectorAll("#shop-results [data-shop-id]").length >= 45`));
+    check("P2-06 local logo and generic fallback at " + width, await waitFor(`(() => {
+      const img = document.querySelector('#shop-results img');
+      return img?.complete && img.naturalWidth > 0 && new URL(img.src).origin === location.origin &&
+        !!document.querySelector('#shop-results .shop-fallback');
+    })()`));
+    await setVal('input[aria-label="Search apps"]', "reference manager");
+    check("P2-02 searches descriptions at " + width, await waitFor(`document.querySelector('#shop-results').textContent.includes('Zotero') &&
+      document.querySelectorAll('#shop-results [data-shop-id]').length === 1`));
+    await click("Details", "#shop-results");
+    check("P2-02 detail uses real dialog at " + width, await waitFor(`document.querySelector('#dialog').open &&
+      document.querySelector('#dialog-content').textContent.includes('Minimum RAM')`));
+    await evaluate('document.querySelector("#dialog").close()');
+    await click("Get", "#shop-results");
+    check("P2-02 Get pre-fills ordinary install form at " + width, await waitFor(`!!document.querySelector("form.request") &&
+      document.querySelector("form.request input[type=url]").value.startsWith("https://www.zotero.org")`));
+    const installs = await calls('c.m === "POST" && c.u.endsWith("/operations")');
+    check("P2-02 Get leaves the operation unsubmitted at " + width, installs.length === 0);
+    await setVal('input[aria-label="Search apps"]', "");
+    await overflow("Phase 2 Discover " + width);
+    await shot("phase-two-shop-" + width);
+    await evaluate(`(() => {
+      const area = document.querySelector("#app-finder");
+      area.querySelector("select").selectedIndex = 1;
+      area.querySelector('input[type=checkbox]').checked = true;
+    })()`);
+    await setVal("#app-finder textarea", "Find public document software");
+    await click("Find", "#app-finder");
+    const found = '#discovery-results [data-shop-id="fixture-document-tool"]';
+    check("P2-04 candidate uses combined access label at " + width, await waitFor(`(() => {
+      const card = [...document.querySelectorAll(${JSON.stringify(found)})].at(-1);
+      return card?.textContent.includes("Claude + OpenRouter · usage billed");
+    })()`));
+    await evaluate(`[...document.querySelectorAll(${JSON.stringify(found)})].at(-1).querySelector('button:last-child').click()`);
+    check("P2-04 Save uses persisted catalogue endpoint at " + width, await waitFor(`window.__calls.some(c => c.m === "POST" && c.u.endsWith("catalogue/save/fixture-document-tool"))`));
+    await setVal("#app-finder textarea", "cancel fixture");
+    await click("Find", "#app-finder");
+    await click("Stop", "#app-finder");
+    check("P2-05 Stop clears the request at " + width, await waitFor(`document.querySelector("#app-finder").textContent.includes("Discovery stopped.")`));
+    check("P2-06 no external requests while browsing or saving at " + width, externalRequests.length === 0, externalRequests);
+
+  }
+}
+
 async function runPhaseOne() {
   const text = "document.querySelector('main').textContent";
   for (const width of [1280, 375]) {
@@ -889,6 +953,7 @@ try {
     }
   }
   else if (scenario === "phase-one") await runPhaseOne();
+  else if (scenario === "phase-two") await runPhaseTwo();
   else if (scenario === "followup") await runFollowup();
   else await runSetup();
 } catch (e) {

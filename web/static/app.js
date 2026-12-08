@@ -84,14 +84,14 @@ function keepOpen(root, fn) {
 }
 
 // ---------- API ----------
-async function api(method, path, body, extraHeaders, raw) {
+async function api(method, path, body, extraHeaders, raw, signal) {
   if (state.closing) throw new Error("AI Trial Lab is closing.");
   const h = { "Accept": "application/json" };
   if (method !== "GET") { h["Content-Type"] = "application/json"; h["X-CSRF-Token"] = state.csrf; }
   Object.assign(h, extraHeaders || {});
   let r;
   try {
-    r = await fetch("/api/v1" + path, { method, headers: h, body: raw !== undefined ? raw : (body === undefined ? undefined : JSON.stringify(body)), credentials: "same-origin" });
+    r = await fetch("/api/v1" + path, { method, headers: h, body: raw !== undefined ? raw : (body === undefined ? undefined : JSON.stringify(body)), credentials: "same-origin", signal });
   } catch (err) {
     const e = new Error("No response from ATL (" + err.message + "). The request may or may not have taken effect; check before retrying.");
     e.uncertain = true;
@@ -288,6 +288,7 @@ function stopPolling() {
 }
 function go(page, options) {
   if (state.closing) return;
+  state.discoveryAbort?.abort();
   state.page = page;
   state.gen++;
   stopPolling();
@@ -733,6 +734,11 @@ async function pageApps(options) {
     : null;
   setKids(m, el("h2", {}, "My apps"), degraded, connect, list, personalCard(routes, personal), el("div", { id: "op-panel" }));
   renderAppList(list, apps);
+  if (options?.highlight) {
+    const card = [...list.querySelectorAll("[data-key]")].find(c => c.dataset.key === options.highlight);
+    card?.scrollIntoView({ block: "start" });
+    card?.querySelector("button")?.focus({ preventScroll: true });
+  }
   const target = options && apps.find(a => a.id === options.configure && a.state === "ready" && (a.actions || []).includes("configure"));
   if (target) {
     state.openOp = null;
@@ -806,8 +812,8 @@ const OP_LABELS = { install: "Install", configure: "Configure", repair: "Repair"
   uninstall: "Uninstall", reinstall: "Reinstall", delete_retained_data: "Delete retained data", make_private: "Make private endpoint", retry_cleanup: "Retry cleanup" };
 function primaryActions(a) {
   if (a.management_kind === "external" || a.management_kind === "shortcut") return ["launch"];
-  return ({ ready: ["launch", "stop"], stopped: ["start"], suspended: ["repair"], failed: ["repair"], retained: ["reinstall"],
-    cleanup_incomplete: ["retry_cleanup"], inspection_required: ["inspect"] })[a.state] || [];
+  return ({ ready: ["launch"], stopped: ["start"], suspended: ["repair"], failed: ["repair"], retained: ["reinstall"],
+    cleanup_incomplete: ["retry_cleanup"], inspection_required: ["inspect"] })[a.launcher_state || a.state] || [];
 }
 
 function appCard(a) {
@@ -815,7 +821,10 @@ function appCard(a) {
   const man = a.manifest || {};
   const external = a.management_kind === "external" || a.management_kind === "shortcut";
   const prov = man.provider_route ? man.provider_route.route_id : null;
-  c.append(el("div", { class: "row" }, el("h3", {}, a.name), stateBadge(a.state),
+  c.append(el("div", { class: "shop-heading" }, shopMark(a.catalogue), el("div", {}, el("h3", {}, a.name),
+    a.catalogue?.description ? el("p", { class: "muted" }, a.catalogue.description) : null)),
+    a.catalogue ? shopAccessBadges(a.catalogue) : null,
+    el("div", { class: "row" }, a.runtime_observed === false ? badge("Runtime unverified", "warn") : stateBadge(a.launcher_state || a.state),
     external ? badge(a.management_kind + " · not managed by ATL") : a.management_kind === "managed" ? badge("managed by ATL") : null,
     a.interface_kind ? badge(a.interface_kind) : null, a.private ? badge("private", "ok") : null, a.cloud_capable ? badge("cloud-capable", "warn") : null));
   if (!external && a.manifest) c.append(el("div", { class: "muted" }, "AI used by this app: " + (prov ? routeName(prov) : "None") + (a.observed_version ? " · version " + a.observed_version : "")));
@@ -849,6 +858,8 @@ function appCard(a) {
         el("dt", {}, "Authorization"), el("dd", {}, "Bearer " + r.capability), el("dt", {}, "Note"), el("dd", {}, r.note + " " + PRIVACY)));
     }));
   }
+  const candidateLogo = a.catalogue?.logo_candidate_url || a.logo_candidate?.url;
+  if (!a.private && candidateLogo) more.append(el("p", { class: "muted" }, "Unverified icon candidate: ", candidateLogo));
   if (op && op.id !== activeID) more.append(button("History: " + (OP_LABELS[op.action] || op.action) + " · " + opStateText(op), async () => follow(op.id)));
   c.append(row);
   if (more.children.length) c.append(details("more-" + a.id, "More actions", false, more));
@@ -1754,7 +1765,10 @@ async function requestForm(container, opts) {
       limits: { memory_max_bytes: memB === undefined ? null : memB, cpu_max_millis: cpuM === undefined ? null : cpuM, duration_max_seconds: durS,
         download_max_bytes: dlB === undefined ? null : dlB, writable_max_bytes: null, spend_max_micros: spendM, currency: (L && L.currency) || "USD" },
       private: install ? priv.checked : !!a.private };
-    if (install) { body.name = name.value.trim(); body.official_url = url.value.trim(); } else { body.app_id = a.id; }
+    if (install) {
+      body.name = name.value.trim(); body.official_url = url.value.trim();
+      if (opts.catalogueID && body.official_url === (opts.url || "")) body.catalogue_id = opts.catalogueID;
+    } else { body.app_id = a.id; }
     const gen0 = state.gen;
     const r = await act(errSlot, () => idemCall("op:" + (install ? "install" : a.id + ":" + action), "POST", "/operations", body), "Request accepted.");
     // A late response never pulls the owner away from a page they moved to.
@@ -1765,43 +1779,202 @@ async function requestForm(container, opts) {
 }
 
 // ---------- Discover ----------
+const accessLabels = {
+  chatgpt_subscription: "ChatGPT", claude_subscription: "Claude",
+  openrouter_api: "OpenRouter · usage billed", openai_api: "OpenAI API · separately billed",
+  anthropic_api: "Anthropic API · separately billed", local_model: "Local AI",
+  no_ai_billing: "No AI subscription required", other: "Other access",
+};
+const compatibilityLabels = { compatible: "Compatible", needs_setup: "Needs setup", incompatible: "Incompatible", unknown: "Unknown · assess" };
+const categoryIcons = { "General-purpose agents": "✦", "Coding assistants": "‹›", "Local inference": "◎", "AI interfaces": "◫",
+  "Automation": "↻", "Research and knowledge": "⌕", "Model development": "∴", "Multimedia": "◇", "Infrastructure": "▤" };
+
+function shopMark(entry) {
+  const asset = entry?.logo?.asset;
+  if (asset && /^[a-z0-9-]{1,64}\.png$/.test(asset)) {
+    return el("img", { class: "shop-mark", src: "/catalogue-icons/" + asset, alt: entry.name + " logo", width: 48, height: 48 });
+  }
+  return el("span", { class: "shop-mark shop-fallback", "aria-hidden": "true" }, categoryIcons[entry?.category] || "◇");
+}
+
+function shopAccessBadges(entry) {
+  const options = entry?.access_options || [];
+  return el("div", { class: "row shop-access" }, options.length
+    ? options.map(option => badge(["documented", "live_verified"].includes(option.evidence?.status) ?
+      option.kinds.map(kind => accessLabels[kind] || "Unknown").join(" + ") : "Access unverified"))
+    : badge("Access unknown"));
+}
+
+function shopLink(value, title) {
+  try {
+    const u = new URL(value);
+    if (u.protocol === "https:" && !u.username && !u.password) return el("a", { href: u.href, rel: "noopener noreferrer", target: "_blank" }, title || u.hostname);
+  } catch (_) { /* URL absent */ }
+  return null;
+}
+
+function shopDetails(entry, get) {
+  const req = entry.requirements || {}, options = entry.access_options || [];
+  const evidence = entry.evidence || {};
+  const processing = { local: "Local", cloud: "Cloud", hybrid: "Local and cloud", unknown: "Unknown" };
+  const showEvidence = e => el("span", {}, (e?.status || "unknown").replaceAll("_", " "),
+    e?.checked_date ? " · checked " + e.checked_date : "", (e?.urls || []).map(url => el("span", {}, " · ", shopLink(url))));
+  const reason = entry.compatibility?.reason || "Requirements or access evidence need assessment.";
+  dialog(entry.name, [
+    el("div", { class: "shop-heading" }, shopMark(entry), el("p", {}, entry.description)),
+    el("p", {}, (entry.use_cases || []).join(" · ")),
+    el("p", {}, shopLink(entry.official_url, entry.link_verified ? "Official project" : "Project link · unverified")),
+    el("p", { class: "muted" }, reason),
+    el("dl", {}, el("dt", {}, "Processing"), el("dd", {}, processing[entry.processing] || "Unknown"),
+      el("dt", {}, "OS and architecture"), el("dd", {}, [...(req.os || []), ...(req.arch || [])].join(", ") || "Unknown"),
+      el("dt", {}, "Minimum RAM"), el("dd", {}, bytes(req.ram_bytes)),
+      el("dt", {}, "Minimum GPU memory"), el("dd", {}, bytes(req.gpu_memory_bytes)),
+      el("dt", {}, "Estimated download"), el("dd", {}, bytes(req.download_bytes)),
+      el("dt", {}, "Estimated disk use"), el("dd", {}, bytes(req.disk_bytes)),
+      el("dt", {}, "Evidence"), el("dd", {}, showEvidence(evidence))),
+    options.length ? el("ul", {}, options.map(option => el("li", {}, option.kinds.map(k => accessLabels[k] || "Unknown").join(" + "),
+      option.processing ? " · " + processing[option.processing] : "", " · ", showEvidence(option.evidence)))) : null,
+    entry.limitations ? el("p", {}, entry.limitations) : null,
+    details("shop-evidence-" + entry.id, "Technical details", false,
+      el("p", {}, evidence.detail || "Provider and installation eligibility are checked during assessment."),
+      entry.logo_candidate_url ? el("p", { class: "muted" }, "Unverified icon candidate: ", entry.logo_candidate_url) : null),
+  ], get ? [{ label: "Request assessment", kind: "primary", run: get }] : []);
+}
+
 async function pageDiscover(options) {
   const g = state.gen;
-  const m = main();
-  const q = el("input", { type: "search", "aria-label": "Search suggestions", placeholder: "Search suggestions" });
+  const q = el("input", { type: "search", "aria-label": "Search apps", placeholder: "Search apps" });
   const category = el("select", {}, el("option", { value: "" }, "All categories"));
-  const use = el("select", {}, el("option", { value: "" }, "All use cases"));
-  const results = el("div", { class: "grid" }, loadingRow("Loading suggestions"));
+  const compatibility = el("select", {}, el("option", { value: "" }, "All"), el("option", { value: "compatible" }, "Compatible with my configuration"));
+  const access = el("div", { class: "shop-filter-options" });
+  const results = el("div", { class: "grid shop-grid", id: "shop-results" }, loadingRow("Loading apps"));
   const formSlot = el("div");
-  setKids(m, el("h2", {}, "Discover"), el("p", { class: "muted" }, "Suggestions are a starting point, not a promise that an app can be installed. Any app can be assessed by name or official address."),
-    el("div", { class: "row" }, q, field("Category", category), field("Use case", use), button("Assess any app", async () => requestForm(formSlot, {}))),
-    formSlot, results, el("div", { class: "grid" }, registerForm("shortcut"), registerForm("external")));
-  let entries;
-  try { ({ entries } = await api("GET", "/catalogue")); } catch (e) {
-    if (alive(g)) setKids(results, status("Could not load suggestions: " + e.message, "bad"), button("Retry", async () => pageDiscover(options)));
+  const finderSlot = el("div");
+  function openFinder() {
+    const query = finderSlot.querySelector("textarea");
+    (query || finderSlot).scrollIntoView({ block: "start" });
+    query?.focus();
+  }
+  setKids(main(), el("h2", {}, "Discover"), el("div", { class: "row shop-filters" }, field("Search apps", q), field("Category", category),
+    field("Compatibility", compatibility, "Matches documented requirements and configured access."),
+    details("shop-access", "Model access", false, access)),
+    el("div", { class: "row" }, button("Find an app for me", openFinder),
+      button("Assess any app", async () => requestForm(formSlot, {}))),
+    formSlot, finderSlot, results, el("div", { class: "grid" }, registerForm("shortcut"), registerForm("external")));
+  let entries, routes;
+  try {
+    const [catalogue, list] = await Promise.all([api("GET", "/catalogue"), api("GET", "/routes")]);
+    entries = catalogue.entries;
+    routes = list;
+  } catch (e) {
+    if (alive(g)) setKids(results, status("Could not load apps: " + e.message, "bad"), button("Retry", () => pageDiscover(options)));
     return;
   }
   if (!alive(g)) return;
-  function addOptions(select, values) {
-    select.append(...[...new Set(values)].sort((a, b) => a.localeCompare(b)).map(v => el("option", { value: v }, v)));
+  async function get(entry) {
+    await requestForm(formSlot, { catalogueID: entry.id, name: entry.name, url: entry.official_url, verified: entry.link_verified });
+    if (alive(g)) formSlot.scrollIntoView({ block: "start" });
   }
-  addOptions(category, entries.map(e => e.category));
-  addOptions(use, entries.flatMap(e => e.use_cases));
+  function appShopCard(entry, save) {
+    const c = el("article", { class: "card shop-card", "data-shop-id": entry.id });
+    const compatibility = entry.compatibility?.status || "unknown";
+    const blocked = compatibility === "incompatible";
+    const actions = el("div", { class: "row" }, button("Details", () => shopDetails(entry, entry.installed_id ? null : () => get(entry))));
+    if (entry.installed_id) {
+      actions.append(button("Manage", () => go("apps", { highlight: entry.installed_id }), entry.installed_open ? "" : "primary"));
+      if (entry.installed_open) actions.prepend(button("Open", () => launchApp({ id: entry.installed_id, name: entry.name }, c), "primary"));
+    } else actions.prepend(button("Get", () => get(entry), "primary", { disabled: blocked, title: blocked ? entry.compatibility.reason : null }));
+    if (save) actions.append(button("Save", async () => {
+      const saved = await act(c, () => api("POST", "/catalogue/save/" + encodeURIComponent(entry.id)), "Saved to Discover.");
+      if (saved && !entries.some(e => e.id === saved.id)) { entries.push(saved); render(); }
+    }));
+    c.append(el("div", { class: "shop-heading" }, shopMark(entry), el("div", {}, el("h3", {}, entry.name),
+      el("p", { class: "muted" }, entry.category))), el("p", { class: "shop-description" }, entry.description),
+      shopAccessBadges(entry), badge(entry.installed_id ? (entry.installed_state || "Installed") : compatibilityLabels[compatibility],
+        entry.installed_id || compatibility === "compatible" ? "ok" : compatibility === "incompatible" ? "warn" : ""),
+      blocked ? el("p", { class: "muted" }, entry.compatibility.reason) : null, actions);
+    return c;
+  }
+  for (const name of [...new Set(entries.map(e => e.category))].sort()) category.append(el("option", { value: name }, name));
   if (options?.category && entries.some(e => e.category === options.category)) category.value = options.category;
+  const filters = Object.entries(accessLabels).map(([kind, label]) => {
+    const control = el("input", { type: "checkbox", value: kind });
+    control.addEventListener("change", render);
+    access.append(el("label", { class: "check" }, control, label));
+    return control;
+  });
+  function reset() {
+    q.value = category.value = compatibility.value = "";
+    for (const control of filters) control.checked = false;
+    render();
+    q.focus();
+  }
   function render() {
     const search = q.value.trim().toLowerCase();
+    const wanted = filters.filter(input => input.checked).map(input => input.value);
     const matches = entries.filter(e => (!category.value || e.category === category.value) &&
-      (!use.value || e.use_cases.includes(use.value)) &&
-      [e.name, e.category, e.description, ...e.use_cases].join(" ").toLowerCase().includes(search));
-    setKids(results, ...matches.map(e => el("div", { class: "card" }, el("h3", {}, e.name), el("div", { class: "muted" }, e.category), el("p", {}, e.description),
-      el("div", { class: "muted" }, "Use cases: " + e.use_cases.join(", ")), el("div", { class: "muted" }, e.official_url + (e.link_verified ? " (link verified)" : " (link not yet verified)")),
-      button("Assess", async () => { await requestForm(formSlot, { name: e.name, url: e.official_url, verified: e.link_verified }); if (alive(g)) formSlot.scrollIntoView({ block: "start" }); }))),
-    matches.length ? null : el("p", { class: "muted" }, "No suggestions match. Change the filters or assess an app by name or official address."));
+      (!compatibility.value || e.compatibility?.status === compatibility.value) &&
+      (!wanted.length || (e.access_options || []).some(o => ["documented", "live_verified"].includes(o.evidence?.status) && o.kinds.some(kind => wanted.includes(kind)))) &&
+      [e.name, e.category, e.description, ...(e.use_cases || []), ...(e.aliases || [])].join(" ").toLowerCase().includes(search));
+    setKids(results, ...matches.map(entry => appShopCard(entry, null)),
+      matches.length ? null : el("div", { class: "card" }, el("p", {}, "No apps match these filters."),
+        el("div", { class: "row" }, button("Reset filters", reset), button("Find an app for me", openFinder))));
   }
   q.addEventListener("input", render);
   category.addEventListener("change", render);
-  use.addEventListener("change", render);
+  compatibility.addEventListener("change", render);
   render();
+
+  const route = el("select", {}, el("option", { value: "" }, "Choose a provider"));
+  for (const r of routes.filter(r => r.enabled && r.connection === "verified" && (r.consumers || []).includes("installer"))) {
+    route.append(el("option", { value: r.id }, r.label));
+  }
+  const query = el("textarea", { maxlength: 1000, placeholder: "Example: Find an offline document organiser that supports local models" });
+  const approved = el("input", { type: "checkbox" });
+  const allowance = el("input", { type: "number", min: 0, step: "0.000001", value: 0 });
+  const finding = el("div", { "aria-live": "polite" });
+  const found = el("div", { class: "grid shop-grid", id: "discovery-results" });
+  const submit = button("Find", find, "primary");
+  const cancel = button("Stop", () => state.discoveryAbort?.abort(), "", { disabled: true });
+  const spend = field("Maximum allowance (USD)", allowance, "OpenRouter requires an allowance that covers the provider’s remaining cap.");
+  function routeChanged() { spend.hidden = routes.find(x => x.id === route.value)?.kind !== "openrouter"; }
+  routeChanged();
+  route.addEventListener("change", routeChanged);
+  async function find() {
+    if (state.discoveryAbort || !query.value.trim() || !route.value || !approved.checked) {
+      setKids(finding, status("Enter a public query, choose a provider and approve the disclosure.", "warn"));
+      return;
+    }
+    const cap = spend.hidden ? 0 : Math.round(Number(allowance.value) * 1000000);
+    if (!Number.isSafeInteger(cap) || cap < 0) {
+      setKids(finding, status("Enter a valid allowance.", "bad"));
+      return;
+    }
+    const controller = new AbortController();
+    state.discoveryAbort = controller;
+    cancel.disabled = false;
+    setKids(found);
+    setKids(finding, loadingRow("Searching public sources and checking official project links"));
+    try {
+      const reply = await api("POST", "/catalogue/discover", {
+        query: query.value.trim(), route_id: route.value, spend_max_micros: cap, approved_public_research: true,
+      }, null, undefined, controller.signal);
+      if (!alive(g) || controller.signal.aborted) return;
+      setKids(finding, status(reply.candidates.length
+        ? (reply.partial ? "Some projects could not be confirmed. Showing candidates with retrieved sources." : "Official project sources retrieved. Review access and requirements before assessment.")
+        : "No official project could be confirmed. Try a more specific query or supply a known official URL.", reply.partial ? "warn" : ""));
+      setKids(found, ...reply.candidates.map(entry => appShopCard(entry, true)));
+    } catch (e) {
+      if (alive(g)) setKids(finding, status(controller.signal.aborted ? "Discovery stopped." : e.message, controller.signal.aborted ? "warn" : "bad"));
+    } finally {
+      if (state.discoveryAbort === controller) state.discoveryAbort = null;
+      cancel.disabled = true;
+    }
+  }
+  setKids(finderSlot, el("section", { class: "card", id: "app-finder" }, el("h3", {}, "Find an app for me"),
+    field("What should the app do?", query), field("Research provider", route), spend,
+    el("label", { class: "check" }, approved, "Send this public query to ATL’s configured search engines and the selected model provider. Leave out confidential information."),
+    el("div", { class: "row" }, submit, cancel), finding), found);
 }
 
 function pathLabel(value) {

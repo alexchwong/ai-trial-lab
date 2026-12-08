@@ -2,6 +2,9 @@
 
 ## 0.1.0
 
+- Discover adds app cards with compatibility filters, public app discovery and locally saved results.
+- My apps shows verified runtime status, prominent launch actions and a management menu.
+
 - Setup now installs the official OpenClaw SearXNG search plugin, verified and offline, into the
   installation assistant only. Approval covers the whole plan, and changed plugin files block the
   assistant until setup is approved again.

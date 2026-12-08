@@ -95,3 +95,19 @@ pre-admission plan); `bootstrap_running` (409) means follow `GET /bootstrap`. `a
 (409) refuses an overlapping long action before any work.
 See `internal/atl/api.go` for the route table (operations, apps, lifecycle, transfers, resources,
 routes, settings, catalogue, schemas, diagnostics, qualification).
+
+
+### App shop
+
+The v2 embedded catalogue uses stable project IDs and the same metadata type
+for bundled suggestions, saved results and selected install snapshots. Local
+saved entries are versioned settings with optimistic updates. A selected
+install snapshot is committed with the existing install request. Older app
+records can still be shown with an icon fallback or matched by official URL.
+
+Public discovery uses the ordinary installer lock, live gateway search,
+existing route and cap checks and the supervisor's bounded public fetcher.
+Results are held in the owner session until selected. Discovery does not
+create an install operation. The activity tracks request cancellation.
+Bundled logos are local raster assets with provenance. Candidate URLs are
+inert metadata and never image sources.

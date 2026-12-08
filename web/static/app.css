@@ -81,3 +81,18 @@ details[data-k] > summary { margin:6px 0; }
 @media (max-width:600px) { .activity { flex-basis:100%; } .activity-panel { position:fixed; left:12px; right:12px; top:auto; width:auto; } }
 
 .top [hidden] { display:none; }
+
+.shop-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 248px), 1fr)); align-items: stretch; }
+.shop-heading { display: flex; gap: 12px; align-items: center; min-width: 0; }
+.shop-heading h3, .shop-heading p { margin: 0; }
+.shop-mark { flex: 0 0 48px; width: 48px; height: 48px; border-radius: 10px; object-fit: contain; }
+.shop-fallback { display: grid; place-items: center; color: var(--accent); background: #eef3fb; font-size: 1.4rem; font-weight: 600; }
+.shop-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin: 0; }
+.shop-card > .row:last-child, .shop-card > .row:has(> button) { margin-top: auto; }
+.shop-description { margin: 0; }
+.shop-access { margin: 4px 0; }
+.shop-filters { align-items: flex-start; margin-bottom: 12px; }
+.shop-filters input[type=search] { width: 100%; padding: 6px 8px; font: inherit; }
+.shop-filter-options label { min-height: 24px; }
+#shop-results, #app-finder { margin-top: 12px; }
+#app-list > .card > .shop-heading { margin-bottom: 8px; }

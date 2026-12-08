@@ -31,6 +31,17 @@ func (e *ValidationError) add(path, format string, a ...any) {
 	e.Problems = append(e.Problems, path+": "+fmt.Sprintf(format, a...))
 }
 
+// DecodeJSON decodes a typed JSON document, including the common duplicate-key,
+// encoding, trailing-data and unknown-field checks.
+func DecodeJSON(raw []byte, out any) error {
+	if err := checkSyntax(raw); err != nil {
+		return err
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	return d.Decode(out)
+}
+
 // checkSyntax rejects invalid UTF-8, trailing data and duplicate object keys
 // at any depth (encoding/json silently keeps the last duplicate).
 func checkSyntax(b []byte) error {

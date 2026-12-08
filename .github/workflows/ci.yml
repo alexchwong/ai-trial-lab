@@ -99,11 +99,14 @@ jobs:
           node-version: "22"
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev
       - run: scripts/check-phase-one-browser.sh phase-one-browser
+      - run: scripts/check-phase-one-browser.sh phase-two-browser phase-two
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: phase-one-browser-${{ github.sha }}
-          path: phase-one-browser
+          name: browser-evidence-${{ github.sha }}
+          path: |
+            phase-one-browser
+            phase-two-browser
 
   package-smoke:
     runs-on: ubuntu-latest
@@ -125,3 +128,8 @@ jobs:
           set -euo pipefail
           d="$(ls -d dist/AI-Trial-Lab-*-linux-amd64/ | head -1)"
           "$d/ailab" version | grep -q "$(scripts/version.sh)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dev-installers-${{ github.sha }}
+          path: dist/*.zip
+          if-no-files-found: error

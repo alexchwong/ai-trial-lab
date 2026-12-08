@@ -97,7 +97,7 @@ Every **Check connection** asks first and names the provider, billing and (for O
 
 ## 3. Install one app
 
-Open **Discover**, press **Assess** on a suggestion or **Assess any app** and enter a name (the
+Open **Discover**, press **Get** on a suggestion or **Assess any app** and enter a name (the
 official address is optional; ATL asks for it if it cannot identify an official source). Suggestions
 are not a promise that an app can be installed.
 
@@ -226,6 +226,18 @@ and recipients. If access or the files change after review, ATL refuses the copy
   Settings when connecting a Local provider.
 
 ## Discover filters, shortcuts and external apps
+
+Filter the app shop by category, model-access option and compatibility. An
+unknown label means requirements need assessment. **Details** shows sources
+and describes alternative access options and combinations. OpenRouter calls
+use their own allowance, and OpenAI and Anthropic API keys have separate billing.
+
+**Find an app for me** sends a public request only after you select an approved
+installer route and confirm the disclosure. Use **Stop** to cancel the request.
+Use **Save** to retain a result locally or **Get** to take the project into the
+existing install assessment. **Assess any app** accepts a known official URL
+even when search is unavailable.
+
 
 Use **Category**, **Use case** and the search field together to narrow suggestions. Each card
 shows its official address and whether that link has been verified. A suggestion still needs assessment.

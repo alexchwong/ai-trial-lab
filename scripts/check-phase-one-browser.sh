@@ -3,7 +3,13 @@
 set -euo pipefail
 out=${1:?Supply an output directory for screenshots and JSON results}
 tmp=$(mktemp -d)
-export ATL_UI_SCENARIO=setup ATL_UI_URLFILE="$tmp/url" ATL_UI_STOPFILE="$tmp/stop"
+scenario=${2:-phase-one}
+case "$scenario" in
+  phase-one) fixture_scenario=setup ;;
+  phase-two) fixture_scenario=phase-two ;;
+  *) echo "Unknown scenario: $scenario" >&2; exit 2 ;;
+esac
+export ATL_UI_SCENARIO="$fixture_scenario" ATL_UI_URLFILE="$tmp/url" ATL_UI_STOPFILE="$tmp/stop"
 go test -tags uifixture -run '^TestUIFixture$' -count=1 -timeout 3m ./internal/atl >"$tmp/fixture.log" 2>&1 &
 fixture=$!
 cleanup() {
@@ -21,6 +27,6 @@ if [[ ! -s "$ATL_UI_URLFILE" ]]; then
   echo 'Setup fixture did not become ready' >&2
   exit 1
 fi
-ATL_BROWSER_SOURCE_SHA="$(git rev-parse HEAD)" node scripts/ui-check.mjs "$ATL_UI_URLFILE" phase-one "$out"
+ATL_BROWSER_SOURCE_SHA="$(git rev-parse HEAD)" node scripts/ui-check.mjs "$ATL_UI_URLFILE" "$scenario" "$out"
 touch "$ATL_UI_STOPFILE"
 wait "$fixture"

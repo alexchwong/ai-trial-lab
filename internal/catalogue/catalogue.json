@@ -1,6 +1,6 @@
 {
- "schema": "atl.catalogue/1",
- "note": "Suggestions only: no executable steps. link_verified is set by release engineering after checking each official link before packaging.",
+ "schema": "atl.catalogue/2",
+ "note": "Browse apps and assess an installation against your configuration.",
  "entries": [
   {
    "name": "OpenClaw",
@@ -11,7 +11,13 @@
     "personal assistant",
     "task automation"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "openclaw",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Hermes Agent",
@@ -22,7 +28,13 @@
     "research tasks",
     "tool use"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "hermes-agent",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "OpenHands",
@@ -33,7 +45,13 @@
     "coding tasks",
     "repository changes"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "openhands",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Agent Zero",
@@ -44,7 +62,13 @@
     "multi-step tasks",
     "automation"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "agent-zero",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "AutoGPT",
@@ -55,7 +79,13 @@
     "agent workflows",
     "automation"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "autogpt",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Cline",
@@ -66,7 +96,66 @@
     "code edits",
     "refactoring"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "cline",
+   "access_options": [
+    {
+     "kinds": [
+      "openrouter_api"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/cline/cline"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    },
+    {
+     "kinds": [
+      "openai_api"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/cline/cline"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    },
+    {
+     "kinds": [
+      "anthropic_api"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/cline/cline"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    },
+    {
+     "kinds": [
+      "local_model"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/cline/cline"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    }
+   ],
+   "processing": "hybrid",
+   "evidence": {
+    "status": "documented",
+    "urls": [
+     "https://github.com/cline/cline"
+    ],
+    "checked_date": "2026-12-08"
+   }
   },
   {
    "name": "Roo Code",
@@ -77,7 +166,13 @@
     "code edits",
     "reviews"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "roo-code",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Aider",
@@ -88,7 +183,66 @@
     "code edits",
     "commit drafting"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "aider",
+   "access_options": [
+    {
+     "kinds": [
+      "openai_api"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://raw.githubusercontent.com/Aider-AI/aider/main/aider/website/docs/llms/openai.md"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    },
+    {
+     "kinds": [
+      "anthropic_api"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://raw.githubusercontent.com/Aider-AI/aider/main/aider/website/docs/llms/anthropic.md"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    },
+    {
+     "kinds": [
+      "openrouter_api"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://raw.githubusercontent.com/Aider-AI/aider/main/aider/website/docs/llms/openrouter.md"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    },
+    {
+     "kinds": [
+      "local_model"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://raw.githubusercontent.com/Aider-AI/aider/main/aider/website/docs/llms/ollama.md"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    }
+   ],
+   "processing": "hybrid",
+   "evidence": {
+    "status": "documented",
+    "urls": [
+     "https://github.com/Aider-AI/aider"
+    ],
+    "checked_date": "2026-12-08"
+   }
   },
   {
    "name": "Claude Code",
@@ -99,7 +253,17 @@
     "coding tasks",
     "repository work"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "claude-code",
+   "access_options": [],
+   "processing": "cloud",
+   "evidence": {
+    "status": "unknown",
+    "urls": [
+     "https://github.com/anthropics/claude-code"
+    ],
+    "detail": "Subscription eligibility must be confirmed against current official terms."
+   }
   },
   {
    "name": "Codex",
@@ -110,7 +274,42 @@
     "coding tasks",
     "repository work"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "codex",
+   "access_options": [
+    {
+     "kinds": [
+      "chatgpt_subscription"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/openai/codex"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    },
+    {
+     "kinds": [
+      "openai_api"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/openai/codex"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    }
+   ],
+   "processing": "cloud",
+   "evidence": {
+    "status": "documented",
+    "urls": [
+     "https://github.com/openai/codex"
+    ],
+    "checked_date": "2026-12-08"
+   }
   },
   {
    "name": "Continue",
@@ -121,7 +320,13 @@
     "code completion",
     "chat about code"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "continue",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "llama.cpp",
@@ -132,7 +337,46 @@
     "local chat",
     "local API"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "llama-cpp",
+   "access_options": [
+    {
+     "kinds": [
+      "local_model"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/ggml-org/llama.cpp"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    },
+    {
+     "kinds": [
+      "no_ai_billing"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/ggml-org/llama.cpp"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    }
+   ],
+   "processing": "local",
+   "evidence": {
+    "status": "documented",
+    "urls": [
+     "https://github.com/ggml-org/llama.cpp"
+    ],
+    "checked_date": "2026-12-08"
+   },
+   "aliases": [
+    "llama cpp",
+    "GGUF server"
+   ]
   },
   {
    "name": "LM Studio",
@@ -143,7 +387,13 @@
     "local chat",
     "model browsing"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "lm-studio",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Ollama",
@@ -154,7 +404,56 @@
     "local API",
     "model management"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "ollama",
+   "access_options": [
+    {
+     "kinds": [
+      "local_model"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/ollama/ollama"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    },
+    {
+     "kinds": [
+      "no_ai_billing"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/ollama/ollama"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    }
+   ],
+   "processing": "local",
+   "evidence": {
+    "status": "documented",
+    "urls": [
+     "https://github.com/ollama/ollama/releases"
+    ],
+    "checked_date": "2026-12-08"
+   },
+   "requirements": {
+    "os": [
+     "linux",
+     "macos",
+     "windows"
+    ],
+    "arch": [
+     "amd64",
+     "arm64"
+    ]
+   },
+   "aliases": [
+    "local model server"
+   ]
   },
   {
    "name": "vLLM",
@@ -165,7 +464,13 @@
     "serving models",
     "batch inference"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "vllm",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "KoboldCpp",
@@ -176,7 +481,13 @@
     "local chat",
     "story writing"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "koboldcpp",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "LocalAI",
@@ -187,7 +498,13 @@
     "local API",
     "multimodal"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "localai",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Open WebUI",
@@ -198,7 +515,16 @@
     "chat",
     "document Q&A"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "open-webui",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   },
+   "aliases": [
+    "openwebui"
+   ]
   },
   {
    "name": "LibreChat",
@@ -209,7 +535,13 @@
     "chat",
     "agents"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "librechat",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "AnythingLLM",
@@ -220,7 +552,16 @@
     "document Q&A",
     "workspaces"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "anythingllm",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   },
+   "aliases": [
+    "anything llm"
+   ]
   },
   {
    "name": "Jan",
@@ -231,7 +572,42 @@
     "local chat",
     "offline use"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "jan",
+   "access_options": [
+    {
+     "kinds": [
+      "local_model"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/janhq/jan"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    },
+    {
+     "kinds": [
+      "no_ai_billing"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/janhq/jan"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    }
+   ],
+   "processing": "local",
+   "evidence": {
+    "status": "documented",
+    "urls": [
+     "https://github.com/janhq/jan"
+    ],
+    "checked_date": "2026-12-08"
+   }
   },
   {
    "name": "SillyTavern",
@@ -242,7 +618,13 @@
     "role play",
     "chat"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "sillytavern",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "n8n",
@@ -253,7 +635,13 @@
     "workflows",
     "integrations"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "n8n",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Windmill",
@@ -264,7 +652,13 @@
     "scripts",
     "internal tools"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "windmill",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Node-RED",
@@ -275,7 +669,35 @@
     "flows",
     "IoT"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "node-red",
+   "access_options": [
+    {
+     "kinds": [
+      "no_ai_billing"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/node-red/node-red"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    }
+   ],
+   "processing": "local",
+   "evidence": {
+    "status": "documented",
+    "urls": [
+     "https://github.com/node-red/node-red"
+    ],
+    "checked_date": "2026-12-08"
+   },
+   "logo": {
+    "asset": "node-red.png",
+    "source": "https://raw.githubusercontent.com/node-red/node-red.github.io/6e22a07a7121c227cc6fc027894ade8bf7804ae5/about/resources/media/node-red-hexagon.png",
+    "license": "OpenJS Foundation attribution, Apache-2.0 project license, referential use"
+   }
   },
   {
    "name": "Dify",
@@ -286,7 +708,13 @@
     "LLM apps",
     "RAG"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "dify",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Flowise",
@@ -297,7 +725,13 @@
     "chatbots",
     "RAG flows"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "flowise",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Langflow",
@@ -308,7 +742,13 @@
     "agent flows",
     "prototyping"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "langflow",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "GPT Researcher",
@@ -319,7 +759,13 @@
     "research reports",
     "literature scans"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "gpt-researcher",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Khoj",
@@ -330,7 +776,13 @@
     "search notes",
     "chat with documents"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "khoj",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Obsidian",
@@ -341,7 +793,13 @@
     "notes",
     "knowledge graph"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "obsidian",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Zotero",
@@ -352,7 +810,30 @@
     "citations",
     "PDF library"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "zotero",
+   "access_options": [
+    {
+     "kinds": [
+      "no_ai_billing"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/zotero/zotero"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    }
+   ],
+   "processing": "local",
+   "evidence": {
+    "status": "documented",
+    "urls": [
+     "https://github.com/zotero/zotero"
+    ],
+    "checked_date": "2026-12-08"
+   }
   },
   {
    "name": "NotebookLM",
@@ -363,7 +844,13 @@
     "source summaries",
     "audio overviews"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "notebooklm",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Paperless-ngx",
@@ -374,7 +861,13 @@
     "scanning",
     "document archive"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "paperless-ngx",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Unsloth Studio",
@@ -385,7 +878,13 @@
     "fine-tuning",
     "LoRA"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "unsloth-studio",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "LLaMA-Factory",
@@ -396,7 +895,13 @@
     "fine-tuning",
     "evaluation"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "llama-factory",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Axolotl",
@@ -407,7 +912,13 @@
     "fine-tuning",
     "training"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "axolotl",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "ComfyUI",
@@ -418,7 +929,13 @@
     "image generation",
     "workflows"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "comfyui",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "InvokeAI",
@@ -429,7 +946,13 @@
     "image generation",
     "editing"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "invokeai",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Whisper",
@@ -440,7 +963,30 @@
     "transcription",
     "translation"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "whisper",
+   "access_options": [
+    {
+     "kinds": [
+      "no_ai_billing"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/openai/whisper"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    }
+   ],
+   "processing": "local",
+   "evidence": {
+    "status": "documented",
+    "urls": [
+     "https://github.com/openai/whisper"
+    ],
+    "checked_date": "2026-12-08"
+   }
   },
   {
    "name": "Piper",
@@ -451,7 +997,13 @@
     "speech synthesis",
     "voice output"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "piper",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "SearXNG",
@@ -462,7 +1014,30 @@
     "web search",
     "agent search backend"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "searxng",
+   "access_options": [
+    {
+     "kinds": [
+      "no_ai_billing"
+     ],
+     "evidence": {
+      "status": "documented",
+      "urls": [
+       "https://github.com/searxng/searxng"
+      ],
+      "checked_date": "2026-12-08"
+     }
+    }
+   ],
+   "processing": "hybrid",
+   "evidence": {
+    "status": "documented",
+    "urls": [
+     "https://github.com/searxng/searxng"
+    ],
+    "checked_date": "2026-12-08"
+   }
   },
   {
    "name": "Qdrant",
@@ -473,7 +1048,13 @@
     "embeddings",
     "semantic search"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "qdrant",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "Chroma",
@@ -484,7 +1065,13 @@
     "embeddings",
     "RAG"
    ],
-   "link_verified": false
+   "link_verified": false,
+   "id": "chroma",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   }
   },
   {
    "name": "MCP Inspector",
@@ -495,7 +1082,16 @@
     "MCP debugging",
     "tool testing"
    ],
-   "link_verified": false
+   "link_verified": true,
+   "id": "mcp-inspector",
+   "access_options": [],
+   "processing": "unknown",
+   "evidence": {
+    "status": "unknown"
+   },
+   "aliases": [
+    "Model Context Protocol inspector"
+   ]
   }
  ]
 }

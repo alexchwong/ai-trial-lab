@@ -1,0 +1,8 @@
+node-red.png
+
+The Node-RED project publishes this unmodified raster at its Resources page.
+Source: https://raw.githubusercontent.com/node-red/node-red.github.io/6e22a07a7121c227cc6fc027894ade8bf7804ae5/about/resources/media/node-red-hexagon.png
+Resource page source: https://github.com/node-red/node-red.github.io/blob/6e22a07a7121c227cc6fc027894ade8bf7804ae5/about/resources/index.html
+Copyright OpenJS Foundation and other contributors.
+Project license: https://github.com/node-red/node-red.github.io/blob/6e22a07a7121c227cc6fc027894ade8bf7804ae5/about/license/index.md
+ATL uses the mark to identify the Node-RED project. No affiliation or endorsement is implied.

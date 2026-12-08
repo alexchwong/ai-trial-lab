@@ -31,7 +31,7 @@ Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to ope
 ## Pages
 
 - **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair and update apps; **Uninstall (keep data)**, **Uninstall** (also deletes the app's data), **Reinstall** and **Delete retained data**; open the installer conversation, review and approve plans, follow progress and cancel. These lifecycle actions work even when every model route is disabled. Private apps open in their own interface (see Private mode).
-- **Discover:** search and filter suggestions by category and use case, or assess any app by name or URL. Use **Add website shortcut** or **Register existing app** for an app you already have.
+- **Discover:** search the local app shop by name, description, category or use case. Filter by model access or documented compatibility. **Get** opens the ordinary assessment form. With a working public installer route and search enabled, **Find an app for me** checks public project sources after you approve the route and disclosure. **Save** keeps a selected result locally. Use **Add website shortcut** or **Register existing app** for an app you already have.
 - **Workspace:** review **Web Research**, see storage measurements, add folders or register an existing model file. **Change access** opens Configure for a ready managed app. For file copies, choose the folders and files, then **Preview** and **Copy**.
 - **Settings:** model routes, the **private installer** and isolated display setup. Open **Policy and research** for optional name lookup, **Diagnostics** to export a redacted report, or **Qualification** to collect evidence for a named app.
 

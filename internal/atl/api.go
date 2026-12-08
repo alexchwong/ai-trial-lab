@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/catalogue"
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/fetch"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
@@ -131,7 +132,15 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		if err != nil {
 			return nil, err
 		}
-		op, created, err := l.Ops.Create(r.Header.Get("Idempotency-Key"), body)
+		var choice struct {
+			CatalogueID string `json:"catalogue_id"`
+		}
+		_ = json.Unmarshal(body, &choice)
+		var entry *catalogue.Entry
+		if choice.CatalogueID != "" {
+			entry, _ = l.selectedShopEntry(r, choice.CatalogueID)
+		}
+		op, created, err := l.Ops.CreateWithCatalogue(r.Header.Get("Idempotency-Key"), body, entry)
 		if err != nil {
 			return nil, err
 		}
@@ -644,7 +653,18 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		return l.settings(), nil
 	})
 	h("GET "+p+"/catalogue", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return map[string]any{"note": l.Cat.Note, "entries": l.Cat.Search(r.URL.Query().Get("q"))}, nil
+		return l.shopView(r.URL.Query().Get("q"))
+	})
+	h("POST "+p+"/catalogue/discover", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var request ops.DiscoveryRequest
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 8193))
+		if err != nil || len(raw) > 8192 || contract.DecodeJSON(raw, &request) != nil {
+			return nil, &apiError{Code: "discovery_input", Reason: "Supply only a public text query, route, allowance and approval.", HTTP: 400}
+		}
+		return l.discoverShop(r, request)
+	})
+	h("POST "+p+"/catalogue/save/{id}", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return l.saveShopEntry(r, r.PathValue("id"))
 	})
 	h("GET "+p+"/schemas/{name}", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		b, err := contract.SchemaFile(r.PathValue("name"))
@@ -786,11 +806,21 @@ func (l *Lab) appsView() (any, error) {
 		return nil, err
 	}
 	out := []map[string]any{}
+	entries, _ := l.shopEntries()
 	for _, a := range rows {
 		id := a.Str("id")
 		v := map[string]any{"id": id, "name": a.Str("name"), "state": a.Str("state"), "management_kind": a.Str("management_kind"),
 			"interface_kind": a.Str("interface_kind"), "private": a.Int("private") == 1, "observed_version": a.Str("observed_version"),
 			"cloud_capable": l.cloudCapable(id)}
+		saved, _, _ := l.S.GetSetting("catalogue.app:" + id)
+		if meta := appShopMetadata(saved, a.Str("target_json"), entries); meta != nil {
+			v["catalogue"] = meta
+		}
+		if a.Int("private") != 1 {
+			if raw, _, _ := l.S.GetSetting("catalogue.logo_candidate:" + id); raw != "" && json.Valid([]byte(raw)) {
+				v["logo_candidate"] = json.RawMessage(raw)
+			}
+		}
 		if m := a.Str("manifest_json"); m != "" {
 			v["manifest"] = json.RawMessage(m)
 		}
@@ -807,7 +837,9 @@ func (l *Lab) appsView() (any, error) {
 		if json.Unmarshal([]byte(a.Str("runtime_json")), &rt) == nil {
 			v["ports"] = rt.Ports
 		}
-		v["actions"] = appActions(a.Str("management_kind"), a.Str("state"))
+		state, observed := l.launcherState(id, a.Str("management_kind"), a.Str("state"), a.Str("runtime_json"))
+		v["launcher_state"], v["runtime_observed"] = state, observed
+		v["actions"] = launcherActions(a.Str("management_kind"), state, observed)
 		// An active operation owns the app: conflicting mutations are not
 		// offered as executable (the backend refuses them regardless).
 		if act := l.activeOpFor(id); act != "" {

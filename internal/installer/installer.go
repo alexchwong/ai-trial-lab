@@ -932,11 +932,13 @@ func drainLines(r io.Reader, max int, fn func(string)) {
 
 // Reply is the installer's structured answer.
 type Reply struct {
-	Type       string          `json:"type"` // proposal, clarification, assessment, candidates
-	Proposal   json.RawMessage `json:"proposal,omitempty"`
-	Question   string          `json:"question,omitempty"`
-	Assessment *Assessment     `json:"assessment,omitempty"`
-	Candidates []Candidate     `json:"candidates,omitempty"`
+	Type          string          `json:"type"` // proposal, clarification, assessment, candidates
+	Proposal      json.RawMessage `json:"proposal,omitempty"`
+	Question      string          `json:"question,omitempty"`
+	Assessment    *Assessment     `json:"assessment,omitempty"`
+	Candidates    []Candidate     `json:"candidates,omitempty"`
+	LogoCandidate string          `json:"logo_candidate_url,omitempty"`
+	LogoSourceID  string          `json:"logo_source_id,omitempty"`
 }
 
 // Assessment explains why the app cannot be installed by the 0.1.0 methods.

@@ -148,6 +148,7 @@ fixture-backed setup states. Run it locally with Node.js 22+, Go and Chrome:
 
 ```bash
 CHROME=/usr/bin/google-chrome scripts/check-phase-one-browser.sh /tmp/atl-phase-one-browser
+CHROME=/usr/bin/google-chrome scripts/check-phase-one-browser.sh /tmp/atl-phase-two-browser phase-two
 ```
 
 The browser results and screenshots are UI evidence. Native Linux amd64 and

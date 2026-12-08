@@ -23,14 +23,18 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/catalogue"
 	"github.com/alexchwong/ai-trial-lab/web"
 )
 
 const sessionCookie = "ailab_session"
 
 type session struct {
-	csrf    string
-	created time.Time
+	discovered      []catalogue.Entry
+	discoveryExpiry time.Time
+	discoveryCancel context.CancelFunc
+	csrf            string
+	created         time.Time
 }
 
 type sessionStore struct {
@@ -100,8 +104,12 @@ func (l *Lab) sessionValid(id string) bool {
 // endSession ends an owner session and everything bound to it.
 func (l *Lab) endSession(id string) {
 	l.sessions.mu.Lock()
+	s := l.sessions.sessions[id]
 	delete(l.sessions.sessions, id)
 	l.sessions.mu.Unlock()
+	if s.discoveryCancel != nil {
+		s.discoveryCancel()
+	}
 	l.closeSessionDisplays(id)
 	l.acts().endSession(id)
 	l.endSignIns(id)

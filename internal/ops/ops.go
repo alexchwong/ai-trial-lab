@@ -226,6 +226,7 @@ func (m *Manager) stopWorker(opID string) {
 
 // CreateBody is the owner's request as submitted by the UI.
 type CreateBody struct {
+	CatalogueID      string               `json:"catalogue_id,omitempty"`
 	Action           string               `json:"action"`
 	Name             string               `json:"name"`
 	OfficialURL      string               `json:"official_url"`
@@ -324,6 +325,12 @@ func defaultLimits() contract.Limits {
 // the same body returns the existing operation; with a different body it
 // is a conflict.
 func (m *Manager) Create(idemKey string, raw []byte) (*Op, bool, error) {
+	return m.CreateWithCatalogue(idemKey, raw, nil)
+}
+
+// CreateWithCatalogue stores an owner-selected immutable metadata snapshot
+// in the same transaction as the ordinary install request.
+func (m *Manager) CreateWithCatalogue(idemKey string, raw []byte, entry *catalogue.Entry) (*Op, bool, error) {
 	if strings.TrimSpace(idemKey) == "" || len(idemKey) > 200 {
 		return nil, false, errf(400, "idempotency_key_required", false, "an Idempotency-Key header is required")
 	}
@@ -337,6 +344,18 @@ func (m *Manager) Create(idemKey string, raw []byte) (*Op, bool, error) {
 	var b CreateBody
 	if err := strictJSON(raw, &b); err != nil {
 		return nil, false, errf(400, "malformed", false, "%v", err)
+	}
+	var metadata []byte
+	if b.CatalogueID != "" {
+		if entry == nil || b.Action != "install" || b.CatalogueID != entry.ID || entry.Validate() != nil ||
+			(entry.OfficialURL != "" && catalogue.ProjectURL(b.OfficialURL) != catalogue.ProjectURL(entry.OfficialURL)) {
+			return nil, false, errf(409, "catalogue_changed", false, "The install URL differs from the selected catalogue project.")
+		}
+		copied := *entry
+		if b.Private {
+			copied.LogoCandidate = ""
+		}
+		metadata, _ = json.Marshal(copied)
 	}
 	if lifecycleActions[b.Action] || b.Action == ActUninstall || b.Action == ActDeleteData || b.Action == ActReinstall || b.Action == ActRetryCleanup {
 		return nil, false, errf(400, "wrong_endpoint", false, "deterministic lifecycle actions use POST /apps/{id}/lifecycle")
@@ -396,6 +415,11 @@ func (m *Manager) Create(idemKey string, raw []byte) (*Op, bool, error) {
 			if _, _, err := tx.Exec(`INSERT INTO app(id,name,target_json,management_kind,state,private,created_at,updated_at) VALUES(?,?,?,'pending','assessing',?,?,?)`,
 				appID, name, string(tj), b.Private, now, now); err != nil {
 				return err
+			}
+			if len(metadata) != 0 {
+				if _, _, err := tx.Exec("INSERT INTO settings(key,value,version) VALUES(?,?,1)", "catalogue.app:"+appID, string(metadata)); err != nil {
+					return err
+				}
 			}
 		} else {
 			a, err := tx.QueryRow("SELECT management_kind, state FROM app WHERE id=?", appID)

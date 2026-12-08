@@ -303,6 +303,23 @@ isolated installer worker while preserving the state volume and other workers.
 The Phase 1 gate requires the exact pushed SHA's CI results and independent
 audit disposition. Owner live qualification remains separate.
 
+### Phase 1 gate record for Phase 2
+
+Phase 2 is based on `8d22830f5061b60b386b8f7ed906bb1ee3c6c63f`, the
+remote `devel` head at the start of Phase 2. The independent audit passed
+against that commit. [Required CI](https://github.com/alexchwong/ai-trial-lab/actions/runs/47995845296)
+passed both Linux offline jobs, both native packaged OpenClaw jobs, Docker
+integration, package smoke and the 23-assertion Phase 1 browser check.
+[Advisory macOS](https://github.com/alexchwong/ai-trial-lab/actions/runs/47995845282)
+also passed.
+
+Both native jobs proved approval refusals, local model reference resolution,
+live gateway search through the fixed relay to Bing, private isolation, outage
+and interrupted-worker recovery, cloud-route transitions, and Quit/relaunch.
+Credential-free ChatGPT, Claude and OpenRouter references remained unqualified
+in the before/after comparison. Owner provider and host qualification are
+separate.
+
 ### Native search candidate evidence
 
 The [native preflight run](https://github.com/alexchwong/ai-trial-lab/actions/runs/47904185088)
