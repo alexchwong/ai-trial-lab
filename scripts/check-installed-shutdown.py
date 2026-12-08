@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import select
 import signal
 import shutil
 import subprocess
@@ -268,6 +270,25 @@ server.listen(0, "127.0.0.1", () => {
 """
 
 
+def check_discovery_cli(env, lock, container):
+    cli = docker(env, "exec", container, *lock["cli_argv"], "agent", "exec", "--help", timeout=60)
+    assert all(flag in cli for flag in ("--config-override", "--message-file", "--code-mode"))
+    wrapper = (Path(__file__).resolve().parent.parent / "internal/installer/discovery_turn.js").read_text()
+    run = secrets.token_hex(12)
+    base = ["docker", "exec", container, "node", "-e", wrapper, run]
+    command = "console.log('native discovery child ready'); setInterval(() => {}, 1000)"
+    with subprocess.Popen([*base, "-e", command], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            ready, _, _ = select.select([child.stdout], [], [], 15)
+            assert ready and child.stdout.readline().strip() == "native discovery child ready"
+            docker(env, *base[1:], "--cancel")
+            assert child.wait(timeout=10) == 130, "discovery cancellation did not drain the in-container worker"
+        finally:
+            if child.poll() is None:
+                child.kill()
+    print("PASS P2-05: pinned agent exec CLI contract and in-container discovery worker cancellation", flush=True)
+
+
 def check_gateway_unavailable(env, container):
     out = docker(env, "exec", container, "node", "-e", GATEWAY_UNAVAILABLE_JS, PROBE_JS)
     report = json.loads(out)
@@ -526,6 +547,7 @@ def openclaw_bootstrap(url, headers, env, lock):
 
     check_live_search_transport(env, lock, container)
     check_gateway_unavailable(env, container)
+    check_discovery_cli(env, lock, container)
 
     # Drift fails closed, and only a freshly approved plan repairs it.
     docker(env, "exec", container, "node", "-e",

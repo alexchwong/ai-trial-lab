@@ -89,25 +89,27 @@ func (l *Lab) shopHost() catalogue.Host {
 	return out
 }
 
-func (l *Lab) shopView(q string) (any, error) {
-	entries, err := l.shopEntries()
-	if err != nil {
-		return nil, err
-	}
+type shopApp struct {
+	id, state string
+	open      bool
+}
+
+func (l *Lab) installedShopApps() (map[string]shopApp, error) {
 	rows, err := l.S.DB.Query("SELECT id, target_json, management_kind, state, runtime_json FROM app WHERE management_kind IN ('managed','external','shortcut') AND state NOT IN ('removed','purged','cancelled','assessing','installing') ORDER BY created_at DESC")
 	if err != nil {
 		return nil, err
 	}
-	type installed struct {
-		id, state string
-		open      bool
-	}
-	apps := map[string]installed{}
+	apps := map[string]shopApp{}
 	for _, row := range rows {
 		var target contract.Target
 		_ = json.Unmarshal([]byte(row.Str("target_json")), &target)
+		project := ""
 		if target.OfficialURL != nil {
-			key := catalogue.ProjectURL(*target.OfficialURL)
+			project = *target.OfficialURL
+		} else if row.Str("management_kind") == "managed" {
+			project = l.legacyInstallSource(row.Str("id"))
+		}
+		if key := catalogue.ProjectURL(project); key != "" {
 			if _, exists := apps[key]; key != "" && !exists {
 				open := false
 				state, observed := l.launcherState(row.Str("id"), row.Str("management_kind"), row.Str("state"), row.Str("runtime_json"))
@@ -120,9 +122,33 @@ func (l *Lab) shopView(q string) (any, error) {
 				} else if row.Str("management_kind") != "managed" {
 					label = "Registered"
 				}
-				apps[key] = installed{row.Str("id"), label, open && l.activeOpFor(row.Str("id")) == ""}
+				apps[key] = shopApp{row.Str("id"), label, open && l.activeOpFor(row.Str("id")) == ""}
 			}
 		}
+	}
+	return apps, nil
+}
+
+// Earlier name-only installs kept the first official source on the install
+// operation instead of writing it to the target field.
+func (l *Lab) legacyInstallSource(id string) string {
+	row, err := l.S.DB.QueryRow(`SELECT e.canonical_url FROM evidence_source e
+JOIN operation o ON o.id=e.operation_id WHERE o.app_id=? AND o.action='install' AND o.state='succeeded'
+ORDER BY o.created_at DESC, e.retrieved_at LIMIT 1`, id)
+	if err != nil {
+		return ""
+	}
+	return row.Str("canonical_url")
+}
+
+func (l *Lab) shopView(q string) (any, error) {
+	entries, err := l.shopEntries()
+	if err != nil {
+		return nil, err
+	}
+	apps, err := l.installedShopApps()
+	if err != nil {
+		return nil, err
 	}
 	result := []shopEntry{}
 	access, host := l.shopAccess(), l.shopHost()
@@ -165,16 +191,30 @@ func (l *Lab) discoverShop(r *http.Request, request ops.DiscoveryRequest) (any, 
 		if err != nil || ctx.Err() != nil {
 			return nil, errors.Join(err, ctx.Err())
 		}
+		entries := []shopEntry{}
+		apps, _ := l.installedShopApps()
+		access, host := l.shopAccess(), l.shopHost()
+		for _, entry := range result.Candidates {
+			app := apps[catalogue.ProjectURL(entry.OfficialURL)]
+			entries = append(entries, shopEntry{entry, entry.Assess(host, access), app.id, app.state, app.open})
+		}
 		l.sessions.mu.Lock()
-		defer l.sessions.mu.Unlock()
 		current, exists := l.sessions.sessions[sessionID]
 		if !exists || ctx.Err() != nil {
+			l.sessions.mu.Unlock()
 			return nil, context.Canceled
 		}
-		current.discovered = result.Candidates
+		current.discovered = nil
+		for _, entry := range result.Candidates {
+			if entry.LinkVerified {
+				current.discovered = append(current.discovered, entry)
+			}
+		}
 		current.discoveryExpiry = time.Now().Add(time.Hour)
 		l.sessions.sessions[sessionID] = current
-		return result, nil
+		l.sessions.mu.Unlock()
+
+		return map[string]any{"candidates": entries, "observed_search_results": result.SearchCount, "partial": result.Partial}, nil
 	})
 }
 
@@ -276,16 +316,16 @@ func launcherActions(kind, state string, observed bool) []string {
 	return out
 }
 
-func appShopMetadata(saved, target string, entries []catalogue.Entry) *catalogue.Entry {
+func appShopMetadata(saved, target, legacy string, entries []catalogue.Entry) *catalogue.Entry {
 	var meta catalogue.Entry
 	if saved != "" && contract.DecodeJSON([]byte(saved), &meta) == nil && meta.Validate() == nil {
 		return &meta
 	}
 	var t contract.Target
-	if json.Unmarshal([]byte(target), &t) != nil || t.OfficialURL == nil {
-		return nil
+	if json.Unmarshal([]byte(target), &t) == nil && t.OfficialURL != nil {
+		legacy = *t.OfficialURL
 	}
-	key := catalogue.ProjectURL(strings.TrimSpace(*t.OfficialURL))
+	key := catalogue.ProjectURL(strings.TrimSpace(legacy))
 	for _, e := range entries {
 		if key != "" && key == catalogue.ProjectURL(e.OfficialURL) {
 			return &e

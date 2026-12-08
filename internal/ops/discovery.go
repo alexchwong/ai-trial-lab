@@ -65,12 +65,15 @@ func (m *Manager) Discover(ctx context.Context, b DiscoveryRequest) (DiscoveryRe
 	if !pf.OK || m.InstallerForRoute(pf.Route) != installer.Installer {
 		return out, errf(403, "discovery_route", false, "Choose an eligible approved public installer route.")
 	}
-	if !m.OC.SearchActive() || m.OC.SearchServiceRunning(ctx) != nil || m.OC.Search.VerifyPolicy(ctx) != nil {
-		return out, errf(409, "discovery_search", true, "Public search is off or unavailable. Review setup or assess a known official URL.")
-	}
 	req := &contract.Request{InstallerRouteID: b.RouteID, Limits: contract.Limits{SpendMaxMicros: b.Spend, Currency: "USD"}}
 	if err := m.spendBound(ctx, req, false); err != nil {
 		return out, err
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	if !m.OC.SearchActive() || m.OC.SearchServiceRunning(ctx) != nil || m.OC.Search.VerifyPolicy(ctx) != nil {
+		return out, errf(409, "discovery_search", true, "Public search is off or unavailable. Review setup or assess a known official URL.")
 	}
 	id := store.NewID("discovery")
 	var reply discoveryReply
@@ -90,7 +93,11 @@ func (m *Manager) Discover(ctx context.Context, b DiscoveryRequest) (DiscoveryRe
 		if err != nil {
 			return err
 		}
-		search, err := m.OC.InvokeSearch(ctx, c.ID, "web_search", "env", query, 10)
+		searchQuery := []rune(query)
+		if len(searchQuery) > 200 {
+			searchQuery = searchQuery[:200]
+		}
+		search, err := m.OC.InvokeSearch(ctx, c.ID, "web_search", "env", string(searchQuery), 10)
 		if err != nil {
 			return err
 		}
@@ -112,7 +119,7 @@ func (m *Manager) Discover(ctx context.Context, b DiscoveryRequest) (DiscoveryRe
 			if err := m.spendBound(ctx, req, true); err != nil {
 				return err
 			}
-			turn, err := m.OC.Turn(ctx, inst, id, m.OC.ModelID(pf.Route.Kind, pf.Route.Model), 75*time.Second, prompt)
+			turn, err := m.OC.DiscoveryTurn(ctx, c.ID, m.OC.ModelID(pf.Route.Kind, pf.Route.Model), prompt)
 			m.Routes.RecordCharge(pf.Route.ID, "installer", id, nil, "USD", pf.Route.BillingBasis)
 			if err != nil {
 				return err
@@ -130,59 +137,106 @@ func (m *Manager) Discover(ctx context.Context, b DiscoveryRequest) (DiscoveryRe
 	if err != nil {
 		return out, errf(409, "discovery_unavailable", true, "Discovery could not complete: %v", err)
 	}
-	return groundDiscovery(ctx, out, reply.Candidates, observed, m.Fetch.Fetch)
+	known := map[string]catalogue.Entry{}
+	for _, entry := range m.Cat.Entries {
+		if entry.LinkVerified {
+			known[catalogue.ProjectURL(entry.OfficialURL)] = entry
+		}
+	}
+	return groundDiscovery(ctx, out, reply.Candidates, observed, known, func(ctx context.Context, source string) (*fetch.Result, error) {
+		page, redirect, err := m.Fetch.FetchOnce(ctx, source)
+		if redirect != nil {
+			return nil, errors.New("redirected evidence needs separate assessment")
+		}
+		return page, err
+	})
 }
 
-func groundDiscovery(ctx context.Context, out DiscoveryResult, candidates []discoveryCandidate, observed map[string]bool,
+func groundDiscovery(ctx context.Context, out DiscoveryResult, candidates []discoveryCandidate, observed map[string]bool, known map[string]catalogue.Entry,
 	fetchSource func(context.Context, string) (*fetch.Result, error)) (DiscoveryResult, error) {
-	seen := map[string]bool{}
+	seen, logoURLs := map[string]bool{}, map[string]bool{}
+	for _, candidate := range candidates {
+		if logo := catalogue.PublicURL(candidate.Logo); logo != "" {
+			logoURLs[logo] = true
+		}
+	}
 	for _, candidate := range candidates {
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
 		official := catalogue.PublicURL(candidate.URL)
 		key := catalogue.ProjectURL(official)
-		if !observed[official] || seen[key] {
+		if !observed[official] || seen[key] || logoURLs[official] {
 			out.Partial = true
 			continue
 		}
 		seen[key] = true
+		trusted, knownProject := known[key]
+		repositoryProject := observed[key] && !logoURLs[key] && isRepositoryIdentity(key, candidate.Name)
 		sources := []string{official}
+		if repositoryProject && key != official {
+			sources = []string{key, official}
+		}
 		for _, source := range candidate.Sources {
 			source = catalogue.PublicURL(source)
-			if observed[source] && sameProject(official, source) && !containsURL(sources, source) && len(sources) < 3 {
+			if observed[source] && !logoURLs[source] && sameProject(official, source) && !containsURL(sources, source) && len(sources) < 3 {
 				sources = append(sources, source)
 			}
 		}
 		entry := catalogue.Entry{ID: catalogue.Identity(key), Name: candidate.Name, OfficialURL: official,
-			Category: "Other", Description: candidate.Reason, Limitations: candidate.Limitations, Processing: "unknown",
+			Category: "Other", Description: candidate.Reason, Limitations: candidate.Limitations, Processing: "unknown", ModelSuggestion: true,
 			Evidence: catalogue.Evidence{Status: "unknown"}, AccessOptions: []catalogue.Option{}}
-		content := map[string]string{}
+		observedContent := map[string]string{}
+		observedCanonical := map[string]string{}
 		for _, source := range sources {
 			r, err := fetchSource(ctx, source)
-			if err != nil || !sameProject(official, catalogue.PublicURL(r.CanonicalURL)) ||
+			if err != nil || r == nil || r.Status < 200 || r.Status > 299 {
+				continue
+			}
+			canonical := catalogue.PublicURL(r.CanonicalURL)
+			if !sameProject(official, canonical) ||
 				!strings.Contains(strings.ToLower(r.Text), strings.ToLower(candidate.Name)) {
 				continue
 			}
-			content[source] = r.Text
-			entry.Evidence.URLs = append(entry.Evidence.URLs, source)
+			if repositoryProject && strings.Contains(strings.ToLower(r.Text), "forked from") {
+				continue
+			}
+			observedContent[source], observedCanonical[source] = r.Text, canonical
+			if !containsURL(entry.Evidence.URLs, canonical) {
+				entry.Evidence.URLs = append(entry.Evidence.URLs, canonical)
+			}
 		}
 		if len(entry.Evidence.URLs) == 0 {
 			out.Partial = true
 			continue
 		}
-		entry.LinkVerified = true
 		entry.Evidence.Date = time.Now().UTC().Format("2006-01-02")
-		entry.Evidence.Detail = "Project source retrieved. Suitability and access claims need assessment."
-		for _, option := range candidate.Access {
-			source := catalogue.PublicURL(option.Source)
-			if supportedAccess(option, content[source]) {
-				entry.AccessOptions = append(entry.AccessOptions, catalogue.Option{Kinds: option.Kinds,
-					Evidence: catalogue.Evidence{Status: "documented", URLs: []string{source}, Date: entry.Evidence.Date}})
+		// A page mentioning an app can help the owner assess it but does
+		// not prove the page is its official install identity.
+		entry.LinkVerified = knownProject || (repositoryProject && observedCanonical[key] != "")
+		if !entry.LinkVerified {
+			entry.OfficialURL = ""
+			entry.Evidence.Detail = "Observed pages mention this app. Supply its official URL before assessment."
+			out.Partial = true
+		} else {
+			if knownProject {
+				entry.OfficialURL = trusted.OfficialURL
+				entry.Category = trusted.Category
+			} else {
+				entry.OfficialURL = key
 			}
-		}
-		if logo := catalogue.PublicURL(candidate.Logo); logo != "" && sameProject(official, logo) && len(logo) <= 1000 {
-			entry.LogoCandidate = logo
+			entry.Evidence.Detail = "Project source retrieved. Suitability and undocumented access need assessment."
+			for _, option := range candidate.Access {
+				source := catalogue.PublicURL(option.Source)
+				if supportedAccess(option, observedContent[source]) {
+					entry.AccessOptions = append(entry.AccessOptions, catalogue.Option{Kinds: option.Kinds,
+						Evidence: catalogue.Evidence{Status: "documented", URLs: []string{observedCanonical[source]}, Date: entry.Evidence.Date}})
+				}
+			}
+			if logo := catalogue.PublicURL(candidate.Logo); logo != "" && sameProject(entry.OfficialURL, logo) &&
+				len(logo) <= 1000 && observed[logo] {
+				entry.LogoCandidate = logo
+			}
 		}
 		if err := entry.Validate(); err != nil {
 			out.Partial = true
@@ -221,7 +275,7 @@ func decodeDiscoveryReply(raw []byte) (discoveryReply, error) {
 // recognize explicit access statements. Other claims stay unknown.
 func supportedAccess(option discoveryAccess, source string) bool {
 	quote := strings.ToLower(strings.Join(strings.Fields(option.Quote), " "))
-	if len(quote) < 12 || len(quote) > 280 || len(option.Kinds) == 0 || len(option.Kinds) > 3 ||
+	if len(quote) < 12 || len(quote) > 280 || len(option.Kinds) != 1 ||
 		!strings.Contains(strings.ToLower(strings.Join(strings.Fields(source), " ")), quote) {
 		return false
 	}
@@ -231,13 +285,13 @@ func supportedAccess(option discoveryAccess, source string) bool {
 		}
 	}
 	phrases := map[string][]string{
-		"chatgpt_subscription": {"sign in with chatgpt", "chatgpt subscription"},
-		"claude_subscription":  {"claude pro subscription", "claude max subscription"},
-		"openrouter_api":       {"openrouter api key"},
-		"openai_api":           {"openai api key"},
-		"anthropic_api":        {"anthropic api key"},
+		"chatgpt_subscription": {"sign in with chatgpt", "supports chatgpt subscriptions"},
+		"claude_subscription":  {"sign in with your claude pro subscription", "sign in with your claude max subscription"},
+		"openrouter_api":       {"requires an openrouter api key", "set your openrouter api key"},
+		"openai_api":           {"requires an openai api key", "set your openai api key"},
+		"anthropic_api":        {"requires an anthropic api key", "set your anthropic api key"},
 		"local_model":          {"run local models", "runs locally", "supports ollama"},
-		"no_ai_billing":        {"no api key required", "no api key is required", "no subscription required", "no subscription is required"},
+		"no_ai_billing":        {"no paid ai subscription is required", "no ai provider payment is required"},
 	}
 	seen := map[string]bool{}
 	for _, kind := range option.Kinds {
@@ -256,6 +310,31 @@ func supportedAccess(option discoveryAccess, source string) bool {
 	return true
 }
 
+func isRepositoryIdentity(project, name string) bool {
+	u, err := url.Parse(project)
+	if err != nil || u.Hostname() != "github.com" {
+		return false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) != 2 {
+		return false
+	}
+	for _, reserved := range []string{"topics", "collections", "orgs", "marketplace", "apps", "users", "features", "settings", "enterprise"} {
+		if parts[0] == reserved {
+			return false
+		}
+	}
+	normalize := func(value string) string {
+		return strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, strings.ToLower(value))
+	}
+	return len(normalize(name)) >= 3 && normalize(parts[1]) == normalize(name)
+}
+
 func sameProject(official, source string) bool {
 	a, _ := url.Parse(official)
 	b, _ := url.Parse(source)
@@ -263,7 +342,8 @@ func sameProject(official, source string) bool {
 		return false
 	}
 	if a.Hostname() != "github.com" {
-		return true
+		prefix := strings.TrimSuffix(a.Path, "/")
+		return prefix == "" || b.Path == prefix || strings.HasPrefix(b.Path, prefix+"/")
 	}
 	parts := strings.Split(strings.Trim(a.Path, "/"), "/")
 	if len(parts) < 2 {

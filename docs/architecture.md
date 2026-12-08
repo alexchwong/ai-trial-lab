@@ -106,7 +106,10 @@ install snapshot is committed with the existing install request. Older app
 records can still be shown with an icon fallback or matched by official URL.
 
 Public discovery uses the ordinary installer lock, live gateway search,
-existing route and cap checks and the supervisor's bounded public fetcher.
+existing route and cap checks and the supervisor's bounded, non-redirecting
+public fetcher. The model ranks already observed search results through
+OpenClaw's one-shot agent command with a deny-all tool override and temporary
+state. A bounded supervisor wrapper signals and drains that command on Stop.
 Results are held in the owner session until selected. Discovery does not
 create an install operation. The activity tracks request cancellation.
 Bundled logos are local raster assets with provenance. Candidate URLs are

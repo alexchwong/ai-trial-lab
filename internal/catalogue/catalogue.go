@@ -16,21 +16,22 @@ var raw []byte
 
 // Entry is one suggestion.
 type Entry struct {
-	ID            string       `json:"id"`
-	Name          string       `json:"name"`
-	Category      string       `json:"category"`
-	OfficialURL   string       `json:"official_url"`
-	Description   string       `json:"description"`
-	UseCases      []string     `json:"use_cases"`
-	LinkVerified  bool         `json:"link_verified"`
-	Aliases       []string     `json:"aliases,omitempty"`
-	AccessOptions []Option     `json:"access_options"`
-	Processing    string       `json:"processing,omitempty"`
-	Requirements  Requirements `json:"requirements"`
-	Evidence      Evidence     `json:"evidence"`
-	Logo          *Logo        `json:"logo,omitempty"`
-	LogoCandidate string       `json:"logo_candidate_url,omitempty"`
-	Limitations   string       `json:"limitations,omitempty"`
+	ID              string       `json:"id"`
+	Name            string       `json:"name"`
+	Category        string       `json:"category"`
+	OfficialURL     string       `json:"official_url"`
+	Description     string       `json:"description"`
+	UseCases        []string     `json:"use_cases"`
+	LinkVerified    bool         `json:"link_verified"`
+	Aliases         []string     `json:"aliases,omitempty"`
+	AccessOptions   []Option     `json:"access_options"`
+	Processing      string       `json:"processing,omitempty"`
+	Requirements    Requirements `json:"requirements"`
+	Evidence        Evidence     `json:"evidence"`
+	Logo            *Logo        `json:"logo,omitempty"`
+	LogoCandidate   string       `json:"logo_candidate_url,omitempty"`
+	Limitations     string       `json:"limitations,omitempty"`
+	ModelSuggestion bool         `json:"model_suggestion,omitempty"`
 }
 
 // Catalogue is the parsed suggestion list.

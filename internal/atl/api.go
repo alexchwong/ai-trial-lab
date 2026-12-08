@@ -813,7 +813,7 @@ func (l *Lab) appsView() (any, error) {
 			"interface_kind": a.Str("interface_kind"), "private": a.Int("private") == 1, "observed_version": a.Str("observed_version"),
 			"cloud_capable": l.cloudCapable(id)}
 		saved, _, _ := l.S.GetSetting("catalogue.app:" + id)
-		if meta := appShopMetadata(saved, a.Str("target_json"), entries); meta != nil {
+		if meta := appShopMetadata(saved, a.Str("target_json"), l.legacyInstallSource(id), entries); meta != nil {
 			v["catalogue"] = meta
 		}
 		if a.Int("private") != 1 {

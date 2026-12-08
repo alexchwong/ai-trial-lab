@@ -822,7 +822,7 @@ function appCard(a) {
   const external = a.management_kind === "external" || a.management_kind === "shortcut";
   const prov = man.provider_route ? man.provider_route.route_id : null;
   c.append(el("div", { class: "shop-heading" }, shopMark(a.catalogue), el("div", {}, el("h3", {}, a.name),
-    a.catalogue?.description ? el("p", { class: "muted" }, a.catalogue.description) : null)),
+    a.catalogue?.description ? el("p", { class: "muted" }, a.catalogue.model_suggestion ? "Suggested fit: " : "", a.catalogue.description) : null)),
     a.catalogue ? shopAccessBadges(a.catalogue) : null,
     el("div", { class: "row" }, a.runtime_observed === false ? badge("Runtime unverified", "warn") : stateBadge(a.launcher_state || a.state),
     external ? badge(a.management_kind + " · not managed by ATL") : a.management_kind === "managed" ? badge("managed by ATL") : null,
@@ -1821,7 +1821,7 @@ function shopDetails(entry, get) {
     e?.checked_date ? " · checked " + e.checked_date : "", (e?.urls || []).map(url => el("span", {}, " · ", shopLink(url))));
   const reason = entry.compatibility?.reason || "Requirements or access evidence need assessment.";
   dialog(entry.name, [
-    el("div", { class: "shop-heading" }, shopMark(entry), el("p", {}, entry.description)),
+    el("div", { class: "shop-heading" }, shopMark(entry), el("p", {}, entry.model_suggestion ? "Suggested fit: " : "", entry.description)),
     el("p", {}, (entry.use_cases || []).join(" · ")),
     el("p", {}, shopLink(entry.official_url, entry.link_verified ? "Official project" : "Project link · unverified")),
     el("p", { class: "muted" }, reason),
@@ -1834,7 +1834,7 @@ function shopDetails(entry, get) {
       el("dt", {}, "Evidence"), el("dd", {}, showEvidence(evidence))),
     options.length ? el("ul", {}, options.map(option => el("li", {}, option.kinds.map(k => accessLabels[k] || "Unknown").join(" + "),
       option.processing ? " · " + processing[option.processing] : "", " · ", showEvidence(option.evidence)))) : null,
-    entry.limitations ? el("p", {}, entry.limitations) : null,
+    entry.limitations ? el("p", {}, entry.model_suggestion ? "Suggested limitation: " : "", entry.limitations) : null,
     details("shop-evidence-" + entry.id, "Technical details", false,
       el("p", {}, evidence.detail || "Provider and installation eligibility are checked during assessment."),
       entry.logo_candidate_url ? el("p", { class: "muted" }, "Unverified icon candidate: ", entry.logo_candidate_url) : null),
@@ -1872,7 +1872,9 @@ async function pageDiscover(options) {
   }
   if (!alive(g)) return;
   async function get(entry) {
-    await requestForm(formSlot, { catalogueID: entry.id, name: entry.name, url: entry.official_url, verified: entry.link_verified });
+    const selectable = !(entry.id.startsWith("project-") && !entry.link_verified);
+    await requestForm(formSlot, { catalogueID: selectable ? entry.id : "", name: entry.name,
+      url: selectable ? entry.official_url : "", verified: entry.link_verified });
     if (alive(g)) formSlot.scrollIntoView({ block: "start" });
   }
   function appShopCard(entry, save) {
@@ -1883,13 +1885,13 @@ async function pageDiscover(options) {
     if (entry.installed_id) {
       actions.append(button("Manage", () => go("apps", { highlight: entry.installed_id }), entry.installed_open ? "" : "primary"));
       if (entry.installed_open) actions.prepend(button("Open", () => launchApp({ id: entry.installed_id, name: entry.name }, c), "primary"));
-    } else actions.prepend(button("Get", () => get(entry), "primary", { disabled: blocked, title: blocked ? entry.compatibility.reason : null }));
-    if (save) actions.append(button("Save", async () => {
+    } else actions.prepend(button(entry.official_url ? "Get" : "Assess", () => get(entry), "primary", { disabled: blocked, title: blocked ? entry.compatibility.reason : null }));
+    if (save && entry.link_verified) actions.append(button("Save", async () => {
       const saved = await act(c, () => api("POST", "/catalogue/save/" + encodeURIComponent(entry.id)), "Saved to Discover.");
       if (saved && !entries.some(e => e.id === saved.id)) { entries.push(saved); render(); }
     }));
     c.append(el("div", { class: "shop-heading" }, shopMark(entry), el("div", {}, el("h3", {}, entry.name),
-      el("p", { class: "muted" }, entry.category))), el("p", { class: "shop-description" }, entry.description),
+      el("p", { class: "muted" }, entry.category))), el("p", { class: "shop-description" }, entry.model_suggestion ? "Suggested fit: " : "", entry.description),
       shopAccessBadges(entry), badge(entry.installed_id ? (entry.installed_state || "Installed") : compatibilityLabels[compatibility],
         entry.installed_id || compatibility === "compatible" ? "ok" : compatibility === "incompatible" ? "warn" : ""),
       blocked ? el("p", { class: "muted" }, entry.compatibility.reason) : null, actions);
@@ -1973,7 +1975,7 @@ async function pageDiscover(options) {
   }
   setKids(finderSlot, el("section", { class: "card", id: "app-finder" }, el("h3", {}, "Find an app for me"),
     field("What should the app do?", query), field("Research provider", route), spend,
-    el("label", { class: "check" }, approved, "Send this public query to ATL’s configured search engines and the selected model provider. Leave out confidential information."),
+    el("label", { class: "check" }, approved, "Send up to the first 200 characters to ATL’s public search engines and the full query to the selected model provider. Leave out confidential information."),
     el("div", { class: "row" }, submit, cancel), finding), found);
 }
 

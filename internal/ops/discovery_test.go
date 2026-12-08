@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/fetch"
+	"github.com/alexchwong/ai-trial-lab/internal/routes"
 )
 
 func TestDecodeDiscoveryReplyRefusesInvalidContracts(t *testing.T) {
@@ -37,16 +39,16 @@ func TestGroundDiscoveryAcceptsOnlyObservedProjectSources(t *testing.T) {
 		{Name: "Tool duplicate", URL: official, Reason: "Duplicate"},
 		{Name: "Fake", URL: unknown, Reason: "Not observed"},
 		{Name: "Missing", URL: "https://missing.example.com", Reason: "Unavailable"}}
-	observed := map[string]bool{official: true, guide: true, "https://missing.example.com": true}
+	observed := map[string]bool{official: true, guide: true, logo: true, "https://missing.example.com": true}
 	calls := map[string]int{}
 	reader := func(_ context.Context, u string) (*fetch.Result, error) {
 		calls[u]++
 		if u != official && u != guide {
 			return nil, errors.New("source unavailable")
 		}
-		return &fetch.Result{CanonicalURL: u, Text: found + " It does not support an OpenAI API key."}, nil
+		return &fetch.Result{CanonicalURL: u, Status: 200, Text: found + " It does not support an OpenAI API key."}, nil
 	}
-	result, err := groundDiscovery(context.Background(), DiscoveryResult{}, candidates, observed, reader)
+	result, err := groundDiscovery(context.Background(), DiscoveryResult{}, candidates, observed, nil, reader)
 	if err != nil || !result.Partial || len(result.Candidates) != 1 {
 		t.Fatalf("unexpected candidates: %+v, %v", result, err)
 	}
@@ -57,7 +59,84 @@ func TestGroundDiscoveryAcceptsOnlyObservedProjectSources(t *testing.T) {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	stop()
-	if _, err := groundDiscovery(ctx, DiscoveryResult{}, candidates, observed, reader); !errors.Is(err, context.Canceled) {
+	if _, err := groundDiscovery(ctx, DiscoveryResult{}, candidates, observed, nil, reader); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled discovery continued: %v", err)
+	}
+}
+
+func TestThirdPartyMentionDoesNotBecomeOfficialProject(t *testing.T) {
+	const article = "https://news.example.com/articles/tool"
+	result, err := groundDiscovery(context.Background(), DiscoveryResult{}, []discoveryCandidate{
+		{Name: "Tool", URL: article, Reason: "The article mentions the product."},
+	}, map[string]bool{article: true}, nil, func(_ context.Context, _ string) (*fetch.Result, error) {
+		return &fetch.Result{CanonicalURL: article, Status: 200, Text: "Tool is mentioned in this unrelated article."}, nil
+	})
+	if err != nil || len(result.Candidates) != 1 || result.Candidates[0].LinkVerified || result.Candidates[0].OfficialURL != "" {
+		t.Fatalf("third-party mention treated as an official project: %+v, %v", result, err)
+	}
+	for _, ambiguous := range []discoveryAccess{
+		{Kinds: []string{"openai_api", "openrouter_api"}, Quote: "OpenAI API key or OpenRouter API key"},
+		{Kinds: []string{"no_ai_billing"}, Quote: "No API key is required to log in."},
+	} {
+		if supportedAccess(ambiguous, ambiguous.Quote) {
+			t.Fatalf("ambiguous pricing claim treated as documented: %+v", ambiguous)
+		}
+	}
+}
+
+func TestDiscoveryAdmissionDoesNotRunTurnsOrCreateOperations(t *testing.T) {
+	h := newHarness(t)
+	valid := DiscoveryRequest{Query: "Find a tool for public documents", RouteID: h.route.ID, Approved: true}
+	cancelled, stop := context.WithCancel(context.Background())
+	stop()
+
+	paid, err := h.m.Routes.Create(routes.OpenRouter, "OpenRouter sample", "example/model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remaining := int64(100_000)
+	if _, err := h.m.Routes.Record(paid.ID, "test", "pass", "", routes.Verified); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.m.Routes.Approve(paid.ID, "installer", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.m.Routes.SetCap(paid.ID, &routes.Cap{Verified: true, RemainingMicros: &remaining,
+		CheckedAt: time.Now().UTC().Format(time.RFC3339Nano), Currency: "USD"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.m.Routes.Enable(paid.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		name string
+		ctx  context.Context
+		req  DiscoveryRequest
+		code string
+	}{
+		{"missing explicit approval", context.Background(), DiscoveryRequest{Query: valid.Query, RouteID: valid.RouteID}, "discovery_input"},
+		{"missing route", context.Background(), DiscoveryRequest{Query: valid.Query, RouteID: "unknown", Approved: true}, "discovery_route"},
+		{"search off", context.Background(), valid, "discovery_search"},
+		{"paid allowance too small", context.Background(), DiscoveryRequest{Query: valid.Query, RouteID: paid.ID, Approved: true, Spend: 1}, "spend_unenforceable"},
+		{"cancelled", cancelled, valid, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := h.m.Discover(c.ctx, c.req)
+			if c.code == "" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v, want cancellation", err)
+				}
+				return
+			}
+			var operationError *Error
+			if !errors.As(err, &operationError) || operationError.Code != c.code {
+				t.Fatalf("got %v, want %s", err, c.code)
+			}
+		})
+	}
+	rows, err := h.m.S.DB.Query("SELECT id FROM operation")
+	if err != nil || len(rows) != 0 || h.turns != 0 {
+		t.Fatalf("rejected discovery had effects: %d operations, %d turns, %v", len(rows), h.turns, err)
 	}
 }
