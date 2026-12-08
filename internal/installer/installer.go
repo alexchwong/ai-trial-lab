@@ -410,7 +410,9 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 	}
 	vol, err := a.E.InspectVolume(ctx, inst.Volume)
 	if errors.Is(err, engine.ErrNotFound) && existing == nil {
-		if err = a.E.EnsureVolume(ctx, inst.Volume, instanceLabels(inst)); err != nil {
+		volumeLabels := instanceLabels(inst)
+		volumeLabels[engine.LabelCreated] = rand.Text()
+		if err = a.E.EnsureVolume(ctx, inst.Volume, volumeLabels); err != nil {
 			return err
 		}
 		vol, err = a.E.InspectVolume(ctx, inst.Volume)
@@ -509,7 +511,10 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 	if err := a.E.Start(ctx, id); err != nil {
 		return err
 	}
-	return a.waitHealthy(ctx, id)
+	if err := a.waitHealthy(ctx, id); err != nil {
+		return err
+	}
+	return a.recordInstance(ctx, inst, id, vol)
 }
 
 func (l *Lock) instanceConfig(name string) ([]ConfigEntry, error) {

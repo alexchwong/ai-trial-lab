@@ -91,7 +91,14 @@ func VerifyNativeLinux(executable string, expected Identity) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	for _, name := range []string{"ailab", helper, "Owner_Guide.md.txt", "Start AI Lab.desktop"} {
+	required := []string{"ailab", helper, "Owner_Guide.md.txt", "Start AI Lab.desktop"}
+	if expected.Disposition == "safety_rollout_candidate" {
+		if m.Kind != "dev" {
+			return Identity{}, errors.New("only disposable-development lifecycle candidates are admitted")
+		}
+		required = append(required, "atl_test_engine.py")
+	}
+	for _, name := range required {
 		if _, ok := m.Files[name]; !ok {
 			return Identity{}, fmt.Errorf("required package file %q is missing", name)
 		}

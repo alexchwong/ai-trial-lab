@@ -39,6 +39,9 @@ def dedicated_root(env):
         lab = Path(home).resolve()
         if lab == root or not lab.is_relative_to(root):
             raise Refused("AILAB_HOME must be inside the dedicated test root")
+        for child in ("config", "config/run", "config/logs", "data", "data/.staging"):
+            if not (lab / child).resolve().is_relative_to(lab):
+                raise Refused("lab directories must stay inside the dedicated lab root")
     return root
 
 

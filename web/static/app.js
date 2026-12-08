@@ -2291,6 +2291,9 @@ function storageCard(w) {
   const eng = w.engine || {}, capacity = w.capacity || {};
   const images = w.image_usage || [], models = w.models || [];
   const unboundedLogs = w.unbounded_container_logs || [];
+  const legacy = w.legacy_ownership;
+  const preservedLegacy = new Set([...(legacy?.unverified_preserved || []),
+    ...[...(legacy?.recorded_scope?.apps || []), ...(legacy?.recorded_scope?.infrastructure || [])].flatMap(item => item.unverified_preserved || [])]);
   const measured = n => bytes(Number.isFinite(n) && n >= 0 ? n : null);
   const imgName = i => i.repository && i.repository !== "<none>" ? i.repository + (i.tag && i.tag !== "<none>" ? ":" + i.tag : "") : i.id || "Unnamed image";
   const engine = eng.reachable ? status("Docker Engine " + eng.server_version + " (" + eng.os + "/" + eng.arch + "), " + (eng.local ? "local" : "remote"), "ok")
@@ -2309,6 +2312,8 @@ function storageCard(w) {
           : el("p", { class: "muted" }, w.image_usage_error || !eng.reachable ? "Unknown" : "No images reported."))),
     images.length ? details("image-layers", "Shared and unique image layers", false, layerTable) : null,
     details("storage-engine", "Engine and capacity details", false, engine,
+      preservedLegacy.size ? el("div", {}, status("Unverified legacy resources were preserved", "warn"),
+        el("ul", {}, [...preservedLegacy].map(item => el("li", {}, item)))) : null,
       w.container_log_policy_error ? status(w.container_log_policy_error, "warn") : null,
       unboundedLogs.length ? el("div", {}, status("These ATL-labelled containers need an approved recreate to apply log limits.", "warn"),
         el("ul", {}, unboundedLogs.map(name => el("li", {}, name)))) : null,

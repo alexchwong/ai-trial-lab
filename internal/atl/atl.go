@@ -129,6 +129,13 @@ func New(opt Options) (*Lab, error) {
 }
 
 func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, error) {
+	build, err := LocalBuildIdentity()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkQualificationPackage(build); err != nil {
+		return nil, err
+	}
 	p, err := config.Resolve()
 	if err != nil {
 		return nil, err
@@ -138,11 +145,6 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	}
 	lockF, err := acquireInstanceLock(p.InstanceLockPath())
 	if err != nil {
-		return nil, err
-	}
-	build, err := LocalBuildIdentity()
-	if err != nil {
-		lockF.Close()
 		return nil, err
 	}
 	run := opt.Engine
@@ -338,7 +340,7 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		if !pr.Reachable {
 			return append(notes, "lifecycle ownership could not be observed on the selected engine")
 		}
-		if _, err := ownership.ActivateApprovedClaim(ctx, l.engineAuthority, l.S, l.buildIdentity); err != nil {
+		if _, err := ownership.ActivateWithLegacy(ctx, l.engineAuthority, l.S, l.buildIdentity, l.observeLegacyMigration); err != nil {
 			return append(notes, "lifecycle ownership requires reconciliation before runtime effects")
 		}
 		ledger := ownership.Ledger{Engine: l.engineAuthority, Store: l.S}

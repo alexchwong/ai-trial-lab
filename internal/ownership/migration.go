@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -183,6 +184,15 @@ func approvedMigrationEvidence(ctx context.Context, e engine.Engine, path string
 // ActivateApprovedClaim completes the approved first binding for a clean lab.
 // Existing legacy objects require reconciliation before they can be managed.
 func ActivateApprovedClaim(ctx context.Context, e engine.Engine, s *store.Store, build release.Identity) (Claim, error) {
+	return ActivateWithLegacy(ctx, e, s, build, nil)
+}
+
+type LegacyObserver func(context.Context, Claim) ([]store.LegacyObjectEvidence, json.RawMessage, error)
+
+// ActivateWithLegacy keeps arbitrary inventory outside deletion authority.
+// A corroborated historical runtime or network can identify a non-empty
+// engine, while a fresh root must still prove that the engine is unclaimed.
+func ActivateWithLegacy(ctx context.Context, e engine.Engine, s *store.Store, build release.Identity, observe LegacyObserver) (Claim, error) {
 	_, rev, err := s.GetSetting(bindingKey)
 	if err != nil {
 		return Claim{}, err
@@ -196,7 +206,7 @@ func ActivateApprovedClaim(ctx context.Context, e engine.Engine, s *store.Store,
 	if err != nil {
 		return Claim{}, err
 	}
-	if preview.Snapshot.Schema != 0 {
+	if preview.Snapshot.Schema != 0 && observe == nil {
 		apps, err := s.DB.QueryRow("SELECT COUNT(*) AS managed FROM app WHERE management_kind='managed'")
 		if err != nil {
 			return Claim{}, err
@@ -209,8 +219,14 @@ func ActivateApprovedClaim(ctx context.Context, e engine.Engine, s *store.Store,
 			return Claim{}, errors.New("legacy app or setup records require ownership reconciliation before a claim can be created")
 		}
 	}
-	if err := e.RequireUnclaimedEngine(ctx); err != nil {
-		return Claim{}, err
+	if preview.Snapshot.Schema != 0 && observe != nil {
+		if err := reconcileInitialLegacy(ctx, e, s, preview, identity, observe); err != nil {
+			return Claim{}, err
+		}
+	} else {
+		if err := e.RequireUnclaimedEngine(ctx); err != nil {
+			return Claim{}, err
+		}
 	}
 	if err := writeBinding(s, 0, binding{IdentityDigest: identityDigest(identity), State: "claim_intent"}); err != nil {
 		return Claim{}, err
@@ -220,6 +236,60 @@ func ActivateApprovedClaim(ctx context.Context, e engine.Engine, s *store.Store,
 		return Claim{}, err
 	}
 	return establish(s, 1, identity, marker)
+}
+
+func reconcileInitialLegacy(ctx context.Context, e engine.Engine, s *store.Store, preview MigrationPreview, identity sidecar, observe LegacyObserver) error {
+	if _, err := e.InspectVolume(ctx, engine.LabOwnerVolume); !errors.Is(err, engine.ErrNotFound) {
+		return errors.New("legacy migration requires an observed absent engine claim")
+	}
+	claim := Claim{LabID: identity.LabID, EngineID: identity.EngineID}
+	evidence, apps, err := observe(ctx, claim)
+	if err != nil {
+		return err
+	}
+	known := map[string]map[string]bool{"container": {}, "network": {}, "volume": {}, "image_ref": {}}
+	corroborates := false
+	for _, item := range evidence {
+		object := item.Object
+		if object.LabID != claim.LabID || object.EngineID != claim.EngineID || known[object.Kind] == nil {
+			return store.ErrOwnershipChanged
+		}
+		state, err := observeEngineObject(ctx, e, object)
+		if err != nil || state != "present" {
+			return fmt.Errorf("legacy %s %s changed during migration", object.Kind, object.Locator)
+		}
+		key := object.Locator
+		if object.Kind == "container" || object.Kind == "network" {
+			key = object.Identity
+			corroborates = corroborates || (object.Creation != "" && object.Provenance == "legacy_verified")
+		}
+		known[object.Kind][key] = true
+	}
+	unknown, err := unknownEngineObjects(ctx, e, known)
+	if err != nil {
+		return err
+	}
+	report, err := json.Marshal(struct {
+		Scope               json.RawMessage `json:"recorded_scope"`
+		Preserved           []string        `json:"unverified_preserved"`
+		BindingCorroborated bool            `json:"engine_corroborated"`
+	}{apps, unknown, corroborates})
+	if err != nil {
+		return err
+	}
+	if confirmed, err := e.ID(ctx); err != nil || confirmed != identity.EngineID {
+		return ErrMigrationApproval
+	}
+	if err := s.RecordMigrationAdoption(claim.LabID, preview.Snapshot.Digest, evidence, report); err != nil {
+		return err
+	}
+	if !corroborates {
+		return e.RequireUnclaimedEngine(ctx)
+	}
+	if _, err := e.InspectVolume(ctx, engine.LabOwnerVolume); !errors.Is(err, engine.ErrNotFound) {
+		return errors.New("an engine claim appeared during legacy migration")
+	}
+	return nil
 }
 
 func migrationTarget(ctx context.Context, e engine.Engine, database string) (root, path, selected string, err error) {

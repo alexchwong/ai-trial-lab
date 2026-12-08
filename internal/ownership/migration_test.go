@@ -1,6 +1,8 @@
 package ownership
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +13,64 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/release"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
+
+func TestApprovedLegacyMigrationAdoptsOnlyCorroboratedInventory(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "config", "atl.db")
+	legacy, err := store.OpenLegacy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.SetSetting("bootstrap", `{"recorded":true}`, -1); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runner := &reconnectTestDaemon{testDaemon: &testDaemon{id: "legacy-engine"}, foreign: true, containerID: strings.Repeat("c", 64)}
+	e := engine.Engine{R: runner}
+	build := release.Identity{Target: "linux-amd64", Disposition: "safety_rollout_candidate", Commit: strings.Repeat("a", 40),
+		ManifestDigest: strings.Repeat("b", 64), Version: "0.1.0"}
+	preview, err := PreviewMigration(ctx, e, path, build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ConfirmMigration(ctx, e, path, build, preview.Challenge); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenApprovedMigration(ctx, e, path, build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := ActivateApprovedClaim(ctx, e, s, build); err == nil || runner.creates != 0 {
+		t.Fatal("legacy activation without historical observation attempted to claim the engine")
+	}
+	observe := func(_ context.Context, expected Claim) ([]store.LegacyObjectEvidence, json.RawMessage, error) {
+		if runner.creates != 0 || expected.EngineID != "legacy-engine" {
+			t.Fatal("observation ran after claim creation or on another engine")
+		}
+		return []store.LegacyObjectEvidence{{Object: store.OwnedObject{LabID: expected.LabID, EngineID: expected.EngineID,
+			Kind: "container", Locator: "atl_runtime", Identity: runner.containerID, Creation: "historical-operation",
+			ConfigDigest: "historic-config", Provenance: "legacy_verified", Scope: "app", OwnerID: "app"},
+			Reference: store.ObjectReference{OwnerType: "app", OwnerID: "app", Role: "runtime"}}}, json.RawMessage(`{"apps":[]}`), nil
+	}
+	claim, err := ActivateWithLegacy(ctx, e, s, build, observe)
+	if err != nil || runner.creates != 1 {
+		t.Fatalf("could not activate the corroborated lab: %v", err)
+	}
+	result, err := s.Maintenance("legacy_migration_" + claim.LabID)
+	if err != nil || !strings.Contains(result.Result, `"network atl_foreign"`) || !runner.foreign {
+		t.Fatalf("unverified network was not preserved and reported: %+v %v", result, err)
+	}
+	owned, err := s.OwnedObjects(claim.LabID)
+	if err != nil || len(owned) != 1 || owned[0].Identity != runner.containerID {
+		t.Fatalf("migration adopted an unverified object: %+v %v", owned, err)
+	}
+	if _, err := ActivateWithLegacy(ctx, e, s, build, observe); err != nil || runner.creates != 1 {
+		t.Fatalf("reopening repeated migration: %v", err)
+	}
+}
 
 func TestMigrationApprovalBindsExactPackageEngineRootAndSnapshot(t *testing.T) {
 	ctx := t.Context()

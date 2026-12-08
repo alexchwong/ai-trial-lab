@@ -1030,9 +1030,19 @@ func (l *Lab) workspace(ctx context.Context) (any, error) {
 	usage, uerr := l.Eng.ImageUsage(ctx)
 	ms, _ := l.Models.List()
 	unbounded, logErr := l.unboundedContainerLogs(ctx)
+	var legacy json.RawMessage
+	if l.safetyStore {
+		if row, err := l.S.DB.QueryRow(`SELECT result_json FROM maintenance WHERE action='legacy_reconcile'
+AND substr(id,1,17)='legacy_migration_' AND state='succeeded' ORDER BY updated_at DESC LIMIT 1`); err == nil {
+			body := json.RawMessage(row.Str("result_json"))
+			if json.Valid(body) {
+				legacy = body
+			}
+		}
+	}
 	return map[string]any{"engine": l.Probe(), "resources": res, "matrix": matrix, "models": ms, "image_usage": usage,
 		"image_usage_error": errString(uerr), "capacity": l.Ops.Capacity(),
-		"unbounded_container_logs": unbounded, "container_log_policy_error": errString(logErr),
+		"unbounded_container_logs": unbounded, "container_log_policy_error": errString(logErr), "legacy_ownership": legacy,
 		"note": "Shared image layers and model files are counted once in physical totals. Deleting data is logical until the engine reclaims space; observed free space is shown separately."}, nil
 }
 

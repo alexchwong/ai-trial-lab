@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
@@ -163,6 +164,17 @@ func observeEngineObject(ctx context.Context, e engine.Engine, o store.OwnedObje
 }
 
 func detectUnknownObjects(ctx context.Context, e engine.Engine, known map[string]map[string]bool) error {
+	unknown, err := unknownEngineObjects(ctx, e, known)
+	if err != nil {
+		return err
+	}
+	if len(unknown) != 0 {
+		return fmt.Errorf("%w: an unrecorded ATL-pattern object is preserved", ErrReconnectEvidence)
+	}
+	return nil
+}
+
+func unknownEngineObjects(ctx context.Context, e engine.Engine, known map[string]map[string]bool) ([]string, error) {
 	queries := []struct {
 		kind string
 		args []string
@@ -172,21 +184,33 @@ func detectUnknownObjects(ctx context.Context, e engine.Engine, known map[string
 		{"volume", []string{"volume", "ls", "--format", `{{.Name}}`}},
 		{"image_ref", []string{"image", "ls", "--all", "--digests", "--format", `{{.Repository}}|{{.Tag}}|{{.Digest}}`}},
 	}
+	var unknown []string
 	for _, query := range queries {
 		out, _, err := e.R.Run(ctx, nil, query.args...)
 		if err != nil {
-			return ErrReconnectEvidence
+			return nil, ErrReconnectEvidence
 		}
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			if line == "" {
 				continue
 			}
-			if !knownInventoryRow(query.kind, strings.Split(line, "|"), known[query.kind]) {
-				return fmt.Errorf("%w: an unrecorded ATL-pattern %s is preserved", ErrReconnectEvidence, query.kind)
+			fields := strings.Split(line, "|")
+			if !knownInventoryRow(query.kind, fields, known[query.kind]) {
+				name := fields[0]
+				if len(fields) >= 2 {
+					switch query.kind {
+					case "container", "network":
+						name = fields[1]
+					case "image_ref":
+						name += ":" + fields[1]
+					}
+				}
+				unknown = append(unknown, query.kind+" "+name)
 			}
 		}
 	}
-	return nil
+	slices.Sort(unknown)
+	return unknown, nil
 }
 
 func knownInventoryRow(kind string, fields []string, known map[string]bool) bool {

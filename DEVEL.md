@@ -45,7 +45,10 @@ checklist's disposable-engine preflight, including when invoking tests and packa
 Schema-3 migration, maintenance, and control tests use isolated metadata and engine-runner
 fixtures. The production build script continues to stamp `safety_test_only` pending shared
 lifecycle qualification. These packages continue to open schema 2 and refuse ordinary
-schema-3 migration. The Linux migration command for a verified rollout candidate is
+schema-3 migration. The optional `AILAB_SAFETY_CANDIDATE_TEST=1` build writes a native
+Linux dev archive under `dist/lifecycle-candidate/`. Its packaged verifier requires a
+bound disposable engine and lab root before migration or supervisor startup. The Linux
+migration command for that verified archive is
 `ailab lifecycle-migration preview`, followed by `ailab lifecycle-migration approve CHALLENGE`
 after the owner has reviewed the exact package, engine and snapshot.
 

@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/config"
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/ownership"
+	"github.com/alexchwong/ai-trial-lab/internal/release"
 )
 
 func (l *Lab) claimEngine() engine.Engine {
@@ -26,6 +30,9 @@ func MigrationApproval(ctx context.Context, challenge string) (ownership.Migrati
 	}
 	if build.Disposition != "safety_rollout_candidate" {
 		return ownership.MigrationPreview{}, errors.New("this build is for disposable safety testing and cannot approve a normal lifecycle migration")
+	}
+	if err := checkQualificationPackage(build); err != nil {
+		return ownership.MigrationPreview{}, err
 	}
 	p, err := config.Resolve()
 	if err != nil {
@@ -49,4 +56,26 @@ func MigrationApproval(ctx context.Context, challenge string) (ownership.Migrati
 		return ownership.MigrationPreview{}, ownership.ConfirmMigration(ctx, e, p.DB, build, challenge)
 	}
 	return ownership.PreviewMigration(ctx, e, p.DB, build)
+}
+
+// A development candidate runs only on the shared test-engine lease. The
+// ordinary build stays test-only pending qualification and owner rollout.
+func checkQualificationPackage(build release.Identity) error {
+	if build.Disposition != "safety_rollout_candidate" {
+		return nil
+	}
+	if os.Getenv("AILAB_HOME") == "" {
+		return errors.New("a lifecycle qualification package requires a dedicated lab root")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(filepath.Dir(exe), "atl_test_engine.py")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "python3", "-I", path, "resume").Run(); err != nil {
+		return errors.New("the lifecycle qualification package did not verify its disposable lab root and engine binding")
+	}
+	return nil
 }

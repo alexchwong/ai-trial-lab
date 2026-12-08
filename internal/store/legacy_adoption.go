@@ -1,14 +1,16 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 
 	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
 )
 
 type LegacyObjectEvidence struct {
-	Object    OwnedObject
-	Reference ObjectReference
+	Object         OwnedObject
+	Reference      ObjectReference
+	RuntimeLocator string
 }
 
 // RecordLegacyEvidence publishes only corroborated legacy identities. A caller
@@ -19,13 +21,52 @@ func (s *Store) RecordLegacyEvidence(maintenanceID string, evidence []LegacyObje
 		if _, err := tx.QueryRow("SELECT id FROM maintenance WHERE id=? AND action='legacy_reconcile' AND state='running'", maintenanceID); err != nil {
 			return err
 		}
-		for _, observed := range evidence {
-			if err := recordLegacyObject(tx, maintenanceID, observed); err != nil {
-				return err
-			}
-		}
-		return nil
+		return recordLegacyObjects(tx, maintenanceID, evidence)
 	})
+}
+
+// RecordMigrationAdoption saves ownership and the preservation report before
+// any claim marker creation. A restart can re-observe the same exact rows.
+func (s *Store) RecordMigrationAdoption(lab, snapshot string, evidence []LegacyObjectEvidence, report []byte) error {
+	if lab == "" || snapshot == "" || !json.Valid(report) {
+		return ErrOwnershipChanged
+	}
+	id, now := "legacy_migration_"+lab, Now()
+	return s.DB.Tx(func(tx *sqlite.Tx) error {
+		if _, _, err := tx.Exec(`INSERT INTO maintenance(id,action,state,request_sha256,result_json,created_at,updated_at)
+VALUES(?,'legacy_reconcile','succeeded',?,?,?,?) ON CONFLICT(id) DO NOTHING`, id, snapshot, string(report), now, now); err != nil {
+			return err
+		}
+		stored, err := tx.QueryRow(`SELECT request_sha256,result_json FROM maintenance WHERE id=? AND action='legacy_reconcile'`, id)
+		if err != nil || stored.Str("request_sha256") != snapshot || stored.Str("result_json") != string(report) {
+			return ErrOwnershipChanged
+		}
+		return recordLegacyObjects(tx, id, evidence)
+	})
+}
+
+func recordLegacyObjects(tx *sqlite.Tx, maintenance string, evidence []LegacyObjectEvidence) error {
+	for _, observed := range evidence {
+		if err := recordLegacyObject(tx, maintenance, observed); err != nil {
+			return err
+		}
+	}
+	for _, observed := range evidence {
+		if observed.RuntimeLocator == "" {
+			continue
+		}
+		o := observed.Object
+		linked, err := tx.QueryRow(`SELECT o.id AS object_id,c.id AS runtime_id FROM owned_object o JOIN owned_object c ON c.lab_id=o.lab_id AND c.engine_id=o.engine_id
+WHERE o.lab_id=? AND o.engine_id=? AND o.kind=? AND o.locator=? AND o.state='present'
+AND c.kind='container' AND c.locator=? AND c.state='present'`, o.LabID, o.EngineID, o.Kind, o.Locator, observed.RuntimeLocator)
+		if err != nil {
+			return err
+		}
+		if err := setObjectReference(tx, linked.Str("object_id"), ObjectReference{OwnerType: "container", OwnerID: linked.Str("runtime_id"), Role: "runtime"}, "active"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func recordLegacyObject(tx *sqlite.Tx, maintenanceID string, observed LegacyObjectEvidence) error {
@@ -68,6 +109,9 @@ VALUES(?,?,?,?,?,?,?,?, 'present',?,?,?,?,?,?)`, o.ID, o.LabID, o.EngineID, o.Ki
 			o.Scope, o.OwnerID, maintenanceID, o.ConfigDigest, now, now); err != nil {
 			return err
 		}
+	}
+	if observed.Reference.OwnerID == "" && observed.RuntimeLocator != "" {
+		return nil
 	}
 	return setObjectReference(tx, o.ID, observed.Reference, "active")
 }

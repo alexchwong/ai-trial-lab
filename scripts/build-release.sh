@@ -3,6 +3,7 @@
 #
 #   scripts/build-release.sh VERSION [targets...]
 #   AILAB_KIND=dev|candidate|final (default dev); AILAB_SOURCE_SHA overrides the recorded commit.
+#   AILAB_SAFETY_CANDIDATE_TEST=1 builds a separate native Linux qualification archive.
 #   Zips are deterministic: name AI-Trial-Lab-<version>-<target>-<sha7>.zip, single top-level
 #   folder, fixed timestamps, sorted entries, inner MANIFEST.json and SHA256SUMS.
 #   targets: linux-amd64 linux-arm64 windows-amd64 windows-arm64 darwin-arm64 darwin-amd64
@@ -22,12 +23,21 @@ TARGETS=("$@")
 [ ${#TARGETS[@]} -eq 0 ] && TARGETS=(linux-amd64 windows-amd64)
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
+KIND="${AILAB_KIND:-dev}"
+SAFETY_DISPOSITION=safety_test_only
+if [ "${AILAB_SAFETY_CANDIDATE_TEST:-0}" = 1 ]; then
+  host="$(go env GOHOSTOS)-$(go env GOHOSTARCH)"
+  if [ "$KIND" != dev ] || [ "${#TARGETS[@]}" != 1 ] || [[ "$host" != linux-* ]] || [ "${TARGETS[0]}" != "$host" ]; then
+    echo 'Lifecycle qualification requires one native Linux dev target.' >&2
+    exit 2
+  fi
+  SAFETY_DISPOSITION=safety_rollout_candidate
+  DIST="$DIST/lifecycle-candidate"
+fi
 mkdir -p "$DIST"
 SIGNLOG="$DIST/SIGNING.txt"; : >> "$SIGNLOG"
-KIND="${AILAB_KIND:-dev}"
 SHA="${AILAB_SOURCE_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
 SHORT="${SHA:0:7}"
-SAFETY_DISPOSITION=safety_test_only
 LDV="-X github.com/alexchwong/ai-trial-lab/internal/atl.SafetyDisposition=$SAFETY_DISPOSITION -X github.com/alexchwong/ai-trial-lab/internal/atl.Version=$VERSION -X github.com/alexchwong/ai-trial-lab/internal/atl.SourceSHA=$SHA"
 DIRTY=false; [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ] && DIRTY=true
 EPOCH="$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 1700000000)"
@@ -95,6 +105,9 @@ for t in "${TARGETS[@]}"; do
     cp "$ROOT/packaging/linux/Start AI Lab.desktop" "$out/"
     chmod +x "$out/Start AI Lab.desktop"
     owner_guide "$out"
+    if [ "$SAFETY_DISPOSITION" = safety_rollout_candidate ]; then
+      cp "$ROOT/scripts/atl_test_engine.py" "$out/atl_test_engine.py"
+    fi
     echo "$t: unsigned (Linux releases are verified by SHA256SUMS)" >> "$SIGNLOG"
     ;;
   windows)

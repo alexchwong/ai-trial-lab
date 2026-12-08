@@ -161,6 +161,29 @@ func (s *SearchService) spec(image, op string) *engine.Spec {
 
 // Observe verifies the running service's identity and boundary.
 func (s *SearchService) Observe(ctx context.Context, image string) (*engine.Container, error) {
+	return s.observeImageConfig(ctx, image, s.ConfigHash())
+}
+
+// ObserveHistorical corroborates a saved approved configuration rather than
+// substituting the policy that happens to be pinned by the current build.
+func (s *SearchService) ObserveHistorical(ctx context.Context, image, hash string) (*engine.Container, error) {
+	path := filepath.Join(s.Dir, "settings.yml")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return nil, ErrSearchDrift
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(body)
+	if hash != "sha256:"+hex.EncodeToString(digest[:]) {
+		return nil, ErrSearchDrift
+	}
+	return s.observeImageConfig(ctx, image, hash)
+}
+
+func (s *SearchService) observeImageConfig(ctx context.Context, image, hash string) (*engine.Container, error) {
 	c, err := s.E.ContainerState(ctx, SearchContainer())
 	if err != nil {
 		return nil, err
@@ -171,7 +194,7 @@ func (s *SearchService) Observe(ctx context.Context, image string) (*engine.Cont
 			return nil, errors.New("a container named like ATL's search service is not owned by ATL. It was preserved.")
 		}
 	}
-	if c.ImageRef != image || c.Labels[labelConfig] != s.ConfigHash() {
+	if c.ImageRef != image || c.Labels[labelConfig] != hash {
 		return c, ErrSearchDrift
 	}
 	if v := engine.Verify(*c, engine.Expect{Binds: s.spec(image, "").Binds, Networks: []string{sandbox.AppNetwork(SearchSubject)}}); len(v) != 0 {

@@ -16,11 +16,11 @@ func TestLegacyEvidenceKeepsBorrowedImageAndRefusesReplacementByName(t *testing.
 		Creation: "operation", ConfigDigest: "configuration", OwnerID: "app", Scope: "app", Provenance: "legacy_verified"}
 	image := OwnedObject{LabID: "lab", EngineID: "daemon", Kind: "image_ref", Locator: "app@sha256:original", Identity: "image-id",
 		ConfigDigest: "image", OwnerID: "app", Scope: "app", Provenance: "borrowed"}
-	if err := s.RecordLegacyEvidence(m.ID, []LegacyObjectEvidence{{container, ref}, {image, ref}}); err != nil {
+	if err := s.RecordLegacyEvidence(m.ID, []LegacyObjectEvidence{{Object: container, Reference: ref}, {Object: image, Reference: ref}}); err != nil {
 		t.Fatal(err)
 	}
 	container.Identity = "foreign-replacement"
-	if err := s.RecordLegacyEvidence(m.ID, []LegacyObjectEvidence{{container, ref}}); !errors.Is(err, ErrOwnershipChanged) {
+	if err := s.RecordLegacyEvidence(m.ID, []LegacyObjectEvidence{{Object: container, Reference: ref}}); !errors.Is(err, ErrOwnershipChanged) {
 		t.Fatalf("replaced legacy identity was adopted: %v", err)
 	}
 	objects, err := s.OwnedObjects("lab")
