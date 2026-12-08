@@ -27,6 +27,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
+	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
 
 // Run only from the native packaged check while its approved search is live.
@@ -36,11 +37,19 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 	if os.Getenv("ATL_NATIVE_PRIVATE_SEARCH") != "1" {
 		t.Fatal("requires the disposable native packaged test engine")
 	}
+	if err := testutil.CheckDisposableEngine("resume"); err != nil {
+		t.Fatal(err)
+	}
 	packagedPaths, err := config.Resolve()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("AILAB_HOME", t.TempDir())
+	data, err := os.MkdirTemp(os.Getenv("ATL_TEST_ROOT"), "private-search-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(data) })
+	t.Setenv("AILAB_HOME", data)
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
 	l, err := New(Options{NoHelperImage: true, Devices: []resources.Device{}})

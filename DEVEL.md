@@ -47,7 +47,7 @@ supervisor continues to use schema 2 until the migration and engine admission ch
 
 ## Checks
 
-Go 1.24, gcc and the system SQLite development library (`libsqlite3-dev` on Debian/Ubuntu).
+Go 1.24, Python 3, gcc and the system SQLite development library (`libsqlite3-dev` on Debian/Ubuntu).
 
 ```bash
 scripts/check.sh                 # offline gate: gofmt, vet (incl. Windows launcher), tests, contract schemas, race
@@ -179,6 +179,23 @@ API, embedded lock identity, private app navigation and authenticated display tr
 
 Public search engines can throttle runners. A failed live search fails the job; it is never replaced
 by a fixture.
+
+## Disposable Docker acceptance
+
+Real-engine suites accept an explicitly selected local Unix Docker endpoint on a separately
+provisioned daemon, VM, or runner. Set `DOCKER_HOST`, unset `DOCKER_CONTEXT` and the `DOCKER_TLS*`
+and `DOCKER_CERT_PATH` selectors, and set `ATL_TEST_ENGINE=disposable`. Set
+`ATL_TEST_ENGINE_ID` to the engine's `docker info --format '{{.ID}}'` value, `ATL_TEST_RUN_ID`
+to an independent 32-character lowercase hex value, and `ATL_TEST_ROOT` to a new private
+canonical directory under the system temporary directory. Keep `AILAB_HOME` unset or under the
+test root. A metadata directory alone does not isolate a Docker engine.
+
+The first admission reserves the engine ID for that run and records its inventory. Under the
+same binding, `ATL_TEST_RESUME=1` permits a subsequent Go suite invocation only if the observed
+inventory matches the recorded checkpoint. The native packaged test records a checkpoint for
+its private-search fixture and offline plugin check. Packaged smoke tests without live OpenClaw
+use a deliberately unavailable local socket. Hosted Linux CI selects its fresh runner daemon
+through `scripts/with-ci-test-engine.sh`.
 
 ## Platform rules
 

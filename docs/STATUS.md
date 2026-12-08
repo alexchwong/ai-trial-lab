@@ -434,3 +434,8 @@ writer checks at app creation and start, prior-runtime exclusion after possible 
 and application mount checks. Offline installer workers and isolation probe cleanup use
 exact IDs. Existing auxiliary teardown, containment, maintenance, and full lab shutdown
 still require the remaining Part A work. See the unified checklist for verification limits.
+
+The disposable-engine and claim checkpoint adds shared admission to the direct Go fixtures
+and packaged live-OpenClaw harness. Isolated schema-3 fixtures exercise the production
+`atl_lab_owner` name, identity sidecar and competing roots. Production rollout, adoption and
+the owner-confirmed reconnect outcomes remain open.

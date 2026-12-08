@@ -140,6 +140,9 @@ func (s *Spec) Validate() error {
 		if !nameRe.MatchString(v.Name) || !strings.HasPrefix(v.Name, "atl_") {
 			return fmt.Errorf("volume %q is not an ATL volume", v.Name)
 		}
+		if v.Name == LabOwnerVolume {
+			return errors.New("the lab ownership marker is never mounted")
+		}
 		if err := checkTarget(v.Target, seen); err != nil {
 			return err
 		}
@@ -452,6 +455,9 @@ type VolumeInfo struct {
 	Name      string            `json:"name"`
 	CreatedAt string            `json:"created_at"`
 	Labels    map[string]string `json:"labels"`
+	Driver    string            `json:"driver"`
+	Scope     string            `json:"scope"`
+	Options   map[string]string `json:"-"`
 }
 
 // Identity is the observable identity of a volume generation.
@@ -473,7 +479,7 @@ func notFound(err error) bool {
 func (e Engine) InspectVolume(ctx context.Context, name string) (VolumeInfo, error) {
 	out, _, err := e.R.Run(ctx, nil, "volume", "inspect", "--format", "{{json .}}", name)
 	if err != nil {
-		if notFound(err) {
+		if strings.Contains(strings.ToLower(err.Error()), "no such volume") {
 			return VolumeInfo{}, fmt.Errorf("volume %s: %w", name, ErrNotFound)
 		}
 		return VolumeInfo{}, err
@@ -482,6 +488,9 @@ func (e Engine) InspectVolume(ctx context.Context, name string) (VolumeInfo, err
 		Name      string            `json:"Name"`
 		CreatedAt string            `json:"CreatedAt"`
 		Labels    map[string]string `json:"Labels"`
+		Driver    string            `json:"Driver"`
+		Scope     string            `json:"Scope"`
+		Options   map[string]string `json:"Options"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &raw); err != nil {
 		return VolumeInfo{}, err
@@ -489,7 +498,7 @@ func (e Engine) InspectVolume(ctx context.Context, name string) (VolumeInfo, err
 	if raw.Labels == nil {
 		raw.Labels = map[string]string{}
 	}
-	return VolumeInfo{Name: raw.Name, CreatedAt: raw.CreatedAt, Labels: raw.Labels}, nil
+	return VolumeInfo{Name: raw.Name, CreatedAt: raw.CreatedAt, Labels: raw.Labels, Driver: raw.Driver, Scope: raw.Scope, Options: raw.Options}, nil
 }
 
 func containerAbsent(err error) bool {
@@ -566,6 +575,9 @@ func (e Engine) RemoveImageRef(ctx context.Context, ref string) error {
 
 // EnsureVolume creates a labelled volume if missing.
 func (e Engine) EnsureVolume(ctx context.Context, name string, labels map[string]string) error {
+	if name == LabOwnerVolume {
+		return errors.New("the lab ownership marker requires its dedicated lifecycle path")
+	}
 	if !strings.HasPrefix(name, "atl_") {
 		return fmt.Errorf("volume %q is not an ATL volume", name)
 	}
@@ -966,6 +978,9 @@ func (e Engine) RunOfflineOnce(ctx context.Context, s *Spec, envFile string) (ou
 
 // RemoveVolume removes an ATL volume (callers check ownership labels first).
 func (e Engine) RemoveVolume(ctx context.Context, name string) error {
+	if name == LabOwnerVolume {
+		return errors.New("the lab ownership marker requires its dedicated lifecycle path")
+	}
 	if !strings.HasPrefix(name, "atl_") {
 		return fmt.Errorf("volume %q is not an ATL volume", name)
 	}

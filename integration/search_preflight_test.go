@@ -25,6 +25,7 @@ import (
 // disposable native Docker runner. It is a prerequisite to choosing a profile,
 // separate from the packaged OpenClaw web_search acceptance checks.
 func TestSearchEngineCandidates(t *testing.T) {
+	requireDisposableEngine(t)
 	e := engine.Engine{R: engine.CLI{}}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	p := e.Probe(ctx)

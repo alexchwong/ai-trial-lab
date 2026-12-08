@@ -147,3 +147,14 @@ Based on `f347ab7e74d90d453822257aa7a31d0e0f0dd92f`. The packages remain
 | A12 | Not run | App tests confirm prior data exposure blocks restart after a failed update. Exact-version recovery actions and actual writes to native volumes and binds remain open. |
 | A28 | Not run | Offline runner verifies that an isolation probe preserves a foreign container with the old fixed name. Full containment call-site migration, native platform matrix and independent audit remain open. |
 | A30 | Blocked | The shared disposable-engine admission is pending. No real-engine mutation was attempted for this checkpoint. |
+
+### Disposable-engine and claim checkpoint
+
+Based on `0b99276b1cbfbcfc3fa9d31d2ef0c75bb1cd8b26`. The package disposition remains
+`safety_test_only` and the supervisor remains on schema 2.
+
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A02 | Not run | Isolated store and daemon fixtures and the guarded real Linux amd64 claim race exercise first-claim competition, token mismatch, copied root, valid root alias, different engine and missing marker/sidecar. Exact owner-confirmed reconnect outcomes, v2 identity approval, and retirement/fresh-lab workflow remain open. |
+| A28 | Not run | The guarded real sandbox suite passed on the Cloud Linux amd64 daemon, including the app sandbox, private link, relay, volume identity and tamper checks. Packaged pinned applications, native platform matrix and full call-site audit remain open. |
+| A30 | Not run | Shared preflight is called by the Go and packaged real-engine entrypoints. Fixture tests refuse implicit/ambiguous selection, wrong IDs and live or mismatched roots. The Cloud integration test preserved a controlled `atl_lab_owner` sentinel and refused the contaminated inventory. Full platform evidence and exact cleanup across all fixtures remain open. |

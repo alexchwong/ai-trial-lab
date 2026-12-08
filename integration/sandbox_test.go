@@ -17,17 +17,42 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
+	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
 
 const image = "atl/helper:itest"
 
+var disposablePreflight = sync.OnceValue(func() error {
+	if os.Getenv("ATL_TEST_RESUME") == "1" {
+		return testutil.CheckDisposableEngine("resume")
+	}
+	return testutil.CheckDisposableEngine("begin")
+})
+
+func requireDisposableEngine(t *testing.T) {
+	t.Helper()
+	if err := disposablePreflight(); err != nil {
+		t.Fatal(err)
+	}
+	if err := testutil.CheckDisposableEngine("resume"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := testutil.CheckDisposableEngine("checkpoint"); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 func setup(t *testing.T) (context.Context, engine.Engine, *sandbox.Sandbox) {
 	t.Helper()
+	requireDisposableEngine(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 	e := engine.Engine{R: engine.CLI{}}

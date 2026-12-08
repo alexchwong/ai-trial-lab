@@ -40,6 +40,13 @@ Installation and lifecycle execution stop when a journal write fails. Unfinished
 steps require reconciliation before reuse. Interrupted reinstall reserves the app and preserves
 the observed resources for recovery.
 
+The isolated schema-3 claim path preserves a private identity sidecar, binds it to the canonical
+metadata root and engine ID, and journals an intent before attempting the reserved
+`atl_lab_owner` volume. The claim is verified by its exact token, lab UUID, root digest and local
+volume configuration. Fresh admission refuses pre-existing ATL inventory and preserves mismatching
+or missing records for recovery. The intermediate supervisor has no production claim admission.
+
+
 Managed container creation requests Docker's per-container `json-file` driver with `max-size=10m`
 and `max-file=3`. The normal create path checks the returned container's policy before attaching
 additional networks. Existing containers may require a separately approved recreate to obtain it.

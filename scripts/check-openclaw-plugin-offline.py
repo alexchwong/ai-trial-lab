@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+from atl_test_engine import REQUIRED_ENV, preflight
+
 ROOT = Path(__file__).resolve().parent
 WORKER = r"""
 const fs = require("node:fs");
@@ -118,13 +120,14 @@ def failure_report(stderr):
 
 
 def main(platform, sha):
+    root = preflight(os.environ, "resume")
     checks = runpy.run_path(str(ROOT / "check-search-artifacts.py"))
     archive = checks["get"](checks["PLUGIN_URL"])
     expected = checks["inspect_plugin"](archive)
     lock = json.loads((ROOT.parent / "internal/installer/openclaw.lock.json").read_text())
     image = f'{lock["image"]["repository"]}@{lock["image"]["digests"][platform]}'
-    env = {"PATH": os.environ["PATH"]}
-    with tempfile.TemporaryDirectory(prefix="atl-search-plugin-") as scratch:
+    env = {**{key: os.environ[key] for key in REQUIRED_ENV}, "PATH": os.environ["PATH"]}
+    with tempfile.TemporaryDirectory(prefix="atl-search-plugin-", dir=root) as scratch:
         stage = Path(scratch) / "stage"
         stage.mkdir(mode=0o755)
         artifact = stage / "searxng.tgz"

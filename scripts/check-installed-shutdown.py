@@ -18,6 +18,8 @@ from threading import Barrier
 import time
 from urllib.parse import urlsplit
 
+from atl_test_engine import REQUIRED_ENV, Refused, preflight
+
 
 def request(url, method, path, headers=None, body=None, timeout=5):
     parsed = urlsplit(url)
@@ -736,6 +738,7 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=Fals
                 openclaw_bootstrap(url, headers, env, openclaw_lock)
                 if private_search_boundary:
                     browser = approve_packaged_display(url, headers, env["ATL_EXPECT_SHA"])
+                    preflight(env, "checkpoint")
                     subprocess.run(
                         ["go", "test", "-tags", "nativesearch", "-count=1", "-timeout", "9m",
                          "-run", "^TestNativePrivateSearchBoundary$", "-v", "./internal/atl"],
@@ -839,7 +842,8 @@ def main():
     args = parser.parse_args()
     if args.private_search_boundary and not args.openclaw_platform:
         parser.error("--private-search-boundary requires --openclaw-platform")
-    with tempfile.TemporaryDirectory(prefix="ATL installed smoke ") as path:
+    admission = preflight(os.environ) if args.openclaw_platform else None
+    with tempfile.TemporaryDirectory(prefix="ATL installed smoke ", dir=admission) as path:
         root = Path(path)
         subprocess.run(["unzip", "-q", args.archive, "-d", root], check=True)
         package, = root.glob("AI-Trial-Lab-*")
@@ -851,23 +855,26 @@ def main():
         data = root / "lab data"
         env = {**os.environ, "AILAB_HOME": str(data), "ATL_EXPECT_SHA": args.expect_commit}
         lock = None
-        if args.openclaw_platform:
-            # An empty home and allowlisted environment exclude owner secrets
-            # and force both ATL and this test to use the local Docker default.
+        if admission is not None:
+            # Keep the explicit engine binding and exclude the real home.
             home = root / "home"
             home.mkdir(mode=0o700)
             env = {
+                **{key: os.environ[key] for key in REQUIRED_ENV},
                 "PATH": os.environ["PATH"], "HOME": str(home), "AILAB_HOME": str(data),
                 "ATL_EXPECT_SHA": args.expect_commit, "ATL_EXPECT_PLATFORM": args.openclaw_platform,
             }
+            if "TMPDIR" in os.environ:
+                env["TMPDIR"] = os.environ["TMPDIR"]
             lock_dir = Path(__file__).resolve().parent.parent / "internal/installer"
             lock = json.loads((lock_dir / "openclaw.lock.json").read_text())
             lock["infrastructure"] = json.loads((lock_dir / "infrastructure.lock.json").read_text())
-            assert not docker(env, "ps", "-aq"), "live OpenClaw test requires a disposable engine with no containers"
-            assert not docker(env, "volume", "ls", "-q"), "live OpenClaw test requires an engine with no volumes"
-            networks = docker(env, "network", "ls", "--format", "{{.Name}}").splitlines()
-            assert set(networks) <= {"bridge", "host", "none"}, "live OpenClaw test requires fresh Docker networks"
             assert not docker(env, "image", "ls", "-q", lock["image"]["repository"]), "OpenClaw image already cached"
+        else:
+            # Offline launch/quit smoke must never fall through to the host daemon.
+            for key in ("DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"):
+                env.pop(key, None)
+            env["DOCKER_HOST"] = "unix://" + str(root / "disabled-engine.sock")
         log = root / "supervisor-smoke.log"
         if lock is not None:
             check_interrupted_setup(binary, env, lock, root, log)
@@ -884,7 +891,12 @@ def main():
             print("PASS: diagnostics and supervisor logs omitted runtime credentials; package members contain none", flush=True)
         assert db.stat().st_ino == inode, "relaunch replaced the database"
         print("PASS: packaged supervisor accepted authenticated Quit, exited, relaunched with its existing database and drained SIGTERM")
+        if admission is not None:
+            preflight(env, "checkpoint")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Refused as exc:
+        raise SystemExit(f"BLOCKED: disposable-engine preflight: {exc}") from exc

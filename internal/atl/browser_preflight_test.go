@@ -14,11 +14,15 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/redact"
+	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
 
 func TestBrowserCandidatePreflight(t *testing.T) {
 	if runtime.GOOS != "linux" || os.Getenv("ATL_BROWSER_PREFLIGHT") != runtime.GOARCH || os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Fatal("requires the disposable native Linux GitHub Actions runner")
+	}
+	if err := testutil.CheckDisposableEngine("begin"); err != nil {
+		t.Fatal(err)
 	}
 	lock, err := loadBrowserLock()
 	if err != nil {

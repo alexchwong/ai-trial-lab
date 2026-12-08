@@ -36,4 +36,4 @@ jobs:
       - name: Check maintained alternate image
         env:
           ATL_BROWSER_PREFLIGHT: ${{ matrix.arch }}
-        run: go test -tags browserpreflight -run '^TestBrowserCandidatePreflight/selenium-firefox-components$' -count=1 -v ./internal/atl
+        run: scripts/with-ci-test-engine.sh go test -tags browserpreflight -run '^TestBrowserCandidatePreflight/selenium-firefox-components$' -count=1 -v ./internal/atl

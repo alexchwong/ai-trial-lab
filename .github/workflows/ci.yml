@@ -42,7 +42,7 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev
       - run: docker version
       - name: Real-Docker sandbox suite (no registry, no model)
-        run: go test -tags integration -count=1 ./integration -v
+        run: scripts/with-ci-test-engine.sh go test -tags integration -count=1 ./integration -v
 
   openclaw-install:
     strategy:
@@ -78,13 +78,12 @@ jobs:
         run: |
           archives=(dist/*.zip)
           test "${#archives[@]}" -eq 1
-          python3 -u scripts/check-installed-shutdown.py "${archives[0]}" \
-            --expect-commit "$GITHUB_SHA" --openclaw-platform "linux/$ATL_ARCH" --private-search-boundary
+          scripts/with-ci-test-engine.sh bash -euc '
+            python3 -u scripts/check-installed-shutdown.py "$1" \
+              --expect-commit "$GITHUB_SHA" --openclaw-platform "linux/$ATL_ARCH" --private-search-boundary
+            python3 -u scripts/check-openclaw-plugin-offline.py "linux/$ATL_ARCH" "$GITHUB_SHA"
+          ' atl-check "${archives[0]}"
 
-      - name: Verify local plugin archive install with networking disabled
-        env:
-          ATL_ARCH: ${{ matrix.arch }}
-        run: python3 -u scripts/check-openclaw-plugin-offline.py "linux/$ATL_ARCH" "$GITHUB_SHA"
 
   phase-one-browser:
     runs-on: ubuntu-latest

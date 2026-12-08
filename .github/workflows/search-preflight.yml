@@ -37,4 +37,4 @@ jobs:
           ATL_ARCH: ${{ matrix.arch }}
         run: |
           test "$(go env GOOS)/$(go env GOARCH)" = "linux/$ATL_ARCH"
-          go test -tags 'integration searchpreflight' -run '^TestSearchEngineCandidates$' -count=1 -v ./integration
+          scripts/with-ci-test-engine.sh go test -tags 'integration searchpreflight' -run '^TestSearchEngineCandidates$' -count=1 -v ./integration
