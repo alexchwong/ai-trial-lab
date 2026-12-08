@@ -380,7 +380,7 @@ def assert_no_credentials(content, known, source):
     assert not any(value in content for value in known), f"{source} contains a runtime credential"
 
 
-def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=False):
+def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=False, private_search_boundary=False):
     infrastructure = openclaw_lock is not None
     foreign_volume = None
     with log.open("a") as diagnostics:
@@ -405,6 +405,15 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=Fals
             assert code == 200 and json.loads(body)["source_sha"] == env["ATL_EXPECT_SHA"]
             if infrastructure and not resume:
                 openclaw_bootstrap(url, headers, env, openclaw_lock)
+                if private_search_boundary:
+                    subprocess.run(
+                        ["go", "test", "-tags", "nativesearch", "-count=1", "-timeout", "7m",
+                         "-run", "^TestNativePrivateSearchBoundary$", "-v", "./internal/atl"],
+                        cwd=Path(__file__).resolve().parent.parent,
+                        env={**env, "ATL_NATIVE_PRIVATE_SEARCH": "1",
+                             "GITHUB_ACTIONS": os.environ.get("GITHUB_ACTIONS", "")},
+                        check=True, timeout=540,
+                    )
             if resume:
                 deadline = time.monotonic() + 240
                 while time.monotonic() < deadline:
@@ -495,7 +504,11 @@ def main():
     parser.add_argument("--expect-commit", required=True)
     parser.add_argument("--openclaw-platform", choices=("linux/amd64", "linux/arm64"),
                         help="also run live OpenClaw setup on an empty, disposable Docker engine")
+    parser.add_argument("--private-search-boundary", action="store_true",
+                        help="test private workloads against the live search service on the disposable engine")
     args = parser.parse_args()
+    if args.private_search_boundary and not args.openclaw_platform:
+        parser.error("--private-search-boundary requires --openclaw-platform")
     with tempfile.TemporaryDirectory(prefix="ATL installed smoke ") as path:
         root = Path(path)
         subprocess.run(["unzip", "-q", args.archive, "-d", root], check=True)
@@ -526,7 +539,8 @@ def main():
             assert set(networks) <= {"bridge", "host", "none"}, "live OpenClaw test requires fresh Docker networks"
             assert not docker(env, "image", "ls", "-q", lock["image"]["repository"]), "OpenClaw image already cached"
         log = root / "supervisor-smoke.log"
-        credentials = installed_cycle(binary, env, log, by_signal=False, openclaw_lock=lock)
+        credentials = installed_cycle(binary, env, log, by_signal=False, openclaw_lock=lock,
+                                      private_search_boundary=args.private_search_boundary)
         db, = data.rglob("atl.db")
         inode = db.stat().st_ino
         credentials += installed_cycle(binary, env, log, by_signal=True, openclaw_lock=lock, resume=lock is not None)

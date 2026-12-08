@@ -146,6 +146,14 @@ The browser results and screenshots are UI evidence. Native Linux amd64 and
 arm64 packaged tests still provide live infrastructure evidence. The separate
 macOS offline workflow reports advisory results.
 
+Both native jobs add `--private-search-boundary` to the packaged check. It runs
+with search live, creates a credential-free private installer, serves synthetic
+content from a managed private app, and launches the approved browser through
+ATL. It checks the private installer plugin policy and probes all three
+containers against the relay and service by name and observed address. The
+browser follows its existing digest-plan acknowledgement and qualification
+policy.
+
 Public search engines can throttle runners. A failed live search fails the job; it is never replaced
 by a fixture.
 

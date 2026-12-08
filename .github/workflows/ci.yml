@@ -79,7 +79,7 @@ jobs:
           archives=(dist/*.zip)
           test "${#archives[@]}" -eq 1
           python3 -u scripts/check-installed-shutdown.py "${archives[0]}" \
-            --expect-commit "$GITHUB_SHA" --openclaw-platform "linux/$ATL_ARCH"
+            --expect-commit "$GITHUB_SHA" --openclaw-platform "linux/$ATL_ARCH" --private-search-boundary
 
       - name: Verify local plugin archive install with networking disabled
         env:
