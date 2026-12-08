@@ -270,6 +270,51 @@ server.listen(0, "127.0.0.1", () => {
 """
 
 
+DISCOVERY_PROVIDER_JS = r"""
+const http = require("node:http");
+const { spawn } = require("node:child_process");
+const [wrapper, run, script, basePolicy] = process.argv.slice(1);
+const reply = JSON.stringify({schema:"atl.discovery/1",candidates:[]});
+let count = 0, refused = false;
+const server = http.createServer((req, res) => {
+  const input = [];
+  req.on("data", chunk => input.push(chunk));
+  req.on("end", () => {
+    const body = JSON.parse(Buffer.concat(input).toString("utf8"));
+    if (req.url !== "/v1/chat/completions" || (body.tools || []).length !== 0) {
+      refused = true;
+      res.writeHead(400).end();
+      return;
+    }
+    count++;
+    res.writeHead(200, {"Content-Type":"text/event-stream"});
+    for (const [delta, reason] of [[{role:"assistant",content:reply},null],[{},"stop"]]) {
+      const chunk = {id:"atl-test",object:"chat.completion.chunk",created:1,model:"fixture",
+                     choices:[{index:0,delta,finish_reason:reason}]};
+      res.write("data: " + JSON.stringify(chunk) + "\n\n");
+    }
+    res.end("data: [DONE]\n\n");
+  });
+});
+server.listen(0, "127.0.0.1", () => {
+  const config = JSON.parse(basePolicy);
+  config.models = {providers:{"atl-local":{
+    baseUrl:"http://127.0.0.1:"+server.address().port+"/v1",
+    api:"openai-completions",apiKey:"synthetic-fixture-key",
+    models:[{id:"fixture",name:"Fixture",contextWindow:8192,maxTokens:1024}]
+  }}};
+  const child = spawn(process.execPath, ["-e",wrapper,run,"--isolate-auth",script,"agent","exec",
+    "--message-file","-","--cwd","/tmp","--json","--model","atl-local/fixture","--code-mode","direct",
+    "--timeout","20","--config-override",JSON.stringify(config)], {stdio:["pipe","inherit","inherit"]});
+  child.stdin.end("Return the synthetic fixture JSON.");
+  child.on("exit", code => {
+    server.close();
+    process.exitCode = code === 0 && count > 0 && !refused ? 0 : 1;
+  });
+});
+"""
+
+
 def check_discovery_cli(env, lock, container):
     cli = docker(env, "exec", container, *lock["cli_argv"], "agent", "exec", "--help", timeout=60)
     assert all(flag in cli for flag in ("--config-override", "--message-file", "--code-mode"))
@@ -289,7 +334,7 @@ def check_discovery_cli(env, lock, container):
     # Verify the real paid-mode command reaches model resolution with
     # its scratch auth scope and deny-all config. An unknown provider has no
     # inference path. A flag parser/configuration error fails this check.
-    override = '{"tools":{"allow":[],"alsoAllow":[],"deny":["*"]},"agents":{"defaults":{"model":{"fallbacks":[]}}}}'
+    override = '{"tools":{"allow":[],"alsoAllow":[],"deny":["*"],"toolSearch":false},"agents":{"defaults":{"model":{"fallbacks":[]}}}}'
     run = secrets.token_hex(12)
     trial = subprocess.run(["docker", "exec", "-i", container, "node", "-e", wrapper, run, "--isolate-auth",
                             *lock["cli_argv"][1:], "agent", "exec", "--message-file", "-", "--cwd", "/tmp",
@@ -299,7 +344,12 @@ def check_discovery_cli(env, lock, container):
     message = trial.stdout + trial.stderr
     assert trial.returncode != 0 and ("Unknown model" in message or "Unknown provider" in message), (
         "isolated agent exec failed before model resolution or unexpectedly accepted the invalid provider")
-    print("PASS P2-05: pinned agent exec resolves model under isolated auth, and in-container worker cancels", flush=True)
+    out = docker(env, "exec", container, "node", "-e", DISCOVERY_PROVIDER_JS, wrapper, secrets.token_hex(12),
+                 lock["cli_argv"][1], override, timeout=60)
+    result = json.loads(out)
+    assert result["ok"] and json.loads(result["final"]) == {"schema": "atl.discovery/1", "candidates": []}
+    print("PASS P2-05: pinned discovery CLI returned a final from a synthetic loopback provider without exposing any tools",
+          flush=True)
 
 
 def check_gateway_unavailable(env, container):

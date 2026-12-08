@@ -19,6 +19,9 @@ if (fs.existsSync(cancellation)) {
 }
 const scratch = fs.mkdtempSync("/tmp/atl-discovery-state-");
 const env = { ...process.env, TMPDIR: scratch };
+// The one-shot model runner does not need the ordinary gateway authority.
+delete env.OPENCLAW_GATEWAY_TOKEN;
+delete env.OPENCLAW_GATEWAY_PASSWORD;
 if (args[0] === "--isolate-auth") {
   // Paid runs use the verified injected key and no ambient auth profiles.
   // The pinned CLI refuses --auth-env-only together with --config-override.

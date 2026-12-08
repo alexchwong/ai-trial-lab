@@ -31,7 +31,7 @@ func (a *Adapter) DiscoveryTurn(ctx context.Context, containerID, model, prompt 
 	argv = append(argv, a.Lock.CLIArgv[1:]...)
 	argv = append(argv, "agent", "exec", "--message-file", "-", "--cwd", "/tmp", "--json", "--model", model,
 		"--code-mode", "direct", "--timeout", "75", "--config-override",
-		`{"tools":{"allow":[],"alsoAllow":[],"deny":["*"]},"agents":{"defaults":{"model":{"fallbacks":[]}}}}`)
+		`{"tools":{"allow":[],"alsoAllow":[],"deny":["*"],"toolSearch":false},"agents":{"defaults":{"model":{"fallbacks":[]}}}}`)
 	type turn struct {
 		output []byte
 		code   int
