@@ -401,12 +401,10 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 		}
 	}
 	if existing != nil {
-		if existing.Running {
-			if err := a.E.Stop(ctx, existing.ID); err != nil {
-				return err
-			}
+		if _, err := a.E.StopAndObserve(ctx, existing.ID); err != nil {
+			return err
 		}
-		if err := a.E.Remove(ctx, existing.ID); err != nil {
+		if err := a.E.RemoveStopped(ctx, existing.ID); err != nil {
 			return err
 		}
 	}

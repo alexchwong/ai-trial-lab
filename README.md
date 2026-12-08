@@ -48,6 +48,10 @@ Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to ope
 - Results report logical bytes removed separately from measured storage reclaimed (or “unknown”). If a removal stops part-way, the app shows **Cleanup incomplete** with what remains and one **Retry cleanup** action; nothing is replayed blindly.
 - Deleted data cannot be recovered by ATL. Keep an independent backup of anything you may need.
 
+Managed app Stop waits for an observed exit. An incomplete stop preserves the container and its
+data. A failed update can block the prior runtime from starting if the candidate could have
+changed shared data.
+
 ## Private mode
 
 **ATL 0.1.0 is not fully private.** Private mode restricts where an app can send data and run inference:

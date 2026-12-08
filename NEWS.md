@@ -5,6 +5,8 @@
 - New ATL containers request Docker log rotation with three files of up to 10 MB.
 - File transfers stop when a journal write fails and preserve already published files.
 - Installation and lifecycle workers pause if ATL cannot write their intent or result.
+- Managed app Stop checks for exit, and uninstall preserves runtimes whose stop remains unconfirmed.
+- Failed updates preserve candidate runtimes and block prior runtimes from starting against potentially changed data.
 
 - Discover adds app cards with compatibility filters, public app discovery and locally saved results.
 - My apps shows verified runtime status, prominent launch actions and a management menu.

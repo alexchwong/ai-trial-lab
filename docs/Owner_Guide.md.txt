@@ -1,6 +1,8 @@
 # AI Trial Lab 0.1.0 — User guide
 
 Development packages marked safety_test_only in MANIFEST.json are for isolated testing.
+If an update could have changed shared data, the prior runtime stays excluded from Start
+pending recovery review.
 
 This guide walks through one complete trial: set up, connect an AI provider, install an app you
 name, use it, share a file and remove it. Each step shows what the screen looks like. Screenshots in

@@ -164,14 +164,6 @@ func label(st *execState, stepID string) string {
 	return fmt.Sprintf("%s=%s,%s=%s,%s=%s", engine.LabelApp, st.op.AppID, engine.LabelOperation, st.op.ID, engine.LabelStep, stepID)
 }
 
-func (m *Manager) journalState(opID string, rev int, stepID string) string {
-	r, err := m.S.DB.QueryRow("SELECT state FROM operation_step WHERE operation_id=? AND revision=? AND step_id=?", opID, rev, stepID)
-	if err != nil {
-		return ""
-	}
-	return r.Str("state")
-}
-
 func (m *Manager) runStep(ctx context.Context, st *execState, s contract.Step) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -199,6 +191,9 @@ VALUES(?,?,?,?,?,?,'intent',?)`, st.op.ID, st.rev, s.ID, r.Int("n"), s.Action, l
 		return fmt.Errorf("%w: write step intent: %v", errJournalUnavailable, err)
 	}
 	obs, out, exit, err := m.perform(ctx, st, s)
+	if errors.Is(err, errJournalUnavailable) {
+		return err
+	}
 	ob, marshalErr := json.Marshal(obs)
 	if marshalErr != nil {
 		return fmt.Errorf("%w: encode step observation: %v", errJournalUnavailable, marshalErr)
@@ -321,7 +316,8 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 			}
 			return map[string]any{"started": st.rt.ContainerID}, nil, nil, nil
 		case "stop_service":
-			return map[string]any{"stopped": st.rt.ContainerID}, nil, nil, m.E.Stop(ctx, st.rt.ContainerID)
+			result, err := m.stopRecordedRuntime(ctx, st.op, st.rt)
+			return map[string]any{"target": st.rt.ContainerID, "stop": result}, nil, nil, err
 		default: // inspect_service
 			cs, err := m.E.Inspect(ctx, st.rt.ContainerID)
 			if err != nil || len(cs) != 1 {
@@ -360,14 +356,17 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 		st.checks[cr.CheckID] = cr
 		return map[string]any{"result": cr}, []byte(out), nil, nil
 	case *contract.RemoveRuntime:
-		cs, err := m.E.Inspect(ctx, x.RuntimeID)
-		if err != nil || len(cs) != 1 {
-			return nil, nil, nil, errors.New("runtime not observed")
+		rt := st.prior
+		if st.rt != nil && st.rt.ContainerID == x.RuntimeID {
+			rt = st.rt
 		}
-		if cs[0].Labels[engine.LabelManaged] != "true" || cs[0].Labels[engine.LabelApp] != st.op.AppID {
-			return nil, nil, nil, errors.New("runtime is not observed as owned by this app")
+		if rt == nil || rt.ContainerID != x.RuntimeID {
+			return nil, nil, nil, errors.New("removal requires an exact recorded runtime")
 		}
-		return map[string]any{"removed": cs[0].ID}, nil, nil, m.E.Remove(ctx, cs[0].ID)
+		if _, err := m.stopRecordedRuntime(ctx, st.op, rt); err != nil {
+			return nil, nil, nil, err
+		}
+		return map[string]any{"removed": rt.ContainerID}, nil, nil, m.E.RemoveStopped(ctx, rt.ContainerID)
 	case *contract.FetchSource, *contract.RunBuild:
 		return nil, nil, nil, errors.New("source builds are not supported in this release")
 	}
@@ -393,6 +392,18 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 	}
 	rt := &Runtime{OperationID: st.op.ID, Revision: st.rev, ServiceID: x.ServiceID, ImageRef: ref, ImageID: st.imageIDs[x.ImageID],
 		Network: sandbox.AppNetwork(app), ContainerName: fmt.Sprintf("atl_%s_%s_r%d_%s", app, x.ServiceID, st.rev, shortID(st.op.ID))}
+	if st.prior != nil && st.prior.ContainerID != "" {
+		if _, err := m.stopRecordedRuntime(ctx, st.op, st.prior); err != nil {
+			return nil, fmt.Errorf("prior writer could not be stopped: %w", err)
+		}
+	}
+	ids, err := m.E.ListContainers(ctx, map[string]string{engine.LabelOperation: st.op.ID, engine.LabelRole: "app"})
+	if err != nil {
+		return nil, fmt.Errorf("check for a competing attempt runtime: %w", err)
+	}
+	if len(ids) > 0 {
+		return nil, errors.New("an existing attempt runtime requires reconciliation before replacement")
+	}
 	if err := m.SB.EnsureAppNetwork(ctx, app); err != nil {
 		return nil, err
 	}
@@ -607,18 +618,18 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 	if x.Limits.PidsMax != nil {
 		spec.PidsLimit = *x.Limits.PidsMax
 	}
-	// Replacing a runtime: the prior container is stopped (kept for rollback).
-	if st.prior != nil && st.prior.ContainerID != "" {
-		_ = m.E.Stop(ctx, st.prior.ContainerID)
-	}
-	if ids, _ := m.E.ListContainers(ctx, map[string]string{engine.LabelOperation: st.op.ID, engine.LabelRole: "app"}); len(ids) > 0 {
-		for _, id := range ids { // a half-created container from an interrupted attempt
-			_ = m.E.Remove(ctx, id)
-		}
+	if err := m.requireDeclaredImageVolumes(ctx, spec); err != nil {
+		return nil, err
 	}
 	m.resMu.Lock()
+	defer m.resMu.Unlock()
+	if err := m.checkWriterConflicts(ctx, app, rt); err != nil {
+		return nil, err
+	}
+	if err := m.recordWriteExposure(st.op, st.prior, rt); err != nil {
+		return nil, err
+	}
 	id, err := m.E.Create(ctx, spec, filepath.Join(m.Paths.Run, "env-"+app))
-	m.resMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -640,6 +651,12 @@ func (m *Manager) privateFolders() []string {
 // startRuntime configures egress and publication, then starts the container.
 func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) error {
 	app := strings.TrimPrefix(rt.Network, "atl_app_")
+	if err := m.requireSafeRuntimeStart(app, rt.ContainerID); err != nil {
+		return err
+	}
+	if err := m.verifyStartMounts(ctx, app, rt); err != nil {
+		return err
+	}
 	if rt.Private {
 		for _, p := range rt.Ports {
 			if p.HostPort > 0 {
@@ -673,7 +690,13 @@ func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) erro
 			return err
 		}
 	}
-	if err := m.E.Start(ctx, rt.ContainerID); err != nil {
+	m.resMu.Lock()
+	err := m.checkWriterConflicts(ctx, app, rt)
+	if err == nil {
+		err = m.E.Start(ctx, rt.ContainerID)
+	}
+	m.resMu.Unlock()
+	if err != nil {
 		return err
 	}
 	for _, p := range rt.Ports {
@@ -682,6 +705,40 @@ func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) erro
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func (m *Manager) requireDeclaredImageVolumes(ctx context.Context, spec *engine.Spec) error {
+	volumes, err := m.E.ImageVolumes(ctx, spec.Image)
+	if err != nil {
+		return fmt.Errorf("observe image volume declarations: %w", err)
+	}
+	declared := make(map[string]bool, len(spec.Binds)+len(spec.Volumes))
+	for _, bind := range spec.Binds {
+		declared[bind.Target] = true
+	}
+	for _, volume := range spec.Volumes {
+		declared[volume.Target] = true
+	}
+	for _, path := range volumes {
+		if !declared[path] {
+			return fmt.Errorf("image declares an unapproved mount at %s; review the plan before retrying", path)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) verifyStartMounts(ctx context.Context, appID string, rt *Runtime) error {
+	c, err := m.E.ContainerState(ctx, rt.ContainerID)
+	if err != nil {
+		return fmt.Errorf("observe runtime before starting: %w", err)
+	}
+	if !matchesRuntime(c, appID, rt) {
+		return errf(409, "ownership_unverified", false, "runtime identity changed before start")
+	}
+	if bad := engine.VerifyMounts(*c, rt.Binds, rt.Volumes); len(bad) != 0 {
+		return fmt.Errorf("cannot start runtime: %s", strings.Join(bad, "; "))
 	}
 	return nil
 }
@@ -820,8 +877,18 @@ func (m *Manager) applyFailed(ctx context.Context, st *execState, stepID string,
 	}
 	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	note := m.stopNew(cctx, st)
-	note += m.rollback(cctx, st)
+	note := ""
+	if errors.Is(err, engine.ErrStopIncomplete) || errors.Is(err, engine.ErrStopUnknown) {
+		code = stopErrorCode(err)
+		note = "The target was preserved after the incomplete stop. No prior runtime was automatically restarted."
+	} else {
+		var journalErr error
+		note, journalErr = m.preserveFailedUpdate(cctx, st)
+		if journalErr != nil {
+			m.recordJournalFailure(st.op.ID, journalErr)
+			return
+		}
+	}
 	m.fail(st.op.ID, Failed, code, fmt.Sprintf("step %s failed: %v. %s", stepID, err, note))
 }
 
@@ -838,60 +905,37 @@ func (m *Manager) pauseForRevision(opID string) {
 	m.spawn(opID, func(ctx context.Context) { m.research(ctx, opID) })
 }
 
-func (m *Manager) stopNew(ctx context.Context, st *execState) string {
-	if st.rt == nil || st.rt.ContainerID == "" {
-		return ""
+// preserveFailedUpdate stops an exact recorded candidate, keeps it for
+// inspection, and leaves any prior runtime alone.
+func (m *Manager) preserveFailedUpdate(ctx context.Context, st *execState) (string, error) {
+	note := ""
+	candidateStopped := true
+	if st.rt != nil && st.rt.ContainerID != "" {
+		_, err := m.stopRecordedRuntime(ctx, st.op, st.rt)
+		switch {
+		case errors.Is(err, errJournalUnavailable):
+			return "", err
+		case errors.Is(err, engine.ErrNotFound):
+			note = "The candidate was observed absent."
+		case err != nil:
+			candidateStopped = false
+			note = "Candidate stop could not be verified: " + err.Error() + ". Its runtime and data were preserved."
+		default:
+			note = "The candidate was observed stopped and kept for inspection."
+		}
 	}
-	_ = m.E.Stop(ctx, st.rt.ContainerID)
-	return "The new runtime was stopped and kept for inspection; its provisional access was removed."
-}
-
-// rollback restores the prior runtime of an update only when data
-// compatibility is known: the new runtime never started, or it shares no
-// persistent volume with the prior runtime. Otherwise the app is left
-// stopped for inspection and a fresh recovery plan (spec §5).
-func (m *Manager) rollback(ctx context.Context, st *execState) string {
-	if st.prior == nil || st.op.Action == "install" {
-		return ""
-	}
-	started := m.journalState(st.op.ID, st.rev, startStepID(st)) == "done" || m.journalState(st.op.ID, st.rev, startStepID(st)) == "intent"
-	shared := false
-	if st.rt != nil {
-		for _, a := range st.rt.Volumes {
-			for _, b := range st.prior.Volumes {
-				if a.Name == b.Name && !a.ReadOnly {
-					shared = true
+	if st.prior != nil && st.op.Action != "install" {
+		if candidateStopped {
+			prior, err := m.E.ContainerState(ctx, st.prior.ContainerID)
+			if err == nil && matchesRuntime(prior, st.op.AppID, st.prior) && !prior.Running && prior.State == "exited" {
+				if _, _, err := m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), st.op.AppID); err != nil {
+					return "", fmt.Errorf("%w: record observed stopped app: %v", errJournalUnavailable, err)
 				}
 			}
 		}
+		note += " The prior runtime was NOT restarted automatically."
 	}
-	if started && shared {
-		if st.rt != nil && st.rt.ContainerID != "" {
-			_ = m.E.Stop(ctx, st.rt.ContainerID)
-		}
-		_, _, _ = m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), st.op.AppID)
-		return " The new version ran against the app's persistent data, so compatibility with the prior version is unknown; the prior version was NOT restarted. The app is stopped: inspect it and prepare a fresh recovery plan."
-	}
-	if st.rt != nil && st.rt.ContainerID != "" {
-		_ = m.E.Remove(ctx, st.rt.ContainerID)
-	}
-	err := m.startRuntime(ctx, st.prior, st.prior.OperationID)
-	if err != nil {
-		_ = m.E.Stop(ctx, st.prior.ContainerID)
-		_, _, _ = m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), st.op.AppID)
-		return " Rollback failed (" + err.Error() + "); the app is stopped. Inspect it and prepare a fresh recovery plan."
-	}
-	return " The prior image and configuration were restored (the new version never wrote to the shared persistent data)."
-}
-
-// startStepID returns the ID of the plan's start_service step, if any.
-func startStepID(st *execState) string {
-	for _, s := range st.p.Steps {
-		if s.Action == "start_service" {
-			return s.ID
-		}
-	}
-	return ""
+	return strings.TrimSpace(note), nil
 }
 
 func shortID(id string) string {

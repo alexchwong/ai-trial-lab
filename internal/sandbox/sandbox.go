@@ -11,6 +11,7 @@ package sandbox
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -363,19 +364,25 @@ type Isolation struct {
 // using a controlled target ATL starts on the edge network and a positive
 // control: the target must be reachable from the edge network (otherwise the
 // result is blocked, not a pass) and unreachable from the subject's network.
-func (s *Sandbox) IsolationProbe(ctx context.Context, subject string) Isolation {
+func (s *Sandbox) IsolationProbe(ctx context.Context, subject string) (result Isolation) {
 	if err := s.E.EnsureNetwork(ctx, EdgeNetwork, false, map[string]string{engine.LabelManaged: "true", engine.LabelApp: "atl"}); err != nil {
 		return Isolation{"blocked", "edge network unavailable: " + err.Error()}
 	}
-	name := ContainerName("atl", "isolation_target")
-	_ = s.E.Remove(ctx, name)
+	attempt := strings.ToLower(rand.Text())
+	name := ContainerName("atl", "isolation_target_"+attempt)
 	spec := &engine.Spec{Name: name, Image: s.HelperImage, Argv: []string{"fake-app", "--listen", ":8080"}, Network: EdgeNetwork,
-		MemoryBytes: 32 << 20, PidsLimit: 32, TmpfsBytes: 1 << 20, Labels: labels("atl", "isolation_target", "")}
+		MemoryBytes: 32 << 20, PidsLimit: 32, TmpfsBytes: 1 << 20, Labels: labels("atl", "isolation_target", attempt)}
 	id, err := s.E.Create(ctx, spec, "")
 	if err != nil {
 		return Isolation{"blocked", "controlled target could not be created: " + err.Error()}
 	}
-	defer s.E.Remove(context.Background(), id)
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), engine.StopObservationWindow+5*time.Second)
+		defer cancel()
+		if err := s.cleanupIsolationProbe(cleanup, id, name, attempt); err != nil {
+			result = Isolation{"blocked", result.Detail + "; controlled target cleanup incomplete: " + err.Error()}
+		}
+	}()
 	if err := s.E.Start(ctx, id); err != nil {
 		return Isolation{"blocked", "controlled target could not start: " + err.Error()}
 	}
@@ -403,4 +410,23 @@ func (s *Sandbox) IsolationProbe(ctx context.Context, subject string) Isolation 
 		return Isolation{"fail", "the app network reached the controlled target " + target}
 	}
 	return Isolation{"pass", "controlled target " + target + " reachable from the edge network (positive control) and refused from the app network: " + out}
+}
+
+func (s *Sandbox) cleanupIsolationProbe(ctx context.Context, id, name, attempt string) error {
+	c, err := s.E.ContainerState(ctx, id)
+	if errors.Is(err, engine.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if c.ID != id || c.Name != name || c.ImageRef != s.HelperImage ||
+		c.Labels[engine.LabelOperation] != attempt || c.Labels[engine.LabelManaged] != "true" ||
+		c.Labels[engine.LabelApp] != "atl" || c.Labels[engine.LabelRole] != "isolation_target" {
+		return errors.New("controlled target identity could not be verified")
+	}
+	if _, err := s.E.StopAndObserve(ctx, id); err != nil {
+		return err
+	}
+	return s.E.RemoveStopped(ctx, id)
 }

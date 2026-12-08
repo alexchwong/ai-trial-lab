@@ -122,24 +122,22 @@ func (m *Manager) runManaged(ctx context.Context, opID string, p *Preview) {
 // incomplete removal.
 func (m *Manager) removeInventory(ctx context.Context, op *Op, inv *Inventory) {
 	before := m.Capacity()
-	row, err := m.S.DB.QueryRow("SELECT COALESCE(MAX(seq), -1) + 1 AS next FROM lifecycle_effect WHERE operation_id=?", op.ID)
-	if err != nil {
-		m.recordJournalFailure(op.ID, fmt.Errorf("%w: allocate lifecycle sequence: %v", errJournalUnavailable, err))
-		return
-	}
 	res := &Result{Unit: "bytes"}
-	seqBase := int(row.Int("next"))
 	if m.OnRevoke != nil && len(inv.Remove) == 0 {
 		m.OnRevoke(op.AppID)
 	}
 	stopped := false
 	for i, it := range inv.Remove {
-		seq := seqBase + i
 		if ctx.Err() != nil {
 			// Supervisor shutdown: reconciled on restart, never replayed blindly.
 			return
 		}
 		m.step(op.ID, "remove "+it.Kind)
+		seq, err := m.nextEffectSeq(op.ID)
+		if err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
 		if err := m.journalEffect(op.ID, seq, it, "remove", effIntent, ""); err != nil {
 			m.recordJournalFailure(op.ID, err)
 			return
@@ -147,7 +145,11 @@ func (m *Manager) removeInventory(ctx context.Context, op *Op, inv *Inventory) {
 		if i == 0 && m.OnRevoke != nil {
 			m.OnRevoke(op.AppID) // close displays and research access first
 		}
-		state, detail := m.removeOne(ctx, op.AppID, it)
+		state, detail, journalErr := m.removeInventoryTarget(ctx, op, it)
+		if journalErr != nil {
+			m.recordJournalFailure(op.ID, journalErr)
+			return
+		}
 		if err := m.journalEffect(op.ID, seq, it, "remove", state, detail); err != nil {
 			m.recordJournalFailure(op.ID, err)
 			return
@@ -247,6 +249,34 @@ func (m *Manager) settleRemoval(op *Op, inv *Inventory, res *Result, rj string) 
 		"removed": len(res.Completed), "retained": len(res.Retained)})
 }
 
+// removeInventoryTarget runs a separately journalled stop before removal.
+func (m *Manager) removeInventoryTarget(ctx context.Context, op *Op, it Item) (string, string, error) {
+	if it.Kind == "container" || it.Kind == "helper" {
+		c, err := m.E.ContainerState(ctx, it.Identity)
+		switch {
+		case errors.Is(err, engine.ErrNotFound):
+			return effDone, "already absent", nil
+		case err != nil:
+			return effUnresolved, "could not be inspected: " + err.Error(), nil
+		case !matchesInventoryContainer(c, op.AppID, it):
+			return effUnresolved, "identity changed since the preview; preserved", nil
+		}
+		if _, err := m.journaledStop(ctx, op.ID, it); err != nil {
+			if errors.Is(err, errJournalUnavailable) {
+				return "", "", err
+			}
+			return effUnresolved, err.Error(), nil
+		}
+	}
+	state, detail := m.removeOne(ctx, op.AppID, it)
+	return state, detail, nil
+}
+
+func matchesInventoryContainer(c *engine.Container, appID string, it Item) bool {
+	return c.ID == it.Identity && c.Name == it.Name && c.Labels[engine.LabelManaged] == "true" &&
+		(c.Labels[engine.LabelApp] == appID || c.Labels[LabelProvider] == appID)
+}
+
 // removeOne performs one removal under resource serialisation, rechecking
 // references immediately before deleting shared-capable objects, then
 // observes the outcome. It returns a journal state and detail.
@@ -279,14 +309,11 @@ func (m *Manager) removeOne(ctx context.Context, appID string, it Item) (string,
 		if err != nil {
 			return effUnresolved, "could not be inspected: " + err.Error()
 		}
-		if c.ID != it.Identity || (c.Labels[engine.LabelApp] != appID && c.Labels[LabelProvider] != appID) {
+		if !matchesInventoryContainer(c, appID, it) {
 			return effUnresolved, "identity changed since the preview; preserved"
 		}
-		if err := m.E.Remove(ctx, c.ID); err != nil {
+		if err := m.E.RemoveStopped(ctx, c.ID); err != nil {
 			return effFailed, err.Error()
-		}
-		if _, err := m.E.ContainerState(ctx, c.ID); !errors.Is(err, engine.ErrNotFound) {
-			return effFailed, "removal was not observed"
 		}
 		return effDone, "removed"
 	case "network":
@@ -516,6 +543,9 @@ func (m *Manager) reconcileLifecycle(ctx context.Context, op *Op) {
 	res := &Result{Unit: "bytes", MeasurementSource: "unknown: interrupted"}
 	journalled := map[string]bool{}
 	for _, r := range rows {
+		if r.Str("effect") != "remove" {
+			continue // stop observations never count as removal receipts
+		}
 		it := Item{Kind: r.Str("kind"), Name: r.Str("name"), Identity: r.Str("identity")}
 		journalled[it.key()] = true
 		switch r.Str("state") {

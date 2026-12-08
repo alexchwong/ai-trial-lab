@@ -99,6 +99,10 @@ VALUES(?,0,?,0,?,?,'intent',?)`, opID, op.Action, op.Action, engine.LabelApp+"="
 		return
 	}
 	note, err := m.doLifecycle(ctx, op)
+	if errors.Is(err, errJournalUnavailable) {
+		m.recordJournalFailure(opID, err)
+		return
+	}
 	state := "done"
 	if err != nil {
 		state = "failed"
@@ -111,7 +115,7 @@ VALUES(?,0,?,0,?,?,'intent',?)`, opID, op.Action, op.Action, engine.LabelApp+"="
 	}
 	if err != nil {
 		var e *Error
-		code := "lifecycle_failed"
+		code := stopErrorCode(err)
 		if errors.As(err, &e) {
 			code = e.Code
 		}
@@ -154,7 +158,7 @@ func (m *Manager) doLifecycle(ctx context.Context, op *Op) (string, error) {
 			m.OnRevoke(op.AppID)
 		}
 		if rt != nil && rt.ContainerID != "" {
-			if err := m.E.Stop(ctx, rt.ContainerID); err != nil && !strings.Contains(err.Error(), "No such container") {
+			if _, err := m.stopRecordedRuntime(ctx, op, rt); err != nil && !errors.Is(err, engine.ErrNotFound) {
 				return "", err
 			}
 		}

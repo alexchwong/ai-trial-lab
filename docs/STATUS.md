@@ -427,3 +427,10 @@ migration, preserves interrupted bootstrap evidence and links effect journals to
 ownership or maintenance records. The supervisor retains schema 2 admission. Installation
 and lifecycle workers stop when they cannot record intent or results. An interrupted
 reinstall keeps the app reserved for recovery. Claim/preflight and runtime ownership are pending.
+
+The stop and writer checkpoint from `f347ab7e74d90d453822257aa7a31d0e0f0dd92f`
+adds observed, signal-only stops for managed app runtimes and ordinary inventory removal,
+writer checks at app creation and start, prior-runtime exclusion after possible writes,
+and application mount checks. Offline installer workers and isolation probe cleanup use
+exact IDs. Existing auxiliary teardown, containment, maintenance, and full lab shutdown
+still require the remaining Part A work. See the unified checklist for verification limits.

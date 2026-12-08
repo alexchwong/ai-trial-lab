@@ -380,7 +380,7 @@ func TestRemovalStopsOnUnavailableJournal(t *testing.T) {
 		wantRemove  int
 	}{
 		{"before intent", "BEFORE INSERT ON lifecycle_effect", 0},
-		{"after effect", "BEFORE UPDATE ON lifecycle_effect WHEN NEW.kind='container'", 1},
+		{"after effect", "BEFORE UPDATE ON lifecycle_effect WHEN NEW.kind='container' AND NEW.effect='remove'", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -394,7 +394,7 @@ func TestRemovalStopsOnUnavailableJournal(t *testing.T) {
 			}
 			runtime := h.m.runtimeOf(app)
 			rms, volumes, networks := h.fe.CallsWith("rm"), h.fe.CallsWith("volume", "rm"), h.fe.CallsWith("network", "rm")
-			targetRemoves := h.fe.CallsWith("rm", "--force", runtime.ContainerID)
+			targetRemoves := h.fe.CallsWith("rm", runtime.ContainerID)
 			images := h.fe.CallsWith("image", "rm")
 			op, err := h.m.ConfirmLifecycle(context.Background(), preview.ID, preview.Digest, "remove")
 			if err != nil {
@@ -408,7 +408,7 @@ func TestRemovalStopsOnUnavailableJournal(t *testing.T) {
 			if _, err := h.m.Cancel(op.ID); err == nil {
 				t.Fatal("cancellation admitted cleanup while a journal failure awaits reconciliation")
 			}
-			if h.fe.CallsWith("rm", "--force", runtime.ContainerID) != targetRemoves+tc.wantRemove ||
+			if h.fe.CallsWith("rm", runtime.ContainerID) != targetRemoves+tc.wantRemove ||
 				h.fe.CallsWith("volume", "rm") != volumes || h.fe.CallsWith("network", "rm") != networks ||
 				h.fe.CallsWith("image", "rm") != images || tc.wantRemove == 0 && h.fe.CallsWith("rm") != rms {
 				t.Fatal("unexpected effects around the journal failure")
@@ -424,8 +424,13 @@ func TestRemovalStopsOnUnavailableJournal(t *testing.T) {
 				if len(effects) == 0 {
 					t.Fatal("missing container intent")
 				}
-				last := effects[len(effects)-1]
-				if last["kind"] != "container" || last["state"] != effIntent {
+				var intent bool
+				for _, effect := range effects {
+					if effect["kind"] == "container" && effect["effect"] == "remove" && effect["state"] == effIntent {
+						intent = true
+					}
+				}
+				if !intent {
 					t.Fatalf("journal does not preserve the original container intent: %+v", effects)
 				}
 			}
@@ -460,4 +465,34 @@ VALUES(?,?,'reinstall','applying','x','{}',?,?)`, id, app, now, now); err != nil
 	if h.fe.CallsWith("ps") != listed || h.fe.CallsWith("rm") != removed {
 		t.Fatal("interrupted reinstall used legacy label-based rollback")
 	}
+}
+
+func TestUninstallPreservesRuntimeWhenGracefulStopIsUnconfirmed(t *testing.T) {
+	h := newHarness(t)
+	app := h.installApp("install")
+	rt := h.m.runtimeOf(app)
+	h.fe.Fail = func(args []string) error {
+		if args[0] == "kill" && args[len(args)-1] == rt.ContainerID {
+			return errors.New("signal outcome unavailable")
+		}
+		return nil
+	}
+	volumes := h.fe.CallsWith("volume", "rm")
+	op := h.confirm(app, ActUninstall, "remove")
+	if op.State != Failed || h.appState(app) != AppCleanupIncomplete || h.fe.Containers[rt.ContainerID] == nil || !h.fe.Containers[rt.ContainerID].Running {
+		t.Fatalf("unconfirmed runtime was not preserved: %+v", op)
+	}
+	if h.fe.CallsWith("rm", rt.ContainerID) != 0 || h.fe.CallsWith("rm", "--force", rt.ContainerID) != 0 || h.fe.CallsWith("volume", "rm") != volumes {
+		t.Fatal("a later removal ran after an unconfirmed stop")
+	}
+	effects, err := h.m.Effects(op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, effect := range effects {
+		if effect["effect"] == "stop" && effect["identity"] == rt.ContainerID && effect["state"] == effUnresolved {
+			return
+		}
+	}
+	t.Fatalf("missing unresolved stop receipt: %+v", effects)
 }

@@ -45,11 +45,12 @@ type FakeContainer struct {
 
 // FakeEngine emulates the docker CLI subset ATL uses.
 type FakeEngine struct {
-	mu         sync.Mutex
-	Calls      [][]string
-	Images     map[string]string // ref → image ID
-	Containers map[string]*FakeContainer
-	Networks   map[string]bool
+	mu           sync.Mutex
+	Calls        [][]string
+	Images       map[string]string // ref → image ID
+	ImageVolumes map[string]map[string]any
+	Containers   map[string]*FakeContainer
+	Networks     map[string]bool
 	// NetLabels records network labels and internal flags; a network set in
 	// Networks without an entry here is treated as ATL-owned (test fixtures).
 	NetLabels   map[string]map[string]string
@@ -185,6 +186,10 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 			return nil, nil, nil
 		}
 		if id, ok := f.Images[ref]; ok {
+			if strings.Contains(strings.Join(args, " "), ".Config.Volumes") {
+				out, err := json.Marshal(f.ImageVolumes[ref])
+				return out, nil, err
+			}
 			return []byte(id + "|1000\n"), nil, nil
 		}
 		return nil, nil, errors.New("No such image: " + ref)
@@ -340,13 +345,13 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 			return nil, nil, errors.New("Conflict. The container name is already in use")
 		}
 		f.n++
-		c.ID = fmt.Sprintf("c%04d", f.n)
+		c.ID = fmt.Sprintf("%064x", f.n)
 		f.Containers[c.ID] = c
 		if f.Tamper != nil {
 			f.Tamper(c)
 		}
 		return []byte(c.ID + "\n"), nil, nil
-	case "start", "stop", "rm":
+	case "start", "stop", "kill", "rm":
 		c := f.find(args[len(args)-1])
 		if c == nil {
 			if args[0] == "rm" {
@@ -369,9 +374,12 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 				return nil, nil, nil
 			}
 			c.Running = true
-		case "stop":
-			c.Running = false
+		case "stop", "kill":
+			c.Running, c.Exited = false, true
 		case "rm":
+			if c.Running && args[1] != "--force" {
+				return nil, nil, errors.New("cannot remove a running container")
+			}
 			delete(f.Containers, c.ID)
 		}
 		return nil, nil, nil

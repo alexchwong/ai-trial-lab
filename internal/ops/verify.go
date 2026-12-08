@@ -3,6 +3,7 @@ package ops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -199,9 +200,16 @@ func (m *Manager) finishVerification(ctx context.Context, st *execState, rep *co
 	if len(rep.Deviations) > 0 {
 		rep.Result = "fail"
 	}
-	b, _ := contract.Encode(rep)
-	_, _, _ = m.S.DB.Exec(`INSERT INTO verification_report(operation_id,revision,body,result,at) VALUES(?,?,?,?,?)
-ON CONFLICT(operation_id,revision) DO UPDATE SET body=excluded.body, result=excluded.result, at=excluded.at`, st.op.ID, st.rev, b, rep.Result, store.Now())
+	b, err := contract.Encode(rep)
+	if err != nil {
+		m.recordJournalFailure(st.op.ID, fmt.Errorf("%w: encode verification report: %v", errJournalUnavailable, err))
+		return
+	}
+	if _, _, err := m.S.DB.Exec(`INSERT INTO verification_report(operation_id,revision,body,result,at) VALUES(?,?,?,?,?)
+ON CONFLICT(operation_id,revision) DO UPDATE SET body=excluded.body, result=excluded.result, at=excluded.at`, st.op.ID, st.rev, b, rep.Result, store.Now()); err != nil {
+		m.recordJournalFailure(st.op.ID, fmt.Errorf("%w: write verification report: %v", errJournalUnavailable, err))
+		return
+	}
 	if awaitingOwner && rep.Result == "blocked" && len(rep.Deviations) == 0 && len(rep.Unresolved) == 0 {
 		m.step(st.op.ID, "awaiting_owner_observation")
 		return
@@ -209,7 +217,11 @@ ON CONFLICT(operation_id,revision) DO UPDATE SET body=excluded.body, result=excl
 	if rep.Result != "pass" {
 		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		note := m.stopNew(cctx, st) + m.rollback(cctx, st)
+		note, err := m.preserveFailedUpdate(cctx, st)
+		if err != nil {
+			m.recordJournalFailure(st.op.ID, err)
+			return
+		}
 		failed := []string{}
 		for _, c := range rep.Checks {
 			if c.Mandatory && c.Outcome != "pass" {
@@ -229,7 +241,12 @@ func (m *Manager) commit(ctx context.Context, st *execState, rep *contract.Repor
 	if err := m.policyRecheck(st.op, st.p); err != nil {
 		cctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		m.fail(st.op.ID, Failed, "policy_changed", "policy changed before registration: "+err.Error()+". "+m.stopNew(cctx, st))
+		note, journalErr := m.preserveFailedUpdate(cctx, st)
+		if journalErr != nil {
+			m.recordJournalFailure(st.op.ID, journalErr)
+			return
+		}
+		m.fail(st.op.ID, Failed, "policy_changed", "policy changed before registration: "+err.Error()+". "+note)
 		return
 	}
 	man := m.manifest(st, rep)
@@ -257,9 +274,7 @@ observed_version=?, prior_manifest_json=?, runtime_json=?, prior_runtime_json=?,
 		return setStateTx(tx, st.op.ID, Succeeded, map[string]any{"current_step": nil})
 	})
 	if err != nil {
-		cctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		m.fail(st.op.ID, Failed, "commit_failed", err.Error()+". "+m.stopNew(cctx, st))
+		m.recordJournalFailure(st.op.ID, fmt.Errorf("%w: commit verified runtime: %v", errJournalUnavailable, err))
 		return
 	}
 	// v1.4 §4: the declared API launch port is the app's consumable endpoint.
@@ -280,7 +295,10 @@ observed_version=?, prior_manifest_json=?, runtime_json=?, prior_runtime_json=?,
 	if st.prior != nil && st.prior.ContainerID != "" && st.prior.ContainerID != st.rt.ContainerID {
 		cctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		_ = m.E.Remove(cctx, st.prior.ContainerID)
+		item := Item{Kind: "container", Name: st.prior.ContainerName, Identity: st.prior.ContainerID}
+		if err := m.journaledRemoveStopped(cctx, st.op.ID, item); err != nil {
+			m.S.Audit("supervisor", "runtime.retirement_incomplete", st.op.ID, map[string]string{"error": redact.String(err.Error())})
+		}
 	}
 	m.S.Audit("supervisor", "operation.succeeded", st.op.ID, map[string]any{"app": st.op.AppID})
 }
@@ -496,63 +514,35 @@ func (m *Manager) policyRecheck(op *Op, p *contract.Proposal) error {
 }
 
 // cleanupOperation reconciles an operation's engine effects after
-// cancellation or for bounded cleanup: it removes containers labelled with
-// the operation (never volumes), then observes that none remain. complete is
-// false when the engine cannot be inspected or any removal is not observed;
-// callers must then keep the operation retryable rather than terminal. A
-// replaced runtime is restarted only when data compatibility is known.
+// cancellation or bounded cleanup. It removes only an exact, recorded
+// candidate after observing its stop. Labels find potential leftovers but
+// do not authorize their removal. The prior runtime is preserved.
 func (m *Manager) cleanupOperation(ctx context.Context, op *Op) (note string, complete bool) {
-	sel := map[string]string{engine.LabelManaged: "true", engine.LabelOperation: op.ID}
+	sel := map[string]string{engine.LabelManaged: "true", engine.LabelOperation: op.ID, engine.LabelApp: op.AppID, engine.LabelRole: "app"}
 	ids, err := m.E.ListContainers(ctx, sel)
 	if err != nil {
 		return "the engine could not be inspected, so the operation's effects are not yet reconciled (" + err.Error() + ")", false
 	}
-	var failed []string
-	for _, id := range ids {
-		if err := m.E.Remove(ctx, id); err != nil {
-			failed = append(failed, id+": "+err.Error())
+	if len(ids) > 0 {
+		rt := m.opRuntime(op.ID, op.ApprovedRevision)
+		if rt == nil || len(ids) != 1 || ids[0] != rt.ContainerID {
+			return "the attempt has resources without a matching recorded runtime; preserved for inspection", false
+		}
+		if _, err := m.stopRecordedRuntime(ctx, op, rt); err != nil && !errors.Is(err, engine.ErrNotFound) {
+			return "the recorded candidate could not be stopped: " + err.Error(), false
+		}
+		target := Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}
+		if err := m.journaledRemoveStopped(ctx, op.ID, target); err != nil {
+			return "the recorded candidate could not be removed: " + err.Error(), false
 		}
 	}
 	left, err := m.E.ListContainers(ctx, sel)
 	if err != nil {
 		return "removal could not be observed (" + err.Error() + ")", false
 	}
-	if len(left) > 0 || len(failed) > 0 {
-		return fmt.Sprintf("%d operation-owned container(s) could not be removed: %s", len(left), strings.Join(failed, "; ")), false
+	if len(left) > 0 {
+		return fmt.Sprintf("%d candidate container(s) remain unresolved", len(left)), false
 	}
 	note = fmt.Sprintf("%d operation-owned container(s) removed and none observed remaining; data volumes kept.", len(ids))
-	a, _ := m.S.DB.QueryRow("SELECT state FROM app WHERE id=?", op.AppID)
-	prior := m.runtimeOf(op.AppID)
-	if prior == nil || op.Action == "install" || lifecycleActions[op.Action] || prior.OperationID == op.ID || a.Str("state") != "ready" {
-		return note, true
-	}
-	if m.newRuntimeTouchedData(op, prior) {
-		_, _, _ = m.S.DB.Exec("UPDATE app SET state='stopped', updated_at=? WHERE id=?", store.Now(), op.AppID)
-		return note + " The new version ran against the app's persistent data; the prior version was not restarted because compatibility is unknown. The app is stopped.", true
-	}
-	if err := m.startRuntime(ctx, prior, prior.OperationID); err != nil {
-		return note + " The prior runtime could not be restarted: " + err.Error(), true
-	}
-	return note + " The prior runtime was restored.", true
-}
-
-// newRuntimeTouchedData reports whether an operation's new runtime was
-// started (or may have been) with a writable volume shared with the prior.
-func (m *Manager) newRuntimeTouchedData(op *Op, prior *Runtime) bool {
-	rows, err := m.S.DB.Query("SELECT state FROM operation_step WHERE operation_id=? AND action='start_service'", op.ID)
-	if err != nil || len(rows) == 0 {
-		return err != nil
-	}
-	rt := m.opRuntime(op.ID, op.ApprovedRevision)
-	if rt == nil {
-		return true
-	}
-	for _, a := range rt.Volumes {
-		for _, b := range prior.Volumes {
-			if a.Name == b.Name && !a.ReadOnly {
-				return true
-			}
-		}
-	}
-	return false
+	return note, true
 }

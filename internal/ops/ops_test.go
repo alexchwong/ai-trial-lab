@@ -450,7 +450,7 @@ func TestFailedMandatoryCheckLeavesOperationFailed(t *testing.T) {
 	}
 }
 
-func TestDriftDetectedAtVerification(t *testing.T) {
+func TestMountDriftDetectedBeforeStart(t *testing.T) {
 	h := newHarness(t)
 	h.fe.Tamper = func(c *testutil.FakeContainer) {
 		if c.Labels[engine.LabelRole] == "app" {
@@ -463,6 +463,11 @@ func TestDriftDetectedAtVerification(t *testing.T) {
 	op = h.waitState(op.ID, Failed)
 	if !strings.Contains(op.Error.Reason, "unapproved mount") {
 		t.Fatalf("%+v", op.Error)
+	}
+	for _, c := range h.fe.Containers {
+		if c.Labels[engine.LabelRole] == "app" && h.fe.CallsWith("start", c.ID) != 0 {
+			t.Fatal("app with an unapproved mount started")
+		}
 	}
 }
 
@@ -743,6 +748,12 @@ func TestFailedUpdateWithSharedDataLeavesAppStopped(t *testing.T) {
 	a, _ := h.m.S.DB.QueryRow("SELECT state FROM app WHERE id=?", app)
 	if a.Str("state") != "stopped" || h.fe.Containers[prior.ContainerID] == nil || h.fe.Containers[prior.ContainerID].Running {
 		t.Fatalf("app %s; prior restarted despite unknown data compatibility", a.Str("state"))
+	}
+	starts := h.fe.CallsWith("start", prior.ContainerID)
+	restart := h.lifecycle(app, "start", "unsafe-prior-start")
+	if restart.State != Failed || !strings.Contains(restart.Error.Reason, "requires recovery review") ||
+		h.fe.CallsWith("start", prior.ContainerID) != starts {
+		t.Fatalf("prior runtime was not excluded after possible writes: %+v", restart)
 	}
 }
 
@@ -1222,5 +1233,24 @@ func TestInstallStopsOnUnavailableStepJournal(t *testing.T) {
 				t.Fatalf("journal does not preserve the original intent: %+v, %v", rows, err)
 			}
 		})
+	}
+}
+
+func TestUndeclaredImageVolumeRefusesApplicationCreate(t *testing.T) {
+	h := newHarness(t)
+	h.fe.ImageVolumes = map[string]map[string]any{
+		"ghcr.io/example/whoami@" + imgDigest: {"/undeclared": map[string]any{}},
+	}
+	op := h.create("image-volumes", nil)
+	op = h.waitState(op.ID, AwaitingApproval)
+	h.approve(op)
+	op = h.waitState(op.ID, Failed)
+	if op.Error == nil || !strings.Contains(op.Error.Reason, "unapproved mount at /undeclared") {
+		t.Fatalf("expected image volume refusal, got %+v", op)
+	}
+	for _, c := range h.fe.Containers {
+		if c.Labels[engine.LabelRole] == "app" {
+			t.Fatal("the unapproved mount reached container creation")
+		}
 	}
 }

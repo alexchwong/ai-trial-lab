@@ -72,6 +72,19 @@ Verification inspects the container (image ID, mounts, devices, networks, ports,
 collects every check (HTTP via an in-network helper call; CLI via exec; interactive by owner
 observation) and commits the manifest, runtime grants and report in one transaction.
 
+### App stop and replacement
+
+Managed app stop records the exact container ID and observes exit after sending one
+graceful signal. Uninstall records stop and removal separately and removes an observed
+stopped container without force. Replacement observes the prior writer exit before preparing
+the candidate. In-process admission checks for conflicting volume or bind users immediately
+before app create and start. Verified apps can share an exact folder under valid grants.
+If a replacement could write to prior data, the recorded exposure blocks starting the
+prior runtime. Failed updates preserve candidates for inspection.
+
+App creation checks image volume declarations. Startup then checks the actual mount sources
+and access against the approved runtime before executing it.
+
 ## Networks
 
 - `atl_app_<subject>`: internal, one per app and per OpenClaw instance.

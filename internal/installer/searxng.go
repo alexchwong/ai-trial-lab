@@ -222,12 +222,10 @@ func (s *SearchService) Ensure(ctx context.Context, image, op string) error {
 		return nil
 	}
 	if c != nil {
-		if c.Running {
-			if err := s.E.Stop(ctx, c.ID); err != nil {
-				return err
-			}
+		if _, err := s.E.StopAndObserve(ctx, c.ID); err != nil {
+			return err
 		}
-		if err := s.E.Remove(ctx, c.ID); err != nil {
+		if err := s.E.RemoveStopped(ctx, c.ID); err != nil {
 			return err
 		}
 	}

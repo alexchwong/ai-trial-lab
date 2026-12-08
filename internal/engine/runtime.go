@@ -492,12 +492,17 @@ func (e Engine) InspectVolume(ctx context.Context, name string) (VolumeInfo, err
 	return VolumeInfo{Name: raw.Name, CreatedAt: raw.CreatedAt, Labels: raw.Labels}, nil
 }
 
+func containerAbsent(err error) bool {
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "no such container") || strings.Contains(message, "no such object")
+}
+
 // ContainerState observes one container by ID. A missing container returns
 // ErrNotFound; any other failure leaves the state unresolved.
 func (e Engine) ContainerState(ctx context.Context, id string) (*Container, error) {
 	cs, err := e.Inspect(ctx, id)
 	if err != nil {
-		if notFound(err) {
+		if containerAbsent(err) {
 			return nil, fmt.Errorf("container %s: %w", id, ErrNotFound)
 		}
 		return nil, err
@@ -602,6 +607,7 @@ type Container struct {
 	ImageRef       string            `json:"image_ref"`
 	State          string            `json:"state"`
 	Running        bool              `json:"running"`
+	StopSignal     string            `json:"-"`
 	OOMKilled      bool              `json:"oom_killed"`
 	ExitCode       int               `json:"exit_code"`
 	Labels         map[string]string `json:"labels"`
@@ -648,9 +654,10 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 		Image  string   `json:"Image"`
 		Args   []string `json:"Args"`
 		Config struct {
-			Image  string            `json:"Image"`
-			Labels map[string]string `json:"Labels"`
-			Env    []string          `json:"Env"`
+			Image      string            `json:"Image"`
+			StopSignal string            `json:"StopSignal"`
+			Labels     map[string]string `json:"Labels"`
+			Env        []string          `json:"Env"`
 		} `json:"Config"`
 		State struct {
 			Status    string `json:"Status"`
@@ -697,7 +704,7 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 	var res []Container
 	for _, r := range raw {
 		c := Container{ID: r.ID, Name: strings.TrimPrefix(r.Name, "/"), ImageID: r.Image, ImageRef: r.Config.Image,
-			State: r.State.Status, Running: r.State.Running, ExitCode: r.State.ExitCode, OOMKilled: r.State.OOMKilled, Labels: r.Config.Labels,
+			State: r.State.Status, Running: r.State.Running, StopSignal: r.Config.StopSignal, ExitCode: r.State.ExitCode, OOMKilled: r.State.OOMKilled, Labels: r.Config.Labels,
 			Privileged: r.HostConfig.Privileged, CapAdd: r.HostConfig.CapAdd, CapDrop: r.HostConfig.CapDrop,
 			SecurityOpt: r.HostConfig.SecurityOpt, ReadonlyRootfs: r.HostConfig.ReadonlyRootfs,
 			NetworkMode: r.HostConfig.NetworkMode, PidMode: r.HostConfig.PidMode, IpcMode: r.HostConfig.IpcMode,
@@ -774,11 +781,34 @@ func Verify(c Container, x Expect) []string {
 	if x.ImageID != "" && c.ImageID != x.ImageID {
 		bad = append(bad, fmt.Sprintf("image %s, approved %s", c.ImageID, x.ImageID))
 	}
+	bad = append(bad, VerifyMounts(c, x.Binds, x.Volumes)...)
+	if !sameSet(c.Devices, x.Devices) {
+		bad = append(bad, fmt.Sprintf("devices %v, approved %v", c.Devices, x.Devices))
+	}
+	if x.Networks != nil && !sameSet(c.Networks, x.Networks) {
+		bad = append(bad, fmt.Sprintf("networks %v, approved %v", c.Networks, x.Networks))
+	}
+	for _, p := range c.Ports {
+		if !strings.HasPrefix(p, "127.0.0.1:") {
+			bad = append(bad, "port published beyond loopback: "+p)
+		}
+	}
+	if !sameSet(c.Ports, x.Ports) {
+		bad = append(bad, fmt.Sprintf("ports %v, approved %v", c.Ports, x.Ports))
+	}
+	sort.Strings(bad)
+	return bad
+}
+
+// VerifyMounts checks declared persistent mounts against a container before
+// running its workload. Runtime tmpfs is covered by its create specification.
+func VerifyMounts(c Container, binds []Bind, volumes []VolumeMount) []string {
+	var bad []string
 	want := map[string]Mount{}
-	for _, b := range x.Binds {
+	for _, b := range binds {
 		want[b.Target] = Mount{Type: "bind", Source: b.Source, Destination: b.Target, RW: !b.ReadOnly}
 	}
-	for _, v := range x.Volumes {
+	for _, v := range volumes {
 		want[v.Target] = Mount{Type: "volume", Name: v.Name, Destination: v.Target, RW: !v.ReadOnly}
 	}
 	for _, m := range c.Mounts {
@@ -801,22 +831,27 @@ func Verify(c Container, x Expect) []string {
 	for t := range want {
 		bad = append(bad, "approved mount missing at "+t)
 	}
-	if !sameSet(c.Devices, x.Devices) {
-		bad = append(bad, fmt.Sprintf("devices %v, approved %v", c.Devices, x.Devices))
-	}
-	if x.Networks != nil && !sameSet(c.Networks, x.Networks) {
-		bad = append(bad, fmt.Sprintf("networks %v, approved %v", c.Networks, x.Networks))
-	}
-	for _, p := range c.Ports {
-		if !strings.HasPrefix(p, "127.0.0.1:") {
-			bad = append(bad, "port published beyond loopback: "+p)
-		}
-	}
-	if !sameSet(c.Ports, x.Ports) {
-		bad = append(bad, fmt.Sprintf("ports %v, approved %v", c.Ports, x.Ports))
-	}
 	sort.Strings(bad)
 	return bad
+}
+
+// ImageVolumes describes mount paths the engine would create automatically
+// unless supplied explicitly in the create request.
+func (e Engine) ImageVolumes(ctx context.Context, ref string) ([]string, error) {
+	out, _, err := e.R.Run(ctx, nil, "image", "inspect", "--format", "{{json .Config.Volumes}}", ref)
+	if err != nil {
+		return nil, err
+	}
+	var paths map[string]json.RawMessage
+	if err := json.Unmarshal(out, &paths); err != nil {
+		return nil, err
+	}
+	volumes := make([]string, 0, len(paths))
+	for path := range paths {
+		volumes = append(volumes, path)
+	}
+	sort.Strings(volumes)
+	return volumes, nil
 }
 
 func hasFold(l []string, s string) bool {
@@ -895,14 +930,17 @@ func (e Engine) RunOfflineOnce(ctx context.Context, s *Spec, envFile string) (ou
 		return nil, -1, err
 	}
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cleanup, cancel := context.WithTimeout(context.Background(), StopObservationWindow+5*time.Second)
 		defer cancel()
-		state, cleanupErr := e.ContainerState(cleanup, id)
-		if cleanupErr == nil && state.Running {
-			cleanupErr = e.Stop(cleanup, id)
+		state, cleanupErr := e.exactContainer(cleanup, id)
+		if cleanupErr == nil && (state.Name != s.Name || state.ImageRef != s.Image || state.Labels[LabelOperation] != s.Labels[LabelOperation]) {
+			cleanupErr = errors.New("offline worker identity changed")
 		}
 		if cleanupErr == nil {
-			_, _, cleanupErr = e.R.Run(cleanup, nil, "rm", id)
+			_, cleanupErr = e.StopAndObserve(cleanup, id)
+		}
+		if cleanupErr == nil {
+			cleanupErr = e.RemoveStopped(cleanup, id)
 		}
 		if cleanupErr != nil {
 			err = errors.Join(err, errors.New("could not clean up the OpenClaw setup container"))

@@ -132,3 +132,18 @@ remain open.
 | A29 | Not run | Exact-target containment work remains open. |
 | A30 | Blocked | The shared safe-test binding is pending. The destructive suites were left idle. |
 | A31 | Not run | Supervisor tests exercise a fresh schema-2 root and refusal of an existing schema-3 root before engine use. Package admission with an isolated engine and snapshot/engine-bound rollout approval remain open. |
+
+### Stop and writer safety checkpoint
+
+Based on `f347ab7e74d90d453822257aa7a31d0e0f0dd92f`. The packages remain
+`safety_test_only` and the production supervisor remains on schema 2.
+
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A06 | Not run | Engine runner exercises configured and default signals, unsafe fallback, exact ID, observed exit and an unresponsive or unobservable runtime. Real delayed-flush and signal timing remain open. |
+| A07 | Not run | App orchestration checks prior writer exit before candidate creation, refuses foreign overlapping writers, and permits an explicitly shared folder for different verified apps. Unit tests cover absolute/canonical path overlap and revoked sharing. Real concurrency and worker/profile paths remain open. |
+| A08 | Not run | The explicit owner Force stop preview and confirmation remain open. |
+| A10 | Not run | Go tests refuse an undeclared image volume before app container creation and a mismatched observed mount before start. Live Docker cases remain open. |
+| A12 | Not run | App tests confirm prior data exposure blocks restart after a failed update. Exact-version recovery actions and actual writes to native volumes and binds remain open. |
+| A28 | Not run | Offline runner verifies that an isolation probe preserves a foreign container with the old fixed name. Full containment call-site migration, native platform matrix and independent audit remain open. |
+| A30 | Blocked | The shared disposable-engine admission is pending. No real-engine mutation was attempted for this checkpoint. |
