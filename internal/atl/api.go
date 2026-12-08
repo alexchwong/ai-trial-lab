@@ -385,7 +385,9 @@ func (l *Lab) routes(mux *http.ServeMux) {
 			})
 	})
 	h("POST "+p+"/apps/{id}/display/close", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		l.CloseDisplays(r.PathValue("id"))
+		if err := l.CloseDisplays(r.PathValue("id")); err != nil {
+			return nil, &apiError{Code: "stop_outcome_unknown", Reason: "Display access was revoked. The browser stop remains unconfirmed and its profile was preserved.", HTTP: 409, Retryable: true}
+		}
 		return map[string]any{"closed": true}, nil
 	})
 	h("POST "+p+"/session/end", func(w http.ResponseWriter, r *http.Request) (any, error) {

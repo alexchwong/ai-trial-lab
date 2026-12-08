@@ -89,9 +89,10 @@ type display struct {
 }
 
 type displays struct {
-	open sync.Mutex
-	mu   sync.Mutex
-	byID map[string]*display
+	open    sync.Mutex
+	mu      sync.Mutex
+	byID    map[string]*display
+	pending map[string]*display
 }
 
 // DisplayPlan discloses the browser image before any download.
@@ -304,11 +305,19 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 	if err := l.closeDisplays(ctx, func(d *display) bool { return d.AppID == appID }); err != nil {
 		return nil, &apiError{Code: "display_unavailable", Reason: "the previous display could not be stopped", HTTP: 502}
 	}
-	name := sandbox.ContainerName(appID, "display")
-	if prev, err := l.Eng.ContainerState(ctx, name); err == nil {
-		if !ownsDisplay(prev, appID) || l.Eng.Remove(ctx, prev.ID) != nil {
-			return nil, &apiError{Code: "display_unavailable", Reason: "the previous display could not be safely removed", HTTP: 502}
+	mu.Lock()
+	pending := l.disp.pending[appID]
+	mu.Unlock()
+	if pending != nil {
+		// A previous stop already had its signal. Opening again can
+		// observe its exit, but cannot resend the signal or replace it.
+		if err := l.cleanupDisplay(ctx, pending, false); err != nil {
+			return nil, &apiError{Code: "display_unavailable", Reason: "the previous display stop is unresolved; its profile was preserved", HTTP: 409}
 		}
+	}
+	name := sandbox.ContainerName(appID, "display")
+	if _, err := l.Eng.ContainerState(ctx, name); err == nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: "a previous display has no verified session identity; its profile was preserved", HTTP: 409}
 	} else if !errors.Is(err, engine.ErrNotFound) {
 		return nil, &apiError{Code: "display_unavailable", Reason: "the previous display could not be inspected", HTTP: 502}
 	}
@@ -319,16 +328,21 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 	if err != nil {
 		return nil, &apiError{Code: "display_unavailable", Reason: "the browser profile could not be verified and recorded", HTTP: 409}
 	}
+	users, _, err := l.Eng.R.Run(ctx, nil, "ps", "-aq", "--no-trunc", "--filter", "volume="+vol)
+	if err != nil || strings.TrimSpace(string(users)) != "" {
+		return nil, &apiError{Code: "display_unavailable", Reason: "the browser profile may still be in use", HTTP: 409}
+	}
 	spec := lk.containerSpec(appID, img, vol, origin)
 	id, err := l.Eng.Create(ctx, spec, l.Paths.Run+"/display-"+appID+".env")
 	if err != nil {
 		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not be created", HTTP: 502}
 	}
-	if err := l.Eng.Start(ctx, id); err != nil {
-		_ = l.Eng.Remove(context.Background(), id)
-		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not start", HTTP: 502}
-	}
 	boundary := engine.Expect{ImageID: imageID, Networks: []string{spec.Network}, Volumes: spec.Volumes}
+	d := &display{ID: randomHex(12), AppID: appID, Session: sessionID, Container: id, boundary: boundary,
+		conns: map[*wsConn]context.CancelFunc{}}
+	if err := l.Eng.Start(ctx, id); err != nil {
+		return nil, &apiError{Code: "display_unavailable", Reason: l.discardDisplay(d, "the display browser could not start"), HTTP: 502}
+	}
 	reason := "the display browser's VNC backend did not become ready (launch verification failed)"
 	var probeOutput []byte
 	var probeCode int
@@ -359,16 +373,13 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 			onReadinessFailure(id, probeOutput, probeCode, probeErr)
 		}
 		l.S.Audit("supervisor", "app.display_start_failed", appID, map[string]any{"reason": reason, "probe_exit": probeCode})
-		_ = l.Eng.Remove(context.Background(), id)
-		return nil, &apiError{Code: "display_unavailable", Reason: reason, HTTP: 502}
+		return nil, &apiError{Code: "display_unavailable", Reason: l.discardDisplay(d, reason), HTTP: 502}
 	}
-	d := &display{ID: randomHex(12), AppID: appID, Session: sessionID, Container: id, boundary: boundary, ticket: randomHex(24), ticketExp: time.Now().Add(2 * time.Minute),
-		conns: map[*wsConn]context.CancelFunc{}}
+	d.ticket, d.ticketExp = randomHex(24), time.Now().Add(2*time.Minute)
 	mu.Lock()
 	if !l.sessionValid(sessionID) {
 		mu.Unlock()
-		_ = l.Eng.Remove(context.Background(), id)
-		return nil, &apiError{Code: "display_refused", Reason: "the owner session ended during display startup", HTTP: 403}
+		return nil, &apiError{Code: "display_refused", Reason: l.discardDisplay(d, "the owner session ended during display startup"), HTTP: 403}
 	}
 	out := displayResponse(d)
 	l.disp.byID[d.ID] = d
@@ -446,7 +457,7 @@ func (l *Lab) displayRunning(ctx context.Context, d *display) bool {
 }
 
 func (l *Lab) dmu() *sync.Mutex {
-	l.dispInit.Do(func() { l.disp = &displays{byID: map[string]*display{}} })
+	l.dispInit.Do(func() { l.disp = &displays{byID: map[string]*display{}, pending: map[string]*display{}} })
 	return &l.disp.mu
 }
 
@@ -560,8 +571,19 @@ func (l *Lab) serveDisplay(w http.ResponseWriter, r *http.Request) {
 }
 
 // CloseDisplays closes every display stream of an app and stops its browser.
-func (l *Lab) CloseDisplays(appID string) {
-	l.closeWhere(func(d *display) bool { return d.AppID == appID })
+func (l *Lab) CloseDisplays(appID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), engine.StopObservationWindow+5*time.Second)
+	defer cancel()
+	if err := l.closeDisplays(ctx, func(d *display) bool { return d.AppID == appID }); err != nil {
+		return err
+	}
+	l.dmu().Lock()
+	pending := l.disp.pending[appID]
+	l.dmu().Unlock()
+	if pending != nil {
+		return l.cleanupDisplay(ctx, pending, false)
+	}
+	return nil
 }
 
 // closeSessionDisplays closes displays bound to an owner session.
@@ -581,6 +603,7 @@ func (l *Lab) closeDisplays(ctx context.Context, match func(*display) bool) erro
 	for id, d := range l.disp.byID {
 		if match(d) {
 			gone = append(gone, d)
+			l.disp.pending[d.AppID] = d
 			delete(l.disp.byID, id)
 		}
 	}
@@ -594,15 +617,51 @@ func (l *Lab) closeDisplays(ctx context.Context, match func(*display) bool) erro
 		}
 		l.dmu().Unlock()
 		action := "app.display_closed"
-		if err := l.Eng.Remove(ctx, d.Container); err != nil {
-			if _, inspectErr := l.Eng.ContainerState(ctx, d.Container); !errors.Is(inspectErr, engine.ErrNotFound) {
-				action = "app.display_cleanup_unknown"
-				cleanupErr = err
-			}
+		if err := l.cleanupDisplay(ctx, d, true); err != nil {
+			action = "app.display_cleanup_unknown"
+			cleanupErr = errors.Join(cleanupErr, err)
 		}
 		l.S.Audit("supervisor", action, d.AppID, map[string]any{"instance": d.ID})
 	}
 	return cleanupErr
+}
+
+func (l *Lab) discardDisplay(d *display, reason string) string {
+	l.dmu().Lock()
+	l.disp.pending[d.AppID] = d
+	l.dmu().Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), engine.StopObservationWindow+5*time.Second)
+	defer cancel()
+	if err := l.cleanupDisplay(ctx, d, true); err != nil {
+		return reason + "; the previous display stop is unresolved and its profile was preserved"
+	}
+	return reason
+}
+
+func (l *Lab) cleanupDisplay(ctx context.Context, d *display, signal bool) error {
+	c, err := l.Eng.ContainerState(ctx, d.Container)
+	if !errors.Is(err, engine.ErrNotFound) {
+		if err != nil {
+			return err
+		}
+		if !ownsDisplay(c, d.AppID) || c.ID != d.Container || c.ImageID != d.boundary.ImageID {
+			return errors.New("display ownership could not be verified")
+		}
+		if signal {
+			if _, err := l.Eng.StopAndObserve(ctx, d.Container); err != nil {
+				return err
+			}
+		}
+		if err := l.Eng.RemoveStopped(ctx, d.Container); err != nil {
+			return err
+		}
+	}
+	l.dmu().Lock()
+	if l.disp.pending[d.AppID] == d {
+		delete(l.disp.pending, d.AppID)
+	}
+	l.dmu().Unlock()
+	return nil
 }
 
 // sweepDisplays closes displays whose owner session ended or whose app is

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import socket
 import tempfile
@@ -23,7 +24,7 @@ class DisposableEngineTest(unittest.TestCase):
         self.patch = patch("atl_test_engine.tempfile.gettempdir", return_value=str(self.base))
         self.addCleanup(self.patch.stop)
         self.patch.start()
-        self.engine = {"ID": "engine-1", "containers": [], "volumes": []}
+        self.engine = {"ID": "engine-1", "containers": [], "volumes": [], "networks": []}
         docker = patch("atl_test_engine.docker", side_effect=self.docker)
         self.mock = docker.start()
         self.addCleanup(docker.stop)
@@ -34,7 +35,9 @@ class DisposableEngineTest(unittest.TestCase):
             return self.engine["ID"]
         if command == "ps":
             return "\n".join(self.engine["containers"])
-        if command in ("network", "image"):
+        if command == "network":
+            return "\n".join(json.dumps(row) for row in self.engine["networks"])
+        if command == "image":
             return ""
         if command == "volume" and args[0] == "ls":
             return "\n".join(self.engine["volumes"])
@@ -75,6 +78,16 @@ class DisposableEngineTest(unittest.TestCase):
         second.mkdir(mode=0o700)
         with self.assertRaisesRegex(Refused, "already been bound"):
             preflight({**self.env, "ATL_TEST_ROOT": str(second)})
+
+    def test_resume_compares_exact_network_identity_not_formatter_order(self):
+        row = {"ID": "first", "Name": "bridge", "Driver": "bridge", "Scope": "local", "Labels": "a=b,c=d"}
+        self.engine["networks"] = [row]
+        preflight(self.env)
+        row["Labels"] = "c=d,a=b"
+        self.assertEqual(preflight(self.env, "resume"), self.root)
+        row["ID"] = "replacement"
+        with self.assertRaisesRegex(Refused, "networks"):
+            preflight(self.env, "resume")
 
     def test_existing_metadata_root_refused_before_engine_inspection(self):
         (self.root / "atl.db").write_bytes(b"fixture")

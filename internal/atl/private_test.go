@@ -228,3 +228,53 @@ func TestGatewayCallerIsObservedRuntime(t *testing.T) {
 		t.Fatalf("revoked capability: %d", r.Status)
 	}
 }
+
+func TestPrivateDisplayPreservesUnconfirmedProfileWriter(t *testing.T) {
+	c := newClient(t)
+	app, fe := privateWebApp(t, c)
+	browserRef := testBrowserRef(t, c.l)
+	fe.Images[browserRef] = "sha256:browser"
+	if err := c.l.S.SetSetting("display.image", browserRef, -1); err != nil {
+		t.Fatal(err)
+	}
+	c.l.Ops.BrowserImage = browserRef
+	fe.Exec = func(_ *testutil.FakeContainer, _ []string, _ []byte) (string, int) { return "", 0 }
+	launch := "/api/v1/apps/" + app + "/launch"
+	closeDisplay := "/api/v1/apps/" + app + "/display/close"
+	var result map[string]any
+	if code := c.do("POST", launch, struct{}{}, nil, &result); code != 200 {
+		t.Fatalf("initial launch returned %d: %v", code, result)
+	}
+	var browser *testutil.FakeContainer
+	for _, x := range fe.Containers {
+		if x.Labels[engine.LabelRole] == "display" {
+			browser = x
+		}
+	}
+	if browser == nil {
+		t.Fatal("missing display browser")
+	}
+	fe.Fail = func(args []string) error {
+		if args[0] == "kill" && args[len(args)-1] == browser.ID {
+			return fmt.Errorf("signal outcome unavailable")
+		}
+		return nil
+	}
+	if code := c.do("POST", closeDisplay, struct{}{}, nil, &result); code != 409 || result["code"] != "stop_outcome_unknown" {
+		t.Fatalf("unexpected close response: %d %v", code, result)
+	}
+	if fe.Containers[browser.ID] == nil || len(c.l.DisplayInstances()) != 0 {
+		t.Fatal("unconfirmed browser was removed or its session remained available")
+	}
+	sent := fe.CallsWith("kill")
+	if code := c.do("POST", launch, struct{}{}, nil, &result); code != 409 || fe.CallsWith("kill") != sent {
+		t.Fatalf("reopen launched or signalled a competing writer: %d %v", code, result)
+	}
+	browser.Running, browser.Exited = false, true
+	if code := c.do("POST", launch, struct{}{}, nil, &result); code != 200 {
+		t.Fatalf("reopen after observed exit returned %d: %v", code, result)
+	}
+	if fe.CallsWith("kill") != sent || fe.Containers[browser.ID] != nil {
+		t.Fatal("reopening repeated the stop signal or kept the observed stopped browser")
+	}
+}

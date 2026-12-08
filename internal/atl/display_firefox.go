@@ -5,9 +5,40 @@ package atl
 // Keep the command constant and pass the launch URL separately.
 const seleniumBrowserCommand = `
 set -eu
+firefox_pid=
+xvfb_pid=
+vnc_pid=
+stop_child() {
+    for running in $(jobs -pr); do
+        if [ "$running" = "$1" ]; then
+            kill -TERM "$running" || true
+            return 0
+        fi
+    done
+}
+cleanup() {
+    set +e
+    trap - EXIT
+    trap '' TERM INT HUP
+    if [ -n "$firefox_pid" ]; then
+        stop_child "$firefox_pid"
+        wait "$firefox_pid" || true
+    fi
+    for child in "$vnc_pid" "$xvfb_pid"; do
+        if [ -n "$child" ]; then
+            stop_child "$child"
+            wait "$child" || true
+        fi
+    done
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 export DISPLAY=:99 XDG_RUNTIME_DIR=/tmp/atl-runtime
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 Xvfb "$DISPLAY" -screen 0 1024x768x24 -nolisten tcp &
+xvfb_pid=$!
 for i in $(seq 1 30); do
     if xdpyinfo >/dev/null 2>&1; then
         break
@@ -25,9 +56,12 @@ user_pref("network.protocol-handler.external.nntp", false);
 user_pref("network.protocol-handler.external.snews", false);
 PREFS
 firefox --no-remote --profile "$HOME/atl-profile" "$ATL_BROWSER_URL" &
-echo "$!" > /tmp/atl-firefox.pid
+firefox_pid=$!
+echo "$firefox_pid" > /tmp/atl-firefox.pid
 x11vnc -display "$DISPLAY" -rfbport 5900 -rfbportv6 0 -listen 127.0.0.1 -noipv6 -forever -nopw -nosel -noremote &
-# Exiting the launch shell stops the container and its relay on any child exit.
+vnc_pid=$!
+# A child exit or TERM triggers cleanup. Firefox sees TERM first and the
+# X server stays alive until the Firefox process has finished.
 wait -n
 `
 

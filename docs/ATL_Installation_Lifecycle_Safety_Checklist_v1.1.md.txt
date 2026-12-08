@@ -1,108 +1,176 @@
-# AI Trial Lab
+# ATL — Installation Lifecycle Safety v1.1 · unified acceptance and review disposition
 
-AI Trial Lab (ATL) lets you try AI applications on your own computer without a terminal. Name an app or paste its official URL; ATL's installer (an OpenClaw instance) researches it from public sources and proposes a plan. You see exactly what it will download, which folders, network destinations and devices it may use, how models are billed and how it will be tested, and nothing happens until you approve that exact plan. You can then use the app, share selected files with it, uninstall it while keeping its data, reinstall exactly that version later, or delete it completely.
+**8 December 2026 · Companion to the two v1.1 specifications; all checks NOT RUN in this revision.** Repository `alexchwong/ai-trial-lab`, devel baseline `ffeb9213d7ce2c8227f57f157ed5e8478c06b816` verified via GitHub. Part A first, then audit/fix, Part B on resulting verified devel SHA. Both share this checklist; A+B rows must be run per applicable platform/path, not counted twice as a generic pass. No repository changes. This is the sole combined acceptance tracker, not a third implementation assignment.
 
-Version 0.1.0 is a clean redo of the 1.x lab. It keeps its state in a new location and leaves any 1.x state untouched.
+## 🟩 Original eight safety fixes — all retained
 
-## Installation lifecycle safety development builds
+| # | Outcome | Primary owner | Required evidence IDs |
+|---|---|---|---|
+| 1 | Stop stateful writers safely before removal/replacement | A | A06–A08,A12–A15,A28 |
+| 2 | Failed first installs visible and cleanable | A | A03–A05,A09–A10,A25 |
+| 3 | Ownership, references, legacy cache, bounded removal | A | A01–A05,A11,A25–A27,A30–A31 |
+| 4 | Atomic complete Windows activation/bootstrap | B | A18–A22,A24,A26–A28,A31 |
+| 5 | Stop all/Quit, optional services, reconnect | A, B Windows path | A13–A17,A22,A28 |
+| 6 | Old versus desired identities, named volumes/binds, safe rollback | A, B generation identity | A03,A07,A12–A14,A19–A20,A27 |
+| 7 | Bounded logs and recorded abandoned temporary recovery | A, B launcher/stages | A23–A24,A26 |
+| 8 | Durable intent, reconciliation, interruption/data-persistence evidence | A, B pre-DB journal | A01–A05,A12–A14,A19–A22,A25–A31 |
 
-Packages marked `safety_test_only` in `MANIFEST.json` are for development and qualification work
-in an isolated test environment. See the [unified acceptance checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
+## 🟨 Six decisions and review disposition
 
-## Install and launch
+Basis: exact original v1.0 spec, attached `ATL_Installation_Lifecycle_Safety_Spec_v1.0_review.md`, owner-approved six recommendations in the revision instruction, ADP v1.2.1 §§6–9, and targeted GitHub source reads. Direct confirmation is strongest for the inspected paths; review findings about proposed behaviour are verified against the original spec. Targeted source reads also confirmed the helper tags, Firefox wrapper, integration fixed names, SQLite NORMAL and sandbox/private force-removal call sites. This is not an exhaustive new full-tree audit; indirect/other call sites must be enumerated at implementation.
 
-Prerequisites:
+| ID | Disposition and smallest sufficient revision | Evidence / location |
+|---|---|---|
+| B1 / decision 1 | Modify: exact token/root/UUID with engine ID corroboration, three confirmed reconnect outcomes; identity sidecar for v2 restore; root alone cannot adopt; missing data stays missing. | v1.0 §4.1/4.4; `ensureDistro`, store schema refusal; A §4.1, A02. |
+| B2 / decision 2 | Reject Git-authority objection: standing owner ADP IMPLEMENT SPEC policy explicitly allows devel commit/push; retain repo author rules. Modify rollout: isolated CI packages/source allowed, ordinary migration refused until relevant qualified part/owner rollout; snapshot and old-binary consequences explicit. | AGENTS.md, DEVEL.md (owner authorises Git), project instruction, store.go; common contract, A31. |
+| B3 | Accept: mandatory disposable-engine preflight at all destructive test entry points, real production marker name; refuse live/default ambiguous engine and foreign sentinel. | scripts/check.sh and review integration tests; A30 below. |
+| M1 | Accept: inspect Config.StopSignal; fallback safe TERM, preserve --init. | engine/runtime.go; A §5.1/A06. |
+| M2 | Accept: reuse operation_step, lifecycle_effect and existing creation claims; migrate bootstrap.attempt, no duplicate journal truth. | store.go, execute.go, reconcile.go, runtime.go, infrastructure.go; A §4.2–4.3. |
+| M3 / decision 3 | Modify: separate explicit legacy-cache references preview, all container consumers/aliases checked; possible irretrievable local image loss acknowledged, no blanket deletion. | `atl.go` helper digest tags, inventory.go historical references, v1.0 §7; A §7.1/A26. |
+| M4 / decision 4 | Modify: deterministic Roll back safely before possible writes, retry same exact approved version if reconciled; reject warning-only unsafe downgrade. | execute.go rollback, v1.0 §6.3; A §6.3/A12. |
+| M5 | Accept: interrupted non-destructive Quit auto-closes after observation; uncertain effects still exclude targets. | v1.0 §4.3/8; A §8.4/A17. |
+| M6 / decision 5 | Accept: SIGTERM drains ATL session work, leaves ordinary apps unless prior explicit Stop all; externally stopped unknown consistency. | review OS termination analysis; A §8.3–8.4/A17. |
+| M7 | Accept: full 30 seconds per signalled target, dependency-depth bound, separate wait. | v1.0 §8.2; A §8.2/A15. |
+| M8 | Modify: exact same-app writer exclusion; explicitly shared granted resources allowed across different ATL apps; foreign overlap blocks. | v1.0 §5.3; A §5.3/A07. |
+| M9 | Accept: stop interrupted-operation runtime under maintenance gate, journal in recovery_json without consuming operation. | store.go one_active_mutation; A §8.2/A15. |
+| M10 | Accept: unchanged current relaunch allowed, only generation switch blocked; readiness receipt later. | v1.0 §9.3; B §9.3/A20. |
+| M11 | Accept: every real call-site disposition, especially IsolationProbe, private cleanup and auxiliary removal; no rm --force outside named containment. | engine/runtime.go, execute.go, removal.go, infrastructure.go directly checked; sandbox/private/installer/lifecycle call sites also checked; full census required in implementation; A §13/A28. |
+| M12 | Accept: explicit Start a new lab here after retirement/claim absence. | v1.0 §7.3; A §7.3/A25. |
+| M13 / decision 6 | Accept: two sequential specs, prune on next exclusive activation, defer 256 MiB headroom and privacy redesign. Keep all eight. | v1.0 §§9,10.4,12; B §9, A §5.1, this checklist. |
+| O1 | Defer extra personal OpenClaw selector; retain exact preview naming personal/private data and explicit permanent-delete consent. | A §7.3. |
+| O2 | Accept cheap safety correction: cancelled CLI not proof daemon stopped; keep unresolved target admission exclusion. | A §4.3/A04–A05. |
+| O3 | Accept: claim timestamp diagnostic only; strict app-data generation checks remain. | A §4.1/A02. |
+| O4 | Accept: no execution from mutable source; preflight only hashed staging copy, trusted lock resolution. | B §9.2/A19. |
+| O5 | Accept: macOS unchanged/advisory; required native Linux jobs preserved. | A §9/B §1. |
+| O6 | Accept: report dirty source flag; dev package not refused solely for dirty source. | A §9/B §9.1/A18. |
 
-- **Linux:** Docker Engine 25.0.5 or later.
-- **Windows 11:** hardware virtualisation; the launcher prepares WSL and an engine as in 1.x.
-- **macOS:** Docker Desktop or another local Docker context.
+No remaining material owner choices are intentionally left to the implementer. Precise helper/table placement and existing test fixture choice are minor engineering decisions; do not widen deletion/authority or relax safety to make tests green. The approval of exact revised specs is still required by ADP.
 
-1. Download the archive for your computer and extract it into a folder you will keep.
-2. Double-click **Start AI Lab**. Your browser opens the lab at `lab.localhost`. Opening it again reconnects to the running lab. On Linux, trust the launcher first if your file manager asks (GNOME Files: **Allow Launching**); `./ailab install-desktop-entry` also adds it to the applications menu.
-3. On first launch ATL shows engine readiness. **Review required download** shows the OpenClaw download (size, image, digest) and where state is kept; nothing is downloaded until you approve it, which starts the OpenClaw **installer**. A separate **personal** OpenClaw assistant is optional; create it later from My apps if you want one.
-4. **Connect AI** (or **Settings → Connect an AI provider**) guides you through choosing a provider and its exact model identifier, signing in or storing a capped key, allowing the installation assistant, a consented test message and turning it on. Paid and experimental providers are turned on separately.
-Long actions show a status row (activity · current stage · elapsed) where they start, and **Activity** in the header lists running work, what needs you and recent outcomes on every page. Counts and sizes are shown only where ATL observes them; nothing is cancelled by navigating away.
+## 🟥 Mandatory safe-test preflight (B3)
 
-5. In **Discover**, describe what you want the app to do and one everyday test (what to try, what should happen); the installation assistant turns it into an automatic check. Configure, Repair and Update reuse the app's saved settings.
+Before any engine mutation, all destructive integration entrypoints (including direct go test and packaged real-engine scripts, not just scripts/check.sh) must call a shared test preflight. Require explicit disposable engine endpoint/context and expected `docker info .ID`, unique test-run ID, verified dedicated test root, and explicit test-engine opt-in from the harness. Refuse implicit default engine, missing/ambiguous identity, live owner metadata root, a claim or pre-existing ATL objects not created by this test run, or inspection failure. Use a separately provisioned disposable daemon/VM/runner, not merely a different metadata folder on the owner's Docker engine; never run tests against the working lab. CI may establish the explicit binding on its isolated runner. Do not trust an environment string alone: check engine identity, enumerate existing containers (including stopped), networks, volumes and ATL references; record allowed test-run IDs. No global prune even in test. Race tests exercise the production `atl_lab_owner` name and two distinct test roots on the disposable engine. Per-test cleanup uses exact observed identities, preserve foreign sentinel and refuse surprises. Repeated subtests may reuse only recorded objects from the same authorised test run. Preflight happens before package starts that could create claims or migrate metadata. Fault injection is test-only and not shipped as runtime bypass. Missing isolated engine means BLOCKED/not run, not permission to proceed on default engine.
 
-The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.txt).
+## 🟩 Acceptance matrix (single canonical set)
 
-On native Linux, start ATL from a completed extraction. The launcher checks the
-package contents and matches the manifest digest before reconnecting to a running
-supervisor. Run `ailab preflight` to inspect the package identity and resolved paths.
 
-## Quit and reopen
+Every row is initially NOT RUN (spec revision only). Every row requires a recorded outcome: pass, fail, blocked or not run; identify exact SHA, package manifest, engine/image identities, platform and evidence. Tests must exercise behaviour, not grep source/doc strings. Deterministic injected failures test orchestration; real Docker and real packaged apps establish engine/integration claims.
 
-Choose **Quit AI Trial Lab** in the header. ATL closes its management sessions and keeps your settings and files. Apps may continue to run. To stop one first, choose **Stop** in My apps. If ATL is working, open Activity and wait or use the task's existing cancel control.
+| ID | Owner | Exact exercise and owning test path | Observable acceptance |
+|---|---|---|---|
+| A01 | A | `internal/store` migration tests: valid v2, failed snapshot, corrupt DB, newer schema, engine unavailable | Transactional v3 or preserved original; no silent empty store; newer/corrupt state refused; no Docker dependency in SQL migration. |
+| A02 | A | `integration/ownership_safety_test.go`: two roots race for claim, copied root, marker token swap, missing DB, foreign sentinels; each Reconnect outcome, engine reset, missing marker/prune, matching v2 snapshot/sidecar restore, root-only proof refusal, foreign/partial reset refusal, retired Start new lab, wrong engine | One lab admitted; loser causes no further effects; no foreign adoption/deletion. Exact token/root recovery or explicit missing-data fresh setup; old snapshot reuses identity; unknown proof refuses; retired lab creates new identity only after claim absent. Verify actual Docker IDs/generations. |
+| A03 | A | Ownership tests for current app and ordinary/private/personal legacy infrastructure, plus label-only/unattached-volume cases | Proven chains migrate once; insufficient evidence remains preserved and visibly unresolved. Historic image identity works after new build pins. |
+| A04 | A | `internal/ops` plus real engine fault harness: pause after create and before observed-ID commit, terminate supervisor, relaunch | Exact persisted claim recovered; unrelated replacement preserved; no duplicate create/start. |
+| A05 | A | Store/ops/transfer fault injection before intent and after effect; disposable filesystem exhaustion where feasible | Before intent: zero external effects. After effect: no next effect/success; prior journal supports truthful reconciliation. FULL pragma read back. |
+| A06 | A | `integration/lifecycle_safety_test.go`: real delayed-flush writer, TERM-ignoring writer, non-TERM image STOPSIGNAL and invalid KILL/STOP fallback | Flush/exit is observed before normal removal. Timeout never sends KILL, including after ATL's client has stopped waiting. |
+| A07 | A | Concurrent replacement, cancellation, app Stop and cleanup against shared named volume and overlapping writable binds | No candidate create/write/start until prior writer stopped; stop failure blocks; approved different-app shared grant remains usable; foreign consumers preserved; distinct uncertain bind overlap refuses. |
+| A08 | A | Force preview via authenticated API, stale/replayed confirmation and same-name replacement | Only exact selected surviving IDs may be forced; no deletion/update auto-continuation; consistency warning recorded. |
+| A09 | A | Fail/cancel/interrupt first install after pull, network, volume and create, then keep-data cleanup and discard | Pending app remains honest; every recorded effect is reachable from cleanup; keep/discard differ only by approved data targets; no false managed/Reinstall status. |
+| A10 | A | Image with undeclared VOLUME plus mismatched post-create mount | Refused before start, with actionable corrected-plan/cleanup state; no broad anonymous-volume sweep. |
+| A11 | A | Two apps share an owned image; foreign stopped container shares another; then uninstall A and B; test borrowed image | Active/shared/borrowed cases preserved. Fully retired historical references no longer pin owned cache. No force/global prune. |
+| A12 | A | Failed update after actual write to named volume, then to overlapping bind; crash before write receipt; candidate stop fails | Old version never auto-restarts after possible write; original files retained; missing evidence is conservative. Explicit pre-exposure Roll back safely works without AI after Force; same-candidate retry only after reconciliation; unsafe downgrade endpoint absent. |
+| A13 | A | Actual pinned ordinary/private/personal OpenClaw state/config operations and Firefox profile; graceful stop/reopen | Recognisable state persists. Use actual native configuration and browser activity, not just a touched sentinel file. Check stopped Firefox profile SQLite integrity using a read-only test copy. No second profile writer. |
+| A14 | A | Force/interrupt actual configuration/browser activity in a disposable lab; corrupt plugin/config and missing volume negatives | Observe/record native outcome; no claim that force is lossless. ATL preserves original state, blocks unsafe reset/replay and distinguishes app integrity failure from container exit. |
+| A15 | A | `internal/atl/shutdown_test.go` and packaged check: all optional instances, user app, browser, engine-down and A↔B cycle with external provider; one member ignores TERM | Stop all includes complete scope including interrupted app operations without consuming them; each signalled target has full 30 s window; survivors/unknowns accurate; external provider retained for surviving cycle member; partial cycle visible; no false successful Quit. |
+| A16 | A | Real handler/browser tests: idle, active job, pending approval, concurrent tabs, Wait/Cancel/Force/leave-running; wrong Host/Origin/CSRF | Exact admission/idempotency, usable attention UI, no post-freeze effects and no unauthorised stop/delete. Test desktop and 375 px with no JS/CSP/overflow failures. |
+| A17 | A + B | Actual packaged launcher: close tab, relaunch; clean Quit/relaunch; SIGTERM; supervisor SIGKILL then relaunch; expired private display session | Correct full build identity, one supervisor, reconcile existing IDs, interrupted non-destructive Quit closes automatically with receipt; SIGTERM leaves ordinary apps unless prior explicit stop intent; externally stopped consistency unknown, stopped apps stay stopped, new auth URLs/tickets only, unrelated host browser untouched. |
+| A18 | A + B | Package validator/native Windows tests: missing/corrupt helper, same SHA/different manifest, traversal, symlink/reparse escape, wrong arch, unusual valid paths | Whole package validated on Linux and Windows; corrupt/inactive candidate never opens DB or executes as root; safe argument passing; dirty development packages accurately identified. |
+| A19 | B | Real filesystem activation harness: interrupt each copy class, rename and checkpoint boundary; active supervisor; concurrent launch/update; old binary wins launch window; staging-only preflight, deferred exclusive prune, dirty dev package | If a launchable predecessor existed, active generation is complete old or complete new; otherwise no active generation is valid. Locks protect admission; no live root prune; next exclusive activation prunes safely, and mismatch never kills/overwrites a running build. |
+| A20 | B | Inject startup failure after launch_attempted with a real store migration | Both generations/metadata preserved; no automatic downgrade or snapshot restore. Unchanged current can relaunch and produce matching readiness receipt; switching blocked until safe. Next exclusive activation prunes eligible older generations; at most three transient absent unresolved items. |
+| A21 | B | Actual Windows 11 WSL2 bootstrap: owned dedicated distro, root-only Docker access, interrupted package-manager stage, corrupt checkpoint; separate preexisting unowned `ailab` case | Actual-user readiness repaired only in proven owned distro; no changes to unowned distro/system configuration; no blind duplicate/recreate or lock deletion. |
+| A22 | B | Actual WSL2 existing-working-distro/Docker Desktop route; Windows launcher Quit/reopen; unrelated distro/session sentinel | No prerequisite/global shutdown; correct normal-user access and launcher/mutex behaviour; report actual idle-stop observations. Test each route before claiming that route qualified. |
+| A23 | A | `internal/models`, `internal/transfer`, engine/env-file tests: crash during recorded copy and cross-filesystem publication; replace temp identity/symlink; unfinished owner | Complete destination preserved; only proven abandoned temporaries removed; ambiguous/unrecorded items kept; no credential contents in reports. |
+| A24 | A + B | Native logger stress and real container inspection | Host rotation bounded; every newly created role has exact logging options. Legacy uncapped containers shown truthfully; app-data logs untouched. |
+| A25 | A | Real lab removal keep-data, then confirmed full managed-data removal; interrupt between resource classes and immediately before marker removal | All app/optional infra included; partial recovery doesn't restart them; stale confirmations refused; marker last/retained as required; Start a new lab here succeeds only after verified retirement/marker absence and no conflicting objects; external files/models/Docker/WSL survive. |
+| A26 | A + B | **Ten build-change cycles per native Linux and actual Windows WSL2 route claimed qualified** using at least three distinct complete manifests/helper contents, same data root: normal Quit, activate, reopen, Clean unused cache | After each successful cycle/cleanup, no accumulation of unreferenced owned helpers/images/stages; Linux extracted folders remain owner-managed; Windows generations prune on next safe activation, current/previous plus at most one newly activated transient; legacy ATL-pattern preview preserves foreign aliases, stopped consumers, unavailable unique images without explicit loss acknowledgement; exact retained data and foreign sentinel identities survive. Record sizes/counts, not a promised VHD shrink. |
+| A27 | A + B | Ten-cycle harness interruption subset: at least create-before-receipt, writer exposure, package activation and removal; then reconcile and approved cleanup (A: Linux extraction/runtime; B: actual WSL generation activation) | No duplicate writer, mixed package, blind replay, lost data inventory or false “clean.” Any preserved ambiguity is itemised. |
+| A28 | A + B | Existing offline, real Docker, packaged OpenClaw/search/private boundary, UI and package gates; final diff review | No authority/privacy/billing/version regression; enumerate all actual force/stop/remove call sites, no rm --force reachable outside named containment function; exact-target probe/auxiliary removal, no hidden force path, no new Go module, source and package identity match evidence. |
+| A29 | A | Existing privacy/grant enforcement regression cases, exact-target containment and ordinary Stop/Quit negative | Baseline effective enforcement preserved, force confined to named containment path, no false revoked/stop success; no redesigned containment suite. |
+| A30 | A + B | Run integration entry points without disposable binding, with wrong engine ID, existing foreign marker/sentinel and mismatched test root; run valid isolated engine and create controlled foreign sentinels only after successful preflight | Refuse before any engine mutation on all unsafe cases; valid tests exercise production claim name on isolated engine. |
+| A31 | A + B | Test-only package against simulated ordinary existing v2/fresh roots on disposable engine; complete rollout-candidate package with declined/stale then valid local confirmation against isolated v2 fixture | No migration/claim without applicable test/rollout admission; stale/declined approval leaves DB and engine untouched; valid confirmation bound to manifest/snapshot/root/engine; warning and snapshot+identity receipt; older incompatible build refused or clearly unsupported. Same candidate identity is tested before rollout. |
 
-Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to open a fresh browser session. On Windows, running AI apps may stop when the ATL WSL environment becomes idle.
+The real stateful fixtures in A13–A14 must use the currently pinned OpenClaw and Firefox images already supported by ATL. Keep their exact image/platform evidence. Add a small real-application lifecycle exercise for one named supported managed app through the normal approval/API path when testing generic install/remove; use the existing qualifying app if present, otherwise a public single-container CPU app with a recorded official source and digest. The implementer selects this test fixture, not a new production installer recipe. A synthetic delayed-flush process is appropriate for deterministic signal timing, but cannot replace native application persistence evidence.
 
-## Pages
+Forced termination may expose an upstream app's own data-loss limitation. The pass condition for the forced path is truthful detection, containment and preserved evidence—not a guarantee that SIGKILL preserved unsaved content. A normal graceful-path integrity failure remains a blocker for that app/configuration.
 
-- **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair and update apps; **Uninstall (keep data)**, **Uninstall** (also deletes the app's data), **Reinstall** and **Delete retained data**; open the installer conversation, review and approve plans, follow progress and cancel. These lifecycle actions work even when every model route is disabled. Private apps open in their own interface (see Private mode).
-- **Discover:** search the local app shop by name, description, category or use case. Filter by model access or documented compatibility. **Get** opens the ordinary assessment form. With a working public installer route and search enabled, **Find an app for me** checks public project sources after you approve the route and disclosure. **Save** keeps a selected result locally. Use **Add website shortcut** or **Register existing app** for an app you already have.
-- **Workspace:** review **Web Research**, see storage measurements, add folders or register an existing model file. **Change access** opens Configure for a ready managed app. For file copies, choose the folders and files, then **Preview** and **Copy**.
-- **Settings:** model routes, the **private installer** and isolated display setup. Open **Policy and research** for optional name lookup, **Diagnostics** to export a redacted report, or **Qualification** to collect evidence for a named app.
+### Test execution and qualification
 
-## Uninstall, reinstall and delete
+Run existing `scripts/check.sh`, guarded `scripts/check.sh --integration`, `AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" linux-amd64 windows-amd64`, `python3 scripts/check_artifact.py dist/*.zip`, `scripts/check-linux-launcher.sh`; retain existing actual installed shutdown/OpenClaw/search/private checks (including scripts/check-installed-shutdown.py), native Linux amd64/arm64 required and macOS offline advisory. Execute relevant checks at each part, final combined SHA reruns affected checks and existing release-matrix requirements. In A, Windows packaging may be built for CI but native activation not claimed; B native Windows launcher/manifest and WSL tests must use real package. Browser fixture and actual installed UI evidence distinguished, desktop and 375 px. No paid inference or login required; preserve existing controlled endpoint tests. Record exact SHA, package SHA/manifest, engine ID (redact where appropriate), image digests, host/arch, steps, observed output, expected/actual, status and residual items per row. Real application paths required for A13–A14; synthetic delayed-flush fixtures only prove timing. Preserve existing pinned OpenClaw and Firefox and one actual supported managed app through normal approval/API; no new production installer recipe. Force-path pass is truthful outcome, not guarantee of data integrity. Graceful-path real data integrity failure blocks that app/configuration.
 
-- **Uninstall (keep data)** removes the app's container, helpers, network and its image when no other app needs it. It keeps its settings, databases, history, private volumes and outputs, and the exact verified version, so the app moves to *uninstalled · data retained*.
-- **Reinstall** recreates the app under the same ID from that exact digest and attaches the original data volumes. It never substitutes a newer version or creates an empty store; a missing digest, volume or grant is shown as a blocked reason.
-- **Uninstall** and **Delete retained data** first show the exact targets, what is preserved (shared images, model files, named folders, anything ATL cannot prove is the app's own) and an estimate of reclaimable space. You confirm by typing the app's name; the confirmation is single-use, expires after 15 minutes and is refused if anything changed.
-- Results report logical bytes removed separately from measured storage reclaimed (or “unknown”). If a removal stops part-way, the app shows **Cleanup incomplete** with what remains and one **Retry cleanup** action; nothing is replayed blindly.
-- Deleted data cannot be recovered by ATL. Keep an independent backup of anything you may need.
+Native WSL2 actual dedicated and pre-existing working-distro routes mandatory before claiming those routes qualified; no nested virtualisation assumption. Missing authorised hardware or test environment is blocked, not simulated success. Do not buy a runner or touch valuable owner distro. Distinguish app crash, supervisor crash, engine restart, OS/power-loss; process kill is not a power-loss proof. OS-reset only on authorised disposable VM. A26 Linux and WSL cycles use same stable root and at least three distinct verified manifests/helper contents, ten changes per native platform claimed; exercise legacy-cache starting accumulation as well as new records. A27 cover interruption boundaries appropriate to each part. Confirm A25 preserves external user/model/host resources, and A02 recovery negative cases. Gate release/rollout only after exact candidate evidence, independent audit and owner approval; never call a test-only migration artifact normal upgrade.
 
-Managed app Stop waits for an observed exit. An incomplete stop preserves the container and its
-data. A failed update can block the prior runtime from starting if the candidate could have
-changed shared data.
+## 🟥 Remaining limits
 
-## Private mode
+Revision is document work only, no code/tests/commits. Git clone unavailable (DNS); exact baseline head and targeted source read via connector. A pinned call-site disposition table is in Part A; exhaustive full-tree census is an implementation deliverable. Earlier review findings not individually re-executed remain identified above. Native WSL2, actual third-party data integrity and power-loss tests are open. No guaranteed full folder deletion, app backup, safe force losslessness, universal disk quota or reclaim of Windows VHD bytes. Scope reductions approved: two parts, deferred root live finalisation, new headroom rule and containment redesign; existing security enforcement preserved.
 
-**ATL 0.1.0 is not fully private.** Private mode restricts where an app can send data and run inference:
+## 🟨 Recommended next step
 
-1. Its documents, prompts, history and outputs stay inside the private boundary: no internet, no cloud credentials, no copies to Cloud apps or non-private folders.
-2. Inference and AI-assisted private setup use only an ATL-managed local model endpoint. Private plans are made by a separate, local-only **private installer**; private context is never sent to a cloud installer.
-3. Public web retrieval happens only through **Web Research**, after you approve the exact text or URL. Approved text leaves this computer and may reveal confidential information even with names removed; it cannot be recalled.
+Approve the exact v1.1 pair and checklist, then **ADP IMPLEMENT SPEC: Part A shared safety v1.1 with unified checklist; commit and push to devel; no Part B yet.** Deep. Independent ADP AUDIT IMPLEMENTATION after A; fix verified blockers, then implement B against verified A SHA. Do not restart a review cycle absent a new material risk.
 
-First setup: install a local model service through the ordinary install (public inputs only), then in **Settings → Private installer and display** make it the private endpoint, add a Local route to it and use that route for private requests.
+## Part A implementation evidence
 
-A private web app opens in an isolated browser inside its private network; ATL shows it through its own display, so the app's pages never load in your browser and only the picture and your input cross over. Command-line and API apps keep their verified command and endpoint.
+The first checkpoint (`de941336aff52536b28494f0210ec830eeaa5a93`) was based on
+`ffeb9213d7ce2c8227f57f157ed5e8478c06b816`. This follow-up adds the engine-independent
+schema-3 migration and journal failure checks. The production supervisor remains on schema 2
+and the packages declare `safety_test_only`. Marker creation, migration approval and qualification
+remain open.
 
-## Model routes and billing
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A01 | Pass | Isolated Linux amd64 store tests cover valid v2 → v3 with historical journals and bootstrap evidence, blocked snapshot publication, corrupt metadata and refusal of newer schemas. The store runs without Docker. |
+| A02–A04 | Not run | Ownership, legacy adoption and reconciliation remain pending. |
+| A05 | Not run | SQLite tests read back FULL and inject a COMMIT failure. Installation, removal and transfer tests inject journal failures before intent and after effect and verify dependent effects are blocked. Real-engine and filesystem exhaustion exercises remain open. |
+| A06–A12 | Not run | Stop/force, writer exclusion, failed install cleanup, retention and rollback remain pending. |
+| A13–A14 | Blocked | No real engine exercised. Actual OpenClaw and Firefox persistence and interruption evidence remain open. |
+| A15–A17 | Not run | Complete Stop all, Quit, reopen and UI acceptance remain open. |
+| A18 | Not run | Manifest safety disposition is emitted, checked and reported. Whole package validation and negative cases remain open. |
+| A19–A22 | Not run | Part B cases remain open. |
+| A23 | Not run | Copy failure cleanup and non-overwrite are covered by Go tests. Crash reconciliation and temporary ownership inventory remain open. |
+| A24 | Not run | Go runner verifies logging options requested and observed on container create. Live engine inspection, legacy reporting and supervisor rotation remain open. |
+| A25–A27 | Not run | Lab removal, retention and repeated/interrupted cycle evidence remain open. |
+| A28 | Not run | Offline checks are narrower than this gate. Full call-site disposition, native matrix, real engine, browser and final audit remain open. |
+| A29 | Not run | Exact-target containment work remains open. |
+| A30 | Blocked | The shared safe-test binding is pending. The destructive suites were left idle. |
+| A31 | Not run | Supervisor tests exercise a fresh schema-2 root and refusal of an existing schema-3 root before engine use. Package admission with an isolated engine and snapshot/engine-bound rollout approval remain open. |
 
-| Route | Notes |
-| --- | --- |
-| ChatGPT subscription | Sign in on the provider's page from inside OpenClaw. A successful reply does not by itself prove subscription billing. |
-| Claude subscription | Experimental: billing basis unknown. Blocked when the policy requires known billing (the default). |
-| Local model | Must point at an endpoint served by an ATL-managed app (for example llama.cpp). |
-| OpenRouter | Needs a key with a provider-enforced spending cap, read back with the key itself, and a request spend allowance at least as large as the key's remaining cap (a shared key balance is never treated as a per-operation limit). |
+### Stop and writer safety checkpoint
 
-No paid route starts enabled. A route is fixed for an operation and never falls back to another. Installer charges are shown separately from the app's billing; when the provider does not attribute a charge it is shown as unknown.
+Based on `f347ab7e74d90d453822257aa7a31d0e0f0dd92f`. The packages remain
+`safety_test_only` and the production supervisor remains on schema 2.
 
-## Safety model
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A06 | Not run | Engine runner exercises configured and default signals, unsafe fallback, exact ID, observed exit and an unresponsive or unobservable runtime. Real delayed-flush and signal timing remain open. |
+| A07 | Not run | App orchestration checks prior writer exit before candidate creation, refuses foreign overlapping writers, and permits an explicitly shared folder for different verified apps. Unit tests cover absolute/canonical path overlap and revoked sharing. Real concurrency and worker/profile paths remain open. |
+| A08 | Not run | The explicit owner Force stop preview and confirmation remain open. |
+| A10 | Not run | Go tests refuse an undeclared image volume before app container creation and a mismatched observed mount before start. Live Docker cases remain open. |
+| A12 | Not run | App tests confirm prior data exposure blocks restart after a failed update. Exact-version recovery actions and actual writes to native volumes and binds remain open. |
+| A28 | Not run | Offline runner verifies that an isolation probe preserves a foreign container with the old fixed name. Full containment call-site migration, native platform matrix and independent audit remain open. |
+| A30 | Blocked | The shared disposable-engine admission is pending. No real-engine mutation was attempted for this checkpoint. |
 
-- Each managed app runs in one hardened container (no added capabilities, no privilege escalation, read-only root) on its own internal network with no internet unless you approved specific destinations. Approved destinations go through a per-app proxy that rechecks every connection.
-- Folders are granted read-only by default; models read-only; app state in private volumes. Private folders are never reachable by an app that has internet access or cloud credentials, and private content is never copied to such an app.
-- Web UIs are published only on `127.0.0.1`, and only when you approve it. Nothing is exposed to your LAN.
-- ATL records every step before doing it, reconciles after a restart and never replays an uncertain step.
+### Disposable-engine and claim checkpoint
 
-## Limitations in 0.1.0
+Based on `0b99276b1cbfbcfc3fa9d31d2ef0c75bb1cd8b26`. The package disposition remains
+`safety_test_only` and the supervisor remains on schema 2.
 
-**ATL 0.1.0 is not fully private.** Approved Web Research queries and URLs leave the machine; search providers and sites can infer a subject from rare details, URL parameters, IP address or timing, and an approval cannot be recalled. Isolation relies on this computer, Docker, the browser image, the broker and the approved local services; a host administrator, a compromised helper or a software defect can expose data. Nothing about a passing qualification implies anonymity, guaranteed de-identification or suitability for confidential clinical material.
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A02 | Not run | Isolated store and daemon fixtures and the guarded real Linux amd64 claim race exercise first-claim competition, token mismatch, copied root, valid root alias, different engine and missing marker/sidecar. Exact owner-confirmed reconnect outcomes, v2 identity approval, and retirement/fresh-lab workflow remain open. |
+| A28 | Not run | The guarded real sandbox suite passed on the Cloud Linux amd64 daemon, including the app sandbox, private link, relay, volume identity and tamper checks. Packaged pinned applications, native platform matrix and full call-site audit remain open. |
+| A30 | Not run | Shared preflight is called by the Go and packaged real-engine entrypoints. Fixture tests refuse implicit/ambiguous selection, wrong IDs and live or mismatched roots. The Cloud integration test preserved a controlled `atl_lab_owner` sentinel and refused the contaminated inventory. Full platform evidence and exact cleanup across all fixtures remain open. |
 
-- Installs one prebuilt, digest-pinned container per app. Multi-service apps, source builds and native desktop installs get an assessment explaining the limitation.
-- Accelerator use is only claimed where it has been qualified; a GPU device can be granted, but acceleration is reported as unverified unless evidence exists.
-- External apps and shortcuts are registered at their real management level: no isolation, uninstall or provider-revocation claims.
-- The OpenClaw CLI contract and digest lock in this build are **unqualified**; bootstrap discloses this and asks you to acknowledge it (see `docs/STATUS.md`).
-- Local model routes must use an ATL-managed endpoint; servers running directly on the host are not reachable from the sandbox.
-- A hard writable-storage ceiling cannot be enforced on engine volumes and is refused rather than treated as an estimate.
-- Private apps cannot use external sign-in, cloud inference or mandatory direct internet access; ATL names the dependency. Native MCP research depends on the app's MCP client; other apps use the Web Research panel.
-- The isolated display browser, Web Research search (SearXNG) and local-model compatibility depend on the host and app. The display browser lock is **unqualified** and search is disabled until an ATL-managed SearXNG profile is pinned; page retrieval works without it.
-- Exact reinstall needs the recorded digest to be available and the retained data intact.
-- Only the platforms recorded in `docs/STATUS.md` are qualified; others are unverified.
-- Image downloads show stage and elapsed time, not bytes transferred. Live subscription sign-in instructions depend on the unqualified OpenClaw login flow; if it offers none, sign-in is reported as unsupported.
-- In-progress summaries of request-bound actions (display download, provider checks, copies, qualification, sign-in) live in memory and are lost if ATL restarts; re-read the affected page.
+### Native Linux package identity checkpoint
 
-## License
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A18 | Not run | Native Linux source tests exercise missing/corrupt companions, same commit with different manifest bytes, path traversal, symlink escape, duplicate JSON and checksum entries, unexpected payloads, incorrect ELF architecture, disposition mismatch and unusual valid paths. The read-only preflight does not create metadata. Native Windows package validation and activation remain Part B. |
 
-See [LICENSE](LICENSE).
+### Graceful writer and maintenance checkpoint
+
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A06 | Partial | On the disposable Cloud Linux amd64 daemon, a real writer flushed after its configured SIGUSR1, an unsafe SIGKILL configuration fell back to SIGTERM, and a TERM-ignoring writer was still running after the 30-second observation and a further check. The fixture read the retained bytes before non-forced removal. Coverage after client cancellation and native arm64 remains open. |
+| A13 | Partial | The Firefox display exit handler waits for the Firefox child before shutting down X/VNC. Its shell fixture checks child exit ordering. A runner fixture preserves an unconfirmed profile writer and refuses a replacement. Actual pinned browser profile integrity, interrupted-profile reconciliation and native ordinary/private/personal OpenClaw persistence remain open. |
+| A15–A16 | Partial | Schema-3 store tests exercise direct Stop all admission, single-use revision-bound previews, idempotent replay, parent/continuation exclusion and refusing to settle unobserved effects. Handler, runtime inventory, dependency ordering and owner attention UI remain open. |
+| A18 | Partial | Packaged Linux amd64 preflight refused a corrupt helper before opening metadata. Two valid packages with the same source SHA but different manifest digests did not share an active management URL. Both amd64 archives passed structural checks. |
+| A28–A30 | Partial | The offline gate passed with umask 022. Hosted amd64 packaged OpenClaw install, search and plugin checks passed on `75d6973`. Its nested private check stopped at the Docker inventory handoff. Inventory now compares immutable network fields, and a fixture checks that reordering network labels does not hide a network replacement. Local native OpenClaw image extraction reached the disposable daemon's storage limit. |

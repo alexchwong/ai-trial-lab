@@ -446,3 +446,11 @@ manifest digest, and exposes a read-only path preflight. Flat Windows activation
 under Part B. Hosted CI found that the claim unit fixture had inherited a permissive
 numbered Go temp directory. The fixture now creates its private metadata directory via the
 store, without changing the admission rule.
+
+The graceful writer checkpoint adds a real Docker signal/flush exercise and verifies
+that a writer ignoring TERM survives ordinary Stop. Firefox display cleanup waits for
+the child to exit and preserves an unconfirmed profile writer. The schema-3 store can
+reserve maintenance and record its intents and outcomes. Full runtime maintenance,
+reconciliation, shutdown and owner controls are still open. Hosted native OpenClaw
+passed install, search and plugin checks on amd64 before a nested inventory handoff
+failed. The handoff now compares stable network identity fields.

@@ -63,8 +63,12 @@ def socket_identity(env):
 
 def inventory(env):
     containers = sorted(docker(env, "ps", "-aq", "--no-trunc").splitlines())
-    networks = sorted((json.loads(line) for line in docker(env, "network", "ls", "--no-trunc",
-                                                            "--format", "{{json .}}").splitlines()), key=lambda item: item["ID"])
+    network_rows = (json.loads(line) for line in docker(
+        env, "network", "ls", "--no-trunc", "--format", "{{json .}}").splitlines())
+    # Docker's formatted label string is not ordered. The immutable network
+    # ID and exact locator identify the resource across both observations.
+    networks = sorted(({key: row[key] for key in ("ID", "Name", "Driver", "Scope")}
+                       for row in network_rows), key=lambda item: item["ID"])
     names = docker(env, "volume", "ls", "--format", "{{.Name}}").splitlines()
     volumes = []
     for name in sorted(names):

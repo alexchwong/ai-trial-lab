@@ -64,10 +64,10 @@ func (e Engine) stopAndObserve(ctx context.Context, id string, grace time.Durati
 	defer ticker.Stop()
 	for {
 		now, err := e.exactContainer(wait, id)
-		if err != nil {
+		if err != nil && wait.Err() == nil {
 			return result, fmt.Errorf("%w: %v", ErrStopUnknown, err)
 		}
-		if terminalContainer(now) {
+		if now != nil && terminalContainer(now) {
 			result.Outcome = "stopped"
 			return result, nil
 		}
@@ -76,14 +76,30 @@ func (e Engine) stopAndObserve(ctx context.Context, id string, grace time.Durati
 			if ctx.Err() != nil {
 				return result, fmt.Errorf("%w: %v", ErrStopUnknown, ctx.Err())
 			}
-			if !now.Running {
-				return result, fmt.Errorf("%w: unexpected container state %q", ErrStopUnknown, now.State)
-			}
-			result.Outcome = ErrStopIncomplete.Error()
-			return result, ErrStopIncomplete
 		case <-ticker.C:
 		}
+		if wait.Err() != nil {
+			break
+		}
 	}
+
+	// An observation started on the last tick can meet the grace deadline
+	// before Docker responds. Observe once more with its own bounded context.
+	final, cancelFinal := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelFinal()
+	now, err := e.exactContainer(final, id)
+	if err != nil {
+		return result, fmt.Errorf("%w: %v", ErrStopUnknown, err)
+	}
+	if terminalContainer(now) {
+		result.Outcome = "stopped"
+		return result, nil
+	}
+	if !now.Running {
+		return result, fmt.Errorf("%w: unexpected container state %q", ErrStopUnknown, now.State)
+	}
+	result.Outcome = ErrStopIncomplete.Error()
+	return result, ErrStopIncomplete
 }
 
 // RemoveStopped refuses live and unobservable containers. Docker also rejects
