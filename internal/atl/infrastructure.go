@@ -18,6 +18,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
+	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
 // infraParts are the foundational runtime objects, consumers first, with the
@@ -35,11 +36,18 @@ func infraParts() []struct{ name, app, role string } {
 
 // observeInfra returns the IDs of ATL-owned foundational containers by name.
 // Same-name containers without ATL's labels are never included.
-func (l *Lab) observeInfra(ctx context.Context) map[string]string {
+func (l *Lab) observeInfra(ctx context.Context) (map[string]string, error) {
 	out := map[string]string{}
+	var issues []error
 	for _, p := range infraParts() {
 		c, err := l.Eng.ContainerState(ctx, p.name)
-		if err != nil || c.Labels[engine.LabelManaged] != "true" || c.Labels[engine.LabelApp] != p.app || c.Labels[engine.LabelRole] != p.role {
+		if err != nil {
+			if !errors.Is(err, engine.ErrNotFound) {
+				issues = append(issues, fmt.Errorf("inspect %s: %w", p.name, err))
+			}
+			continue
+		}
+		if c.Labels[engine.LabelManaged] != "true" || c.Labels[engine.LabelApp] != p.app || c.Labels[engine.LabelRole] != p.role {
 			continue
 		}
 		if p.role == installer.OfflineConfigRole && !l.verifiedOfflineWorker(*c) {
@@ -47,7 +55,7 @@ func (l *Lab) observeInfra(ctx context.Context) map[string]string {
 		}
 		out[p.name] = c.ID
 	}
-	return out
+	return out, errors.Join(issues...)
 }
 
 // verifiedOfflineWorker bounds crash cleanup to ATL's pinned, isolated
@@ -81,8 +89,8 @@ func (l *Lab) pinnedOpenClawImage(image string) bool {
 // stopOwned stops (never removes) ATL-owned stateful containers and removes
 // stateless helpers (relay, egress). only, when set, limits it to those IDs.
 func (l *Lab) stopOwned(ctx context.Context, only map[string]bool) error {
-	var errs []error
-	current := l.observeInfra(ctx)
+	current, observeErr := l.observeInfra(ctx)
+	errs := []error{observeErr}
 	for _, p := range infraParts() {
 		id, ok := current[p.name]
 		if !ok || (only != nil && !only[id]) {
@@ -94,38 +102,62 @@ func (l *Lab) stopOwned(ctx context.Context, only map[string]bool) error {
 		}
 		if c, err := l.Eng.ContainerState(ctx, id); err == nil && c.Running {
 			errs = append(errs, l.Eng.StopWithin(ctx, id, 8))
+		} else if err != nil && !errors.Is(err, engine.ErrNotFound) {
+			errs = append(errs, err)
 		}
 	}
 	for _, p := range infraParts() {
 		if id, ok := current[p.name]; ok && (only == nil || only[id]) {
 			if c, err := l.Eng.ContainerState(ctx, id); err == nil && c.Running {
 				errs = append(errs, fmt.Errorf("%s is still running", p.name))
+			} else if err != nil && !errors.Is(err, engine.ErrNotFound) {
+				errs = append(errs, err)
 			}
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// beginAttempt journals the pre-attempt identities before setup effects.
-func (l *Lab) beginAttempt(ctx context.Context) (map[string]string, error) {
-	before := l.observeInfra(ctx)
-	b, _ := json.Marshal(before)
-	return before, l.S.SetSetting("bootstrap.attempt", string(b), -1)
+type setupAttempt struct {
+	ID     string            `json:"id"`
+	Before map[string]string `json:"before"`
+}
+
+// beginAttempt records the identity that setup will put on each new
+// container, along with the IDs that are already present.
+func (l *Lab) beginAttempt(ctx context.Context) (setupAttempt, error) {
+	before, err := l.observeInfra(ctx)
+	if err != nil {
+		return setupAttempt{}, err
+	}
+	attempt := setupAttempt{ID: store.NewID("bootstrap"), Before: before}
+	b, _ := json.Marshal(attempt)
+	return attempt, l.S.SetSetting("bootstrap.attempt", string(b), -1)
 }
 
 // endAttempt clears the journal; on failure it first stops or removes the
 // components this attempt created (state volumes are kept).
-func (l *Lab) endAttempt(before map[string]string, failed bool) {
+func (l *Lab) endAttempt(attempt setupAttempt, failed bool) {
 	if failed {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		created := map[string]bool{}
-		for name, id := range l.observeInfra(ctx) {
-			if before[name] != id {
+		observed, observeErr := l.observeInfra(ctx)
+		var issues []error
+		issues = append(issues, observeErr)
+		for name, id := range observed {
+			if attempt.Before[name] == id {
+				continue
+			}
+			c, err := l.Eng.ContainerState(ctx, id)
+			if err == nil && c.Labels[engine.LabelOperation] == attempt.ID {
 				created[id] = true
+			} else if err != nil && !errors.Is(err, engine.ErrNotFound) {
+				issues = append(issues, err)
 			}
 		}
-		if err := l.stopOwned(ctx, created); err != nil {
+		issues = append(issues, l.stopOwned(ctx, created))
+		if err := errors.Join(issues...); err != nil {
 			l.S.Audit("supervisor", "bootstrap.cleanup_incomplete", "", map[string]string{"error": err.Error()})
 			return // keep the journal so the next launch retries the cleanup
 		}
@@ -140,19 +172,22 @@ func (l *Lab) recoverAttempt() {
 	if v == "" {
 		return
 	}
-	var before map[string]string
-	if json.Unmarshal([]byte(v), &before) != nil {
-		before = map[string]string{}
+	var attempt setupAttempt
+	if err := json.Unmarshal([]byte(v), &attempt); err != nil || attempt.ID == "" {
+		// Older journals record only what existed before setup. They cannot
+		// establish which new containers belonged to the interrupted attempt.
+		l.S.Audit("supervisor", "bootstrap.cleanup_incomplete", "", map[string]string{"error": "legacy setup attempt has no recorded ownership identity"})
+		return
 	}
-	l.endAttempt(before, true)
+	l.endAttempt(attempt, true)
 }
 
 // shutdownInfraIDs checks observed runtime shapes and the recorded service
 // identity before shutdown may touch any foundational container.
 func (l *Lab) shutdownInfraIDs(ctx context.Context) (map[string]bool, error) {
-	observed := l.observeInfra(ctx)
+	observed, observeErr := l.observeInfra(ctx)
 	allowed := map[string]bool{}
-	var issues []error
+	issues := []error{observeErr}
 	record := l.bootRecord()
 	for _, part := range infraParts() {
 		id := observed[part.name]

@@ -9,27 +9,49 @@
 // Adapted from PR #3 for UX spec v1.3; check names carry the acceptance IDs or sections.
 // Screenshots are fixture-backed illustrations, not live evidence.
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, mkdtempSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const [urlFile, scenario, out] = process.argv.slice(2);
 mkdirSync(out, { recursive: true });
 const chromeBin = process.env.CHROME || "/usr/bin/google-chrome";
-const port = 9300 + Math.floor(Math.random() * 500);
-const profile = "/tmp/ui-check-profile-" + port;
-const chrome = spawn(chromeBin, ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=" + port, "--user-data-dir=" + profile, "--no-first-run", "about:blank"], { stdio: "ignore" });
+const profile = mkdtempSync(join(tmpdir(), "atl-ui-check-"));
+const chrome = spawn(chromeBin, ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", "--user-data-dir=" + profile, "--no-first-run", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+let launchError, chromeLog = "";
+chrome.on("error", error => { launchError = error; });
+chrome.stderr.on("data", data => { chromeLog = (chromeLog + data).slice(-1800); });
 
 let ws, seq = 0;
 const pending = new Map(), problems = [], results = [];
 async function connect() {
-  for (let i = 0; i < 50; i++) {
+  const deadline = Date.now() + 30000;
+  let lastError;
+  while (Date.now() < deadline) {
+    if (launchError || chrome.exitCode !== null) break;
     try {
-      const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-      const page = list.find(t => t.type === "page");
-      if (page) { ws = new WebSocket(page.webSocketDebuggerUrl); await new Promise(r => ws.addEventListener("open", r)); break; }
-    } catch (_) { /* not ready */ }
+      const [port] = readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n");
+      if (!/^\d+$/.test(port)) throw new Error("Chrome did not report a debugging port");
+      const list = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) })).json();
+      const page = list.find(t => t.type === "page" && t.webSocketDebuggerUrl);
+      if (page) {
+        const candidate = new WebSocket(page.webSocketDebuggerUrl);
+        await new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error("DevTools WebSocket timed out")), 2000);
+          candidate.addEventListener("open", () => { clearTimeout(timeout); resolve(); }, { once: true });
+          candidate.addEventListener("error", () => { clearTimeout(timeout); reject(new Error("DevTools WebSocket failed")); }, { once: true });
+        }).catch(error => { candidate.close(); throw error; });
+        ws = candidate;
+        break;
+      }
+    } catch (error) {
+      lastError = error;
+    }
     await sleep(200);
   }
+  if (!ws) throw new Error(`Chrome DevTools did not start: ${launchError?.message || lastError?.message || chrome.exitCode}
+${chromeLog}`);
   ws.addEventListener("message", ev => {
     const m = JSON.parse(ev.data);
     if (m.id && pending.has(m.id)) { const { res, rej } = pending.get(m.id); pending.delete(m.id); m.error ? rej(new Error(m.error.message)) : res(m.result); return; }

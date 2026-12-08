@@ -435,7 +435,7 @@ func (l *Lab) bootStep(stage string, detail ...string) {
 func (l *Lab) runBootstrap(plan *BootPlan) {
 	ctx, cancel := context.WithTimeout(l.ctx, 30*time.Minute)
 	defer cancel()
-	before, journalErr := l.beginAttempt(ctx)
+	attempt, journalErr := l.beginAttempt(ctx)
 	previous := l.bootRecord()
 	err := func() error {
 		if journalErr != nil {
@@ -486,7 +486,7 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 			}
 			l.bootStep("starting the search service", strings.Join(ps.Engines, ", "))
 			l.OC.SearchImage = ps.Image
-			if err := l.OC.Search.Ensure(ctx, ps.Image, "bootstrap"); err != nil {
+			if err := l.OC.Search.Ensure(ctx, ps.Image, attempt.ID); err != nil {
 				return fmt.Errorf("search service: %w", err)
 			}
 			svc = &ServiceRecord{Image: ps.Image, ConfigHash: ps.ConfigHash}
@@ -525,7 +525,7 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 				l.bootStep("installing the search plugin offline")
 			}
 			l.bootStep("starting the installation assistant")
-			if err := l.OC.EnsureWith(ctx, installer.InstanceFor(installer.Installer), nil, "bootstrap", opts); err != nil {
+			if err := l.OC.EnsureWith(ctx, installer.InstanceFor(installer.Installer), nil, attempt.ID, opts); err != nil {
 				return fmt.Errorf("installer instance: %w", err)
 			}
 		}
@@ -568,7 +568,7 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 		l.bootStep("stopping what this failed attempt started")
 	}
 	if journalErr == nil {
-		l.endAttempt(before, err != nil)
+		l.endAttempt(attempt, err != nil)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()

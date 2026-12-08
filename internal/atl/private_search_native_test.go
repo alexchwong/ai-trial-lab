@@ -465,11 +465,13 @@ func checkNativeOfflineWorkerRecovery(t *testing.T, ctx context.Context, l *Lab,
 		Volumes: []engine.VolumeMount{{Name: inst.Volume, Target: l.OC.Lock.StateTarget}},
 	}
 	for _, owned := range []bool{false, true} {
-		if _, err := l.beginAttempt(ctx); err != nil {
+		attempt, err := l.beginAttempt(ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
+		spec.Labels = map[string]string{engine.LabelManaged: "true", engine.LabelApp: inst.Name, engine.LabelRole: installer.OfflineConfigRole}
 		if owned {
-			spec.Labels = map[string]string{engine.LabelManaged: "true", engine.LabelApp: inst.Name, engine.LabelRole: installer.OfflineConfigRole}
+			spec.Labels[engine.LabelOperation] = attempt.ID
 		}
 		id, err := l.Eng.Create(ctx, spec, "")
 		if err != nil {
@@ -645,7 +647,7 @@ func checkNativeKnownURLDuringOutage(t *testing.T, ctx context.Context, l *Lab, 
 	if c, err := l.Eng.ContainerState(ctx, service); err != nil || c.Running {
 		t.Fatalf("search was still running during outage check: %v", err)
 	}
-	const official = "https://docs.searxng.org/"
+	const official = "https://raw.githubusercontent.com/searxng/searxng/cd6d28091/README.rst"
 	request, err := json.Marshal(ops.CreateBody{
 		Action: "install", Name: "Native public retrieval check", OfficialURL: official, Goal: "Inspect the official documentation.",
 		InstallerRouteID: route.ID, AppRoutePolicy: contract.RoutePolicy{RequireKnownBilling: true},

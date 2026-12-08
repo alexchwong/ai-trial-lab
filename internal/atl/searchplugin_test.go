@@ -4,11 +4,13 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
@@ -360,4 +363,20 @@ func TestFailedSetupAndQuitLeaveNoInfrastructureRunning(t *testing.T) {
 	if err := c.l.stopInfrastructure(); err == nil || !left.Running {
 		t.Fatal("Quit touched an unrecognized replacement or failed to report it")
 	}
+
+	c.l.Eng.R = unavailableContainerInspection{fe}
+	if err := c.l.stopInfrastructure(); err == nil || !strings.Contains(err.Error(), "engine inspection unavailable") {
+		t.Fatalf("Quit treated an inspection failure as an absent container: %v", err)
+	}
+}
+
+type unavailableContainerInspection struct {
+	engine.Runner
+}
+
+func (r unavailableContainerInspection) Run(ctx context.Context, input []byte, args ...string) ([]byte, []byte, error) {
+	if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+		return nil, nil, errors.New("engine inspection unavailable")
+	}
+	return r.Runner.Run(ctx, input, args...)
 }

@@ -294,8 +294,11 @@ OpenClaw resolver. The transport check records a new relay connection and the
 observed upstream CONNECT allow set during a live gateway call. A loopback
 failure fixture exercises the probe's HTTP 503 response path. The native route
 check reconfigures and disables a credential-free cloud route, verifies both
-proxy policies and invokes live search in both states. It also retrieves a
-known official URL through ATL's public fetcher with the search service stopped.
+proxy policies and invokes live search in both states. An install operation with
+the search service stopped selects, retrieves and saves its supplied official
+URL while the native test guards inference. Setup journals its attempt ID before
+creating containers. Crash recovery can identify and remove that attempt's
+isolated installer worker while preserving the state volume and other workers.
 
 The Phase 1 gate requires the exact pushed SHA's CI results and independent
 audit disposition. Owner live qualification remains separate.

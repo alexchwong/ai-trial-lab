@@ -344,7 +344,7 @@ func TestOfflineStepRetriesOnlyStateMaintenance(t *testing.T) {
 	img := "img@sha256:" + strings.Repeat("0", 64)
 	fe.Images[img] = "sha256:img"
 	a := &Adapter{E: engine.Engine{R: fe}, Lock: lock, Image: img, EnvDir: t.TempDir()}
-	if err := a.configureOffline(context.Background(), InstanceFor(PrivateInstaller), map[string]string{}, lock.PrivateInstallerConfig, false, ""); err != nil {
+	if err := a.configureOffline(context.Background(), InstanceFor(PrivateInstaller), map[string]string{}, lock.PrivateInstallerConfig, false, "", ""); err != nil {
 		t.Fatalf("maintenance refusal was not retried: %v", err)
 	}
 	if calls != 3 {
@@ -352,7 +352,7 @@ func TestOfflineStepRetriesOnlyStateMaintenance(t *testing.T) {
 	}
 	calls = 0
 	fe.Attached = func(*testutil.FakeContainer) (string, int) { calls++; return "some other failure", 1 }
-	if err := a.configureOffline(context.Background(), InstanceFor(PrivateInstaller), map[string]string{}, lock.PrivateInstallerConfig, false, ""); err == nil || calls != 1 {
+	if err := a.configureOffline(context.Background(), InstanceFor(PrivateInstaller), map[string]string{}, lock.PrivateInstallerConfig, false, "", ""); err == nil || calls != 1 {
 		t.Fatalf("a non-maintenance failure was retried or accepted: %v (%d calls)", err, calls)
 	}
 }

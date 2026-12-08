@@ -375,9 +375,12 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 		return err
 	}
 	lbl := instanceLabels(inst)
+	if op != "" {
+		lbl[engine.LabelOperation] = op
+	}
 	vol, err := a.E.InspectVolume(ctx, inst.Volume)
 	if errors.Is(err, engine.ErrNotFound) && existing == nil {
-		if err = a.E.EnsureVolume(ctx, inst.Volume, lbl); err != nil {
+		if err = a.E.EnsureVolume(ctx, inst.Volume, instanceLabels(inst)); err != nil {
 			return err
 		}
 		vol, err = a.E.InspectVolume(ctx, inst.Volume)
@@ -423,7 +426,7 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 			cfg = append(cfg, ConfigEntry{Path: c.Path, Value: v})
 		}
 	}
-	if err := a.configureOffline(ctx, inst, env, cfg, plugin, opts.PluginStage); err != nil {
+	if err := a.configureOffline(ctx, inst, env, cfg, plugin, opts.PluginStage, op); err != nil {
 		return err
 	}
 	if inst.Name != Personal {
@@ -504,13 +507,16 @@ const openclawTmpfs = 640 << 20
 // OfflineConfigRole identifies the isolated, temporary OpenClaw worker.
 const OfflineConfigRole = "openclaw-config"
 
-func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[string]string, cfg []ConfigEntry, plugin bool, stage string) error {
+func (a *Adapter) configureOffline(ctx context.Context, inst Instance, env map[string]string, cfg []ConfigEntry, plugin bool, stage, op string) error {
 	batch, err := json.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("encode OpenClaw configuration: %w", err)
 	}
 	labels := instanceLabels(inst)
 	labels[engine.LabelRole] = OfflineConfigRole
+	if op != "" {
+		labels[engine.LabelOperation] = op
+	}
 	type step struct {
 		name    string
 		argv    []string
