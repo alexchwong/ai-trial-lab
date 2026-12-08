@@ -95,16 +95,23 @@ func TestNativePrivateSearchBoundary(t *testing.T) {
 	pc := state(private.Container)
 	defer l.Eng.R.Run(context.Background(), nil, "rm", "--force", pc.ID)
 	assertNativePrivateInstaller(t, ctx, l, pc)
+	checkNativeOpenClawSettings(t, ctx, l, instance, ordinary.ID, "warn")
+	checkNativeOpenClawSettings(t, ctx, l, private, pc.ID, "error")
 	personal := installer.InstanceFor(installer.Personal)
 	defer l.Eng.RemoveNetwork(context.Background(), personal.Network)
 	defer l.Eng.RemoveVolume(context.Background(), personal.Volume)
 	if err := l.OC.Ensure(ctx, personal, nil, "native-personal-persistence"); err != nil {
+		var startup *installer.StartupError
+		if errors.As(err, &startup) {
+			t.Log(startup.Detail)
+		}
 		t.Fatal(err)
 	}
 	person := state(personal.Container)
 	defer l.Eng.R.Run(context.Background(), nil, "rm", "--force", person.ID)
-	checkNativeOpenClawSettings(t, ctx, l, instance, ordinary.ID, "warn")
-	checkNativeOpenClawSettings(t, ctx, l, private, pc.ID, "error")
+	if _, err := l.personalBrowserHandoff(ctx, installer.PersonalPort); err != nil {
+		t.Fatal(err)
+	}
 	checkNativeOpenClawSettings(t, ctx, l, personal, person.ID, "info")
 
 	app := store.NewID("app")

@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
 // MinPrivateVersion is the first engine release with the CVE-2024-29018
@@ -176,8 +178,9 @@ func (e Engine) RunStream(ctx context.Context, sp *Spec) (io.WriteCloser, io.Rea
 
 // Engine is the selected container engine.
 type Engine struct {
-	R         Runner
-	Ownership ObjectRecorder
+	R          Runner
+	Ownership  ObjectRecorder
+	LocalFiles *store.Store
 }
 
 // Probe is the result of examining an engine.

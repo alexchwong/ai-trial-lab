@@ -41,6 +41,12 @@ CREATE TABLE owned_object (
      OR (kind <> 'local_path' AND engine_id IS NOT NULL AND engine_id <> ''))
 );
 CREATE INDEX owned_object_locator ON owned_object(lab_id, kind, locator);
+CREATE TABLE local_temporary (
+  id TEXT NOT NULL PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+  parent TEXT NOT NULL, parent_identity TEXT NOT NULL, name TEXT NOT NULL,
+  identity TEXT, state TEXT NOT NULL CHECK(state IN ('planned','present','removing','absent','unresolved')),
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
 CREATE TABLE owned_object_reference (
   object_id TEXT NOT NULL REFERENCES owned_object(id),
   owner_type TEXT NOT NULL, owner_id TEXT NOT NULL,

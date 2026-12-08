@@ -256,10 +256,12 @@ func (inv *Inventory) Import(ctx context.Context, src string, opt ImportOptions)
 	if existing, err := inv.Get(digest); err == nil {
 		existing.Reused = true
 		return existing, nil // already known: single managed copy preferred
+	} else if !errors.Is(err, sqlite.ErrNoRows) {
+		return Entry{}, err
 	}
 	if opt.Copy {
 		dst := filepath.Join(inv.ManagedDir, strings.TrimPrefix(digest, "sha256:")[:16]+"-"+filepath.Base(src))
-		if err := copyVerify(ctx, src, dst, digest); err != nil {
+		if err := inv.copyVerify(ctx, src, dst, digest); err != nil {
 			return Entry{}, err
 		}
 		e.Path = dst
@@ -353,7 +355,7 @@ func hashFile(ctx context.Context, p string) (string, error) {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func copyVerify(ctx context.Context, src, dst, digest string) error {
+func (inv *Inventory) copyVerify(ctx context.Context, src, dst, digest string) (err error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -362,16 +364,14 @@ func copyVerify(ctx context.Context, src, dst, digest string) error {
 		return err
 	}
 	defer in.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".model-partial-*")
+	stage, err := inv.S.CreateLocalTemporary(filepath.Dir(dst), ".model-partial-", "model_copy", digest)
 	if err != nil {
 		return err
 	}
-	ok := false
+	tmp := stage.File
 	defer func() {
-		if !ok {
-			tmp.Close()
-			os.Remove(tmp.Name())
-		}
+		_ = tmp.Close()
+		err = errors.Join(err, stage.Remove())
 	}()
 	h := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(tmp, h), ctxReader{ctx, in}); err != nil {
@@ -380,15 +380,16 @@ func copyVerify(ctx context.Context, src, dst, digest string) error {
 	if "sha256:"+hex.EncodeToString(h.Sum(nil)) != digest {
 		return errors.New("model changed while copying")
 	}
+	if err := tmp.Chmod(0o444); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	_ = os.Chmod(tmp.Name(), 0o444)
-	if err := os.Rename(tmp.Name(), dst); err != nil {
-		return err
-	}
-	ok = true
-	return nil
+	return store.PublishTemporary(stage.Path, dst)
 }
 
 type ctxReader struct {

@@ -26,6 +26,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/atl"
 	"github.com/alexchwong/ai-trial-lab/internal/config"
 	"github.com/alexchwong/ai-trial-lab/internal/hostact"
+	"github.com/alexchwong/ai-trial-lab/internal/redact"
 )
 
 func main() {
@@ -38,7 +39,9 @@ func main() {
 	case "start":
 		err = start()
 	case "supervise":
-		err = supervise()
+		err = supervise(os.Stderr)
+	case "supervise-detached":
+		err = superviseDetached()
 	case "running-identity":
 		var id string
 		id, err = controlGet("/identity")
@@ -181,13 +184,7 @@ func start() error {
 	if err := p.Ensure(); err != nil {
 		return err
 	}
-	logf, err := os.OpenFile(filepath.Join(p.Logs, "supervisor.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer logf.Close()
-	cmd := exec.Command(exe, "supervise")
-	cmd.Stdout, cmd.Stderr = logf, logf
+	cmd := exec.Command(exe, "supervise-detached")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return err
@@ -206,11 +203,28 @@ func start() error {
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	return errors.New("the supervisor did not start; see " + filepath.Join(p.Logs, "supervisor.log"))
+	return errors.New("the supervisor did not start; see " + filepath.Join(p.Logs, supervisorLogName))
 }
 
-func supervise() (err error) {
-	l, err := atl.New(atl.Options{})
+func superviseDetached() error {
+	p, err := config.Resolve()
+	if err != nil {
+		return err
+	}
+	log, err := openSupervisorLog(p.Logs, redact.Redactor{Paths: map[string]string{p.Config: "<config>", p.Data: "<data>"}})
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	if err := supervise(log); err != nil {
+		fmt.Fprintln(log, "AI Trial Lab:", err)
+		return err
+	}
+	return nil
+}
+
+func supervise(diagnostics io.Writer) (err error) {
+	l, err := atl.New(atl.Options{Diagnostics: diagnostics})
 	if errors.Is(err, atl.ErrAlreadyRunning) {
 		return err
 	}
@@ -225,9 +239,9 @@ func supervise() (err error) {
 		return err
 	}
 	for _, n := range l.Startup(ctx) {
-		fmt.Fprintln(os.Stderr, "startup:", n)
+		fmt.Fprintln(diagnostics, "startup:", n)
 	}
-	fmt.Fprintf(os.Stderr, "AI Trial Lab %s supervising at %s\n", atl.Version, l.Origin())
+	fmt.Fprintf(diagnostics, "AI Trial Lab %s supervising at %s\n", atl.Version, l.Origin())
 	return l.Serve(ctx, ln)
 }
 

@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -288,7 +287,7 @@ func (l *Lab) stopInfrastructure() error {
 	}
 	if err != nil {
 		l.S.Audit("supervisor", "shutdown.infrastructure_unverified", "", map[string]string{"error": err.Error()})
-		fmt.Fprintln(os.Stderr, "AI Trial Lab closed. Its installation assistant or search service could not be verified as stopped.")
+		l.writeDiagnostic("AI Trial Lab closed. Its installation assistant or search service could not be verified as stopped.")
 		return err
 	}
 	l.S.Audit("supervisor", "shutdown.infrastructure_stopped", "", nil)

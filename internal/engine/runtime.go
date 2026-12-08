@@ -283,6 +283,25 @@ func CreateArgs(s *Spec, envFile string) ([]string, error) {
 // WriteEnvFile writes env to an owner-only file in docker's env-file format.
 // Values containing newlines are refused because the format cannot carry them.
 func WriteEnvFile(path string, env map[string]string) error {
+	content, err := encodeEnvFile(env)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(content)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
+}
+
+func encodeEnvFile(env map[string]string) (string, error) {
 	keys := make([]string, 0, len(env))
 	for k := range env {
 		keys = append(keys, k)
@@ -291,18 +310,15 @@ func WriteEnvFile(path string, env map[string]string) error {
 	var b strings.Builder
 	for _, k := range keys {
 		if strings.ContainsAny(env[k], "\r\n") {
-			return fmt.Errorf("environment value for %s contains a newline", k)
+			return "", fmt.Errorf("environment value for %s contains a newline", k)
 		}
 		b.WriteString(k + "=" + env[k] + "\n")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(b.String()), 0o600)
+	return b.String(), nil
 }
 
 // Create creates a container from a spec and returns its ID.
-func (e Engine) Create(ctx context.Context, s *Spec, envFile string) (string, error) {
+func (e Engine) Create(ctx context.Context, s *Spec, envFile string) (created string, result error) {
 	var receipt ObjectPlanReceipt
 	if e.Ownership != nil {
 		if _, err := e.ContainerState(ctx, s.Name); !errors.Is(err, ErrNotFound) {
@@ -324,10 +340,35 @@ func (e Engine) Create(ctx context.Context, s *Spec, envFile string) (string, er
 		if envFile == "" {
 			return "", errors.New("an env file path is required for environment values")
 		}
-		if err := WriteEnvFile(envFile, s.Env); err != nil {
-			return "", err
+		if e.LocalFiles != nil {
+			content, err := encodeEnvFile(s.Env)
+			if err != nil {
+				return "", err
+			}
+			owner := s.Labels[LabelOperation]
+			if owner == "" {
+				owner = s.Name
+			}
+			stage, err := e.LocalFiles.CreateLocalTemporary(filepath.Dir(envFile), ".engine-env-", "engine_env", owner)
+			if err != nil {
+				return "", fmt.Errorf("%w: environment file intent: %v", ErrOwnershipJournal, err)
+			}
+			defer func() {
+				if err := stage.Remove(); err != nil {
+					result = errors.Join(result, fmt.Errorf("%w: environment file cleanup: %v", ErrOwnershipJournal, err))
+				}
+			}()
+			_, err = stage.File.WriteString(content)
+			if err = errors.Join(err, stage.File.Close()); err != nil {
+				return "", err
+			}
+			envFile = stage.Path
+		} else {
+			if err := WriteEnvFile(envFile, s.Env); err != nil {
+				return "", err
+			}
+			defer os.Remove(envFile)
 		}
-		defer os.Remove(envFile) // the engine has copied it into the container config
 	} else {
 		envFile = ""
 	}

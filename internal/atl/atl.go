@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -65,23 +66,25 @@ type Options struct {
 	OpenRouterBase string
 	Devices        []resources.Device
 	Arch           string
+	Diagnostics    io.Writer
 }
 
 // Lab is one supervisor.
 type Lab struct {
-	Paths     config.Paths
-	S         *store.Store
-	Eng       engine.Engine
-	Reg       *resources.Registry
-	Routes    *routes.Manager
-	Secrets   *secrets.Store
-	SB        *sandbox.Sandbox
-	OC        *installer.Adapter
-	Ops       *ops.Manager
-	Transfers *transfer.Manager
-	Models    *models.Inventory
-	Cat       *catalogue.Catalogue
-	Host      hostact.Host
+	Paths       config.Paths
+	S           *store.Store
+	Eng         engine.Engine
+	Reg         *resources.Registry
+	Routes      *routes.Manager
+	Secrets     *secrets.Store
+	SB          *sandbox.Sandbox
+	OC          *installer.Adapter
+	Ops         *ops.Manager
+	Transfers   *transfer.Manager
+	Models      *models.Inventory
+	Cat         *catalogue.Catalogue
+	Host        hostact.Host
+	diagnostics io.Writer
 
 	Port        int
 	HelperImage string
@@ -189,9 +192,9 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	if arch == "" {
 		arch = runtime.GOARCH
 	}
-	l := &Lab{Paths: p, S: s, Eng: engine.Engine{R: run}, Host: h, lock: lockF, helperPath: opt.HelperPath, noHelper: opt.NoHelperImage,
+	l := &Lab{Paths: p, S: s, Eng: engine.Engine{R: run, LocalFiles: s}, Host: h, lock: lockF, helperPath: opt.HelperPath, noHelper: opt.NoHelperImage,
 		HelperImage: "atl/helper:" + Version, buildIdentity: build, startedAt: time.Now(), safetyStore: schema.Int("user_version") == store.SchemaVersion,
-		engineAuthority: rawEngine}
+		engineAuthority: rawEngine, diagnostics: opt.Diagnostics}
 	if build.Disposition == "safety_rollout_candidate" {
 		l.Eng.Ownership = ownership.Ledger{Engine: rawEngine, Store: s}
 	}
@@ -215,7 +218,7 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 		return nil, err
 	}
 	l.pluginHTTP = opt.HTTP
-	l.OC = &installer.Adapter{E: l.Eng, SB: l.SB, Lock: lock, Infra: infra, EnvDir: p.Run,
+	l.OC = &installer.Adapter{E: l.Eng, SB: l.SB, Lock: lock, Infra: infra, EnvDir: p.Run, Secrets: l.Secrets,
 		SearchEnabled: func() bool { v, _, _ := s.GetSetting("search.enabled"); return v == "true" },
 		Search:        &installer.SearchService{E: l.Eng, SB: l.SB, Infra: infra, Dir: filepath.Join(p.Data, "infrastructure", "searxng"), EnvDir: p.Run}}
 	if rec := l.bootRecord(); rec != nil {
@@ -270,6 +273,14 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	return l, nil
 }
 
+func (l *Lab) writeDiagnostic(message string) {
+	w := l.diagnostics
+	if w == nil {
+		w = os.Stderr
+	}
+	fmt.Fprintln(w, message)
+}
+
 // Close stops background work and releases the instance lock.
 func (l *Lab) Close() error {
 	l.stopAdmissions()
@@ -302,6 +313,22 @@ func (l *Lab) Listen() (net.Listener, error) {
 // interrupted operations against labelled engine objects.
 func (l *Lab) Startup(ctx context.Context) []string {
 	var notes []string
+	if l.safetyStore {
+		transfers, err := l.Transfers.ReconcileInterrupted()
+		if err != nil {
+			return append(notes, "interrupted transfer receipts could not be reconciled")
+		}
+		if transfers != 0 {
+			notes = append(notes, fmt.Sprintf("%d interrupted transfers require inspection", transfers))
+		}
+		removed, preserved, err := l.S.RecoverLocalTemporaries()
+		if err != nil {
+			return append(notes, "local temporary-file receipts could not be read")
+		}
+		if removed != 0 || preserved != 0 {
+			notes = append(notes, fmt.Sprintf("temporary files: %d reconciled, %d preserved for inspection", removed, preserved))
+		}
+	}
 	pr := l.Eng.Probe(ctx)
 	l.mu.Lock()
 	l.probe = pr

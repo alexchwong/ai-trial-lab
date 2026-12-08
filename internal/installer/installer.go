@@ -29,6 +29,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/redact"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
+	"github.com/alexchwong/ai-trial-lab/internal/secrets"
 )
 
 //go:embed openclaw.lock.json
@@ -147,7 +148,8 @@ type Adapter struct {
 	// Image is the pinned reference repo@sha256:… recorded at bootstrap.
 	Image string
 	// EnvDir holds transient owner-only env files.
-	EnvDir string
+	EnvDir  string
+	Secrets *secrets.Store
 	// Infra is the fixed infrastructure lock (search plugin identity and
 	// the ordinary installer's search policy).
 	Infra *InfraLock
@@ -194,8 +196,11 @@ type EnsureOptions struct {
 	// PluginStage is a host directory holding the verified plugin archive.
 	// It is set only by an approved setup plan, and only for the ordinary
 	// installer, and is mounted read-only into the offline worker.
-	PluginStage string
+	PluginStage  string
+	PersonalPort int
 }
+
+const PersonalPort = 40900
 
 // SearchConfig is the exact ordinary-installer configuration in effect for
 // the given search state: the base policy with the lock's on/off overlay.
@@ -362,6 +367,31 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 	if plugin {
 		cfg = a.SearchConfig(a.searchActive())
 	}
+	var gatewayToken string
+	if inst.Name == Personal {
+		port := opts.PersonalPort
+		if port == 0 {
+			port = PersonalPort
+		}
+		if port < 1 || port > 65535 || a.Secrets == nil {
+			return errors.New("personal OpenClaw requires a local publication port and protected gateway credentials")
+		}
+		origin := fmt.Sprintf("http://127.0.0.1:%d", port)
+		cfg = append(cfg, ConfigEntry{Path: "gateway.controlUi.allowedOrigins", Value: []string{origin}})
+		const credential = "OPENCLAW_PERSONAL_GATEWAY_TOKEN"
+		gatewayToken, _, err = a.Secrets.Get(credential)
+		if err != nil {
+			return errors.New("personal OpenClaw gateway credentials could not be read")
+		}
+		if gatewayToken == "" {
+			gatewayToken = rand.Text() + rand.Text()
+			if err := a.Secrets.Set(credential, gatewayToken); err != nil {
+				return errors.New("personal OpenClaw gateway credentials could not be saved")
+			}
+		}
+	} else {
+		gatewayToken = rand.Text()
+	}
 	if rc != nil {
 		if inst.Name == PrivateInstaller && (rc.Credential != "" || len(rc.Allow) > 0) {
 			return errors.New("the private installer cannot hold cloud credentials or egress")
@@ -427,9 +457,7 @@ func (a *Adapter) EnsureWith(ctx context.Context, inst Instance, rc *RouteConfig
 	if err := a.configureOffline(ctx, inst, env, cfg, plugin, opts.PluginStage, op); err != nil {
 		return err
 	}
-	if inst.Name != Personal {
-		env["OPENCLAW_GATEWAY_TOKEN"] = rand.Text()
-	}
+	env["OPENCLAW_GATEWAY_TOKEN"] = gatewayToken
 	var allow []sandbox.Allow
 	if rc != nil {
 		if k := a.Lock.CredentialEnv[rc.Kind]; k != "" && rc.Credential != "" {

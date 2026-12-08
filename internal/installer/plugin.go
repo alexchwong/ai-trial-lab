@@ -29,6 +29,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
 //go:embed infrastructure.lock.json
@@ -268,10 +270,12 @@ func sameMap(a, b map[string]string) bool {
 // Acquire returns a read-only stage directory holding the verified archive.
 // An already staged archive is reused only if it verifies; otherwise the
 // exact registry tarball is downloaded once, without redirects.
-func (p *SearchPlugin) Acquire(ctx context.Context, client *http.Client, dir string) error {
+func (p *SearchPlugin) Acquire(ctx context.Context, client *http.Client, dir string, files *store.Store, attempt string) error {
 	target := filepath.Join(dir, p.StageFile)
-	if data, err := os.ReadFile(target); err == nil && int64(len(data)) <= p.ArchiveBytes && p.VerifyArchive(data) == nil {
-		return os.Chmod(target, 0o444)
+	if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o444 && info.Size() <= p.ArchiveBytes {
+		if data, err := os.ReadFile(target); err == nil && p.VerifyArchive(data) == nil {
+			return nil
+		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -309,22 +313,7 @@ func (p *SearchPlugin) Acquire(ctx context.Context, client *http.Client, dir str
 	if err := p.VerifyArchive(data); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".stage-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp.Name(), 0o444); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), target)
+	return files.WriteGeneratedFile(target, attempt, data, 0o444)
 }
 
 // PluginReport is the verifier's observation of an installed plugin.

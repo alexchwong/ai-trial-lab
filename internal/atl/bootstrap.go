@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -519,7 +522,7 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 			if sp := plan.SearchPlugin; sp != nil {
 				l.bootStep("obtaining the approved search plugin (reused only if it verifies)", sp.Package+"@"+sp.Version)
 				opts.PluginStage = l.pluginStage()
-				if err := l.OC.Infra.SearchPlugin.Acquire(ctx, l.pluginHTTP, opts.PluginStage); err != nil {
+				if err := l.OC.Infra.SearchPlugin.Acquire(ctx, l.pluginHTTP, opts.PluginStage, l.S, attempt.ID); err != nil {
 					return fmt.Errorf("search plugin: %w", err)
 				}
 				l.bootStep("installing the search plugin offline")
@@ -808,7 +811,11 @@ func (l *Lab) ConfigurePersonal(ctx context.Context, routeID string, approveCrea
 	}
 	stage(ctx, "preparing and starting your OpenClaw")
 	inst := installer.InstanceFor(installer.Personal)
-	if err := l.OC.Ensure(ctx, inst, rc, "personal"); err != nil {
+	hp, err := l.personalPort()
+	if err != nil {
+		return "", err
+	}
+	if err := l.OC.EnsureWith(ctx, inst, rc, "personal", installer.EnsureOptions{PersonalPort: hp}); err != nil {
 		return "", err
 	}
 	_ = l.S.SetSetting("instance.personal.route", r.ID+"@"+fmt.Sprint(r.Version), -1)
@@ -816,21 +823,71 @@ func (l *Lab) ConfigurePersonal(ctx context.Context, routeID string, approveCrea
 		return "", err
 	}
 	stage(ctx, "publishing its address on this computer")
-	return l.publishPersonal(ctx)
-}
-
-func (l *Lab) publishPersonal(ctx context.Context) (string, error) {
-	hp := 0
-	if v, _, _ := l.S.GetSetting("port:personal:web"); v != "" {
-		fmt.Sscan(v, &hp)
-	} else {
-		hp = 40900
-		_ = l.S.SetSetting("port:personal:web", fmt.Sprint(hp), 0)
-	}
 	if err := l.SB.EnsurePublish(ctx, installer.Personal, "personal", "web", "openclaw", l.OC.Lock.GatewayPort, hp); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("http://127.0.0.1:%d/", hp), nil
+	return l.personalBrowserHandoff(ctx, hp)
+}
+
+func (l *Lab) personalPort() (int, error) {
+	v, rev, err := l.S.GetSetting("port:personal:web")
+	if err != nil {
+		return 0, err
+	}
+	if rev > 0 {
+		hp, err := strconv.Atoi(v)
+		if err != nil || hp < 1 || hp > 65535 {
+			return 0, errors.New("personal OpenClaw has an invalid loopback publication port")
+		}
+		return hp, nil
+	}
+	return installer.PersonalPort, l.S.SetSetting("port:personal:web", strconv.Itoa(installer.PersonalPort), 0)
+}
+
+// personalBrowserHandoff delivers the pinned CLI's one-time owner bootstrap
+// exclusively to the authenticated caller. Its JSON may contain credentials.
+func (l *Lab) personalBrowserHandoff(ctx context.Context, hostPort int) (string, error) {
+	c, err := l.OC.Observe(ctx, installer.InstanceFor(installer.Personal))
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	argv := append(append([]string{}, l.OC.Lock.CLIArgv...), "dashboard", "--json")
+	out, exit, err := l.Eng.Exec(ctx, c.ID, argv, nil)
+	if err != nil || exit != 0 {
+		return "", errors.New("OpenClaw did not issue a one-time browser link")
+	}
+	return parsePersonalBrowserHandoff(out, l.OC.Lock.GatewayPort, hostPort)
+}
+
+func parsePersonalBrowserHandoff(out []byte, gatewayPort, hostPort int) (string, error) {
+	invalid := errors.New("OpenClaw returned an invalid one-time browser link")
+	var handoff struct {
+		OK         bool
+		BrowserURL string `json:"browserUrl"`
+		Expires    int64  `json:"browserBootstrapExpiresAtMs"`
+	}
+	if json.Unmarshal(out, &handoff) != nil || !handoff.OK || handoff.Expires <= time.Now().UnixMilli() {
+		return "", invalid
+	}
+	internal := net.JoinHostPort("127.0.0.1", strconv.Itoa(gatewayPort))
+	browser, err := url.Parse(handoff.BrowserURL)
+	if err != nil || browser.Scheme != "http" || browser.Host != internal || browser.User != nil ||
+		(browser.EscapedPath() != "/" && browser.EscapedPath() != "") || browser.RawQuery != "" || browser.ForceQuery {
+		return "", invalid
+	}
+	fragment, err := url.ParseQuery(browser.Fragment)
+	if err != nil || len(fragment) != 3 || len(fragment["bootstrapToken"]) != 1 || fragment.Get("bootstrapToken") == "" ||
+		len(fragment["bootstrapProfile"]) != 1 || fragment.Get("bootstrapProfile") != "owner" ||
+		len(fragment["gatewayUrl"]) != 1 || (fragment.Get("gatewayUrl") != "ws://"+internal && fragment.Get("gatewayUrl") != "ws://"+internal+"/") {
+		return "", invalid
+	}
+	browser.Host = net.JoinHostPort("127.0.0.1", strconv.Itoa(hostPort))
+	browser.Path = "/"
+	fragment.Set("gatewayUrl", "ws://"+browser.Host)
+	browser.Fragment, browser.RawFragment = fragment.Encode(), ""
+	return browser.String(), nil
 }
 
 var _ = sandbox.AppNetwork

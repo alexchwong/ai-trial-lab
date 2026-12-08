@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
-	"os"
 	"sync"
 	"time"
 
@@ -196,7 +194,7 @@ func (l *Lab) drainSessions() {
 	}
 	if displayErr != nil || researchErr != nil {
 		l.S.Audit("supervisor", "shutdown.temporary_cleanup_unknown", "", nil)
-		fmt.Fprintln(os.Stderr, "AI Trial Lab closed. Temporary engine sessions could not be verified or cleaned up.")
+		l.writeDiagnostic("AI Trial Lab closed. Temporary engine sessions could not be verified or cleaned up.")
 	}
 	if leave {
 		var receipt map[string]json.RawMessage
@@ -213,7 +211,7 @@ func (l *Lab) drainSessions() {
 		}
 		data, _ := json.Marshal(receipt)
 		if err := l.S.SetSetting("shutdown.receipt", string(data), -1); err != nil {
-			fmt.Fprintln(os.Stderr, "AI Trial Lab could not record the leave-running outcome.")
+			l.writeDiagnostic("AI Trial Lab could not record the leave-running outcome.")
 		}
 	}
 }

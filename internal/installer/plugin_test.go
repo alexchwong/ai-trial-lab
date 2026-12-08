@@ -201,11 +201,11 @@ func TestAcquireStagesVerifiedArchiveReadOnlyWithoutRedirects(t *testing.T) {
 	p := pluginFor(data, files)
 	dir := filepath.Join(t.TempDir(), "stage")
 	p.Tarball = srv.URL + "/redirect"
-	if err := p.Acquire(context.Background(), srv.Client(), dir); err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+	if err := p.Acquire(context.Background(), srv.Client(), dir, nil, "test-download"); err == nil || !strings.Contains(err.Error(), "HTTP 302") {
 		t.Fatalf("redirect followed: %v", err)
 	}
 	p.Tarball = srv.URL + "/p.tgz"
-	if err := p.Acquire(context.Background(), srv.Client(), dir); err != nil {
+	if err := p.Acquire(context.Background(), srv.Client(), dir, nil, "test-download"); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(filepath.Join(dir, p.StageFile))
@@ -216,12 +216,12 @@ func TestAcquireStagesVerifiedArchiveReadOnlyWithoutRedirects(t *testing.T) {
 		t.Fatalf("stage dir mode %v", d.Mode())
 	}
 	before := hits
-	if err := p.Acquire(context.Background(), srv.Client(), dir); err != nil || hits != before {
+	if err := p.Acquire(context.Background(), srv.Client(), dir, nil, "test-download"); err != nil || hits != before {
 		t.Fatalf("verified stage was not reused: %v (hits %d→%d)", err, before, hits)
 	}
 	os.Chmod(filepath.Join(dir, p.StageFile), 0o644)
 	os.WriteFile(filepath.Join(dir, p.StageFile), []byte("tampered"), 0o644)
-	if err := p.Acquire(context.Background(), srv.Client(), dir); err != nil || hits != before+1 {
+	if err := p.Acquire(context.Background(), srv.Client(), dir, nil, "test-download"); err != nil || hits != before+1 {
 		t.Fatalf("tampered stage not replaced from the registry: %v", err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, p.StageFile)); !bytes.Equal(got, data) {

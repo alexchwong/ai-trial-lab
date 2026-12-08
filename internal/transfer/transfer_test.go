@@ -198,19 +198,30 @@ func TestTransferJournalFailureStopsPublication(t *testing.T) {
 }
 
 func TestCopyHashRemovesIncompleteCopyAndPreservesExistingFile(t *testing.T) {
-	dir := t.TempDir()
-	dest := filepath.Join(dir, "partial")
-	// The directory opens successfully but reading it as a file fails.
-	if _, err := copyHash(dir, dest); err == nil {
+	m, _, _ := setup(t)
+	stage, err := m.S.CreateLocalTemporary(m.Staging, ".transfer-", "transfer_copy", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := copyHash(m.Staging, stage.File, "unused"); err == nil {
 		t.Fatal("directory copy unexpectedly succeeded")
 	}
-	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+	_ = stage.File.Close()
+	if err := stage.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stage.Path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("incomplete copy leaked: %v", err)
+	}
+	staged := filepath.Join(m.Staging, "complete")
+	dest := filepath.Join(m.Staging, "owner-file")
+	if err := os.WriteFile(staged, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(dest, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := copyHash(dir, dest); !errors.Is(err, os.ErrExist) {
+	if err := m.publish(staged, dest, "unused", "test"); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("existing file was not refused: %v", err)
 	}
 	if got, err := os.ReadFile(dest); err != nil || string(got) != "keep" {

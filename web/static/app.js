@@ -1465,7 +1465,7 @@ function personalCard(routes, personal) {
         if (r && c.isConnected) openOrLink(r.url, res, "Open the personal assistant");
         // Re-read the instance on every outcome: created is not running or reachable.
         const now = await api("GET", "/personal").catch(() => null);
-        if (res && c.isConnected) res.append(el("p", { class: "muted" }, "Personal assistant: " + (now ? (now.created ? "created" : "not created") : "unknown") + (r ? "; its web interface was published at " + r.url + "." : ".")));
+        if (res && c.isConnected) res.append(el("p", { class: "muted" }, "Personal assistant: " + (now ? (now.created ? "created" : "not created") : "unknown") + (r ? "; its web interface was published at " + new URL(r.url).origin + "." : ".")));
       } finally { sel.disabled = false; }
     }, "primary", null, "personal");
     setSync(start, () => !!sel.value);
@@ -2290,6 +2290,7 @@ function modelCard() {
 function storageCard(w) {
   const eng = w.engine || {}, capacity = w.capacity || {};
   const images = w.image_usage || [], models = w.models || [];
+  const unboundedLogs = w.unbounded_container_logs || [];
   const measured = n => bytes(Number.isFinite(n) && n >= 0 ? n : null);
   const imgName = i => i.repository && i.repository !== "<none>" ? i.repository + (i.tag && i.tag !== "<none>" ? ":" + i.tag : "") : i.id || "Unnamed image";
   const engine = eng.reachable ? status("Docker Engine " + eng.server_version + " (" + eng.os + "/" + eng.arch + "), " + (eng.local ? "local" : "remote"), "ok")
@@ -2308,6 +2309,9 @@ function storageCard(w) {
           : el("p", { class: "muted" }, w.image_usage_error || !eng.reachable ? "Unknown" : "No images reported."))),
     images.length ? details("image-layers", "Shared and unique image layers", false, layerTable) : null,
     details("storage-engine", "Engine and capacity details", false, engine,
+      w.container_log_policy_error ? status(w.container_log_policy_error, "warn") : null,
+      unboundedLogs.length ? el("div", {}, status("These ATL-labelled containers need an approved recreate to apply log limits.", "warn"),
+        el("ul", {}, unboundedLogs.map(name => el("li", {}, name)))) : null,
       el("p", {}, "Total ATL data filesystem: " + measured(capacity.guest_total_bytes > 0 ? capacity.guest_total_bytes : null)),
       capacity.host_note ? el("p", {}, "Windows drive free space: " + measured(capacity.host_free_bytes > 0 ? capacity.host_free_bytes : null) + ". " + capacity.host_note) : null, el("p", {}, w.note)));
 }

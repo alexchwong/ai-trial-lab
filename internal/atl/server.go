@@ -270,7 +270,7 @@ func (l *Lab) serve(ctx context.Context, ln, ctl net.Listener) error {
 	// Keep the control socket available during the drain so a second launch
 	// can distinguish shutdown from startup.
 	timer := time.AfterFunc(10*time.Second, func() {
-		fmt.Fprintln(os.Stderr, "AI Trial Lab is still closing. Waiting for active connections or workers to finish.")
+		l.writeDiagnostic("AI Trial Lab is still closing. Waiting for active connections or workers to finish.")
 	})
 	defer timer.Stop()
 	err = errors.Join(err, srv.Shutdown(context.Background()))

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
@@ -67,11 +68,12 @@ type Preview struct {
 
 // Receipt records a completed copy.
 type Receipt struct {
-	ID        string   `json:"id"`
-	PreviewID string   `json:"preview_id"`
-	State     string   `json:"state"`
-	Copied    []string `json:"copied"`
-	At        string   `json:"at"`
+	ID         string   `json:"id"`
+	PreviewID  string   `json:"preview_id"`
+	State      string   `json:"state"`
+	Copied     []string `json:"copied"`
+	Unverified []string `json:"unverified,omitempty"`
+	At         string   `json:"at"`
 }
 
 // Manager runs transfers.
@@ -285,42 +287,15 @@ func (m *Manager) ConfirmWith(previewID, digest string, progress func(stage stri
 	if _, _, err := m.S.DB.Exec("INSERT INTO transfer(id,preview_id,state,created_at,updated_at) VALUES(?,?,'copying',?,?)", rc.ID, previewID, now, now); err != nil {
 		return nil, err
 	}
-	stage, err := os.MkdirTemp(m.Staging, "transfer-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(stage)
 	for i, it := range p.Items {
 		report("copying and publishing files", len(rc.Copied), len(p.Items))
-		sp, _ := SafeJoin(src.Location, it.Source)
-		tmp := filepath.Join(stage, fmt.Sprintf("%d", i))
-		if _, _, err := m.S.DB.Exec("INSERT INTO transfer_item(transfer_id,seq,dest,sha256,staging,state) VALUES(?,?,?,?,?,'pending')", rc.ID, i, it.Dest, it.SHA256, tmp); err != nil {
-			return nil, fmt.Errorf("record transfer intent: %w", err)
-		}
-		sum, err := copyHash(sp, tmp)
-		if err != nil || sum != it.SHA256 {
-			if journalErr := m.itemState(rc.ID, i, "failed", "content changed while copying"); journalErr != nil {
-				return nil, journalErr
-			}
-			rc.State = "partial"
-			continue
-		}
-		if journalErr := m.itemState(rc.ID, i, "staged", ""); journalErr != nil {
-			return nil, journalErr
-		}
-		dp, err := SafeJoin(dst.Location, it.Dest)
-		if err == nil {
-			err = publish(tmp, dp)
-		}
+		ok, err := m.copyItem(rc.ID, i, src.Location, dst.Location, it)
 		if err != nil {
-			if journalErr := m.itemState(rc.ID, i, "failed", err.Error()); journalErr != nil {
-				return nil, journalErr
-			}
+			return nil, err
+		}
+		if !ok {
 			rc.State = "partial"
 			continue
-		}
-		if journalErr := m.itemState(rc.ID, i, "complete", ""); journalErr != nil {
-			return nil, journalErr
 		}
 		rc.Copied = append(rc.Copied, it.Dest)
 	}
@@ -351,63 +326,131 @@ func nullable(s string) any {
 	return s
 }
 
-func copyHash(src, dst string) (string, error) {
-	in, err := os.Open(src)
+func (m *Manager) copyItem(transfer string, seq int, source, destination string, item Item) (ok bool, err error) {
+	staged, err := m.S.CreateLocalTemporary(m.Staging, ".transfer-", "transfer_copy", transfer)
 	if err != nil {
-		return "", err
+		return false, err
 	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return "", err
-	}
-	complete := false
 	defer func() {
-		if !complete {
-			out.Close()
-			os.Remove(dst)
-		}
+		_ = staged.File.Close()
+		err = errors.Join(err, staged.Remove())
 	}()
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(out, h), in); err != nil {
-		return "", err
+	if _, _, err := m.S.DB.Exec("INSERT INTO transfer_item(transfer_id,seq,dest,sha256,staging,state) VALUES(?,?,?,?,?,'pending')", transfer, seq, item.Dest, item.SHA256, staged.Path); err != nil {
+		return false, fmt.Errorf("record transfer intent: %w", err)
 	}
-	if err := out.Sync(); err != nil {
-		return "", err
+	sp, err := SafeJoin(source, item.Source)
+	if err == nil {
+		err = copyHash(sp, staged.File, item.SHA256)
 	}
-	if err := out.Close(); err != nil {
-		return "", err
+	if err != nil {
+		if errors.Is(err, syscall.ENOSPC) {
+			return false, err
+		}
+		return false, m.itemState(transfer, seq, "failed", "file could not be copied and verified")
 	}
-	complete = true
-	return hex.EncodeToString(h.Sum(nil)), nil
+	if err := m.itemState(transfer, seq, "staged", ""); err != nil {
+		return false, err
+	}
+	dp, err := SafeJoin(destination, item.Dest)
+	if err == nil {
+		err = m.publish(staged.Path, dp, item.SHA256, transfer)
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrPublicationUnverified) || errors.Is(err, syscall.ENOSPC) {
+			return false, err
+		}
+		return false, m.itemState(transfer, seq, "failed", err.Error())
+	}
+	return true, m.itemState(transfer, seq, "complete", "")
 }
 
-// publish places a staged file at dst without overwriting: a hard link
-// fails if the name exists; across filesystems it copies to a temporary
-// sibling and links that.
-func publish(staged, dst string) error {
-	if err := os.Chmod(staged, 0o644); err != nil {
-		return err
-	}
-	if err := os.Link(staged, dst); err == nil {
-		return nil
-	} else if os.IsExist(err) {
-		return fmt.Errorf("%s appeared at the destination; preserved", filepath.Base(dst))
-	}
-	dir, err := os.MkdirTemp(filepath.Dir(dst), ".atl-publish-")
+// copyHash writes only to the already recorded, exclusive temporary file.
+func copyHash(src string, out *os.File, expected string) error {
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(dir)
-	tmp := filepath.Join(dir, "file")
-	if _, err := copyHash(staged, tmp); err != nil {
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("transfer source is no longer a regular file")
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(out, h), in); err != nil {
 		return err
 	}
-	defer os.Remove(tmp)
-	if err := os.Chmod(tmp, 0o644); err != nil {
+	if hex.EncodeToString(h.Sum(nil)) != expected {
+		return ErrChanged
+	}
+	if err := out.Chmod(0o644); err != nil {
 		return err
 	}
-	return os.Link(tmp, dst)
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	return out.Close()
+}
+
+// publish places a staged file at dst without overwriting. Only a verified
+// cross-device failure permits a second copy into a tracked sibling file.
+func (m *Manager) publish(staged, dst, expected, transfer string) (err error) {
+	if err := store.PublishTemporary(staged, dst); !errors.Is(err, syscall.EXDEV) || errors.Is(err, store.ErrPublicationUnverified) {
+		return err
+	}
+	local, err := m.S.CreateLocalTemporary(filepath.Dir(dst), ".atl-publish-", "transfer_publish", transfer)
+	if err != nil {
+		return errors.Join(store.ErrPublicationUnverified, err)
+	}
+	defer func() {
+		_ = local.File.Close()
+		if cleanup := local.Remove(); cleanup != nil {
+			err = errors.Join(err, store.ErrPublicationUnverified, cleanup)
+		}
+	}()
+	if err := copyHash(staged, local.File, expected); err != nil {
+		return err
+	}
+	return store.PublishTemporary(local.Path, dst)
+}
+
+// ReconcileInterrupted runs before transfer admission under the supervisor's
+// lifetime lock. Only checked receipts count as copied. A possible completed
+// but unrecorded publication is preserved for owner inspection.
+func (m *Manager) ReconcileInterrupted() (int, error) {
+	attempts, err := m.S.DB.Query(`SELECT id,preview_id FROM transfer WHERE state='copying' ORDER BY created_at,id`)
+	if err != nil {
+		return 0, err
+	}
+	for i, attempt := range attempts {
+		if err := m.S.DB.Tx(func(tx *sqlite.Tx) error {
+			rc := Receipt{ID: attempt.Str("id"), PreviewID: attempt.Str("preview_id"), State: "interrupted", At: store.Now()}
+			items, err := tx.Query(`SELECT dest,state FROM transfer_item WHERE transfer_id=? ORDER BY seq`, rc.ID)
+			if err != nil {
+				return err
+			}
+			for _, item := range items {
+				switch item.Str("state") {
+				case "complete":
+					rc.Copied = append(rc.Copied, item.Str("dest"))
+				case "pending", "staged", "unresolved":
+					rc.Unverified = append(rc.Unverified, item.Str("dest"))
+				}
+			}
+			if _, _, err := tx.Exec(`UPDATE transfer_item SET state='unresolved',error='publication requires inspection'
+WHERE transfer_id=? AND state IN ('pending','staged')`, rc.ID); err != nil {
+				return err
+			}
+			body, err := json.Marshal(rc)
+			if err != nil {
+				return err
+			}
+			_, _, err = tx.Exec(`UPDATE transfer SET state=?,receipt_json=?,updated_at=? WHERE id=? AND state='copying'`, rc.State, string(body), rc.At, rc.ID)
+			return err
+		}); err != nil {
+			return i, err
+		}
+	}
+	return len(attempts), nil
 }
 
 // Get returns a receipt.

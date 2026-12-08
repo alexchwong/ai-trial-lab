@@ -16,6 +16,7 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/catalogue"
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/fetch"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/models"
@@ -1028,9 +1029,32 @@ func (l *Lab) workspace(ctx context.Context) (any, error) {
 	}
 	usage, uerr := l.Eng.ImageUsage(ctx)
 	ms, _ := l.Models.List()
+	unbounded, logErr := l.unboundedContainerLogs(ctx)
 	return map[string]any{"engine": l.Probe(), "resources": res, "matrix": matrix, "models": ms, "image_usage": usage,
 		"image_usage_error": errString(uerr), "capacity": l.Ops.Capacity(),
+		"unbounded_container_logs": unbounded, "container_log_policy_error": errString(logErr),
 		"note": "Shared image layers and model files are counted once in physical totals. Deleting data is logical until the engine reclaims space; observed free space is shown separately."}, nil
+}
+
+func (l *Lab) unboundedContainerLogs(ctx context.Context) ([]string, error) {
+	ids, err := l.Eng.ListContainers(ctx, map[string]string{engine.LabelManaged: "true"})
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	containers, err := l.Eng.Inspect(ctx, ids...)
+	if err != nil || len(containers) != len(ids) {
+		return nil, errors.New("ATL container log limits could not be verified")
+	}
+	var unbounded []string
+	for _, c := range containers {
+		if c.Labels[engine.LabelManaged] != "true" {
+			return nil, errors.New("ATL container inventory changed during log inspection")
+		}
+		if !c.HasBoundedLogs() {
+			unbounded = append(unbounded, c.Name)
+		}
+	}
+	return unbounded, nil
 }
 
 func errString(err error) string {

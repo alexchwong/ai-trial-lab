@@ -117,7 +117,7 @@ func (s *SearchService) ConfigHash() string {
 	return "sha256:" + hex.EncodeToString(h[:])
 }
 
-func (s *SearchService) writeConfig() (changed bool, err error) {
+func (s *SearchService) writeConfig(attempt string) (changed bool, err error) {
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return false, err
 	}
@@ -126,25 +126,15 @@ func (s *SearchService) writeConfig() (changed bool, err error) {
 	}
 	target := filepath.Join(s.Dir, "settings.yml")
 	want := s.Settings()
-	if got, err := os.ReadFile(target); err == nil && string(got) == string(want) {
-		return false, os.Chmod(target, 0o444)
+	if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o444 && info.Size() == int64(len(want)) {
+		if got, err := os.ReadFile(target); err == nil && string(got) == string(want) {
+			return false, nil
+		}
 	}
-	tmp, err := os.CreateTemp(s.Dir, ".settings-*")
-	if err != nil {
-		return false, err
+	if attempt == "" {
+		attempt = SearchSubject
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(want); err != nil {
-		tmp.Close()
-		return false, err
-	}
-	if err := tmp.Close(); err != nil {
-		return false, err
-	}
-	if err := os.Chmod(tmp.Name(), 0o444); err != nil {
-		return false, err
-	}
-	return true, os.Rename(tmp.Name(), target)
+	return true, s.E.LocalFiles.WriteGeneratedFile(target, attempt, want, 0o444)
 }
 
 func (s *SearchService) labels(op string) map[string]string {
@@ -197,7 +187,7 @@ var ErrSearchDrift = errors.New("the search service differs from its approved im
 // Ensure starts the approved service, reusing a verified running one.
 // Only the locked destinations are reachable, through the egress proxy.
 func (s *SearchService) Ensure(ctx context.Context, image, op string) error {
-	configChanged, err := s.writeConfig()
+	configChanged, err := s.writeConfig(op)
 	if err != nil {
 		return fmt.Errorf("search service configuration: %w", err)
 	}

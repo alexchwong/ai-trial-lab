@@ -69,13 +69,23 @@ func (p Paths) InstanceLockPath() string {
 
 // Ensure creates all directories. Config-side directories and staging are owner-only.
 func (p Paths) Ensure() error {
-	for _, d := range []string{p.Config, p.Run, p.Logs, p.Staging} {
+	for _, d := range []string{p.Config, p.Run, p.Staging} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
 		if err := os.Chmod(d, 0o700); err != nil {
 			return err
 		}
+	}
+	if err := os.Mkdir(p.Logs, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	logs, err := os.Lstat(p.Logs)
+	if err != nil {
+		return err
+	}
+	if !logs.IsDir() || logs.Mode().Perm() != 0o700 || int(logs.Sys().(*syscall.Stat_t).Uid) != os.Getuid() {
+		return errors.New("supervisor logs require an owner-only log directory")
 	}
 	for _, d := range []string{p.Data, p.Models, p.Folders} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
