@@ -273,12 +273,12 @@ def openclaw_bootstrap(url, headers, env, lock):
         }, sort_keys=True), flush=True)
 
     initial = api()
-    probe = initial["engine"]
-    assert probe["reachable"] and probe["local"] and probe["os"] == "linux", probe["problems"]
+    engine_info = initial["engine"]
+    assert engine_info["reachable"] and engine_info["local"] and engine_info["os"] == "linux", engine_info["problems"]
     assert initial["bootstrap"]["state"] == "not_started" and initial["record"] is None
-    target = "linux/" + probe["arch"]
+    target = "linux/" + engine_info["arch"]
     assert target == env["ATL_EXPECT_PLATFORM"], f"unexpected Docker platform {target}"
-    print(f"Docker {probe['server_version']} on {target}", flush=True)
+    print(f"Docker {engine_info['server_version']} on {target}", flush=True)
 
     # Fresh default: search is reported on before the first setup, and setup
     # must activate it and pass a live search without any opt-in.
