@@ -573,12 +573,40 @@ worker.once('exit', (code) => process.exitCode = code ?? 1);
 		t.Fatal("OpenClaw Force changed the original state volume")
 	}
 	validation := &engine.Spec{Name: inst.Container + "_force_validation", Image: l.OC.Image, Network: "none",
-		Argv: append(slices.Clone(l.OC.Lock.CLIArgv), "config", "validate"), Env: l.OC.Lock.Env,
+		Argv: append([]string{"node", "-e", `
+const fs = require('node:fs');
+const path = require('node:path');
+const {spawnSync} = require('node:child_process');
+const tmp = fs.mkdtempSync('/tmp/atl-config-validation-');
+const config = path.join(tmp, 'openclaw.json');
+fs.copyFileSync(path.join(process.env.OPENCLAW_STATE_DIR, 'openclaw.json'), config, fs.constants.COPYFILE_EXCL);
+const env = {...process.env, HOME: tmp, OPENCLAW_STATE_DIR: tmp, OPENCLAW_CONFIG_PATH: config, XDG_CACHE_HOME: tmp};
+function validate() {
+  const result = spawnSync(process.execPath, [...process.argv.slice(1), 'config', 'validate'], {env, stdio: 'ignore', timeout: 15000});
+  if (result.error || result.status === null) process.exit(3);
+  return result.status === 0;
+}
+const intact = validate();
+fs.writeFileSync(config, '{ invalid');
+if (validate()) process.exit(2);
+console.log('atl-copy-validation ' + JSON.stringify({intact, corruptRefused: true}));
+`}, l.OC.Lock.CLIArgv[1:]...), Env: l.OC.Lock.Env,
 		Volumes:     []engine.VolumeMount{{Name: inst.Volume, Target: l.OC.Lock.StateTarget, ReadOnly: true}},
 		MemoryBytes: 2 << 30, PidsLimit: 512, TmpfsBytes: 640 << 20,
 		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: inst.Name, engine.LabelRole: installer.OfflineConfigRole}}
-	_, code, checkErr := l.Eng.RunOfflineOnce(ctx, validation, filepath.Join(l.Paths.Run, inst.Name+"-force-validation.env"))
-	t.Logf("PASS A14 OpenClaw Force observed after native config started, original volume preserved, data_consistency=forced_unverified, read-only config validation=%t", checkErr == nil && code == 0)
+	checked, code, checkErr := l.Eng.RunOfflineOnce(ctx, validation, filepath.Join(l.Paths.Run, inst.Name+"-force-validation.env"))
+	var copyCheck struct{ Intact, CorruptRefused bool }
+	for _, line := range bytes.Split(checked, []byte{'\n'}) {
+		if receipt, ok := bytes.CutPrefix(line, []byte("atl-copy-validation ")); ok {
+			if err := json.Unmarshal(receipt, &copyCheck); err != nil {
+				t.Fatal("native config validation receipt was malformed")
+			}
+		}
+	}
+	if checkErr != nil || code != 0 || !copyCheck.CorruptRefused {
+		t.Fatalf("native validation could not distinguish a truncated config copy: exit=%d error=%v", code, checkErr)
+	}
+	t.Logf("PASS A14 OpenClaw Force observed after native config started, original volume preserved, data_consistency=forced_unverified, offline config copy valid=%t and its truncated copy refused", copyCheck.Intact)
 	if err := l.Eng.RemoveStopped(ctx, id); err != nil {
 		t.Fatal(err)
 	}

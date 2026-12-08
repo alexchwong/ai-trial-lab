@@ -108,7 +108,7 @@ func (m *Manager) runSafeRollback(ctx context.Context, op *Op, approved *Preview
 		m.recordJournalFailure(op.ID, err)
 		return
 	}
-	if err := m.startRuntime(ctx, previous, op.ID); err != nil {
+	if err := m.startRuntime(ctx, previous, op); err != nil {
 		if journalErr := m.journalEffect(op.ID, 0, item, action, effUnresolved, err.Error()); journalErr != nil {
 			m.recordJournalFailure(op.ID, journalErr)
 			return

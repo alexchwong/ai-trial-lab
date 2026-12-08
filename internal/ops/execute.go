@@ -308,7 +308,7 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 		}
 		switch s.Action {
 		case "start_service":
-			if err := m.startRuntime(ctx, st.rt, st.op.ID); err != nil {
+			if err := m.startRuntime(ctx, st.rt, st.op); err != nil {
 				return nil, nil, nil, err
 			}
 			return map[string]any{"started": st.rt.ContainerID}, nil, nil, nil
@@ -654,8 +654,8 @@ func (m *Manager) privateFolders() []string {
 }
 
 // startRuntime configures egress and publication, then starts the container.
-func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) error {
-	app := strings.TrimPrefix(rt.Network, "atl_app_")
+func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op *Op) error {
+	app := op.AppID
 	if err := m.requireSafeRuntimeStart(app, rt.ContainerID); err != nil {
 		return err
 	}
@@ -675,7 +675,7 @@ func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) erro
 			return err
 		}
 	}
-	if err := m.SB.EnsureEgress(ctx, app, op, rt.Allow); err != nil {
+	if err := m.SB.EnsureEgress(ctx, app, op.ID, rt.Allow); err != nil {
 		return err
 	}
 	if err := m.SB.RemoveAuxiliaryRole(ctx, app, "link"); err != nil {
@@ -691,7 +691,7 @@ func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) erro
 		if prt == nil || prt.ContainerName == "" {
 			return fmt.Errorf("private link to %s refused: the provider's runtime is not recorded", l.ProviderAlias)
 		}
-		if err := m.SB.EnsureLink(ctx, app, resources.UniqueAlias(app, rt.ServiceID), l.Provider, l.ProviderAlias, prt.ContainerName, l.Port, op); err != nil {
+		if err := m.SB.EnsureLink(ctx, app, resources.UniqueAlias(app, rt.ServiceID), l.Provider, l.ProviderAlias, prt.ContainerName, l.Port, op.ID); err != nil {
 			return err
 		}
 	}
@@ -706,7 +706,7 @@ func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op string) erro
 	}
 	for _, p := range rt.Ports {
 		if p.HostPort > 0 {
-			if err := m.SB.EnsurePublish(ctx, app, op, p.Name, rt.ServiceID, p.ContainerPort, p.HostPort); err != nil {
+			if err := m.SB.EnsurePublish(ctx, app, op.ID, p.Name, rt.ServiceID, p.ContainerPort, p.HostPort); err != nil {
 				return err
 			}
 		}

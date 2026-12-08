@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/ownership"
 )
 
 // installApp runs a full install through the normal operation path.
@@ -542,5 +543,103 @@ func TestFailedInstallCleanupKeepsDataUntilExplicitDiscard(t *testing.T) {
 	}
 	if _, err := h.m.E.InspectVolume(t.Context(), candidate.Volumes[0].Name); !errors.Is(err, engine.ErrNotFound) {
 		t.Fatalf("confirmed failed-install data removal was not observed: %v", err)
+	}
+}
+
+func TestFailedFirstInstallInventoryBeforeRuntimeCreation(t *testing.T) {
+	for _, stage := range []struct {
+		name, command string
+		remove        []string
+		keepsVolume   bool
+	}{
+		{"network", "network", []string{"image"}, false},
+		{"volume", "volume", []string{"image", "network"}, false},
+		{"runtime", "create", []string{"image", "network"}, true},
+	} {
+		t.Run(stage.name, func(t *testing.T) {
+			h := newHarness(t)
+			op := h.waitState(h.create("first-install-"+stage.name, nil).ID, AwaitingApproval)
+			h.m.wg.Wait()
+			h.fe.Fail = func(args []string) error {
+				if args[0] != stage.command || !strings.Contains(strings.Join(args, " "), op.AppID) {
+					return nil
+				}
+				if args[0] == "create" || len(args) > 1 && args[1] == "create" {
+					return errors.New("fixture refused first-install effect before the daemon received it")
+				}
+				return nil
+			}
+			h.approve(op)
+			h.waitState(op.ID, Failed)
+			h.m.wg.Wait()
+			h.fe.Fail = nil
+			inv, err := h.m.Inventory(t.Context(), op.AppID, ActCleanupFailed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kinds := map[string]bool{}
+			for _, item := range inv.Remove {
+				kinds[item.Kind] = true
+			}
+			for _, want := range stage.remove {
+				if !kinds[want] {
+					t.Fatalf("recorded %s missing from the cleanup preview: %+v", want, inv)
+				}
+			}
+			retained := false
+			for _, item := range inv.Preserve {
+				retained = retained || item.Kind == "volume" && item.Identity != ""
+			}
+			if retained != stage.keepsVolume || kinds["container"] || h.m.ReinstallRecordOf(op.AppID) != nil {
+				t.Fatalf("partial attempt inventory misrepresented available resources: %+v", inv)
+			}
+		})
+	}
+}
+
+func TestFailedFirstInstallInventoryUsesImageReceiptAfterStepInterruption(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	raw := h.m.E
+	images := h.fe.Images
+	h.fe.Images = map[string]string{}
+	if _, err := ownership.AcquireFresh(ctx, raw, h.m.S); err != nil {
+		t.Fatal(err)
+	}
+	h.fe.Images = images
+	op := h.waitState(h.create("typed-image-receipt", nil).ID, AwaitingApproval)
+	h.m.wg.Wait()
+	if _, _, err := h.m.S.DB.Exec("UPDATE operation SET state='interrupted' WHERE id=?", op.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.m.E.Ownership = ownership.Ledger{Engine: raw, Store: h.m.S}
+	for _, image := range []struct{ char, step string }{{"a", "committed"}, {"b", "unobserved"}} {
+		ref := "example.com/app@sha256:" + strings.Repeat(image.char, 64)
+		id := "sha256:" + strings.Repeat(image.char, 64)
+		receipt, err := h.m.E.Ownership.Begin(ctx, engine.PlannedObject{Kind: "image_ref", Name: ref, Owner: op.AppID,
+			Operation: op.ID, Step: image.step, Creation: ref, ConfigDigest: "test-approved-digest"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.fe.Images[ref] = id
+		if image.step == "committed" {
+			if err := h.m.E.Ownership.Observe(ctx, receipt, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	inv, err := h.m.Inventory(ctx, op.AppID, ActCleanupFailed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var removable []Item
+	for _, item := range inv.Remove {
+		if item.Kind == "image" {
+			removable = append(removable, item)
+		}
+	}
+	if len(removable) != 1 || !strings.HasSuffix(removable[0].Name, strings.Repeat("a", 64)) ||
+		len(inv.Unresolved) != 1 || !strings.HasSuffix(inv.Unresolved[0].Name, strings.Repeat("b", 64)) {
+		t.Fatalf("typed pull receipt or uncertainty was lost: %+v", inv)
 	}
 }

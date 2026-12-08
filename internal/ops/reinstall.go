@@ -411,7 +411,7 @@ func (m *Manager) recreateAndVerify(ctx context.Context, op *Op, rec *ReinstallR
 		return rt, nil, nil, err
 	}
 	m.step(op.ID, "start")
-	if err := m.startRuntime(ctx, rt, op.ID); err != nil {
+	if err := m.startRuntime(ctx, rt, op); err != nil {
 		return rt, nil, nil, err
 	}
 	m.step(op.ID, "verifying")

@@ -69,7 +69,7 @@ func TestNativeUpdateWriterExclusion(t *testing.T) {
 			candidate := &Runtime{OperationID: update, ContainerName: "atl_native_next_" + kind, ImageRef: image, ImageID: imageID, Network: "none"}
 			volume := "atl_native_writer_" + kind
 			if kind == "volume" {
-				if err := e.EnsureVolume(ctx, volume, map[string]string{engine.LabelApp: app, engine.LabelCreated: original}); err != nil {
+				if err := e.EnsureVolume(ctx, volume, map[string]string{engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelCreated: original}); err != nil {
 					t.Fatal(err)
 				}
 				prior.Volumes = []engine.VolumeMount{{Name: volume, Target: "/data"}}
@@ -147,13 +147,13 @@ VALUES(?,?,?,?,?,'{}',?,?)`, row[0], app, row[1], row[2], "native-fixture", stor
 				exposure.Candidate != candidate.ContainerName {
 				t.Fatalf("write exposure evidence did not survive reopen: %+v %v", exposure, err)
 			}
-			if err := m.startRuntime(ctx, prior, "unsafe-recovery"); err == nil || !strings.Contains(err.Error(), "requires recovery review") {
+			if err := m.startRuntime(ctx, prior, &Op{AppID: app, ID: "unsafe-recovery"}); err == nil || !strings.Contains(err.Error(), "requires recovery review") {
 				t.Fatalf("prior runtime was admitted after an actual shared write: %v", err)
 			}
 			if _, err := m.preserveFailedUpdate(ctx, &execState{op: op, rt: candidate, prior: prior}); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.startRuntime(ctx, prior, "unsafe-recovery-after-stop"); err == nil || !strings.Contains(err.Error(), "requires recovery review") {
+			if err := m.startRuntime(ctx, prior, &Op{AppID: app, ID: "unsafe-recovery-after-stop"}); err == nil || !strings.Contains(err.Error(), "requires recovery review") {
 				t.Fatalf("candidate stop authorized an unsafe previous version: %v", err)
 			}
 			for _, rt := range []*Runtime{prior, candidate} {

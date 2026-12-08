@@ -96,8 +96,9 @@ def await_file(marker, child):
 
 def hold_removal(root, env, exact_ref, kind="image"):
     bindir = root / f"{kind}-interruption-bin"
-    bindir.mkdir()
+    bindir.mkdir(exist_ok=True)
     marker = bindir / "target-removed"
+    assert not marker.exists(), "an earlier fixture already reached this interruption boundary"
     wrapper = bindir / "docker"
     wrapper.write_text('''#!/bin/sh
 if [ "$ATL_FIXTURE_REMOVE_KIND" = marker ] && [ "$#" = 3 ] && [ "$1" = volume ] && [ "$2" = rm ] && [ "$3" = "$ATL_FIXTURE_REMOVED_REF" ]; then
@@ -192,7 +193,7 @@ def check_legacy_cache(root, env, url, headers, legacy_identity):
 def approval(url, headers, action, body, key):
     path = MAINTENANCE + "/" + action
     plan = owner_request(url, headers, "POST", path + "/preview", 200, body)
-    owner_request(url, headers, "POST", path + "/confirm", 202, {"id": plan["id"], "digest": plan["digest"]}, key)
+    owner_request(url, headers, "POST", path + "/confirm", 202, {"id": plan["id"], "digest": plan["digest"]}, key + "-" + plan["id"])
     return plan["id"]
 
 
@@ -226,30 +227,42 @@ def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity):
     lab = installed.docker(env, "volume", "inspect", "--format", '{{index .Labels "atl.lab"}}', "atl_lab_owner")
     marker_identity = volume_identity(env, "atl_lab_owner")
     db = Path(env["AILAB_HOME"]) / "config" / "atl.db"
-    name, volume, app = "atl_qualification_writer", "atl_qualification_data", "qualification-writer"
+    suffix = hashlib.sha256(str(root).encode()).hexdigest()[:12]
+    name, volume = "atl_qualification_writer_" + suffix, "atl_qualification_data_" + suffix
+    app, volume_object = "qualification-writer-" + suffix, "qualification-volume-" + suffix
     content = b"Verified retained data from a real Docker volume.\n"
-    installed.docker(env, "volume", "create", "--label", "atl.created=qualification-volume", volume)
-    boundary = json.loads(installed.docker(env, "volume", "inspect", "--format", "{{json .}}", volume))
-    original_data = volume_identity(env, volume)
-    installed.docker(env, "run", "--rm", "--pull=never", "--network=none", "--read-only", "--user", "0:0",
-                     "--mount", f"type=volume,source={volume},target=/data", image, "write-file", "/data/marker", content.decode().strip())
-    writer = installed.docker(env, "run", "--detach", "--pull=never", "--init", "--network=none", "--read-only",
-                              "--name", name, "--label", "atl.managed=true", "--label", f"atl.app={app}",
-                              "--label", "atl.role=app", "--label", "atl.step=qualification-writer",
-                              "--mount", f"type=volume,source={volume},target=/data", image, "fake-app")
-    with sqlite3.connect(db) as sql:
-        sql.executemany("""INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,creation_token,observed_identity,
-provenance,state,owner_scope,owner_id,expected_config_digest,created_at,updated_at)
-VALUES(?,?,?,?,?,?,?,'created','present','app',?,'qualification-fixture',datetime('now'),datetime('now'))""", [
-            ("qualification-writer", lab, env["ATL_TEST_ENGINE_ID"], "container", name, "qualification-writer", writer, app),
-            ("qualification-volume", lab, env["ATL_TEST_ENGINE_ID"], "volume", volume, "qualification-volume",
-             boundary["CreatedAt"] + "|" + boundary["Labels"]["atl.created"], app),
-        ])
-        sql.executemany("""INSERT INTO owned_object_reference(object_id,owner_type,owner_id,role,state,created_at,updated_at)
-VALUES(?,?,?,?,'active',datetime('now'),datetime('now'))""", [
-            ("qualification-volume", "app", app, "data"),
-            ("qualification-volume", "container", "qualification-writer", "runtime"),
-        ])
+    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as sql:
+        recorded = sql.execute("SELECT observed_identity FROM owned_object WHERE id=? AND lab_id=? AND state='present'",
+                               (app, lab)).fetchone()
+    if recorded is not None:
+        writer = recorded[0]
+        observed = installed.docker(env, "container", "inspect", "--format",
+                                    '{{.Id}}|{{.Name}}|{{index .Config.Labels "atl.step"}}', writer)
+        assert observed == f"{writer}|/{name}|{app}"
+        original_data = volume_identity(env, volume)
+    else:
+        installed.docker(env, "volume", "create", "--label", "atl.created=" + volume_object, volume)
+        boundary = json.loads(installed.docker(env, "volume", "inspect", "--format", "{{json .}}", volume))
+        original_data = volume_identity(env, volume)
+        installed.docker(env, "run", "--rm", "--pull=never", "--network=none", "--read-only", "--user", "0:0",
+                         "--mount", f"type=volume,source={volume},target=/data", image, "write-file", "/data/marker", content.decode().strip())
+        writer = installed.docker(env, "run", "--detach", "--pull=never", "--init", "--network=none", "--read-only",
+                                  "--name", name, "--label", "atl.managed=true", "--label", f"atl.app={app}",
+                                  "--label", "atl.role=app", "--label", "atl.step=" + app,
+                                  "--mount", f"type=volume,source={volume},target=/data", image, "fake-app")
+        with sqlite3.connect(db) as sql:
+            sql.executemany("""INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,creation_token,observed_identity,
+    provenance,state,owner_scope,owner_id,expected_config_digest,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,'created','present','app',?,'qualification-fixture',datetime('now'),datetime('now'))""", [
+                (app, lab, env["ATL_TEST_ENGINE_ID"], "container", name, app, writer, app),
+                (volume_object, lab, env["ATL_TEST_ENGINE_ID"], "volume", volume, volume_object,
+                 boundary["CreatedAt"] + "|" + boundary["Labels"]["atl.created"], app),
+            ])
+            sql.executemany("""INSERT INTO owned_object_reference(object_id,owner_type,owner_id,role,state,created_at,updated_at)
+    VALUES(?,?,?,?,'active',datetime('now'),datetime('now'))""", [
+                (volume_object, "app", app, "data"),
+                (volume_object, "container", app, "runtime"),
+            ])
     launch_env, marker = hold_removal(root, env, writer, "container")
     final_env, before_marker = hold_removal(root, env, "atl_lab_owner", "marker")
     preflight(env, "checkpoint")
@@ -303,7 +316,7 @@ VALUES(?,?,?,?,'active',datetime('now'),datetime('now'))""", [
             assert cleanup_receipt(url, headers, fresh)["state"] == "succeeded"
             assert volume_identity(env, "atl_lab_owner") != marker_identity
             assert volume_identity(env, foreign) == foreign_identity
-            owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, "quit-fresh-lab")
+            owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, "quit-fresh-lab-" + suffix)
             assert child.wait(timeout=50) == 0
             print("PASS A25 real lab cleanup recovered interrupted writer removal, retained and discarded the exact volume, and retried the last marker removal only after fresh confirmation", flush=True)
         finally:

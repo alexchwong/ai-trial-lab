@@ -109,7 +109,7 @@ WHERE id=? AND lab_id=? AND engine_id=? AND state='planned'`, identity, Now(), i
 // observed absent. Whole-lab maintenance owns its separately reserved rows.
 func (s *Store) ObserveClaimedRemoval(lab, engine, kind, name, identity string) error {
 	return s.DB.Tx(func(tx *sqlite.Tx) error {
-		r, err := tx.QueryRow(`SELECT id,state FROM owned_object WHERE lab_id=? AND engine_id=? AND kind=? AND locator=? AND observed_identity=?`,
+		r, err := tx.QueryRow(`SELECT id,state FROM owned_object WHERE lab_id=? AND engine_id=? AND kind=? AND locator=? AND observed_identity=? AND state<>'absent'`,
 			lab, engine, kind, name, identity)
 		if errors.Is(err, sqlite.ErrNoRows) {
 			return nil
@@ -118,7 +118,7 @@ func (s *Store) ObserveClaimedRemoval(lab, engine, kind, name, identity string) 
 			return err
 		}
 		switch r.Str("state") {
-		case "removing", "absent":
+		case "removing":
 			return nil
 		case "present":
 		default:

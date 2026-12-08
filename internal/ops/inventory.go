@@ -431,6 +431,29 @@ WHERE o.app_id=? AND o.action='install' AND s.action='pull_image' AND s.state='d
 				images[pull.Ref] = Item{Kind: "image", Name: pull.Ref, Identity: pull.ID}
 			}
 		}
+		if m.E.Ownership != nil {
+			selected, err := m.E.ID(ctx)
+			if err != nil {
+				return err
+			}
+			rows, err := m.S.DB.Query(`SELECT DISTINCT image.locator,image.observed_identity,image.state
+FROM owned_object image JOIN owned_object_reference r ON r.object_id=image.id
+JOIN operation o ON o.id=r.owner_id WHERE image.kind='image_ref' AND image.engine_id=? AND image.state<>'absent'
+AND r.role='attempt' AND o.app_id=? AND o.action='install'`, selected, appID)
+			if err != nil {
+				return err
+			}
+			for _, row := range rows {
+				item := Item{Kind: "image", Name: row.Str("locator"), Identity: row.Str("observed_identity")}
+				if row.Str("state") != "present" || item.Identity == "" {
+					delete(images, item.Name)
+					item.Reason = "the acquisition outcome is unverified; the reference is preserved"
+					inv.Unresolved = append(inv.Unresolved, item)
+					continue
+				}
+				images[item.Name] = item
+			}
+		}
 	}
 	for _, image := range images {
 		if err := m.collectImage(ctx, appID, inv, own, image); err != nil {

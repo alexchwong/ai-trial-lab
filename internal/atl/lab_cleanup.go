@@ -166,7 +166,8 @@ func (l *Lab) runLabCleanup(ctx context.Context, admission store.MaintenanceAdmi
 	}
 	if err := ownership.RetireLab(ctx, l.claimEngine(), l.S, admission.ID, seq, body); err != nil {
 		result.State, result.Message, result.Retired = store.MaintenanceAttention, "Lab marker finalisation requires review.", false
-		result.RetirementPending = true
+		_, intentErr := l.S.DB.QueryRow("SELECT 1 FROM lifecycle_effect WHERE maintenance_id=? AND seq=? AND effect='retire_marker'", admission.ID, seq)
+		result.RetirementPending = intentErr == nil
 		return result, errors.Join(err, l.finishLabCleanup(admission.ID, result))
 	}
 	return result, nil

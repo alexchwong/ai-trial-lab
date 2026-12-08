@@ -148,7 +148,7 @@ func (m *Manager) doLifecycle(ctx context.Context, op *Op) (string, error) {
 			m.suspend(op.AppID, bad)
 			return "", errf(409, "boundary_unverified", false, "start suspended: %s. Repair through a new plan.", strings.Join(bad, "; "))
 		}
-		if err := m.startRuntime(ctx, rt, op.ID); err != nil {
+		if err := m.startRuntime(ctx, rt, op); err != nil {
 			return "", err
 		}
 		_, _, err := m.S.DB.Exec("UPDATE app SET state='ready', updated_at=? WHERE id=?", store.Now(), op.AppID)
