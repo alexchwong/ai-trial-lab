@@ -198,6 +198,17 @@ func deref(s *string) string {
 	return *s
 }
 
+// containerSpec builds the production display's isolated engine arguments.
+func (lk *BrowserLock) containerSpec(appID, img, vol, origin string) *engine.Spec {
+	env := map[string]string{}
+	for k, v := range lk.Env {
+		env[k] = strings.ReplaceAll(v, "{url}", origin)
+	}
+	return &engine.Spec{Name: sandbox.ContainerName(appID, "display"), Image: img, Env: env, Network: sandbox.AppNetwork(appID),
+		Volumes: []engine.VolumeMount{{Name: vol, Target: lk.ProfileTarget}}, MemoryBytes: lk.MemoryBytes, PidsLimit: 1024, TmpfsBytes: 512 << 20,
+		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "display"}}
+}
+
 // openDisplay starts (or reuses) the app's isolated browser and issues a
 // single-use ticket for the display stream, bound to the owner session.
 func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *contract.Manifest, rt *ops.Runtime, onReadinessFailure func(id string, output []byte, code int, err error)) (any, error) {
@@ -244,13 +255,7 @@ func (l *Lab) openDisplay(ctx context.Context, appID, sessionID string, man *con
 		return nil, &apiError{Code: "display_unavailable", Reason: "the browser profile volume is not this app's", HTTP: 409}
 	}
 	_ = l.S.SetSetting("display.volume:"+appID, vol+"|"+obs.Identity(), -1)
-	env := map[string]string{}
-	for k, v := range lk.Env {
-		env[k] = strings.ReplaceAll(v, "{url}", origin)
-	}
-	spec := &engine.Spec{Name: name, Image: img, Env: env, Network: sandbox.AppNetwork(appID),
-		Volumes: []engine.VolumeMount{{Name: vol, Target: lk.ProfileTarget}}, MemoryBytes: lk.MemoryBytes, PidsLimit: 1024, TmpfsBytes: 512 << 20,
-		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "display"}}
+	spec := lk.containerSpec(appID, img, vol, origin)
 	id, err := l.Eng.Create(ctx, spec, l.Paths.Run+"/display-"+appID+".env")
 	if err != nil {
 		return nil, &apiError{Code: "display_unavailable", Reason: "the display browser could not be created: " + err.Error(), HTTP: 502}
