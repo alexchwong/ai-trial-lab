@@ -25,6 +25,7 @@ for ((i=0; i<1200; i++)); do
 done
 if [[ ! -s "$ATL_UI_URLFILE" ]]; then
   echo 'Setup fixture did not become ready' >&2
+  tail -n 30 "$tmp/fixture.log" >&2
   exit 1
 fi
 ATL_BROWSER_SOURCE_SHA="$(git rev-parse HEAD)" node scripts/ui-check.mjs "$ATL_UI_URLFILE" "$scenario" "$out"

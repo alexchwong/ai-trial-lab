@@ -383,19 +383,18 @@ func (e Engine) EnsureNetwork(ctx context.Context, name string, internal bool, l
 	}
 	// An existing network is reused only if ATL created it with these
 	// labels and the same isolation; a foreign same-name network is preserved.
-	if out, _, err := e.R.Run(ctx, nil, "network", "inspect", "--format", "{{json .Labels}}|{{.Internal}}", name); err == nil {
-		raw, isInternal, _ := strings.Cut(strings.TrimSpace(string(out)), "|")
-		var got map[string]string
-		_ = json.Unmarshal([]byte(raw), &got)
+	if existing, err := e.InspectNetwork(ctx, name); err == nil {
 		for k, v := range labels {
-			if got[k] != v {
+			if existing.Labels[k] != v {
 				return fmt.Errorf("network %s exists but is not owned by AI Trial Lab. It was preserved", name)
 			}
 		}
-		if isInternal != strconv.FormatBool(internal) {
+		if existing.Internal != internal || existing.Driver != "bridge" || existing.Scope != "local" {
 			return fmt.Errorf("network %s exists with different isolation. It was preserved", name)
 		}
 		return nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
 	}
 	a := []string{"network", "create", "--driver", "bridge"}
 	if internal {
@@ -415,6 +414,48 @@ func (e Engine) NetworkID(ctx context.Context, name string) (string, error) {
 	}
 	out, _, err := e.R.Run(ctx, nil, "network", "inspect", "--format", "{{.Id}}", name)
 	return strings.TrimSpace(string(out)), err
+}
+
+type NetworkInfo struct {
+	ID       string
+	Name     string
+	Driver   string
+	Scope    string
+	Internal bool
+	Labels   map[string]string
+}
+
+// InspectNetwork observes either an ATL name or a complete network ID.
+func (e Engine) InspectNetwork(ctx context.Context, locator string) (NetworkInfo, error) {
+	if !strings.HasPrefix(locator, "atl_") && !fullContainerID.MatchString(locator) {
+		return NetworkInfo{}, errors.New("invalid ATL network locator")
+	}
+	out, _, err := e.R.Run(ctx, nil, "network", "inspect", "--format", "{{json .}}", locator)
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "no such network") || strings.Contains(lower, "network "+strings.ToLower(locator)+" not found") {
+			return NetworkInfo{}, ErrNotFound
+		}
+		return NetworkInfo{}, err
+	}
+	var net NetworkInfo
+	if err := json.Unmarshal(out, &net); err != nil {
+		return NetworkInfo{}, err
+	}
+	if !fullContainerID.MatchString(net.ID) || net.Name == "" || (locator != net.ID && locator != net.Name) {
+		return NetworkInfo{}, errors.New("observed network identity differs from its locator")
+	}
+	return net, nil
+}
+
+// RemoveNetworkID removes a previously verified network, without resolving
+// its mutable name at the destructive call.
+func (e Engine) RemoveNetworkID(ctx context.Context, id string) error {
+	if !fullContainerID.MatchString(id) {
+		return errors.New("a full network ID is required")
+	}
+	_, _, err := e.R.Run(ctx, nil, "network", "rm", id)
+	return err
 }
 
 // RemoveNetwork removes an ATL network.
@@ -548,7 +589,7 @@ func (e Engine) RemoveImageRef(ctx context.Context, ref string) error {
 	if ref == "" || strings.HasPrefix(ref, "-") {
 		return errors.New("invalid image reference")
 	}
-	_, _, err := e.R.Run(ctx, nil, "image", "rm", ref)
+	_, _, err := e.R.Run(ctx, nil, "image", "rm", "--no-prune", ref)
 	if notFound(err) {
 		return fmt.Errorf("image %s: %w", ref, ErrNotFound)
 	}
@@ -886,6 +927,9 @@ func sameSet(a, b []string) bool {
 // ImageInfo returns the local image ID and size for a reference.
 func (e Engine) ImageInfo(ctx context.Context, ref string) (id string, size int64, err error) {
 	out, _, err := e.R.Run(ctx, nil, "image", "inspect", "--format", "{{.Id}}|{{.Size}}", ref)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "no such image") {
+		return "", 0, fmt.Errorf("image %s: %w", ref, ErrNotFound)
+	}
 	if err != nil {
 		return "", 0, err
 	}

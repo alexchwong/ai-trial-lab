@@ -19,6 +19,7 @@ type shutdownState struct {
 	quit         chan struct{}
 	workers      sync.WaitGroup
 	drain        sync.Once
+	attempt      sync.Mutex
 }
 
 func shuttingDown() *apiError {

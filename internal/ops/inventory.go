@@ -141,7 +141,8 @@ func (m *Manager) priorRuntimeOf(app string) *Runtime {
 // app's own containers being removed: another app's runtime or reinstall
 // record, or any other container on the engine.
 func (m *Manager) imageShared(ctx context.Context, appID, imageID, ref string, own map[string]bool) (string, error) {
-	rows, err := m.S.DB.Query("SELECT id, runtime_json, prior_runtime_json FROM app WHERE id<>?", appID)
+	rows, err := m.S.DB.Query(`SELECT id,runtime_json,prior_runtime_json FROM app
+WHERE id<>? AND state NOT IN ('removed','retained','purged')`, appID)
 	if err != nil {
 		return "", err
 	}
@@ -153,7 +154,8 @@ func (m *Manager) imageShared(ctx context.Context, appID, imageID, ref string, o
 			}
 		}
 	}
-	recs, err := m.S.DB.Query("SELECT app_id, body FROM reinstall_record WHERE state='current' AND app_id<>?", appID)
+	recs, err := m.S.DB.Query(`SELECT r.app_id,r.body FROM reinstall_record r WHERE r.state='current' AND r.app_id<>?
+AND EXISTS (SELECT 1 FROM operation o WHERE o.app_id=r.app_id AND o.action='reinstall' AND o.state IN ('applying','verifying','interrupted'))`, appID)
 	if err != nil {
 		return "", err
 	}
@@ -162,6 +164,22 @@ func (m *Manager) imageShared(ctx context.Context, appID, imageID, ref string, o
 		var rec ReinstallRecord
 		if json.Unmarshal(b, &rec) == nil && (rec.ImageID == imageID || rec.ImageRef == ref) {
 			return "needed to reinstall app " + r.Str("app_id"), nil
+		}
+	}
+	proposals, err := m.S.DB.Query(`SELECT p.body,o.app_id FROM operation o JOIN proposal p
+ON p.operation_id=o.id AND p.revision=o.approved_revision WHERE o.app_id<>? AND o.state IN ('applying','verifying','interrupted')`, appID)
+	if err != nil {
+		return "", err
+	}
+	for _, row := range proposals {
+		proposal, err := contract.DecodeProposal([]byte(row.Str("body")))
+		if err != nil {
+			return "", err
+		}
+		for _, a := range proposal.ResolvedArtifacts {
+			if a.Digest != nil && a.Source+"@"+*a.Digest == ref {
+				return "reserved by an unfinished operation for " + row.Str("app_id"), nil
+			}
 		}
 	}
 	users, err := m.E.ContainersUsingImage(ctx, imageID)
@@ -301,7 +319,7 @@ func (m *Manager) collect(ctx context.Context, appID, action string, inv *Invent
 		case recorded[c.ID] || (role == "app" && opsOf[c.Labels[engine.LabelOperation]]):
 			own[c.ID] = true
 			inv.Remove = append(inv.Remove, Item{Kind: "container", Name: c.Name, Identity: c.ID})
-		case helperRoles[role] && strings.HasPrefix(c.Name, "atl_"+appID+"_") && m.helperImage(c.ImageRef):
+		case helperRoles[role] && strings.HasPrefix(c.Name, "atl_"+appID+"_") && m.helperImage(c.ImageRef) && m.SB.VerifyRecordedHelper(ctx, c) == nil:
 			own[c.ID] = true
 			inv.Remove = append(inv.Remove, Item{Kind: "helper", Name: c.Name, Identity: c.ID})
 		default:
@@ -315,18 +333,26 @@ func (m *Manager) collect(ctx context.Context, appID, action string, inv *Invent
 			if own[id] {
 				continue
 			}
-			if c, err := m.E.ContainerState(ctx, id); err == nil && m.helperImage(c.ImageRef) {
-				own[c.ID] = true
-				inv.Remove = append(inv.Remove, Item{Kind: "helper", Name: c.Name, Identity: c.ID})
+			if c, err := m.E.ContainerState(ctx, id); err == nil {
+				if m.helperImage(c.ImageRef) && m.SB.VerifyRecordedHelper(ctx, c) == nil {
+					own[c.ID] = true
+					inv.Remove = append(inv.Remove, Item{Kind: "helper", Name: c.Name, Identity: c.ID})
+				} else {
+					inv.Unresolved = append(inv.Unresolved, Item{Kind: "helper", Name: c.Name, Identity: c.ID,
+						Reason: "relay has no corroborating creation receipt; preserved"})
+				}
 			}
 		}
 	}
 
 	// The per-app internal network.
-	if present, err := m.E.NetworkPresent(ctx, sandbox.AppNetwork(appID)); err != nil {
+	network := sandbox.AppNetwork(appID)
+	if id, err := m.SB.AppNetworkIdentity(ctx, appID); err == nil {
+		inv.Remove = append(inv.Remove, Item{Kind: "network", Name: network, Identity: id})
+	} else if errors.Is(err, sandbox.ErrUnverifiedNetwork) {
+		inv.Unresolved = append(inv.Unresolved, Item{Kind: "network", Name: network, Reason: err.Error()})
+	} else if !errors.Is(err, engine.ErrNotFound) {
 		return errf(503, "engine_unavailable", true, "the app network could not be inspected: %v", err)
-	} else if present {
-		inv.Remove = append(inv.Remove, Item{Kind: "network", Name: sandbox.AppNetwork(appID), Identity: sandbox.AppNetwork(appID)})
 	}
 
 	// The app image, removed only when nothing else needs it.
@@ -339,7 +365,7 @@ func (m *Manager) collect(ctx context.Context, appID, action string, inv *Invent
 	if img.Name != "" {
 		id, size, err := m.E.ImageInfo(ctx, img.Name)
 		switch {
-		case err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such"):
+		case err != nil && !errors.Is(err, engine.ErrNotFound):
 			return errf(503, "engine_unavailable", true, "the app image could not be inspected: %v", err)
 		case err != nil: // already absent: nothing to do
 		case img.Identity != "" && id != img.Identity:
@@ -351,7 +377,14 @@ func (m *Manager) collect(ctx context.Context, appID, action string, inv *Invent
 			if err != nil {
 				return errf(503, "engine_unavailable", true, "image references could not be checked: %v", err)
 			}
-			if why != "" {
+			created, err := m.isCreatedImage(ctx, img.Name, id)
+			if err != nil {
+				return errf(503, "engine_unavailable", true, "image creation evidence could not be checked: %v", err)
+			}
+			if why != "" || !created {
+				if why == "" {
+					why = "image acquisition provenance could not authorise deletion"
+				}
 				img.Reason = why
 				inv.Preserve = append(inv.Preserve, img)
 				inv.Unknown = append(inv.Unknown, "shared image layers")

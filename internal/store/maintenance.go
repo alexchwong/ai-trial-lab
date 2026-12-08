@@ -147,6 +147,22 @@ func (s *Store) ConfirmMaintenance(id, digest, key string, observedRevision int6
 
 // BeginStopAll reserves the same gate for a direct, non-destructive attempt.
 func (s *Store) BeginStopAll(key string, body []byte) (MaintenanceAdmission, error) {
+	return s.beginDirectMaintenance("stop_all", key, body)
+}
+
+// BeginBootstrapMaintenance reserves provisioning for an already approved
+// bootstrap request. Stored setup plans do not reserve the gate.
+func (s *Store) BeginBootstrapMaintenance(key string, body []byte) (MaintenanceAdmission, error) {
+	return s.beginDirectMaintenance("bootstrap", key, body)
+}
+
+// BeginLegacyReconciliation reserves read-only engine reconciliation and the
+// publication of independently verified historical identities.
+func (s *Store) BeginLegacyReconciliation(key string, body []byte) (MaintenanceAdmission, error) {
+	return s.beginDirectMaintenance("legacy_reconcile", key, body)
+}
+
+func (s *Store) beginDirectMaintenance(action, key string, body []byte) (MaintenanceAdmission, error) {
 	if strings.TrimSpace(key) == "" || !json.Valid(body) {
 		return MaintenanceAdmission{}, ErrMaintenanceIdempotency
 	}
@@ -155,7 +171,7 @@ func (s *Store) BeginStopAll(key string, body []byte) (MaintenanceAdmission, err
 	err := s.DB.Tx(func(tx *sqlite.Tx) error {
 		known, err := tx.QueryRow("SELECT * FROM maintenance WHERE idempotency_key=?", key)
 		if err == nil {
-			if known.Str("action") != "stop_all" || known.Str("request_sha256") != digest {
+			if known.Str("action") != action || known.Str("request_sha256") != digest {
 				return ErrMaintenanceIdempotency
 			}
 			result.Maintenance = maintenanceRow(known)
@@ -164,7 +180,7 @@ func (s *Store) BeginStopAll(key string, body []byte) (MaintenanceAdmission, err
 		if !errors.Is(err, sqlite.ErrNoRows) {
 			return err
 		}
-		m := Maintenance{ID: NewID("mt"), Action: "stop_all", State: MaintenanceRunning}
+		m := Maintenance{ID: NewID("mt"), Action: action, State: MaintenanceRunning}
 		if err := reserveMaintenance(tx, m); err != nil {
 			return err
 		}

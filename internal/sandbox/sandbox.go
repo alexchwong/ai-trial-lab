@@ -41,6 +41,8 @@ type Sandbox struct {
 	Store       *store.Store
 	helperMu    sync.Mutex
 	helpers     map[string]helperRecord
+	networkMu   sync.Mutex
+	networks    map[string]appNetworkRecord
 }
 
 // AppNetwork is the internal network of a subject (app ID or instance).
@@ -59,7 +61,9 @@ func labels(subject, role, op string) map[string]string {
 
 // EnsureAppNetwork creates the subject's internal network.
 func (s *Sandbox) EnsureAppNetwork(ctx context.Context, subject string) error {
-	return s.E.EnsureNetwork(ctx, AppNetwork(subject), true, map[string]string{engine.LabelManaged: "true", engine.LabelApp: subject})
+	s.networkMu.Lock()
+	defer s.networkMu.Unlock()
+	return s.ensureRecordedAppNetwork(ctx, subject)
 }
 
 // replaceOwned removes the named helper only when its labels show ATL owns

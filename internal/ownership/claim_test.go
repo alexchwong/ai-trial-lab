@@ -130,10 +130,10 @@ func TestEstablishedClaimRefusesReplacementEngineOrMissingProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	daemon.marker["CreatedAt"] = "restored"
-	again, err := AcquireFresh(ctx, e, s)
-	if err != nil || again.LabID != first.LabID || again.CreatedAt != "restored" {
-		t.Fatalf("marker timestamp was treated as primary identity: %+v, %v", again, err)
+	if _, err := VerifyEstablished(ctx, e, s); err == nil || !strings.Contains(err.Error(), "timestamp changed") {
+		t.Fatalf("changed marker diagnostics bypassed the reconnect preview: %v", err)
 	}
+	daemon.marker["CreatedAt"] = first.CreatedAt
 	labels := daemon.marker["Labels"].(map[string]string)
 	token := labels["atl.claim"]
 	saved, _, err := s.GetSetting(bindingKey)

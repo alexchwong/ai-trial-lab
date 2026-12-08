@@ -81,6 +81,7 @@ func TestUIFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
+	fe.Images[l.HelperImage] = "sha256:fixturehelper"
 	l.Port = 4321
 	l.Startup(context.Background())
 	switch scenario {

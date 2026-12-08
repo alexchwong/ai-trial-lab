@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/redact"
+	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
@@ -260,6 +260,8 @@ func (m *Manager) removeInventoryTarget(ctx context.Context, op *Op, it Item) (s
 			return effUnresolved, "could not be inspected: " + err.Error(), nil
 		case !matchesInventoryContainer(c, op.AppID, it):
 			return effUnresolved, "identity changed since the preview; preserved", nil
+		case it.Kind == "helper" && m.SB.VerifyRecordedHelper(ctx, c) != nil:
+			return effUnresolved, "the helper creation receipt could not be verified; preserved", nil
 		}
 		if _, err := m.journaledStop(ctx, op.ID, it); err != nil {
 			if errors.Is(err, errJournalUnavailable) {
@@ -312,32 +314,34 @@ func (m *Manager) removeOne(ctx context.Context, appID string, it Item) (string,
 		if !matchesInventoryContainer(c, appID, it) {
 			return effUnresolved, "identity changed since the preview; preserved"
 		}
+		if it.Kind == "helper" && m.SB.VerifyRecordedHelper(ctx, c) != nil {
+			return effUnresolved, "the helper creation receipt could not be verified; preserved"
+		}
 		if err := m.E.RemoveStopped(ctx, c.ID); err != nil {
 			return effFailed, err.Error()
 		}
 		return effDone, "removed"
 	case "network":
-		if err := m.E.RemoveNetwork(ctx, it.Name); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such") {
-			return effFailed, err.Error()
+		if it.Name != sandbox.AppNetwork(appID) {
+			return effUnresolved, "network differs from app identity; preserved"
 		}
-		present, err := m.E.NetworkPresent(ctx, it.Name)
-		if err != nil {
-			return effUnresolved, "removal could not be observed: " + err.Error()
-		}
-		if present {
-			return effFailed, "the network is still present"
+		if err := m.SB.RemoveAppNetwork(ctx, appID, it.Identity); err != nil {
+			return effUnresolved, err.Error()
 		}
 		return effDone, "removed"
 	case "image":
 		id, _, err := m.E.ImageInfo(ctx, it.Name)
 		if err != nil {
-			if strings.Contains(strings.ToLower(err.Error()), "no such") {
+			if errors.Is(err, engine.ErrNotFound) {
 				return effDone, "already absent"
 			}
 			return effUnresolved, "could not be inspected: " + err.Error()
 		}
 		if id != it.Identity {
 			return effUnresolved, "the reference now names a different image; preserved"
+		}
+		if created, err := m.isCreatedImage(ctx, it.Name, id); err != nil || !created {
+			return effUnresolved, "image creation provenance could not be confirmed; preserved"
 		}
 		if why, err := m.imageShared(ctx, appID, id, it.Name, map[string]bool{}); err != nil {
 			return effUnresolved, "references could not be rechecked: " + err.Error()
@@ -349,6 +353,16 @@ func (m *Manager) removeOne(ctx context.Context, appID string, it Item) (string,
 		}
 		if _, _, err := m.E.ImageInfo(ctx, it.Name); err == nil {
 			return effFailed, "the image reference is still present"
+		} else if !errors.Is(err, engine.ErrNotFound) {
+			return effUnresolved, "image reference removal could not be observed"
+		}
+		claim, err := m.imageOwnershipFor(it.Name)
+		if err != nil {
+			return effUnresolved, "image provenance could not be read after removal"
+		}
+		claim.State = "absent"
+		if err := m.saveImageOwnership(claim); err != nil {
+			return effUnresolved, "image removal could not be committed to its provenance record"
 		}
 		return effDone, "reference removed"
 	case "volume":
@@ -448,17 +462,21 @@ func (m *Manager) remainingCleanup(ctx context.Context, appID string) (*Inventor
 				inv.Remove = append(inv.Remove, it)
 			}
 		case "network":
-			present, err := m.E.NetworkPresent(ctx, it.Name)
-			if err != nil {
+			current, err := m.SB.AppNetworkIdentity(ctx, appID)
+			switch {
+			case errors.Is(err, engine.ErrNotFound):
+			case errors.Is(err, sandbox.ErrUnverifiedNetwork) || (err == nil && current != it.Identity):
+				it.Reason = "network differs from the recorded identity; preserved"
+				inv.Unresolved = append(inv.Unresolved, it)
+			case err != nil:
 				return nil, errf(503, "engine_unavailable", true, "the engine could not be inspected: %v", err)
-			}
-			if present {
+			default:
 				inv.Remove = append(inv.Remove, it)
 			}
 		case "image":
 			id, _, err := m.E.ImageInfo(ctx, it.Name)
 			switch {
-			case err != nil && strings.Contains(strings.ToLower(err.Error()), "no such"):
+			case errors.Is(err, engine.ErrNotFound):
 			case err != nil:
 				return nil, errf(503, "engine_unavailable", true, "the engine could not be inspected: %v", err)
 			case id != it.Identity:
@@ -601,11 +619,11 @@ func (m *Manager) observedAbsent(ctx context.Context, it Item) bool {
 		_, err := m.E.ContainerState(ctx, it.Identity)
 		return errors.Is(err, engine.ErrNotFound)
 	case "network":
-		p, err := m.E.NetworkPresent(ctx, it.Name)
-		return err == nil && !p
+		_, err := m.E.InspectNetwork(ctx, it.Identity)
+		return errors.Is(err, engine.ErrNotFound)
 	case "image":
 		_, _, err := m.E.ImageInfo(ctx, it.Name)
-		return err != nil && strings.Contains(strings.ToLower(err.Error()), "no such")
+		return errors.Is(err, engine.ErrNotFound)
 	case "volume":
 		_, err := m.E.InspectVolume(ctx, it.Name)
 		return errors.Is(err, engine.ErrNotFound)

@@ -5,6 +5,7 @@ package testutil
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,6 +56,7 @@ type FakeEngine struct {
 	// Networks without an entry here is treated as ATL-owned (test fixtures).
 	NetLabels   map[string]map[string]string
 	NetInternal map[string]bool
+	NetIDs      map[string]string
 	Volumes     map[string]map[string]string
 	VolumeAt    map[string]string // volume → CreatedAt
 	Version     string
@@ -173,6 +175,14 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		f.Images[args[len(args)-1]] = "sha256:imported"
 		return nil, nil, nil
 	case "image":
+		if args[1] == "ls" {
+			var repos []string
+			for ref := range f.Images {
+				repo, _, _ := strings.Cut(ref, "@")
+				repos = append(repos, repo)
+			}
+			return []byte(strings.Join(repos, "\n")), nil, nil
+		}
 		ref := args[len(args)-1]
 		if args[1] == "rm" {
 			id, ok := f.Images[ref]
@@ -196,9 +206,23 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		}
 		return nil, nil, errors.New("No such image: " + ref)
 	case "network":
+		if args[1] == "ls" {
+			var names []string
+			for name := range f.Networks {
+				names = append(names, name)
+			}
+			return []byte(strings.Join(names, "\n")), nil, nil
+		}
+		n := args[len(args)-1]
+		for name, id := range f.NetIDs {
+			if id == n && f.Networks[name] {
+				n = name
+				break
+			}
+		}
 		switch args[1] {
 		case "inspect":
-			if f.Networks[args[len(args)-1]] {
+			if f.Networks[n] {
 				if strings.Contains(strings.Join(args, " "), "IPAM") {
 					h := 0
 					for _, ch := range args[len(args)-1] {
@@ -206,13 +230,20 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 					}
 					return []byte(fmt.Sprintf("172.%d.%d.0/24 ", 16+h%15, h%250)), nil, nil
 				}
-				if strings.Contains(strings.Join(args, " "), ".Labels") {
-					n := args[len(args)-1]
+				if strings.Contains(strings.Join(args, " "), "{{json .}}") || strings.Contains(strings.Join(args, " "), ".Labels") {
 					l, ok := f.NetLabels[n]
 					internal := f.NetInternal[n]
 					if !ok {
 						l = map[string]string{"atl.managed": "true", "atl.app": strings.TrimPrefix(strings.TrimPrefix(n, "atl_app_"), "atl_")}
 						internal = strings.HasPrefix(n, "atl_app_")
+					}
+					if strings.Contains(strings.Join(args, " "), "{{json .}}") {
+						id := f.NetIDs[n]
+						if id == "" {
+							id = fmt.Sprintf("%x", sha256.Sum256([]byte(n)))
+						}
+						b, err := json.Marshal(map[string]any{"Id": id, "Name": n, "Scope": "local", "Driver": "bridge", "Internal": internal, "Labels": l})
+						return b, nil, err
 					}
 					b, _ := json.Marshal(l)
 					return []byte(fmt.Sprintf("%s|%t", b, internal)), nil, nil
@@ -221,11 +252,15 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 			}
 			return nil, nil, errors.New("Error: No such network: " + args[len(args)-1])
 		case "create":
-			n := args[len(args)-1]
 			f.Networks[n] = true
 			if f.NetLabels == nil {
 				f.NetLabels, f.NetInternal = map[string]map[string]string{}, map[string]bool{}
 			}
+			if f.NetIDs == nil {
+				f.NetIDs = map[string]string{}
+			}
+			f.n++
+			f.NetIDs[n] = fmt.Sprintf("%064x", f.n)
 			f.NetLabels[n] = map[string]string{}
 			for i, a := range args {
 				if a == "--label" && i+1 < len(args) {
@@ -237,7 +272,6 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 				}
 			}
 		case "rm":
-			n := args[len(args)-1]
 			if !f.Networks[n] {
 				return nil, nil, errors.New("Error: No such network: " + n)
 			}
@@ -291,7 +325,7 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 				return nil, nil, errors.New("Error: No such volume: " + name)
 			}
 			if strings.Contains(strings.Join(args, " "), "{{json .}}") {
-				b, _ := json.Marshal(map[string]any{"Name": name, "CreatedAt": f.VolumeAt[name], "Labels": l})
+				b, _ := json.Marshal(map[string]any{"Name": name, "CreatedAt": f.VolumeAt[name], "Labels": l, "Driver": "local", "Scope": "local"})
 				return b, nil, nil
 			}
 			if strings.Contains(strings.Join(args, " "), "json .Labels") {
@@ -404,6 +438,18 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		return []byte(out), nil, nil
 	case "ps":
 		var ids []string
+		if strings.Contains(args[len(args)-1], ".Label \"atl.managed\"") {
+			for id, c := range f.Containers {
+				state := "created"
+				if c.Running {
+					state = "running"
+				} else if c.Exited {
+					state = "exited"
+				}
+				ids = append(ids, strings.Join([]string{id, c.Name, c.Labels["atl.managed"], state}, "|"))
+			}
+			return []byte(strings.Join(ids, "\n")), nil, nil
+		}
 		var filters []string
 		for i := 0; i < len(args); i++ {
 			if args[i] == "--filter" {

@@ -180,7 +180,7 @@ func (m *Manager) planReinstall(ctx context.Context, appID string) (*ReinstallPl
 	if !strings.Contains(rec.ImageRef, "@sha256:") || rec.ImageID == "" {
 		p.Blocked = append(p.Blocked, "the recorded image has no pinned digest; install the app again through a reviewed plan")
 	} else if id, _, err := m.E.ImageInfo(ctx, rec.ImageRef); err != nil {
-		if !strings.Contains(strings.ToLower(err.Error()), "no such") {
+		if !errors.Is(err, engine.ErrNotFound) {
 			return nil, errf(503, "engine_unavailable", true, "the engine could not be inspected: %v", err)
 		}
 		p.DownloadRequired = true
@@ -291,7 +291,11 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 			m.recordJournalFailure(op.ID, err)
 			return
 		}
-		if err := m.E.Pull(ctx, rec.ImageRef); err != nil {
+		if _, _, err := m.acquireOperationImage(ctx, op.ID, rec.ImageRef); err != nil {
+			if errors.Is(err, errJournalUnavailable) {
+				m.recordJournalFailure(op.ID, err)
+				return
+			}
 			if journalErr := m.journalEffect(op.ID, 0, imageItem, "pull", effFailed, err.Error()); journalErr != nil {
 				m.recordJournalFailure(op.ID, journalErr)
 				return

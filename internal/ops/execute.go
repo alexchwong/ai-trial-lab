@@ -284,15 +284,7 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 			}
 		}
 		ref := a.Source + "@" + *a.Digest
-		m.resMu.Lock()
-		if _, _, err := m.E.ImageInfo(ctx, ref); err != nil {
-			if err := m.E.Pull(ctx, ref); err != nil {
-				m.resMu.Unlock()
-				return nil, nil, nil, err
-			}
-		}
-		id, size, err := m.E.ImageInfo(ctx, ref)
-		m.resMu.Unlock()
+		id, size, err := m.acquireOperationImage(ctx, st.op.ID, ref)
 		if err != nil {
 			return nil, nil, nil, err
 		}

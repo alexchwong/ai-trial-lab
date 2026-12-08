@@ -188,6 +188,17 @@ func TestReinstallPullsOnlyRecordedDigest(t *testing.T) {
 	}
 }
 
+func TestKeepDataUninstallDoesNotDeleteBorrowedImage(t *testing.T) {
+	h := newHarness(t)
+	ref := "ghcr.io/example/whoami@" + imgDigest
+	h.fe.Images[ref] = "sha256:before-acquisition"
+	app := h.installApp("borrowed")
+	h.lifecycle(app, ActRemoveKeep, "keep-data")
+	if got := h.fe.Images[ref]; got != "sha256:before-acquisition" || h.fe.CallsWith("image", "rm") != 0 {
+		t.Fatalf("borrowed image was removed or replaced: %s", got)
+	}
+}
+
 // A2: preview, cancel, stale approval, fresh confirmation, external and
 // shared resources survive, duplicate submission has one effect.
 func TestUninstallPreviewBindingAndExclusiveTargets(t *testing.T) {

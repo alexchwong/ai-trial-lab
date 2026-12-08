@@ -33,9 +33,11 @@ type sidecar struct {
 }
 
 type binding struct {
-	IdentityDigest string `json:"identity_sha256"`
-	State          string `json:"state"`
-	CreatedAt      string `json:"marker_created_at,omitempty"`
+	IdentityDigest        string `json:"identity_sha256"`
+	State                 string `json:"state"`
+	CreatedAt             string `json:"marker_created_at,omitempty"`
+	PendingIdentityDigest string `json:"pending_identity_sha256,omitempty"`
+	MaintenanceID         string `json:"maintenance_id,omitempty"`
 }
 
 // Claim holds only non-secret data safe to report to the owner.
@@ -85,6 +87,9 @@ func AcquireFresh(ctx context.Context, e engine.Engine, s *store.Store) (Claim, 
 		if saved.State == "claim_intent" {
 			return establish(s, rev, record, marker)
 		}
+		if saved.CreatedAt != marker.CreatedAt {
+			return Claim{}, errors.New("lab_engine_conflict: recorded marker timestamp changed; explicit recovery is required")
+		}
 		return claimResult(record, marker), nil
 	}
 	if err == nil {
@@ -108,6 +113,39 @@ func AcquireFresh(ctx context.Context, e engine.Engine, s *store.Store) (Claim, 
 		return Claim{}, err
 	}
 	return establish(s, 1, record, marker)
+}
+
+// VerifyEstablished admits no new claims and finishes no interrupted writes.
+// Effect callers use it immediately before acting on an already bound lab.
+func VerifyEstablished(ctx context.Context, e engine.Engine, s *store.Store) (Claim, error) {
+	root, err := canonicalRoot(s.DB.Path())
+	if err != nil {
+		return Claim{}, err
+	}
+	selected, err := e.ID(ctx)
+	if err != nil {
+		return Claim{}, err
+	}
+	record, err := readIdentity(root, s.DB.Path(), selected)
+	if err != nil {
+		return Claim{}, err
+	}
+	raw, _, err := s.GetSetting(bindingKey)
+	if err != nil {
+		return Claim{}, err
+	}
+	var saved binding
+	if json.Unmarshal([]byte(raw), &saved) != nil || saved.State != "established" || saved.IdentityDigest != identityDigest(record) {
+		return Claim{}, errors.New("lab_engine_conflict: the established store and sidecar do not match")
+	}
+	marker, err := verifyMarker(ctx, e, record)
+	if err != nil {
+		return Claim{}, err
+	}
+	if saved.CreatedAt != marker.CreatedAt {
+		return Claim{}, errors.New("lab_engine_conflict: recorded marker timestamp changed; explicit recovery is required")
+	}
+	return claimResult(record, marker), nil
 }
 
 func verifyMarker(ctx context.Context, e engine.Engine, record sidecar) (engine.VolumeInfo, error) {
@@ -174,7 +212,7 @@ func readIdentity(root, metadata, intendedEngine string) (sidecar, error) {
 		record.Schema != 3 || !labUUID.MatchString(record.LabID) || !secretToken.MatchString(record.Token) {
 		return sidecar{}, errors.New("lab identity sidecar is invalid")
 	}
-	if record.RootDigest != digest([]byte(root)) || record.EngineID != intendedEngine {
+	if record.RootDigest != digest([]byte(root)) || record.EngineID == "" || intendedEngine != "" && record.EngineID != intendedEngine {
 		return sidecar{}, errors.New("lab_engine_conflict: root or engine differs from the lab identity")
 	}
 	snapshot, err := snapshotDigest(metadata)
@@ -188,6 +226,14 @@ func readIdentity(root, metadata, intendedEngine string) (sidecar, error) {
 }
 
 func prepareIdentity(root, metadata, intendedEngine string) (sidecar, error) {
+	record, err := newIdentity(root, metadata, intendedEngine)
+	if err != nil {
+		return sidecar{}, err
+	}
+	return record, publishPrivateRecord(root, identityFile, record, false)
+}
+
+func newIdentity(root, metadata, intendedEngine string) (sidecar, error) {
 	snapshot, err := snapshotDigest(metadata)
 	if err != nil {
 		return sidecar{}, err
@@ -199,9 +245,13 @@ func prepareIdentity(root, metadata, intendedEngine string) (sidecar, error) {
 	id := fmt.Sprintf("%x-%x-%x-%x-%x", bytes[:4], bytes[4:6], bytes[6:8], bytes[8:10], bytes[10:])
 	record := sidecar{Schema: 3, LabID: id, Token: rand.Text(), RootDigest: digest([]byte(root)),
 		EngineID: intendedEngine, SnapshotDigest: snapshot}
-	stage, err := os.CreateTemp(root, ".lab-identity-")
+	return record, nil
+}
+
+func publishPrivateRecord(root, name string, record any, replace bool) error {
+	stage, err := os.CreateTemp(root, ".lifecycle-record-")
 	if err != nil {
-		return sidecar{}, err
+		return err
 	}
 	defer os.Remove(stage.Name())
 	writeErr := json.NewEncoder(stage).Encode(record)
@@ -209,17 +259,23 @@ func prepareIdentity(root, metadata, intendedEngine string) (sidecar, error) {
 		writeErr = stage.Sync()
 	}
 	if err := errors.Join(writeErr, stage.Close()); err != nil {
-		return sidecar{}, err
+		return err
 	}
 	dir, err := os.Open(root)
 	if err != nil {
-		return sidecar{}, err
+		return err
 	}
 	defer dir.Close()
-	if err := os.Link(stage.Name(), filepath.Join(root, identityFile)); err != nil {
-		return sidecar{}, err
+	target := filepath.Join(root, name)
+	if replace {
+		err = os.Rename(stage.Name(), target)
+	} else {
+		err = os.Link(stage.Name(), target)
 	}
-	return record, dir.Sync()
+	if err != nil {
+		return err
+	}
+	return dir.Sync()
 }
 
 func snapshotDigest(metadata string) (string, error) {

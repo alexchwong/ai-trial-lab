@@ -461,3 +461,10 @@ identities, removes the legacy timed-stop and force-remove engine wrappers, and
 uses dependency order for foundational stops. Leave-running Quit has a distinct
 receipt. The packaged native private test now takes the same disposable
 metadata lock after the supervisor leaves its infrastructure running.
+
+The `53ef0e2` native Linux workflow passed on amd64 and arm64, including real
+Firefox history persistence and an integrity check of a read-only profile copy.
+The following checkpoint adds schema-3 snapshot-bound approval, corroborated
+legacy app inventory, reference-aware image cleanup, exact app network removal
+and the isolated Stop all/Wait worker. The browser fixture now seeds its test
+helper image. See the unified checklist for lifecycle and rollout gates still open.

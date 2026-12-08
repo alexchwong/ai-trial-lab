@@ -169,6 +169,10 @@ func OpenLegacy(path string) (*Store, error) {
 }
 
 func openAtSchema(path string, target int) (*Store, error) {
+	return openAtSchemaWithSnapshot(path, target, nil)
+}
+
+func openAtSchemaWithSnapshot(path string, target int, approved *MigrationSnapshot) (*Store, error) {
 	if err := checkExistingSchema(path, target); err != nil {
 		return nil, err
 	}
@@ -180,7 +184,7 @@ func openAtSchema(path string, target int) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{DB: db, path: path}
-	if err := s.migrate(target); err != nil {
+	if err := s.migrate(target, approved); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -223,7 +227,7 @@ func checkSchemaVersion(current, target int) error {
 // Close closes the database.
 func (s *Store) Close() error { return s.DB.Close() }
 
-func (s *Store) migrate(target int) error {
+func (s *Store) migrate(target int, approved *MigrationSnapshot) error {
 	r, err := s.DB.QueryRow("PRAGMA user_version")
 	if err != nil {
 		return err
@@ -232,10 +236,13 @@ func (s *Store) migrate(target int) error {
 	if err := checkSchemaVersion(cur, target); err != nil {
 		return err
 	}
+	if approved != nil && approved.Schema != cur {
+		return errors.New("metadata schema changed after migration approval")
+	}
 	if cur == target {
 		return nil
 	}
-	if cur > 0 {
+	if cur > 0 && approved == nil {
 		snap := s.path + fmt.Sprintf(".v%d.snapshot", cur)
 		if err := s.snapshot(snap); err != nil {
 			return fmt.Errorf("snapshot before migration: %w", err)
