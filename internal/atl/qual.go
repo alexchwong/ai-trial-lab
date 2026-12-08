@@ -173,53 +173,60 @@ func (l *Lab) ObserveQualification(b QualObservation) (any, error) {
 // downloaded archive, that archive's SHA-256.
 func (l *Lab) candidateIdentity(archivePath string) map[string]any {
 	out := map[string]any{"manifest_sha256": nil, "archive_sha256": nil, "safety_disposition": "safety_test_only"}
-	dir := l.ManifestDir
-	if dir == "" {
-		if exe, err := os.Executable(); err == nil {
-			if r, err := filepath.EvalSymlinks(exe); err == nil {
-				exe = r
+	if build := l.buildIdentity; build.ManifestDigest != "" {
+		out["manifest_sha256"], out["manifest_commit"] = build.ManifestDigest, build.Commit
+		out["manifest_target"], out["manifest_safety_disposition"] = build.Target, build.Disposition
+		out["manifest_dirty"], out["manifest_kind"] = build.SourceDirty, build.Kind
+	} else {
+		dir := l.ManifestDir
+		if dir == "" {
+			if exe, err := os.Executable(); err == nil {
+				if r, err := filepath.EvalSymlinks(exe); err == nil {
+					exe = r
+				}
+				dir = filepath.Dir(exe)
 			}
-			dir = filepath.Dir(exe)
 		}
-	}
-	// The package manifest sits at the package root: next to the binary
-	// (Linux), at the zip root above the macOS bundle
-	// (AI Trial Lab.app/Contents/MacOS), or copied to /opt/ailab inside the
-	// Windows lab environment. Search upward a few levels.
-	var found string
-	for d, i := dir, 0; d != "" && i < 5; d, i = filepath.Dir(d), i+1 {
-		if _, err := os.Stat(filepath.Join(d, "MANIFEST.json")); err == nil {
-			found = filepath.Join(d, "MANIFEST.json")
-			break
-		}
-		if filepath.Dir(d) == d {
-			break
-		}
-	}
-	if found != "" {
-		if b, err := os.ReadFile(found); err == nil {
-			sum := sha256.Sum256(b)
-			out["manifest_sha256"] = hex.EncodeToString(sum[:])
-			var man struct {
-				Kind              string `json:"kind"`
-				Target            string `json:"target"`
-				SafetyDisposition string `json:"safety_disposition"`
-				Source            struct {
-					Commit string `json:"commit"`
-					Dirty  bool   `json:"dirty"`
-				} `json:"source"`
+		// The package manifest sits at the package root: next to the binary
+		// (Linux), at the zip root above the macOS bundle
+		// (AI Trial Lab.app/Contents/MacOS), or copied to /opt/ailab inside the
+		// Windows lab environment. Search upward a few levels.
+		var found string
+		for d, i := dir, 0; d != "" && i < 5; d, i = filepath.Dir(d), i+1 {
+			if _, err := os.Stat(filepath.Join(d, "MANIFEST.json")); err == nil {
+				found = filepath.Join(d, "MANIFEST.json")
+				break
 			}
-			if json.Unmarshal(b, &man) == nil {
-				out["manifest_safety_disposition"] = man.SafetyDisposition
-				out["manifest_commit"], out["manifest_kind"], out["manifest_target"], out["manifest_dirty"] = man.Source.Commit, man.Kind, man.Target, man.Source.Dirty
-				if man.Source.Commit != "" && SourceSHA != "unknown" && man.Source.Commit != SourceSHA {
-					out["manifest_note"] = "the package manifest names a different commit than the running supervisor"
+			if filepath.Dir(d) == d {
+				break
+			}
+		}
+		if found != "" {
+			if b, err := os.ReadFile(found); err == nil {
+				sum := sha256.Sum256(b)
+				out["manifest_sha256"] = hex.EncodeToString(sum[:])
+				var man struct {
+					Kind              string `json:"kind"`
+					Target            string `json:"target"`
+					SafetyDisposition string `json:"safety_disposition"`
+					Source            struct {
+						Commit string `json:"commit"`
+						Dirty  bool   `json:"dirty"`
+					} `json:"source"`
+				}
+				if json.Unmarshal(b, &man) == nil {
+					out["manifest_safety_disposition"] = man.SafetyDisposition
+					out["manifest_commit"], out["manifest_kind"], out["manifest_target"], out["manifest_dirty"] = man.Source.Commit, man.Kind, man.Target, man.Source.Dirty
+					if man.Source.Commit != "" && SourceSHA != "unknown" && man.Source.Commit != SourceSHA {
+						out["manifest_note"] = "the package manifest names a different commit than the running supervisor"
+					}
 				}
 			}
+		} else {
+			out["manifest_note"] = "no package MANIFEST.json found near the supervisor (built from source)"
 		}
-	} else {
-		out["manifest_note"] = "no package MANIFEST.json found near the supervisor (built from source)"
 	}
+
 	if _, err := os.Stat("/proc/sys/fs/binfmt_misc/WSLInterop"); err == nil || os.Getenv("WSL_DISTRO_NAME") != "" {
 		out["host_environment"] = "wsl"
 	}

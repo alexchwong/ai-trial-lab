@@ -27,6 +27,10 @@ Long actions show a status row (activity · current stage · elapsed) where they
 
 The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.txt).
 
+On native Linux, start ATL from a completed extraction. The launcher checks the
+package contents and matches the manifest digest before reconnecting to a running
+supervisor. Run `ailab preflight` to inspect the package identity and resolved paths.
+
 ## Quit and reopen
 
 Choose **Quit AI Trial Lab** in the header. ATL closes its management sessions and keeps your settings and files. Apps may continue to run. To stop one first, choose **Stop** in My apps. If ATL is working, open Activity and wait or use the task's existing cancel control.

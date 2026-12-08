@@ -37,13 +37,13 @@ helper() { # arch outfile
   CGO_ENABLED=0 GOOS=linux GOARCH="$1" go build -trimpath -ldflags "-s -w" -o "$2" "$ROOT/cmd/ailab-helper"
 }
 
-supervisor_linux() { # arch outfile
+supervisor_linux() { # arch outfile target
   local cc=gcc
   if [ "$1" = arm64 ] && [ "$(go env GOARCH)" != arm64 ]; then
     cc="${CC_LINUX_ARM64:-}"; [ -z "$cc" ] && { echo "skip: set CC_LINUX_ARM64 to cross-compile linux-arm64" >&2; return 1; }
   fi
   CC="$cc" CGO_ENABLED=1 GOOS=linux GOARCH="$1" go build -trimpath -tags netgo,osusergo \
-    -ldflags "-s -w $LDV -linkmode external -extldflags -static" -o "$2" "$ROOT/cmd/ailab"
+    -ldflags "-s -w $LDV -X github.com/alexchwong/ai-trial-lab/internal/atl.PackageTarget=$3 -linkmode external -extldflags -static" -o "$2" "$ROOT/cmd/ailab"
 }
 
 owner_guide() { cp "$ROOT/docs/Owner_Guide.md.txt" "$1/"; }
@@ -90,7 +90,7 @@ for t in "${TARGETS[@]}"; do
   rm -rf "$out"; mkdir -p "$out"
   case "$os" in
   linux)
-    supervisor_linux "$arch" "$out/ailab" || { rm -rf "$out"; continue; }
+    supervisor_linux "$arch" "$out/ailab" "$t" || { rm -rf "$out"; continue; }
     helper "$arch" "$out/ailab-helper-linux-$arch"
     cp "$ROOT/packaging/linux/Start AI Lab.desktop" "$out/"
     chmod +x "$out/Start AI Lab.desktop"
@@ -100,7 +100,7 @@ for t in "${TARGETS[@]}"; do
   windows)
     # The Windows stub stays on Windows; the supervisor runs in the lab's WSL distro.
     mkdir -p "$out/linux"
-    supervisor_linux "$arch" "$out/linux/ailab" || { rm -rf "$out"; continue; }
+    supervisor_linux "$arch" "$out/linux/ailab" "$t" || { rm -rf "$out"; continue; }
     helper "$arch" "$out/linux/ailab-helper-linux-$arch"
     CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath \
       -ldflags "-s -w -H windowsgui -X main.Version=$VERSION -X main.SourceSHA=$SHA" -o "$out/Start AI Lab.exe" "$ROOT/cmd/ailab-win"
@@ -116,7 +116,7 @@ for t in "${TARGETS[@]}"; do
     app="$out/Start AI Lab.app/Contents"
     mkdir -p "$app/MacOS" "$app/Resources"
     sed "s/__VERSION__/$VERSION/g" "$ROOT/packaging/macos/Info.plist" > "$app/Info.plist"
-    CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags "-s -w $LDV" -o "$app/MacOS/ailab" "$ROOT/cmd/ailab"
+    CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags "-s -w $LDV -X github.com/alexchwong/ai-trial-lab/internal/atl.PackageTarget=$t" -o "$app/MacOS/ailab" "$ROOT/cmd/ailab"
     # Docker Desktop's VM matches the Mac's architecture.
     helper "$arch" "$app/MacOS/ailab-helper-linux-$arch"
     if [ -n "${MACOS_SIGN_ID:-}" ]; then

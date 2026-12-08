@@ -46,16 +46,18 @@ func main() {
 		}
 	case "url":
 		var u string
-		u, err = controlURL()
+		u, err = matchingControlURL()
 		if err == nil {
 			fmt.Println(u)
 		}
 	case "install-desktop-entry":
 		err = installDesktopEntry()
+	case "preflight":
+		err = preflight()
 	case "version":
 		fmt.Println(atl.Version, runtime.GOOS+"/"+runtime.GOARCH, atl.SourceSHA)
 	default:
-		err = fmt.Errorf("unknown command %q (start, supervise, url, version, install-desktop-entry)", cmd)
+		err = fmt.Errorf("unknown command %q (start, supervise, url, version, preflight, install-desktop-entry)", cmd)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "AI Trial Lab:", err)
@@ -106,21 +108,38 @@ func controlGet(path string) (string, error) {
 	return strings.TrimSpace(string(b)), err
 }
 
-// runningMatches reports whether the running supervisor is exactly this
-// build; a launcher never reconnects to a different candidate.
-func runningMatches() (bool, string) {
+// runningMatches compares the exact identity reported on the lifetime
+// control socket. A native package cannot reconnect to an older build.
+func runningMatches(expected string) (bool, string) {
 	id, err := controlGet("/identity")
 	if err != nil {
-		return false, "an older build (no identity)"
+		return false, ""
 	}
-	f := strings.Fields(id)
-	return len(f) == 2 && f[0] == atl.Version && f[1] == atl.SourceSHA, id
+	return id == expected, id
+}
+
+func matchingControlURL() (string, error) {
+	if strings.HasPrefix(atl.PackageTarget, "linux-") {
+		build, err := atl.LocalBuildIdentity()
+		if err != nil {
+			return "", err
+		}
+		if ok, other := runningMatches(atl.ControlIdentity(build.ManifestDigest)); !ok {
+			return "", fmt.Errorf("another_build_started: supervisor identity differs (%s)", other)
+		}
+	}
+	return controlURL()
 }
 
 func start() error {
+	build, err := atl.LocalBuildIdentity()
+	if err != nil {
+		return err
+	}
+	expected := atl.ControlIdentity(build.ManifestDigest)
 	if _, err := controlGet("/health"); err == nil {
-		if ok, other := runningMatches(); !ok {
-			return fmt.Errorf("a different AI Trial Lab build is already running (%s; this is %s %s). Open the older lab and choose Quit AI Trial Lab before starting this one", other, atl.Version, atl.SourceSHA)
+		if ok, other := runningMatches(expected); !ok {
+			return fmt.Errorf("another_build_started: a different AI Trial Lab build is already running (%s). Open that lab and choose Quit before starting this one", other)
 		}
 		u, err := controlURL()
 		if err != nil {
@@ -153,12 +172,14 @@ func start() error {
 	_ = cmd.Process.Release()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		if ok, _ := runningMatches(); ok {
+		if ok, other := runningMatches(expected); ok {
 			if u, err := controlURL(); err == nil {
 				return hostact.New().OpenURL(u)
 			} else if errors.Is(err, errClosing) {
 				return err
 			}
+		} else if other != "" {
+			return fmt.Errorf("another_build_started: supervisor identity differs (%s)", other)
 		}
 		time.Sleep(300 * time.Millisecond)
 	}

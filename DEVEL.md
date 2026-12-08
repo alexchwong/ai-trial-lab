@@ -180,6 +180,13 @@ API, embedded lock identity, private app navigation and authenticated display tr
 Public search engines can throttle runners. A failed live search fails the job; it is never replaced
 by a fixture.
 
+## Native Linux package preflight
+
+Run `ailab preflight` from a completed extraction to read the verified manifest
+identity and canonical metadata, data and lifetime-lock paths. Preflight opens no
+database, creates no directories and uses no engine. Package extraction must be
+complete before launching either the supervisor or launcher.
+
 ## Disposable Docker acceptance
 
 Real-engine suites accept an explicitly selected local Unix Docker endpoint on a separately

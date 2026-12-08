@@ -308,7 +308,9 @@ func (l *Lab) controlHandler() http.Handler {
 		}
 		fmt.Fprintln(w, l.BootstrapURL())
 	})
-	mux.HandleFunc("GET /identity", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, Version, SourceSHA) })
+	mux.HandleFunc("GET /identity", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintln(w, ControlIdentity(l.buildIdentity.ManifestDigest))
+	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 	return mux
 }

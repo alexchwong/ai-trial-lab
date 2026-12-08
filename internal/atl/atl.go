@@ -28,6 +28,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/models"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
 	"github.com/alexchwong/ai-trial-lab/internal/registry"
+	"github.com/alexchwong/ai-trial-lab/internal/release"
 	"github.com/alexchwong/ai-trial-lab/internal/research"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
@@ -44,6 +45,7 @@ var (
 	// SafetyDisposition is set on packaged builds. Schema 3 and engine
 	// claims cannot be admitted by this intermediate implementation.
 	SafetyDisposition = ""
+	PackageTarget     = ""
 )
 
 // MgmtHost is the management UI hostname.
@@ -82,8 +84,9 @@ type Lab struct {
 	Port        int
 	HelperImage string
 	// ManifestDir holds the packaged MANIFEST.json (default: the executable's directory).
-	ManifestDir string
-	helperPath  string
+	ManifestDir   string
+	buildIdentity release.Identity
+	helperPath    string
 	// pluginHTTP fetches the pinned search plugin archive (nil: default client).
 	pluginHTTP *http.Client
 	noHelper   bool
@@ -122,16 +125,14 @@ func New(opt Options) (*Lab, error) {
 	if err := p.Ensure(); err != nil {
 		return nil, err
 	}
-	lockF, err := acquireInstanceLock(filepath.Join(p.Run, "supervisor.lock"))
+	lockF, err := acquireInstanceLock(p.InstanceLockPath())
 	if err != nil {
 		return nil, err
 	}
-	if SafetyDisposition != "" {
-		candidate := (&Lab{}).candidateIdentity("")
-		if SafetyDisposition != "safety_test_only" || candidate["manifest_safety_disposition"] != SafetyDisposition {
-			lockF.Close()
-			return nil, errors.New("package_integrity_failed: package safety disposition does not match the compiled supervisor")
-		}
+	build, err := LocalBuildIdentity()
+	if err != nil {
+		lockF.Close()
+		return nil, err
 	}
 	s, err := store.OpenLegacy(p.DB)
 	if err != nil {
@@ -151,7 +152,7 @@ func New(opt Options) (*Lab, error) {
 		arch = runtime.GOARCH
 	}
 	l := &Lab{Paths: p, S: s, Eng: engine.Engine{R: run}, Host: h, lock: lockF, helperPath: opt.HelperPath, noHelper: opt.NoHelperImage,
-		HelperImage: "atl/helper:" + Version, startedAt: time.Now()}
+		HelperImage: "atl/helper:" + Version, buildIdentity: build, startedAt: time.Now()}
 	l.Secrets = &secrets.Store{Path: p.Secrets}
 	l.Reg = &resources.Registry{S: s, Protected: []string{p.Config, p.Staging, p.Run}}
 	devs := opt.Devices

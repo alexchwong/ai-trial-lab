@@ -78,7 +78,7 @@ func (d *testDaemon) Run(ctx context.Context, _ []byte, args ...string) ([]byte,
 
 func claimStore(t *testing.T) *store.Store {
 	t.Helper()
-	s, err := store.Open(filepath.Join(t.TempDir(), "atl.db"))
+	s, err := store.Open(filepath.Join(t.TempDir(), "config", "atl.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

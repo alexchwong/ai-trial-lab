@@ -723,7 +723,7 @@ exec "$ATL_REAL_DOCKER" "$@"
     print("PASS P1-05: Quit refused an active packaged setup and SIGTERM drained the interrupted worker", flush=True)
 
 
-def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=False, private_search_boundary=False):
+def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=False, native_check=None):
     infrastructure = openclaw_lock is not None
     foreign_volume = None
     with log.open("a") as diagnostics:
@@ -736,13 +736,12 @@ def installed_cycle(binary, env, log, by_signal, openclaw_lock=None, resume=Fals
             assert code == 200 and json.loads(body)["source_sha"] == env["ATL_EXPECT_SHA"]
             if infrastructure and not resume:
                 openclaw_bootstrap(url, headers, env, openclaw_lock)
-                if private_search_boundary:
+                if native_check is not None:
                     browser = approve_packaged_display(url, headers, env["ATL_EXPECT_SHA"])
                     preflight(env, "checkpoint")
                     subprocess.run(
-                        ["go", "test", "-tags", "nativesearch", "-count=1", "-timeout", "9m",
-                         "-run", "^TestNativePrivateSearchBoundary$", "-v", "./internal/atl"],
-                        cwd=Path(__file__).resolve().parent.parent,
+                        [native_check, "-test.timeout=9m", "-test.run=^TestNativePrivateSearchBoundary$", "-test.v"],
+                        cwd=Path(__file__).resolve().parent.parent / "internal/atl",
                         env={**env, **browser, "ATL_NATIVE_PRIVATE_SEARCH": "1",
                              "GITHUB_ACTIONS": os.environ.get("GITHUB_ACTIONS", "")},
                         check=True, timeout=600,
@@ -842,7 +841,8 @@ def main():
     args = parser.parse_args()
     if args.private_search_boundary and not args.openclaw_platform:
         parser.error("--private-search-boundary requires --openclaw-platform")
-    admission = preflight(os.environ) if args.openclaw_platform else None
+    action = "resume" if os.environ.get("ATL_TEST_RESUME") == "1" else "begin"
+    admission = preflight(os.environ, action) if args.openclaw_platform else None
     with tempfile.TemporaryDirectory(prefix="ATL installed smoke ", dir=admission) as path:
         root = Path(path)
         subprocess.run(["unzip", "-q", args.archive, "-d", root], check=True)
@@ -855,6 +855,7 @@ def main():
         data = root / "lab data"
         env = {**os.environ, "AILAB_HOME": str(data), "ATL_EXPECT_SHA": args.expect_commit}
         lock = None
+        native_check = None
         if admission is not None:
             # Keep the explicit engine binding and exclude the real home.
             home = root / "home"
@@ -869,17 +870,31 @@ def main():
             lock_dir = Path(__file__).resolve().parent.parent / "internal/installer"
             lock = json.loads((lock_dir / "openclaw.lock.json").read_text())
             lock["infrastructure"] = json.loads((lock_dir / "infrastructure.lock.json").read_text())
-            assert not docker(env, "image", "ls", "-q", lock["image"]["repository"]), "OpenClaw image already cached"
+            if docker(env, "ps", "-aq") or docker(env, "volume", "ls", "-q"):
+                raise Refused("live packaged setup requires an engine with no containers or volumes")
+            networks = docker(env, "network", "ls", "--format", "{{.Name}}").splitlines()
+            if set(networks) - {"bridge", "host", "none"}:
+                raise Refused("live packaged setup requires only default networks")
+            if docker(env, "image", "ls", "-q", lock["image"]["repository"]):
+                raise Refused("OpenClaw image was already cached before packaged setup")
         else:
             # Offline launch/quit smoke must never fall through to the host daemon.
             for key in ("DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"):
                 env.pop(key, None)
             env["DOCKER_HOST"] = "unix://" + str(root / "disabled-engine.sock")
+        if args.private_search_boundary:
+            native_check = root / "native-private-search.test"
+            # Compile before starting the supervisor so the exact inventory
+            # handed to the native fixture need not survive a cold Go build.
+            subprocess.run(
+                ["go", "test", "-tags", "nativesearch", "-c", "-o", str(native_check), "./internal/atl"],
+                cwd=Path(__file__).resolve().parent.parent, check=True, timeout=180,
+            )
         log = root / "supervisor-smoke.log"
         if lock is not None:
             check_interrupted_setup(binary, env, lock, root, log)
         credentials = installed_cycle(binary, env, log, by_signal=False, openclaw_lock=lock,
-                                      private_search_boundary=args.private_search_boundary)
+                                      native_check=native_check)
         db, = data.rglob("atl.db")
         inode = db.stat().st_ino
         credentials += installed_cycle(binary, env, log, by_signal=True, openclaw_lock=lock, resume=lock is not None)

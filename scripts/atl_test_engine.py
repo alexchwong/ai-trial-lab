@@ -131,8 +131,12 @@ def preflight(env, action="begin"):
         previous = checked_json(binding)
         if checked_json(lease) != proof or any(previous[key] != latest[key] for key in ("engine", "socket", "run")):
             raise Refused("continuation does not match the recorded test-engine binding")
-        if action == "resume" and previous["inventory"] != latest["inventory"]:
-            raise Refused("engine inventory changed outside the recorded test-run checkpoint")
+        if action == "resume":
+            before, after = previous["inventory"], latest["inventory"]
+            changed = [f"{kind} ({len(before[kind])} to {len(after[kind])})"
+                       for kind in before if before[kind] != after[kind]]
+            if changed:
+                raise Refused("engine inventory changed outside the recorded test-run checkpoint: " + ", ".join(changed))
         if action == "checkpoint":
             with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as stream:
                 temp = Path(stream.name)

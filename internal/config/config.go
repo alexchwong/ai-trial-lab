@@ -62,6 +62,11 @@ func Resolve() (Paths, error) {
 	}, nil
 }
 
+// InstanceLockPath is the stable lifetime supervisor lock for the metadata root.
+func (p Paths) InstanceLockPath() string {
+	return filepath.Join(p.Run, "supervisor.lock")
+}
+
 // Ensure creates all directories. Config-side directories and staging are owner-only.
 func (p Paths) Ensure() error {
 	for _, d := range []string{p.Config, p.Run, p.Logs, p.Staging} {

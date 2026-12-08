@@ -439,3 +439,10 @@ The disposable-engine and claim checkpoint adds shared admission to the direct G
 and packaged live-OpenClaw harness. Isolated schema-3 fixtures exercise the production
 `atl_lab_owner` name, identity sidecar and competing roots. Production rollout, adoption and
 the owner-confirmed reconnect outcomes remain open.
+
+The native Linux package identity checkpoint verifies every extracted payload against both
+the release manifest and checksum ledger, identifies the active supervisor by the verified
+manifest digest, and exposes a read-only path preflight. Flat Windows activation remains
+under Part B. Hosted CI found that the claim unit fixture had inherited a permissive
+numbered Go temp directory. The fixture now creates its private metadata directory via the
+store, without changing the admission rule.
