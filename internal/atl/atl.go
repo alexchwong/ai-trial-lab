@@ -192,6 +192,9 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	l := &Lab{Paths: p, S: s, Eng: engine.Engine{R: run}, Host: h, lock: lockF, helperPath: opt.HelperPath, noHelper: opt.NoHelperImage,
 		HelperImage: "atl/helper:" + Version, buildIdentity: build, startedAt: time.Now(), safetyStore: schema.Int("user_version") == store.SchemaVersion,
 		engineAuthority: rawEngine}
+	if build.Disposition == "safety_rollout_candidate" {
+		l.Eng.Ownership = ownership.Ledger{Engine: rawEngine, Store: s}
+	}
 	l.Secrets = &secrets.Store{Path: p.Secrets}
 	l.Reg = &resources.Registry{S: s, Protected: []string{p.Config, p.Staging, p.Run}}
 	devs := opt.Devices
@@ -406,20 +409,26 @@ func (l *Lab) EnsureHelperImage(ctx context.Context, arch string) error {
 	digest := hex.EncodeToString(sum[:])
 	l.HelperImage = "atl/helper:" + Version + "-" + digest[:16]
 	l.SB.HelperImage = l.HelperImage
-	if _, _, err := l.Eng.ImageInfo(ctx, l.HelperImage); err == nil {
+	if _, _, err := l.Eng.ImageInfo(ctx, l.HelperImage); err == nil && l.Eng.Ownership == nil {
 		return nil
 	}
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	for _, d := range []string{"tmp/", "etc/"} {
-		_ = tw.WriteHeader(&tar.Header{Name: d, Typeflag: tar.TypeDir, Mode: 0o1777})
+		if err := tw.WriteHeader(&tar.Header{Name: d, Typeflag: tar.TypeDir, Mode: 0o1777}); err != nil {
+			return err
+		}
 	}
-	_ = tw.WriteHeader(&tar.Header{Name: "atl-helper", Mode: 0o755, Size: int64(len(bin)), Typeflag: tar.TypeReg})
-	_, _ = tw.Write(bin)
-	_ = tw.Close()
-	_, _, err = l.Eng.R.Run(ctx, buf.Bytes(), "import", "--change", `ENTRYPOINT ["/atl-helper"]`, "--change", "USER 65534:65534",
-		"--change", "LABEL atl.managed=true", "--change", "LABEL atl.helper.sha256="+digest, "-", l.HelperImage)
-	return err
+	if err := tw.WriteHeader(&tar.Header{Name: "atl-helper", Mode: 0o755, Size: int64(len(bin)), Typeflag: tar.TypeReg}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(bin); err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return l.Eng.ImportHelper(ctx, buf.Bytes(), l.HelperImage, digest)
 }
 
 func (l *Lab) findHelper(arch string) string {

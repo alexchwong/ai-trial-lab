@@ -52,6 +52,9 @@ func (m *Manager) acquireOperationImage(ctx context.Context, operation, ref stri
 	}
 	id, size, err := m.E.ImageInfo(ctx, ref)
 	if err == nil {
+		if err := m.E.RecordExistingImage(ctx, ref, id); err != nil {
+			return "", 0, err
+		}
 		if claim.State != "" {
 			return id, size, nil
 		}

@@ -488,6 +488,9 @@ func setStateTx(tx *sqlite.Tx, opID, to string, extra map[string]any) error {
 		args = append(args, v)
 	}
 	_, _, err := tx.Exec(q+" WHERE id=?", append(args, opID)...)
+	if err == nil && to == Succeeded {
+		return store.CommitAttemptReferences(tx, opID)
+	}
 	return err
 }
 

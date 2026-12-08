@@ -44,6 +44,9 @@ func (e Engine) stopAndObserve(ctx context.Context, id string, grace time.Durati
 	if !before.Running {
 		return result, fmt.Errorf("%w: unexpected container state %q", ErrStopUnknown, before.State)
 	}
+	if err := e.canChangeOwned(ctx, "container", before.Name, before.ID); err != nil {
+		return result, fmt.Errorf("%w: %v", ErrStopUnknown, err)
+	}
 	result.Signal, result.Fallback = gracefulSignal(before.StopSignal)
 	signalCtx, cancelSignal := context.WithTimeout(ctx, StopObservationWindow)
 	_, _, signalErr := e.R.Run(signalCtx, nil, "kill", "--signal", result.Signal, id)
@@ -94,6 +97,9 @@ func (e Engine) sendForcedSignal(ctx context.Context, id string) (StopResult, er
 	}
 	if !before.Running {
 		return result, fmt.Errorf("%w: unexpected container state %q", ErrStopUnknown, before.State)
+	}
+	if err := e.canChangeOwned(ctx, "container", before.Name, before.ID); err != nil {
+		return result, fmt.Errorf("%w: %v", ErrStopUnknown, err)
 	}
 	result.Signal = "SIGKILL"
 	dispatch, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -168,12 +174,15 @@ func (e Engine) RemoveStopped(ctx context.Context, id string) error {
 	if !terminalContainer(c) {
 		return fmt.Errorf("%w: container %s is %s", ErrStopIncomplete, id, c.State)
 	}
+	if err := e.canChangeOwned(ctx, "container", c.Name, c.ID); err != nil {
+		return err
+	}
 	if _, _, err := e.R.Run(ctx, nil, "rm", id); err != nil {
 		return err
 	}
 	_, err = e.exactContainer(ctx, id)
 	if errors.Is(err, ErrNotFound) {
-		return nil
+		return e.observedRemoved(ctx, "container", c.Name, c.ID)
 	}
 	if err != nil {
 		return fmt.Errorf("observe container removal: %w", err)

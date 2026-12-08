@@ -91,7 +91,8 @@ type Spec struct {
 	PidsLimit     int64             `json:"pids_limit"`
 	TmpfsBytes    int64             `json:"tmpfs_bytes"`
 	// User runs the container as a fixed numeric uid:gid (never root).
-	User string `json:"user,omitempty"`
+	User        string `json:"user,omitempty"`
+	Interactive bool   `json:"interactive,omitempty"`
 	// Tmpfs adds narrowly scoped writable memory mounts besides /tmp.
 	Tmpfs        []TmpfsMount      `json:"tmpfs,omitempty"`
 	WritableRoot bool              `json:"writable_root"` // only for the disposable build container
@@ -207,6 +208,9 @@ func CreateArgs(s *Spec, envFile string) ([]string, error) {
 	if !s.WritableRoot {
 		a = append(a, "--read-only")
 	}
+	if s.Interactive {
+		a = append(a, "--interactive")
+	}
 	tmp := s.TmpfsBytes
 	if tmp <= 0 {
 		tmp = 256 << 20
@@ -299,6 +303,23 @@ func WriteEnvFile(path string, env map[string]string) error {
 
 // Create creates a container from a spec and returns its ID.
 func (e Engine) Create(ctx context.Context, s *Spec, envFile string) (string, error) {
+	var receipt ObjectPlanReceipt
+	if e.Ownership != nil {
+		if _, err := e.ContainerState(ctx, s.Name); !errors.Is(err, ErrNotFound) {
+			if err == nil {
+				return "", errors.New("container name already exists; preserved")
+			}
+			return "", err
+		}
+		record, labels, err := e.planObject(ctx, "container", s.Name, s.Labels, containerOwnershipSpec{Image: s.Image,
+			Network: s.Network, ExtraNetworks: s.ExtraNetworks, Volumes: s.Volumes, Binds: s.Binds})
+		if err != nil {
+			return "", err
+		}
+		copy := *s
+		copy.Labels = labels
+		s, receipt = &copy, record
+	}
 	if len(s.Env) > 0 {
 		if envFile == "" {
 			return "", errors.New("an env file path is required for environment values")
@@ -334,11 +355,24 @@ func (e Engine) Create(ctx context.Context, s *Spec, envFile string) (string, er
 			return id, err
 		}
 	}
+	if e.Ownership != nil {
+		if observed[0].Labels[LabelLab] != receipt.LabID || observed[0].Labels[LabelStep] != s.Labels[LabelStep] {
+			return id, fmt.Errorf("%w: the created container has different ownership evidence", ErrOwnershipJournal)
+		}
+		if err := e.observeOwned(ctx, receipt, id); err != nil {
+			return id, err
+		}
+	}
 	return id, nil
 }
 
 // Start starts one container by ID or name.
 func (e Engine) Start(ctx context.Context, id string) error {
+	if e.Ownership != nil {
+		if err := e.Ownership.CanStart(ctx, id); err != nil {
+			return err
+		}
+	}
 	_, _, err := e.R.Run(ctx, nil, "start", id)
 	return err
 }
@@ -396,6 +430,10 @@ func (e Engine) EnsureNetwork(ctx context.Context, name string, internal bool, l
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
 	}
+	receipt, labels, err := e.planObject(ctx, "network", name, labels, map[string]any{"internal": internal, "driver": "bridge"})
+	if err != nil {
+		return err
+	}
 	a := []string{"network", "create", "--driver", "bridge"}
 	if internal {
 		a = append(a, "--internal")
@@ -403,8 +441,17 @@ func (e Engine) EnsureNetwork(ctx context.Context, name string, internal bool, l
 	for k, v := range labels {
 		a = append(a, "--label", k+"="+v)
 	}
-	_, _, err := e.R.Run(ctx, nil, append(a, name)...)
-	return err
+	if _, _, err := e.R.Run(ctx, nil, append(a, name)...); err != nil {
+		return err
+	}
+	if e.Ownership == nil {
+		return nil
+	}
+	n, err := e.InspectNetwork(ctx, name)
+	if err != nil || n.Labels[LabelLab] != receipt.LabID || n.Labels[LabelCreated] != labels[LabelCreated] {
+		return fmt.Errorf("%w: the created network could not be verified", ErrOwnershipJournal)
+	}
+	return e.observeOwned(ctx, receipt, n.ID)
 }
 
 // NetworkID returns an ATL network's engine ID.
@@ -454,8 +501,20 @@ func (e Engine) RemoveNetworkID(ctx context.Context, id string) error {
 	if !fullContainerID.MatchString(id) {
 		return errors.New("a full network ID is required")
 	}
-	_, _, err := e.R.Run(ctx, nil, "network", "rm", id)
-	return err
+	current, err := e.InspectNetwork(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := e.canChangeOwned(ctx, "network", current.Name, id); err != nil {
+		return err
+	}
+	if _, _, err := e.R.Run(ctx, nil, "network", "rm", id); err != nil {
+		return err
+	}
+	if _, err := e.InspectNetwork(ctx, id); !errors.Is(err, ErrNotFound) {
+		return errors.New("network removal could not be observed")
+	}
+	return e.observedRemoved(ctx, "network", current.Name, id)
 }
 
 // RemoveNetwork removes an ATL network.
@@ -589,11 +648,28 @@ func (e Engine) RemoveImageRef(ctx context.Context, ref string) error {
 	if ref == "" || strings.HasPrefix(ref, "-") {
 		return errors.New("invalid image reference")
 	}
+	var identity string
+	if e.Ownership != nil {
+		id, _, err := e.ImageInfo(ctx, ref)
+		if err != nil {
+			return err
+		}
+		identity = id
+		if err := e.canChangeOwned(ctx, "image_ref", ref, identity); err != nil {
+			return err
+		}
+	}
 	_, _, err := e.R.Run(ctx, nil, "image", "rm", "--no-prune", ref)
 	if notFound(err) {
 		return fmt.Errorf("image %s: %w", ref, ErrNotFound)
 	}
-	return err
+	if err != nil || e.Ownership == nil {
+		return err
+	}
+	if _, _, err := e.ImageInfo(ctx, ref); !errors.Is(err, ErrNotFound) {
+		return errors.New("image reference removal could not be observed")
+	}
+	return e.observedRemoved(ctx, "image_ref", ref, identity)
 }
 
 // EnsureVolume creates a labelled volume if missing.
@@ -604,15 +680,30 @@ func (e Engine) EnsureVolume(ctx context.Context, name string, labels map[string
 	if !strings.HasPrefix(name, "atl_") {
 		return fmt.Errorf("volume %q is not an ATL volume", name)
 	}
-	if _, _, err := e.R.Run(ctx, nil, "volume", "inspect", "--format", "{{.Name}}", name); err == nil {
+	if _, err := e.InspectVolume(ctx, name); err == nil {
 		return nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	receipt, labels, err := e.planObject(ctx, "volume", name, labels, "default-local-volume")
+	if err != nil {
+		return err
 	}
 	a := []string{"volume", "create"}
 	for k, v := range labels {
 		a = append(a, "--label", k+"="+v)
 	}
-	_, _, err := e.R.Run(ctx, nil, append(a, name)...)
-	return err
+	if _, _, err := e.R.Run(ctx, nil, append(a, name)...); err != nil {
+		return err
+	}
+	if e.Ownership == nil {
+		return nil
+	}
+	v, err := e.InspectVolume(ctx, name)
+	if err != nil || v.Labels[LabelLab] != receipt.LabID || v.Labels[LabelCreated] != labels[LabelCreated] {
+		return fmt.Errorf("%w: the created volume could not be verified", ErrOwnershipJournal)
+	}
+	return e.observeOwned(ctx, receipt, v.Identity())
 }
 
 // ListContainers returns IDs of containers carrying all labels.
@@ -941,6 +1032,9 @@ func (e Engine) ImageInfo(ctx context.Context, ref string) (id string, size int6
 // RunOnce runs a hardened, auto-removed container to completion (used for
 // the helper's checks and typed calls) and returns its output and exit code.
 func (e Engine) RunOnce(ctx context.Context, s *Spec) ([]byte, int, error) {
+	if e.Ownership != nil {
+		return e.runRecordedOnce(ctx, s, "")
+	}
 	args, err := CreateArgs(s, "")
 	if err != nil {
 		return nil, -1, err
@@ -963,6 +1057,10 @@ func (e Engine) RunOfflineOnce(ctx context.Context, s *Spec, envFile string) (ou
 	if s.Network != "none" {
 		return nil, -1, errors.New("offline command requires an isolated network namespace")
 	}
+	return e.runRecordedOnce(ctx, s, envFile)
+}
+
+func (e Engine) runRecordedOnce(ctx context.Context, s *Spec, envFile string) (output []byte, code int, err error) {
 	id, err := e.Create(ctx, s, envFile)
 	if err != nil {
 		return nil, -1, err
@@ -981,9 +1079,14 @@ func (e Engine) RunOfflineOnce(ctx context.Context, s *Spec, envFile string) (ou
 			cleanupErr = e.RemoveStopped(cleanup, id)
 		}
 		if cleanupErr != nil {
-			err = errors.Join(err, errors.New("could not clean up the OpenClaw setup container"))
+			err = errors.Join(err, errors.New("could not verify cleanup of the attached engine worker"))
 		}
 	}()
+	if e.Ownership != nil {
+		if err := e.Ownership.CanStart(ctx, id); err != nil {
+			return nil, -1, err
+		}
+	}
 	out, stderr, startErr := e.R.Run(ctx, nil, "start", "--attach", id)
 	output = append(out, stderr...)
 	if ctx.Err() != nil {
@@ -1010,8 +1113,24 @@ func (e Engine) RemoveVolume(ctx context.Context, name string) error {
 	if !strings.HasPrefix(name, "atl_") {
 		return fmt.Errorf("volume %q is not an ATL volume", name)
 	}
-	_, _, err := e.R.Run(ctx, nil, "volume", "rm", name)
-	return err
+	if e.Ownership == nil {
+		_, _, err := e.R.Run(ctx, nil, "volume", "rm", name)
+		return err
+	}
+	v, err := e.InspectVolume(ctx, name)
+	if err != nil {
+		return err
+	}
+	if err := e.canChangeOwned(ctx, "volume", name, v.Identity()); err != nil {
+		return err
+	}
+	if _, _, err := e.R.Run(ctx, nil, "volume", "rm", name); err != nil {
+		return err
+	}
+	if _, err := e.InspectVolume(ctx, name); !errors.Is(err, ErrNotFound) {
+		return errors.New("volume removal could not be observed")
+	}
+	return e.observedRemoved(ctx, "volume", name, v.Identity())
 }
 
 // VolumeLabels returns a volume's labels (error if it does not exist).

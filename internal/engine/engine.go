@@ -155,6 +155,18 @@ func (e Engine) RunStream(ctx context.Context, sp *Spec) (io.WriteCloser, io.Rea
 	if !ok {
 		return nil, nil, nil, errors.New("this engine runner cannot stream")
 	}
+	if e.Ownership != nil {
+		copy := *sp
+		copy.Interactive = true
+		id, err := e.Create(ctx, &copy, "")
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := e.Ownership.CanStart(ctx, id); err != nil {
+			return nil, nil, nil, err
+		}
+		return s.Stream(ctx, "start", "--attach", "--interactive", id)
+	}
 	args, err := CreateArgs(sp, "")
 	if err != nil {
 		return nil, nil, nil, err
@@ -164,7 +176,8 @@ func (e Engine) RunStream(ctx context.Context, sp *Spec) (io.WriteCloser, io.Rea
 
 // Engine is the selected container engine.
 type Engine struct {
-	R Runner
+	R         Runner
+	Ownership ObjectRecorder
 }
 
 // Probe is the result of examining an engine.
@@ -266,8 +279,63 @@ func (e Engine) Pull(ctx context.Context, ref string) error {
 	if !strings.Contains(ref, "@sha256:") {
 		return fmt.Errorf("refusing to pull %q: only digest-pinned references are pulled", ref)
 	}
-	_, _, err := e.R.Run(ctx, nil, "pull", "--quiet", ref)
-	return err
+	var receipt ObjectPlanReceipt
+	if e.Ownership != nil {
+		if existing, _, err := e.ImageInfo(ctx, ref); err == nil {
+			return e.RecordExistingImage(ctx, ref, existing)
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		var err error
+		receipt, err = e.recordImageUse(ctx, ref, "")
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrOwnershipJournal, err)
+		}
+	}
+	if _, _, err := e.R.Run(ctx, nil, "pull", "--quiet", ref); err != nil {
+		return err
+	}
+	if e.Ownership == nil {
+		return nil
+	}
+	id, _, err := e.ImageInfo(ctx, ref)
+	if err != nil || id == "" {
+		return fmt.Errorf("%w: pulled image identity was not observed", ErrOwnershipJournal)
+	}
+	return e.observeOwned(ctx, receipt, id)
+}
+
+// ImportHelper records ATL's local, content-named helper acquisition.
+func (e Engine) ImportHelper(ctx context.Context, archive []byte, ref, digest string) error {
+	var receipt ObjectPlanReceipt
+	if e.Ownership != nil {
+		if id, _, err := e.ImageInfo(ctx, ref); err == nil {
+			observed, _, err := e.R.Run(ctx, nil, "image", "inspect", "--format", `{{index .Config.Labels "atl.helper.sha256"}}`, ref)
+			if err != nil || strings.TrimSpace(string(observed)) != digest {
+				return errors.New("the pre-existing helper does not have the recorded package identity")
+			}
+			return e.RecordExistingImage(ctx, ref, id)
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		var err error
+		receipt, err = e.recordImageUse(ctx, ref, "")
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrOwnershipJournal, err)
+		}
+	}
+	if _, _, err := e.R.Run(ctx, archive, "import", "--change", `ENTRYPOINT ["/atl-helper"]`, "--change", "USER 65534:65534",
+		"--change", "LABEL atl.managed=true", "--change", "LABEL atl.helper.sha256="+digest, "-", ref); err != nil {
+		return err
+	}
+	if e.Ownership == nil {
+		return nil
+	}
+	id, _, err := e.ImageInfo(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("%w: imported helper identity was not observed", ErrOwnershipJournal)
+	}
+	return e.observeOwned(ctx, receipt, id)
 }
 
 // DiskUsage returns the engine's per-image accounting (shared vs unique).

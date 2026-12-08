@@ -75,6 +75,7 @@ type execState struct {
 	op       *Op
 	p        *contract.Proposal
 	rev      int
+	stepID   string
 	digest   string
 	images   map[string]string // artifact/build id → pulled reference
 	imageIDs map[string]string
@@ -190,7 +191,11 @@ func (m *Manager) runStep(ctx context.Context, st *execState, s contract.Step) e
 VALUES(?,?,?,?,?,?,'intent',?)`, st.op.ID, st.rev, s.ID, r.Int("n"), s.Action, label(st, s.ID), store.Now()); err != nil {
 		return fmt.Errorf("%w: write step intent: %v", errJournalUnavailable, err)
 	}
+	st.stepID = s.ID
 	obs, out, exit, err := m.perform(ctx, st, s)
+	if errors.Is(err, engine.ErrOwnershipJournal) {
+		return fmt.Errorf("%w: %v", errJournalUnavailable, err)
+	}
 	if errors.Is(err, errJournalUnavailable) {
 		return err
 	}
@@ -284,7 +289,7 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 			}
 		}
 		ref := a.Source + "@" + *a.Digest
-		id, size, err := m.acquireOperationImage(ctx, st.op.ID, ref)
+		id, size, err := m.acquireOperationImage(engine.WithAcquisitionOwner(ctx, st.op.AppID, st.op.ID, s.ID), st.op.ID, ref)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -399,8 +404,12 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 	if err := m.SB.EnsureAppNetwork(ctx, app); err != nil {
 		return nil, err
 	}
+	step := st.stepID
+	if step == "" {
+		step = "create_service"
+	}
 	lbl := map[string]string{engine.LabelManaged: "true", engine.LabelApp: app, engine.LabelOperation: st.op.ID, engine.LabelRole: "app",
-		engine.LabelStep: "create_service"}
+		engine.LabelStep: step}
 	grantFor := func(res, mode string) bool {
 		for _, g := range st.p.Grants {
 			if g.ResourceID == res && g.Subject == app && g.Scope == "runtime" && (g.Mode == mode || (g.Mode == "read_write" && mode == "read")) {

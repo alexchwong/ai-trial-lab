@@ -204,3 +204,11 @@ Based on `0b99276b1cbfbcfc3fa9d31d2ef0c75bb1cd8b26`. The package disposition rem
 | A25–A27 | Partial | Isolated schema-3 cleanup separates keep-data and delete-data previews, stops recorded writers, and retires the exact marker last after observing removal. A distinct fresh-lab approval keeps prior metadata and creates a different claim. Real retained-volume and interrupted cleanup/retry evidence remain open. |
 | A28–A30 | Partial | Hosted Linux jobs on `cf52e24` all passed, including amd64/arm64 package installs, live search, Firefox profile integrity, guarded integration and browser fixtures. That build remains test-only. |
 | A31 | Partial | The Linux owner command and candidate supervisor entry point use the approved migration snapshot. The common guarded runner validates the established claim before daemon mutations or attached streams. Isolated tests cover an approved clean first claim and reusable observation on reopen. Full legacy adoption and rollout qualification remain open. |
+
+### Typed ownership and native fixture checkpoint
+
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A03–A05, A07, A09–A11 | Partial | The schema-3 candidate path records typed engine object intent and observed identity, links app create steps and live container dependencies, and records acquired versus pre-existing image references. Isolated tests exercise a failed ownership receipt after create and a same-name network replacement. Both block start. Live legacy adoption and crash-gap reconciliation remain open. |
+| A13–A14 | Partial | Native fixtures now exercise an actual OpenClaw config change and reopen for ordinary, private and personal instances. The Traefik Whoami v1.11.0 fixture uses the official per-platform digests through the authenticated app approval, real HTTP check and uninstall paths. Hosted results, force and corruption checks remain pending. |
+| A01, A28 | Partial | Linux offline checks passed. The previous macOS advisory reported SQLite rejecting a pre-created snapshot target. The snapshot now uses a new file in a private staging directory and explicitly sets owner-only permissions before flushing and publishing it. The macOS advisory rerun remains pending. |

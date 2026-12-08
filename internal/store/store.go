@@ -301,13 +301,16 @@ func (s *Store) snapshot(dest string) error {
 	defer os.RemoveAll(stage)
 	path := filepath.Join(stage, "metadata.db")
 	// VACUUM INTO reads a consistent database view, including committed WAL
-	// pages. Pre-create the empty file with owner-only permissions.
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	// pages. The private staging directory protects it until it is chmodded.
+	if _, _, err := s.DB.Exec("VACUUM INTO ?", path); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	if _, _, err := s.DB.Exec("VACUUM INTO ?", path); err != nil {
+	if err := file.Chmod(0o600); err != nil {
 		return err
 	}
 	if err := file.Sync(); err != nil {

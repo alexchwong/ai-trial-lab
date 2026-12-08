@@ -291,8 +291,8 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 			m.recordJournalFailure(op.ID, err)
 			return
 		}
-		if _, _, err := m.acquireOperationImage(ctx, op.ID, rec.ImageRef); err != nil {
-			if errors.Is(err, errJournalUnavailable) {
+		if _, _, err := m.acquireOperationImage(engine.WithAcquisitionOwner(ctx, op.AppID, op.ID, "pull"), op.ID, rec.ImageRef); err != nil {
+			if errors.Is(err, errJournalUnavailable) || errors.Is(err, engine.ErrOwnershipJournal) {
 				m.recordJournalFailure(op.ID, err)
 				return
 			}
@@ -399,6 +399,9 @@ func (m *Manager) recreateAndVerify(ctx context.Context, op *Op, rec *ReinstallR
 	svc := rec.Service
 	rt, err := m.createService(ctx, st, &svc)
 	if err != nil {
+		if errors.Is(err, engine.ErrOwnershipJournal) {
+			return nil, nil, nil, fmt.Errorf("%w: %v", errJournalUnavailable, err)
+		}
 		if journalErr := m.journalEffect(op.ID, seq, target, "create", effFailed, err.Error()); journalErr != nil {
 			return nil, nil, nil, journalErr
 		}
