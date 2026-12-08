@@ -203,7 +203,7 @@ def openclaw_bootstrap(url, headers, env, lock):
         assert code == 200, f"{prefix}{path}: HTTP {code}: {result}"
         return result
 
-    def run_setup(plan, search_on=True):
+    def run_setup(plan, search_on=True, reuse_installer=False):
         approval = {"digest": plan["digest"], "plan_digest": plan["plan_digest"],
                     "acknowledge_unqualified": not plan["lock_qualified"] or plan["digest_source"] != "lock"}
         expect_reject(url, headers, "/bootstrap/approve", {**approval, "plan_digest": "sha256:" + "1" * 64}, "plan_mismatch")
@@ -221,7 +221,10 @@ def openclaw_bootstrap(url, headers, env, lock):
         want_state = "ready" if search_on else "degraded"
         assert status["state"] == want_state, f"OpenClaw setup failed or timed out (expected {want_state}): {status}"
         steps = "\n".join(status["steps"])
-        assert "obtaining the approved search plugin" in steps and "installing the search plugin offline" in steps, steps
+        if reuse_installer:
+            assert "reusing the verified running installation assistant" in steps, steps
+        else:
+            assert "obtaining the approved search plugin" in steps and "installing the search plugin offline" in steps, steps
         record = result["record"]
         assert record["plan_digest"] == plan["plan_digest"] and record["config_revision"] == plan["config_revision"]
         sp = record["search_plugin"]
@@ -330,6 +333,7 @@ def openclaw_bootstrap(url, headers, env, lock):
     assert "atl_personal_openclaw" not in names and "atl_privinstaller_openclaw" not in names, names
 
     # Exercise failure and repair through the same entry points the owner uses.
+    running_installer = inspect(env, container)
     state_volume = docker(env, "volume", "inspect", "--format", "{{.CreatedAt}}", "atl_installer_state")
     docker(env, "stop", SEARXNG, timeout=45)
     outage = api()["bootstrap"]
@@ -338,10 +342,15 @@ def openclaw_bootstrap(url, headers, env, lock):
     failed_search = probe(env, lock, container, "web_search", "env")
     assert failed_search["status"] > 0 and failed_search.get("error") and not failed_search.get("results"), (
         "the reachable gateway did not return a search error while SearXNG was down")
-    run_setup(api("/plan", {}))
+    # run_setup requires a successful authenticated gateway search with usable results.
+    run_setup(api("/plan", {}), reuse_installer=True)
+    repaired_installer = inspect(env, container)
+    assert repaired_installer["Id"] == running_installer["Id"], "search repair replaced the running installer"
+    assert repaired_installer["State"]["StartedAt"] == running_installer["State"]["StartedAt"], (
+        "search repair restarted the running installer")
     assert docker(env, "volume", "inspect", "--format", "{{.CreatedAt}}", "atl_installer_state") == state_volume, (
         "search repair replaced the installer state volume")
-    print("PASS: search outage degraded setup and approved repair restored a live search", flush=True)
+    print("PASS: approved repair restored live search with the same running installer and start time", flush=True)
 
     # Drift fails closed, and only a freshly approved plan repairs it.
     docker(env, "exec", container, "node", "-e",

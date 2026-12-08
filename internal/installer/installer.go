@@ -261,6 +261,10 @@ func (a *Adapter) VerifySearchPlugin(ctx context.Context, containerID string, fu
 	if !a.SearchApproved() {
 		return nil, nil
 	}
+	return a.verifySearchPlugin(ctx, containerID, full, a.searchPolicy())
+}
+
+func (a *Adapter) verifySearchPlugin(ctx context.Context, containerID string, full bool, policy []ConfigEntry) (*PluginReport, error) {
 	p := &a.Infra.SearchPlugin
 	mode, want := "files", []string(nil)
 	if full {
@@ -272,7 +276,7 @@ func (a *Adapter) VerifySearchPlugin(ctx context.Context, containerID string, fu
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out, code, err := a.E.Exec(cctx, containerID, p.verifyArgv(mode, a.searchPolicy()), nil)
+	out, code, err := a.E.Exec(cctx, containerID, p.verifyArgv(mode, policy), nil)
 	if err != nil || code != 0 {
 		return nil, errors.New("the search plugin could not be verified in the installation assistant")
 	}
@@ -291,6 +295,35 @@ func (a *Adapter) VerifySearchPlugin(ctx context.Context, containerID string, fu
 		}
 	}
 	return r, err
+}
+
+// CanReuseSearchInstaller verifies that an already approved ordinary installer
+// still matches the credential-free setup policy after search service repair.
+func (a *Adapter) CanReuseSearchInstaller(ctx context.Context) bool {
+	if !a.SearchActive() || a.SearchLinkReady(ctx) != nil {
+		return false
+	}
+	inst := InstanceFor(Installer)
+	c, err := a.Observe(ctx, inst)
+	if err != nil || !a.Ready(ctx, c) {
+		return false
+	}
+	if _, err := a.E.ContainerState(ctx, sandbox.ContainerName(Installer, "egress")); !errors.Is(err, engine.ErrNotFound) {
+		return false
+	}
+	for _, name := range c.EnvNames {
+		switch strings.ToUpper(name) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY":
+			return false
+		}
+		for _, credential := range a.Lock.CredentialEnv {
+			if name == credential {
+				return false
+			}
+		}
+	}
+	_, err = a.verifySearchPlugin(ctx, c.ID, true, a.SearchConfig(true))
+	return err == nil
 }
 
 // ErrSearchPolicyPending marks an installer still configured for the other

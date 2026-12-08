@@ -87,7 +87,9 @@ only (non-root, read-only, secret via env file, egress proxy limited to the lock
 creates the `search-link` relay (`atl_installer_search-link_search`, peer = ordinary installer only,
 alias `atl-search`, the installer's only `NO_PROXY` entry), and requires a credential-free
 `/tools/invoke` `web_search` with usable results before saving. `GET /bootstrap` is `ready` only with
-service and relay observed, else `degraded`. Quit stops installer → relay → service; relaunch resumes
+service and relay observed, else `degraded`. Approved repair of a replaced search service can reuse
+the running installer after verifying its identity, health, effective plugin policy and relay.
+Setup then rechecks authenticated search before saving. Quit stops installer → relay → service; relaunch resumes
 existing approved components. `POST /bootstrap/approve` admits the worker first and returns the resulting status (never the
 pre-admission plan); `bootstrap_running` (409) means follow `GET /bootstrap`. `activity_conflict`
 (409) refuses an overlapping long action before any work.

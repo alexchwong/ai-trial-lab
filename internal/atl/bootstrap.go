@@ -436,6 +436,7 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 	ctx, cancel := context.WithTimeout(l.ctx, 30*time.Minute)
 	defer cancel()
 	before := l.beginAttempt(ctx)
+	previous := l.bootRecord()
 	err := func() error {
 		ref := plan.Repository + "@" + plan.Digest
 		l.bootStep("checking for the approved image", ref)
@@ -451,19 +452,11 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 			return errors.New("the pulled image could not be observed")
 		}
 		l.OC.Image = ref
-		var opts installer.EnsureOptions
 		if sp := plan.SearchPlugin; sp != nil {
 			lk := l.OC.Infra.SearchPlugin
 			if sp.Integrity != lk.Integrity || sp.Version != lk.Version || sp.ManifestDigest != lk.ExpectedManifestDigest() {
 				return errors.New("the approved search plugin differs from this build's lock")
 			}
-			l.bootStep("obtaining the approved search plugin (reused only if it verifies)", sp.Package+"@"+sp.Version)
-			stage := l.pluginStage()
-			if err := lk.Acquire(ctx, l.pluginHTTP, stage); err != nil {
-				return fmt.Errorf("search plugin: %w", err)
-			}
-			opts.PluginStage = stage
-			l.bootStep("installing the search plugin offline")
 		}
 		var svc *ServiceRecord
 		if ps := plan.SearchService; ps != nil {
@@ -508,9 +501,30 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 		}
 		// v1.4 §3: only the installer starts at bootstrap; the personal
 		// instance is opt-in and created on first explicit use.
-		l.bootStep("starting the installation assistant")
-		if err := l.OC.EnsureWith(ctx, installer.InstanceFor(installer.Installer), nil, "bootstrap", opts); err != nil {
-			return fmt.Errorf("installer instance: %w", err)
+		route, _, routeErr := l.S.GetSetting("instance.installer.route")
+		reuseInstaller := svc != nil && plan.SearchPlugin != nil && previous != nil && previous.SearchPlugin != nil &&
+			previous.Image == ref && previous.ConfigRevision == plan.ConfigRevision &&
+			previous.SearchPlugin.ManifestDigest == plan.SearchPlugin.ManifestDigest &&
+			previous.SearchService != nil && previous.SearchService.Image == svc.Image &&
+			previous.SearchService.ConfigHash == svc.ConfigHash && previous.SearchService.ContainerID != svc.ContainerID &&
+			previous.SearchService.Check != nil && previous.SearchService.Check.Outcome == "passed" &&
+			routeErr == nil && route == "" && l.OC.CanReuseSearchInstaller(ctx)
+		if reuseInstaller {
+			l.bootStep("reusing the verified running installation assistant")
+		} else {
+			var opts installer.EnsureOptions
+			if sp := plan.SearchPlugin; sp != nil {
+				l.bootStep("obtaining the approved search plugin (reused only if it verifies)", sp.Package+"@"+sp.Version)
+				opts.PluginStage = l.pluginStage()
+				if err := l.OC.Infra.SearchPlugin.Acquire(ctx, l.pluginHTTP, opts.PluginStage); err != nil {
+					return fmt.Errorf("search plugin: %w", err)
+				}
+				l.bootStep("installing the search plugin offline")
+			}
+			l.bootStep("starting the installation assistant")
+			if err := l.OC.EnsureWith(ctx, installer.InstanceFor(installer.Installer), nil, "bootstrap", opts); err != nil {
+				return fmt.Errorf("installer instance: %w", err)
+			}
 		}
 		l.bootStep("checking the installation assistant's version")
 		versionCtx, stopVersion := context.WithTimeout(ctx, 8*time.Second)
@@ -529,7 +543,9 @@ func (l *Lab) runBootstrap(plan *BootPlan) {
 		l.bootStep("saving the setup result")
 		rec := BootRecord{Image: ref, Digest: plan.Digest, Version: ver, LockQualified: plan.LockQualified, At: store.Now(),
 			ConfigRevision: plan.ConfigRevision, PlanDigest: plan.PlanDigest}
-		if sp := plan.SearchPlugin; sp != nil {
+		if reuseInstaller {
+			rec.SearchPlugin = previous.SearchPlugin
+		} else if sp := plan.SearchPlugin; sp != nil {
 			rec.SearchPlugin = &PluginRecord{Package: sp.Package, ID: sp.ID, Version: sp.Version, Integrity: sp.Integrity,
 				ManifestDigest: sp.ManifestDigest, InstalledAt: store.Now()}
 		}
