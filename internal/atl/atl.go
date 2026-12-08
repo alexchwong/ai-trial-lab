@@ -381,6 +381,16 @@ func (l *Lab) Startup(ctx context.Context) []string {
 				current, err = l.S.ActiveMaintenance()
 			}
 		}
+		if err == nil && current.Action == ownership.LegacyCacheAction && pr.Reachable {
+			if recoverErr := ownership.RunLegacyCache(ctx, l.claimEngine(), l.S, current, true); recoverErr == nil {
+				current, err = l.S.ActiveMaintenance()
+			}
+		}
+		if err == nil && current.Action == "remove_lab" && pr.Reachable {
+			if recoverErr := l.observeInterruptedLabCleanup(ctx, current); recoverErr == nil {
+				current, err = l.S.ActiveMaintenance()
+			}
+		}
 		if err == nil {
 			l.shutdown.mu.Lock()
 			l.shutdown.maintenance = current.ID

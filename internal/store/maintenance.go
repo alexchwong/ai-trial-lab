@@ -73,7 +73,7 @@ func maintenanceRow(row sqlite.Row) Maintenance {
 
 func (s *Store) CreateMaintenancePreview(action, parent string, inventoryRevision int64, inventory []byte) (Maintenance, error) {
 	switch action {
-	case "cleanup_unused", "reconnect_lab", "start_new_lab", "remove_lab", "force_stop":
+	case "cleanup_unused", "cleanup_legacy_cache", "reconnect_lab", "start_new_lab", "remove_lab", "force_stop":
 	default:
 		return Maintenance{}, ErrMaintenancePreview
 	}

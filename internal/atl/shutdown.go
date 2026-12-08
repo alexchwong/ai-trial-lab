@@ -25,6 +25,7 @@ type shutdownState struct {
 	attempt               sync.Mutex
 	maintenance           string
 	stopping              bool
+	labWorker             bool
 }
 
 func shuttingDown() *apiError {

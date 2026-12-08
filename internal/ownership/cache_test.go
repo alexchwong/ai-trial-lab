@@ -2,6 +2,7 @@ package ownership
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -22,9 +23,33 @@ func (e *cacheTestEngine) Run(ctx context.Context, stdin []byte, args ...string)
 	if args[0] == "image" && args[1] == "inspect" {
 		ref := args[len(args)-1]
 		if id := e.images[ref]; id != "" {
+			if strings.Contains(args[3], "RepoTags") {
+				var tags, digests []string
+				for alias, identity := range e.images {
+					if identity == id {
+						if strings.Contains(alias, "@sha256:") {
+							digests = append(digests, alias)
+						} else {
+							tags = append(tags, alias)
+						}
+					}
+				}
+				t, _ := json.Marshal(tags)
+				d, _ := json.Marshal(digests)
+				return []byte(string(t) + "|" + string(d) + "|" + id), nil, nil
+			}
 			return []byte(id + "|100"), nil, nil
 		}
 		return nil, nil, fmt.Errorf("no such image: %s", ref)
+	}
+	if args[0] == "image" && args[1] == "ls" && args[len(args)-1] == "atl/helper" {
+		var refs []string
+		for ref := range e.images {
+			if strings.HasPrefix(ref, "atl/helper:") {
+				refs = append(refs, ref)
+			}
+		}
+		return []byte(strings.Join(refs, "\n")), nil, nil
 	}
 	if args[0] == "image" && args[1] == "rm" {
 		if len(args) != 4 || args[2] != "--no-prune" || e.images[args[3]] == "" {
@@ -43,6 +68,47 @@ func (e *cacheTestEngine) Run(ctx context.Context, stdin []byte, args ...string)
 		}
 	}
 	return e.testDaemon.Run(ctx, stdin, args...)
+}
+
+func TestLegacyCacheNeedsExactSelectionLossConsentAndFreshEngineEvidence(t *testing.T) {
+	ctx := t.Context()
+	s := claimStore(t)
+	shared, unique, busy := "sha256:"+strings.Repeat("a", 64), "sha256:"+strings.Repeat("b", 64), "sha256:"+strings.Repeat("c", 64)
+	r := &cacheTestEngine{testDaemon: &testDaemon{id: "legacy-cache"}, images: map[string]string{
+		"atl/helper:old": shared, "foreign/helper:keep": shared, "atl/helper:unique": unique, "atl/helper:busy": busy},
+		users: map[string]string{busy: strings.Repeat("d", 64)}}
+	e := engine.Engine{R: r}
+	if _, err := AcquireFresh(ctx, e, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PreviewLegacyCache(ctx, e, s, []string{"atl/helper:busy"}, nil); err == nil {
+		t.Fatal("legacy preview allowed removal of a stopped container's image")
+	}
+	if _, err := PreviewLegacyCache(ctx, e, s, []string{"foreign/helper:keep"}, nil); err == nil {
+		t.Fatal("legacy preview allowed an arbitrary foreign alias")
+	}
+	m, err := PreviewLegacyCache(ctx, e, s, []string{"atl/helper:old", "atl/helper:unique"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if CheckLegacyCacheAcknowledgements(m, []string{"atl/helper:old"}) == nil {
+		t.Fatal("consent for another image covered a unique local image")
+	}
+	if err := CheckLegacyCacheAcknowledgements(m, []string{"atl/helper:unique"}); err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := s.ConfirmMaintenance(m.ID, m.Digest, "legacy-refs", 0)
+	if err != nil || !admitted.Acquired {
+		t.Fatalf("confirm: %+v %v", admitted, err)
+	}
+	r.images["foreign/helper:new-alias"] = unique
+	if err := RunLegacyCache(ctx, e, s, admitted.Maintenance, false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(r.removed, []string{"atl/helper:old"}) || r.images["foreign/helper:keep"] != shared ||
+		r.images["atl/helper:unique"] != unique || r.images["atl/helper:busy"] != busy {
+		t.Fatalf("unexpected legacy removal: %v", r.removed)
+	}
 }
 
 func TestCleanupRemovesExactUnusedDigestAndPreservesStoppedUser(t *testing.T) {

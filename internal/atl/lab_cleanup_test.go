@@ -13,14 +13,18 @@ import (
 )
 
 func TestLabCleanupRetainsDataByDefaultAndRetiresMarkerLast(t *testing.T) {
-	checkLabCleanupRetirement(t, false)
+	checkLabCleanupRetirement(t, "keep")
 }
 
 func TestLabCleanupPurgesAnAttachedVolumeAndRecoversMarkerReceipt(t *testing.T) {
-	checkLabCleanupRetirement(t, true)
+	checkLabCleanupRetirement(t, "marker")
 }
 
-func checkLabCleanupRetirement(t *testing.T, immediate bool) {
+func TestLabCleanupObservesInterruptedRemovalAndKeepsUnattemptedData(t *testing.T) {
+	checkLabCleanupRetirement(t, "interruption")
+}
+
+func checkLabCleanupRetirement(t *testing.T, scenario string) {
 	t.Helper()
 	ctx := t.Context()
 	s, err := store.Open(filepath.Join(t.TempDir(), "config", "atl.db"))
@@ -104,7 +108,41 @@ func checkLabCleanupRetirement(t *testing.T, immediate bool) {
 		}
 		return result
 	}
-	if immediate {
+	switch scenario {
+	case "interruption":
+		if err := s.DB.Script(`CREATE TRIGGER lose_removal_receipt BEFORE UPDATE ON lifecycle_effect
+WHEN NEW.effect='remove' AND NEW.kind='container' AND NEW.state='done'
+BEGIN SELECT RAISE(ABORT,'lost container receipt'); END`); err != nil {
+			t.Fatal(err)
+		}
+		m, _, err := l.previewLabCleanup(ctx, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admitted, err := s.ConfirmMaintenance(m.ID, m.Digest, "interrupted-removal", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.runLabCleanup(ctx, admitted); err == nil || fake.Containers[id] != nil || fake.Volumes[data] == nil {
+			t.Fatalf("the fixture did not stop after the container removal: %v", err)
+		}
+		if err := s.DB.Script("DROP TRIGGER lose_removal_receipt"); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.observeInterruptedLabCleanup(ctx, admitted.Maintenance); err != nil {
+			t.Fatal(err)
+		}
+		m, err = s.Maintenance(m.ID)
+		if err != nil || m.State != store.MaintenanceAttention || !strings.Contains(m.Result, "not_attempted") || fake.Volumes[data] == nil {
+			t.Fatalf("observation failed or consumed remaining data: %+v %v", m, err)
+		}
+		if err := s.FinishMaintenance(m.ID, store.MaintenanceCancelled, []byte(m.Result)); err != nil {
+			t.Fatal(err)
+		}
+		if result := run(true, "confirmed-remaining"); !result.Retired {
+			t.Fatalf("new confirmation failed to remove the remaining data: %+v", result)
+		}
+	case "marker":
 		if err := s.DB.Script(`CREATE TRIGGER fail_final_retirement BEFORE UPDATE ON maintenance
 WHEN NEW.action='remove_lab' AND NEW.state='succeeded' BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END`); err != nil {
 			t.Fatal(err)
@@ -126,7 +164,7 @@ WHEN NEW.action='remove_lab' AND NEW.state='succeeded' BEGIN SELECT RAISE(ABORT,
 		if state, err := ownership.ObserveLabRetirement(ctx, l.Eng, s); err != nil || state != "retired" {
 			t.Fatalf("marker absence did not recover the final receipt: %s %v", state, err)
 		}
-	} else {
+	case "keep":
 		if result := run(false, "keep"); result.Retired || fake.Containers[id] != nil || fake.Volumes[data] == nil || fake.Volumes[engine.LabOwnerVolume] == nil {
 			t.Fatalf("default cleanup changed retained data or marker: %+v", result)
 		}

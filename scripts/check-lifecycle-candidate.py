@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
 import time
 import zipfile
@@ -142,6 +143,46 @@ def verify_cache(url, headers, attempt, interrupted):
     raise RuntimeError("cache cleanup did not finish")
 
 
+def check_legacy_cache(root, env, url, headers, legacy_identity):
+    foreign_alias = "qualification/foreign:keep"
+    unique = "atl/helper:unique-qualification"
+    installed.docker(env, "image", "tag", LEGACY_ALIAS, foreign_alias)
+    marker = root / "legacy-cache-fixture.txt"
+    marker.write_text("An isolated, uniquely tagged cache fixture.\n", encoding="utf-8")
+    archive = root / "legacy-cache-fixture.tar"
+    with tarfile.open(archive, "w") as image:
+        image.add(marker, arcname="qualification-marker")
+    installed.docker(env, "import", str(archive), unique)
+    stopped = installed.docker(env, "create", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", LEGACY_ALIAS)
+    path = MAINTENANCE + "/cleanup_legacy_cache"
+    selection = {"legacy_image_references": [LEGACY_ALIAS, unique]}
+    try:
+        images = owner_request(url, headers, "GET", MAINTENANCE + "/legacy-cache", 200)
+        alias, = [image for image in images if image["reference"] == LEGACY_ALIAS]
+        assert alias["disposition"] == "preserved" and foreign_alias in alias["aliases"], alias
+        owner_request(url, headers, "POST", path + "/preview", 409, selection)
+    finally:
+        installed.docker(env, "container", "rm", stopped)
+    plan = owner_request(url, headers, "POST", path + "/preview", 200, selection)
+    selected = {image["reference"]: image for image in plan["preview"]["Images"]}
+    assert set(selected) == {LEGACY_ALIAS, unique} and selected[unique]["possible_loss"]
+    checked = {"id": plan["id"], "digest": plan["digest"]}
+    owner_request(url, headers, "POST", path + "/confirm", 409, checked, "legacy-no-loss-consent")
+    checked["acknowledged_loss"] = [unique]
+    owner_request(url, headers, "POST", path + "/confirm", 202, checked, "legacy-confirmed")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        status = owner_request(url, headers, "GET", MAINTENANCE + "/status/" + plan["id"], 200)
+        if status["state"] != "running":
+            assert status["state"] == "succeeded", status
+            assert {item["Locator"] for item in status["result"] if item["Outcome"] == "absent"} == {LEGACY_ALIAS, unique}
+            assert installed.docker(env, "image", "inspect", "--format", "{{.Id}}", foreign_alias) == legacy_identity
+            print("PASS A26 opted-in legacy removal preserved the foreign alias and the stopped consumer, and required consent for the unique image", flush=True)
+            return
+        time.sleep(0.2)
+    raise RuntimeError("legacy cache cleanup did not finish")
+
+
 def check_build_cycles(root, env, candidates, preview):
     claim = volume_identity(env, "atl_lab_owner")
     snapshot = Path(preview["snapshot"]["path"])
@@ -202,6 +243,8 @@ def check_build_cycles(root, env, candidates, preview):
                 assert volume_identity(env, "atl_lab_owner") == claim
                 assert digest_file(snapshot) == snapshot_digest and digest_file(sidecar) == sidecar_digest
                 assert digest_file(retained) == retained_digest
+                if cycle == 10:
+                    check_legacy_cache(root, env, url, headers, legacy_identity)
                 owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, f"quit-cycle-{cycle}")
                 assert child.wait(timeout=50) == 0, "packaged Quit failed"
                 require(command(binary, env, "running-identity"), False)

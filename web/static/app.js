@@ -2572,53 +2572,75 @@ function labMaintenanceCard() {
     ["reconnect_lab", "Reconnect this lab to its engine"],
     ["start_new_lab", "Start a new lab here"],
   ];
-  const previewAction = async (action, label) => {
+  let monitorEpoch = 0;
+  const monitor = async (current) => {
+    if (!result.isConnected || current.state === "idle") return;
+    const epoch = ++monitorEpoch;
+    const receipt = current.result;
+    const active = ["running", "attention_required", "interrupted"].includes(current.state);
+    const follow = async action => {
+      try {
+        await monitor(await api("POST", "/maintenance/lab/status/" + encodeURIComponent(current.id) + "/" + action, {}));
+      } catch (e) {
+        setKids(feedback, errorView(e));
+      }
+    };
+    const feedback = el("div", { role: "status" });
+    setKids(result, status(receipt?.message || receipt?.reason || ({
+      running: "Maintenance is running.", succeeded: "Maintenance finished.",
+      attention_required: "Some maintenance outcomes need attention.", interrupted: "Maintenance was interrupted.",
+      cancelled: "Remaining maintenance was cancelled.",
+    }[current.state] || current.state), current.state === "attention_required" ? "warn" : null),
+    ...(receipt?.targets || receipt?.Targets || (Array.isArray(receipt) ? receipt : [])).map(item =>
+      el("p", {}, (item.Locator || item.object_id) + " · " + (item.Outcome || item.outcome) + " " + (item.Reason || item.reason || ""))),
+    active ? el("div", { class: "row" }, button("Check recorded effects", () => follow("wait")),
+      button("Cancel remaining work", () => follow("cancel"))) : null, feedback);
+    if (current.state === "running") {
+      setTimeout(async () => {
+        if (epoch !== monitorEpoch || !result.isConnected) return;
+        try { await monitor(await api("GET", "/maintenance/lab/status/" + encodeURIComponent(current.id))); }
+        catch (e) { setKids(feedback, errorView(e)); }
+      }, 700);
+    }
+  };
+  const previewAction = async (action, label, selected = []) => {
     const path = "/maintenance/lab/" + action;
     try {
-      const draft = await api("POST", path + "/preview", action === "remove_lab" ? { delete_data: deleteData.checked } : {});
+      const request = action === "remove_lab" ? { delete_data: deleteData.checked }
+        : action === "cleanup_legacy_cache" ? { legacy_image_references: selected } : {};
+      const draft = await api("POST", path + "/preview", request);
       const p = draft.preview || {};
       const reset = p.Action === "acknowledge_engine_reset";
       const acknowledgement = reset ? el("input", { type: "checkbox" }) : null;
+      const loss = (p.Images || []).filter(image => image.possible_loss)
+        .map(image => [image.reference, el("input", { type: "checkbox" })]);
       const targets = Array.isArray(p) ? p.map(object => ({ object, disposition: "remove" })) : p.targets || [];
       const summary = action === "remove_lab"
         ? (p.delete_data ? "This review includes permanent deletion of the listed managed app data." : "Keep app data is selected.")
         : action === "cleanup_unused" ? "Reinstalling previously retained apps may require downloading the same image digest again."
+          : action === "cleanup_legacy_cache" ? "Remove only the selected legacy image references."
           : p.warning || (reset ? "Previous data remains missing. Resources on the former engine may still be there." : "Only the recorded lab identity will reconnect.");
       const feedback = el("div", { role: "status" });
       const showItems = el("ul", {}, ...targets.map(item =>
         el("li", {}, item.object.Kind + " · " + item.object.Locator + " · " + item.disposition +
           (item.reason ? " · " + item.reason : ""))),
         ...(p.Objects || []).map(item => el("li", {}, item.Kind + " · " + item.Locator + " · " + item.State)));
-      const monitor = async (current) => {
-        if (!result.isConnected) return;
-        const receipt = current.result;
-        setKids(result, status(receipt?.message || receipt?.reason || ({
-          running: "Maintenance is running.", succeeded: "Maintenance finished.",
-          attention_required: "Some maintenance outcomes need attention.",
-          cancelled: "The preview changed or was cancelled.",
-        }[current.state] || current.state), current.state === "attention_required" ? "warn" : null),
-        ...(receipt?.Targets || (Array.isArray(receipt) ? receipt : [])).map(item =>
-          el("p", {}, (item.Locator || item.object_id) + " · " + (item.Outcome || item.outcome) + " " + (item.Reason || item.reason || ""))));
-        if (current.state === "running") {
-          setTimeout(async () => {
-            try { await monitor(await api("GET", "/maintenance/lab/status/" + encodeURIComponent(current.id))); }
-            catch (e) { setKids(result, errorView(e)); }
-          }, 700);
-        }
-      };
       const d = dialog(label + "?", [
         el("p", {}, summary),
         (p.ObservedEngine || p.engine) ? el("p", {}, "Selected engine " + (p.ObservedEngine || p.engine)) : null,
         targets.length || p.Objects?.length ? showItems : null,
+        p.Images?.length ? el("ul", {}, ...p.Images.map(image => el("li", {}, legacyCacheLabel(image)))) : null,
+        ...loss.map(([ref, input]) => el("label", { class: "check" }, input, "I understand that removing " + ref + " may permanently delete the image.")),
         action === "cleanup_unused" && !targets.length ? el("p", {}, "No unused owned images are eligible for removal.") : null,
         reset ? el("label", { class: "check" }, acknowledgement, "I understand the old app data is missing and the previous engine may still hold resources.") : null,
         feedback,
       ], [{ label, kind: action === "remove_lab" ? "danger" : "primary", lockPending: true,
-        sync: () => (!acknowledgement || acknowledgement.checked) && (action !== "cleanup_unused" || targets.length > 0),
+        sync: () => (!acknowledgement || acknowledgement.checked) && loss.every(([, input]) => input.checked) && (action !== "cleanup_unused" || targets.length > 0),
         run: async () => {
           try {
             const current = await idemCall("maintenance:" + draft.id, "POST", path + "/confirm", {
               id: draft.id, digest: draft.digest, acknowledged_reset: Boolean(acknowledgement?.checked),
+              ...(loss.length ? { acknowledged_loss: loss.map(([ref]) => ref) } : {}),
             });
             await monitor(current);
           } catch (e) {
@@ -2627,12 +2649,36 @@ function labMaintenanceCard() {
           }
         } }], "Cancel", true);
       if (acknowledgement) acknowledgement.addEventListener("change", d.resync);
+      for (const [, input] of loss) input.addEventListener("change", d.resync);
     } catch (e) { setKids(result, errorView(e)); }
   };
+  const legacy = el("div", {});
+  const loadLegacy = async () => {
+    try {
+      const images = await api("GET", "/maintenance/lab/legacy-cache");
+      const options = images.map(image => [image, el("input", { type: "checkbox", disabled: image.disposition !== "eligible" })]);
+      const review = button("Preview selected legacy references", () => previewAction("cleanup_legacy_cache", "Remove selected legacy references",
+        options.filter(([, input]) => input.checked).map(([image]) => image.reference)));
+      const sync = () => { review.disabled = !options.some(([, input]) => input.checked); };
+      for (const [, input] of options) input.addEventListener("change", sync);
+      sync();
+      setKids(legacy, ...(options.length ? options.map(([image, input]) => el("label", { class: "check" }, input, legacyCacheLabel(image)))
+        : [el("p", {}, "No legacy image references were found.")]), options.length ? review : null);
+    } catch (e) { setKids(legacy, errorView(e)); }
+  };
+  api("GET", "/maintenance/lab/active").then(monitor).catch(e => {
+    if (result.isConnected) setKids(result, errorView(e));
+  });
   return el("section", { class: "card" }, el("h3", {}, "Lab maintenance"),
     el("label", { class: "check" }, deleteData, "Also permanently delete managed app data"),
     el("div", { class: "row" }, controls.map(([action, label]) => button(label, () => previewAction(action, label)))),
+    button("Review legacy image references", loadLegacy), legacy,
     result);
+}
+
+function legacyCacheLabel(image) {
+  return image.reference + " · " + image.identity + " · redownload " + image.redownload +
+    (image.aliases?.length ? " · other aliases " + image.aliases.join(", ") : "") + (image.reason ? " · " + image.reason : "");
 }
 
 const CHECK_TEXT = { verified: "connection verified", failed: "connection test failed", needs_sign_in: "needs sign-in", not_checked: "not checked yet" };
