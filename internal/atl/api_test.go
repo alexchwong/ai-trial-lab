@@ -12,8 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alexchwong/ai-trial-lab/internal/config"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
+	"github.com/alexchwong/ai-trial-lab/internal/store"
 	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
 
@@ -366,4 +368,37 @@ func TestLegacyPersonalInstanceReconciled(t *testing.T) {
 	if fe.Containers["legacy1"].Running {
 		t.Fatal("reconciliation started the legacy instance")
 	}
+}
+
+func TestSafetyCheckpointSupervisorDoesNotMigrateToSchema3(t *testing.T) {
+	t.Run("fresh schema", func(t *testing.T) {
+		c := newClient(t)
+		row, err := c.l.S.DB.QueryRow("PRAGMA user_version")
+		if err != nil || row.Int("user_version") != 2 {
+			t.Fatalf("supervisor opened unexpected schema: %v, %v", row, err)
+		}
+	})
+	t.Run("existing schema 3", func(t *testing.T) {
+		t.Setenv("AILAB_HOME", t.TempDir())
+		p, err := config.Resolve()
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, err := store.Open(p.DB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		fe := testutil.NewFakeEngine()
+		lab, err := New(Options{Engine: fe, NoHelperImage: true})
+		if err == nil {
+			lab.Close()
+			t.Fatal("test-only supervisor started with unsupported schema")
+		}
+		if len(fe.Calls) != 0 {
+			t.Fatal("engine used before schema refusal")
+		}
+	})
 }

@@ -109,15 +109,17 @@ Approve the exact v1.1 pair and checklist, then **ADP IMPLEMENT SPEC: Part A sha
 
 ## Part A implementation evidence
 
-This source checkpoint is based on `ffeb9213d7ce2c8227f57f157ed5e8478c06b816`. Its
-packages declare `safety_test_only`. The checkpoint implements no schema-3 migration
-or marker creation. Qualification and independent audit remain open.
+The first checkpoint (`de941336aff52536b28494f0210ec830eeaa5a93`) was based on
+`ffeb9213d7ce2c8227f57f157ed5e8478c06b816`. This follow-up adds the engine-independent
+schema-3 migration and journal failure checks. The production supervisor remains on schema 2
+and the packages declare `safety_test_only`. Marker creation, migration approval and qualification
+remain open.
 
 | Cases | Status | Evidence and remaining exercise |
 |---|---|---|
-| A01 | Not run | Existing migration snapshot publication tested with a blocked destination. Schema 2 → 3 and identity snapshots remain pending. |
+| A01 | Pass | Isolated Linux amd64 store tests cover valid v2 → v3 with historical journals and bootstrap evidence, blocked snapshot publication, corrupt metadata and refusal of newer schemas. The store runs without Docker. |
 | A02–A04 | Not run | Ownership, legacy adoption and reconciliation remain pending. |
-| A05 | Not run | Go tests read back FULL and inject transfer journal failures before intent and after publication. Store/operation fault harness and filesystem exhaustion remain open. |
+| A05 | Not run | SQLite tests read back FULL and inject a COMMIT failure. Installation, removal and transfer tests inject journal failures before intent and after effect and verify dependent effects are blocked. Real-engine and filesystem exhaustion exercises remain open. |
 | A06–A12 | Not run | Stop/force, writer exclusion, failed install cleanup, retention and rollback remain pending. |
 | A13–A14 | Blocked | No real engine exercised. Actual OpenClaw and Firefox persistence and interruption evidence remain open. |
 | A15–A17 | Not run | Complete Stop all, Quit, reopen and UI acceptance remain open. |
@@ -129,4 +131,4 @@ or marker creation. Qualification and independent audit remain open.
 | A28 | Not run | Offline checks are narrower than this gate. Full call-site disposition, native matrix, real engine, browser and final audit remain open. |
 | A29 | Not run | Exact-target containment work remains open. |
 | A30 | Blocked | The shared safe-test binding is pending. The destructive suites were left idle. |
-| A31 | Not run | Test-only disposition is an initial guard. Snapshot/engine-bound rollout approval remains pending. |
+| A31 | Not run | Supervisor tests exercise a fresh schema-2 root and refusal of an existing schema-3 root before engine use. Package admission with an isolated engine and snapshot/engine-bound rollout approval remain open. |

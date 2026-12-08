@@ -133,7 +133,7 @@ func New(opt Options) (*Lab, error) {
 			return nil, errors.New("package_integrity_failed: package safety disposition does not match the compiled supervisor")
 		}
 	}
-	s, err := store.Open(p.DB)
+	s, err := store.OpenLegacy(p.DB)
 	if err != nil {
 		lockF.Close()
 		return nil, err

@@ -127,6 +127,10 @@ func (m *Manager) execute(ctx context.Context, opID string) {
 	ordered, _ := contract.Order(p.Steps)
 	for _, s := range ordered {
 		if err := m.runStep(ctx, st, s); err != nil {
+			if errors.Is(err, errJournalUnavailable) {
+				m.recordJournalFailure(st.op.ID, err)
+				return
+			}
 			m.applyFailed(ctx, st, s.ID, err)
 			return
 		}
@@ -172,24 +176,33 @@ func (m *Manager) runStep(ctx context.Context, st *execState, s contract.Step) e
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if m.journalState(st.op.ID, st.rev, s.ID) == "done" {
-		return m.replayDone(st, s)
+	previous, err := m.S.DB.QueryRow("SELECT state FROM operation_step WHERE operation_id=? AND revision=? AND step_id=?", st.op.ID, st.rev, s.ID)
+	if err == nil {
+		if previous.Str("state") == "done" {
+			return m.replayDone(st, s)
+		}
+		return fmt.Errorf("%w: step %s already has an unresolved or failed receipt", errJournalUnavailable, s.ID)
+	}
+	if !errors.Is(err, sqlite.ErrNoRows) {
+		return fmt.Errorf("%w: read step intent: %v", errJournalUnavailable, err)
 	}
 	if err := m.stillApproved(st); err != nil {
 		return err
 	}
 	m.step(st.op.ID, s.ID)
-	seq := 0
-	if r, err := m.S.DB.QueryRow("SELECT COUNT(*) AS n FROM operation_step WHERE operation_id=? AND revision=?", st.op.ID, st.rev); err == nil {
-		seq = int(r.Int("n"))
+	r, err := m.S.DB.QueryRow("SELECT COUNT(*) AS n FROM operation_step WHERE operation_id=? AND revision=?", st.op.ID, st.rev)
+	if err != nil {
+		return fmt.Errorf("%w: allocate step sequence: %v", errJournalUnavailable, err)
 	}
 	if _, _, err := m.S.DB.Exec(`INSERT INTO operation_step(operation_id,revision,step_id,seq,action,ownership_label,state,started_at)
-VALUES(?,?,?,?,?,?,'intent',?) ON CONFLICT(operation_id,revision,step_id) DO UPDATE SET state='intent', started_at=excluded.started_at`,
-		st.op.ID, st.rev, s.ID, seq, s.Action, label(st, s.ID), store.Now()); err != nil {
-		return err
+VALUES(?,?,?,?,?,?,'intent',?)`, st.op.ID, st.rev, s.ID, r.Int("n"), s.Action, label(st, s.ID), store.Now()); err != nil {
+		return fmt.Errorf("%w: write step intent: %v", errJournalUnavailable, err)
 	}
 	obs, out, exit, err := m.perform(ctx, st, s)
-	ob, _ := json.Marshal(obs)
+	ob, marshalErr := json.Marshal(obs)
+	if marshalErr != nil {
+		return fmt.Errorf("%w: encode step observation: %v", errJournalUnavailable, marshalErr)
+	}
 	trunc := 0
 	if len(out) > MaxStepOutput {
 		out, trunc = out[:MaxStepOutput], 1
@@ -202,8 +215,14 @@ VALUES(?,?,?,?,?,?,'intent',?) ON CONFLICT(operation_id,revision,step_id) DO UPD
 	if err != nil {
 		state, emsg = "failed", redact.String(err.Error())
 	}
-	_, _, _ = m.S.DB.Exec(`UPDATE operation_step SET state=?, observation_json=?, output=?, output_truncated=?, exit_status=?, error=?, finished_at=?
-WHERE operation_id=? AND revision=? AND step_id=?`, state, string(ob), redact.String(string(out)), trunc, ex, nullable(emsg), store.Now(), st.op.ID, st.rev, s.ID)
+	_, changed, journalErr := m.S.DB.Exec(`UPDATE operation_step SET state=?, observation_json=?, output=?, output_truncated=?, exit_status=?, error=?, finished_at=?
+WHERE operation_id=? AND revision=? AND step_id=? AND state='intent'`, state, string(ob), redact.String(string(out)), trunc, ex, nullable(emsg), store.Now(), st.op.ID, st.rev, s.ID)
+	if journalErr != nil {
+		return fmt.Errorf("%w: write step result: %v", errJournalUnavailable, journalErr)
+	}
+	if changed != 1 {
+		return fmt.Errorf("%w: step intent changed before its result was recorded", errJournalUnavailable)
+	}
 	return err
 }
 

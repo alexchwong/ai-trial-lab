@@ -698,6 +698,9 @@ func (m *Manager) Cancel(opID string) (*Op, error) {
 	if !Active(op.State) {
 		return op, nil
 	}
+	if op.Action == ActReinstall && op.State == Interrupted || op.Error != nil && op.Error.Code == "journal_unavailable" {
+		return nil, errf(409, "journal_unavailable", true, "effects need reconciliation before cancellation")
+	}
 	if err := m.S.DB.Tx(func(tx *sqlite.Tx) error {
 		if err := m.Reg.RevokeOperation(tx, opID); err != nil {
 			return err
@@ -711,6 +714,13 @@ func (m *Manager) Cancel(opID string) (*Op, error) {
 	m.S.Audit("owner", "operation.cancel", opID, nil)
 	// Reconcile synchronously after the worker stops.
 	m.wgWaitFor(opID)
+	current, err := m.Get(opID)
+	if err != nil {
+		return nil, err
+	}
+	if current.Error != nil && current.Error.Code == "journal_unavailable" {
+		return nil, errf(409, "journal_unavailable", true, "effects need reconciliation before cancellation")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	note, complete := m.cleanupOperation(ctx, op)

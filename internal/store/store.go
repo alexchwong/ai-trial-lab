@@ -18,7 +18,9 @@ import (
 )
 
 // SchemaVersion is the current schema version stored in PRAGMA user_version.
-var SchemaVersion = 2
+const SchemaVersion = 3
+
+const legacySchemaVersion = 2
 
 var migrations = map[int]string{
 	1: `
@@ -123,11 +125,12 @@ CREATE TABLE reinstall_record (
   verified_operation TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('current','retired')),
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 `,
+	3: lifecycleSafetySchema,
 }
 
 // post holds data migrations that run in the same transaction as the
 // schema step with the same number.
-var post = map[int]func(tx *sqlite.Tx) error{2: migrateV2}
+var post = map[int]func(tx *sqlite.Tx) error{2: migrateV2, 3: migrateV3}
 
 // migrateV2 maps legacy records without inventing authority:
 //   - a managed app recorded as "removed" keeps its resources but is marked
@@ -155,6 +158,20 @@ var ErrStale = errors.New("stale version: the resource changed since it was read
 // Open opens the store and applies migrations. Before a schema upgrade it
 // keeps one consistent previous snapshot next to the database.
 func Open(path string) (*Store, error) {
+	return openAtSchema(path, SchemaVersion)
+}
+
+// OpenLegacy keeps the unfinished safety build on schema 2. The supervisor
+// must acquire the lifetime lock before opening this store. Schema 3 must
+// only become reachable after the migration and engine admission checks.
+func OpenLegacy(path string) (*Store, error) {
+	return openAtSchema(path, legacySchemaVersion)
+}
+
+func openAtSchema(path string, target int) (*Store, error) {
+	if err := checkExistingSchema(path, target); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -163,26 +180,59 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{DB: db, path: path}
-	if err := s.migrate(); err != nil {
+	if err := s.migrate(target); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
+// checkExistingSchema refuses corrupt or unsupported metadata before the
+// writable connection can change the journal mode. Supervisor access holds
+// the lifetime lock. The migration rechecks user_version on its connection.
+func checkExistingSchema(path string, target int) error {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("cannot open existing metadata: %s is not a nonempty regular file", path)
+	}
+	db, err := sqlite.OpenReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	row, err := db.QueryRow("PRAGMA user_version")
+	if err != nil {
+		return err
+	}
+	return checkSchemaVersion(int(row.Int("user_version")), target)
+}
+
+func checkSchemaVersion(current, target int) error {
+	if current < 0 || current > target {
+		return fmt.Errorf("database schema %d is unsupported by this build (admitted through %d)", current, target)
+	}
+	return nil
+}
+
 // Close closes the database.
 func (s *Store) Close() error { return s.DB.Close() }
 
-func (s *Store) migrate() error {
+func (s *Store) migrate(target int) error {
 	r, err := s.DB.QueryRow("PRAGMA user_version")
 	if err != nil {
 		return err
 	}
 	cur := int(r.Int("user_version"))
-	if cur > SchemaVersion {
-		return fmt.Errorf("database schema %d is newer than this lab (%d); restore the matching release", cur, SchemaVersion)
+	if err := checkSchemaVersion(cur, target); err != nil {
+		return err
 	}
-	if cur == SchemaVersion {
+	if cur == target {
 		return nil
 	}
 	if cur > 0 {
@@ -191,7 +241,7 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("snapshot before migration: %w", err)
 		}
 	}
-	for v := cur + 1; v <= SchemaVersion; v++ {
+	for v := cur + 1; v <= target; v++ {
 		sql := migrations[v]
 		if err := s.DB.Tx(func(tx *sqlite.Tx) error {
 			if err := runScript(tx, sql); err != nil {

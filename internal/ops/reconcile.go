@@ -3,12 +3,12 @@ package ops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
-	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
@@ -42,8 +42,14 @@ func (m *Manager) Reconcile(ctx context.Context) []string {
 			actions = []string{"resume", "cancel"}
 			rec["detail"] = "the installer session was interrupted before a proposal was stored"
 		case lifecycleActions[op.Action]:
-			actions = []string{"resume", "cancel"}
-			rec["detail"] = "the lifecycle action is deterministic and safe to run again"
+			_, err := m.S.DB.QueryRow("SELECT state FROM operation_step WHERE operation_id=? AND revision=0 AND step_id=?", op.ID, op.Action)
+			if errors.Is(err, sqlite.ErrNoRows) {
+				actions = []string{"resume", "cancel"}
+				rec["detail"] = "the lifecycle action did not record an effect intent"
+			} else {
+				actions = []string{"cancel"}
+				rec["detail"] = "a lifecycle step may have issued an effect and cannot be replayed"
+			}
 		default:
 			uncertain, observed := m.classifySteps(ctx, op)
 			rec["uncertain_steps"], rec["observed_complete"] = uncertain, observed
@@ -85,27 +91,16 @@ func (m *Manager) classifySteps(ctx context.Context, op *Op) (uncertain, observe
 				if a.ID == x.ArtifactID && a.Digest != nil {
 					if imgID, _, err := m.E.ImageInfo(ctx, a.Source+"@"+*a.Digest); err == nil {
 						obs, _ := json.Marshal(map[string]any{"ref": a.Source + "@" + *a.Digest, "image_id": imgID, "reconciled": true})
-						m.markDone(op, id, string(obs))
-						done = true
+						done = m.markDone(op, id, string(obs))
 					}
 				}
 			}
 			if done {
 				observed = append(observed, id)
-			} // a missing image is safe to pull again
-		case "create_service":
-			ids, err := m.E.ListContainers(ctx, map[string]string{engine.LabelOperation: op.ID, engine.LabelRole: "app"})
-			if err != nil {
-				uncertain = append(uncertain, id)
-				continue
-			}
-			if len(ids) > 1 {
+			} else {
 				uncertain = append(uncertain, id)
 			}
-			// Zero or one: create removes any half-created container before retrying.
-		case "check_feature", "inspect_service", "stop_service", "start_service":
-			// Idempotent observations or state changes: safe to perform again.
-		default: // run_argv, remove_runtime: side effects cannot be observed
+		default: // An unfinished effect needs explicit reconciliation before retry.
 			uncertain = append(uncertain, id)
 		}
 	}
@@ -124,9 +119,10 @@ func stepByID(p *contract.Proposal, id string) *contract.Step {
 	return nil
 }
 
-func (m *Manager) markDone(op *Op, stepID, obs string) {
-	_, _, _ = m.S.DB.Exec("UPDATE operation_step SET state='done', observation_json=?, finished_at=? WHERE operation_id=? AND revision=? AND step_id=?",
+func (m *Manager) markDone(op *Op, stepID, obs string) bool {
+	_, changed, err := m.S.DB.Exec("UPDATE operation_step SET state='done', observation_json=?, finished_at=? WHERE operation_id=? AND revision=? AND step_id=? AND state='intent'",
 		obs, store.Now(), op.ID, op.ApprovedRevision, stepID)
+	return err == nil && changed == 1
 }
 
 func (m *Manager) allowed(op *Op, action string) bool {

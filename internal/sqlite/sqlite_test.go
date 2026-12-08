@@ -44,3 +44,34 @@ func TestExecQueryTx(t *testing.T) {
 		t.Fatal("arg count mismatch not detected")
 	}
 }
+
+func TestFailedCommitRollsBackBeforeConnectionReuse(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Script(`CREATE TABLE parent(id INTEGER PRIMARY KEY);
+CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Tx(func(tx *Tx) error {
+		_, _, err := tx.Exec("INSERT INTO child VALUES(1)")
+		return err
+	}); err == nil {
+		t.Fatal("commit accepted a deferred foreign key violation")
+	}
+	if err := db.Tx(func(tx *Tx) error {
+		row, err := tx.QueryRow("SELECT COUNT(*) AS count FROM child")
+		if err != nil {
+			return err
+		}
+		if row.Int("count") != 0 {
+			t.Fatal("uncommitted row survived")
+		}
+		_, _, err = tx.Exec("INSERT INTO parent VALUES(1)")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

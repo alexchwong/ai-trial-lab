@@ -350,8 +350,12 @@ func TestInterruptedRemovalReconciledWithoutReplay(t *testing.T) {
 	_, _, _ = h.m.S.DB.Exec("UPDATE lifecycle_preview SET state='consumed', operation_id='op_crash' WHERE id=?", p.ID)
 	h.fe.Containers[rt.ContainerID].Running = false
 	delete(h.fe.Containers, rt.ContainerID)
-	h.m.journalEffect("op_crash", 0, Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}, "remove", effIntent, "")
-	h.m.journalEffect("op_crash", 1, Item{Kind: "volume", Name: vol, Identity: h.fe.VolumeAt[vol]}, "remove", effIntent, "")
+	if err := h.m.journalEffect("op_crash", 0, Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}, "remove", effIntent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.m.journalEffect("op_crash", 1, Item{Kind: "volume", Name: vol, Identity: h.fe.VolumeAt[vol]}, "remove", effIntent, ""); err != nil {
+		t.Fatal(err)
+	}
 	removes := h.fe.CallsWith("volume", "rm")
 	m := h.restart()
 	if h.fe.CallsWith("volume", "rm") != removes {
@@ -367,5 +371,93 @@ func TestInterruptedRemovalReconciledWithoutReplay(t *testing.T) {
 	}
 	if _, ok := h.fe.Volumes[vol]; !ok {
 		t.Fatal("volume removed")
+	}
+}
+
+func TestRemovalStopsOnUnavailableJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name, fault string
+		wantRemove  int
+	}{
+		{"before intent", "BEFORE INSERT ON lifecycle_effect", 0},
+		{"after effect", "BEFORE UPDATE ON lifecycle_effect WHEN NEW.kind='container'", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			app := h.installApp("install")
+			preview, err := h.m.PreviewLifecycle(context.Background(), app, ActUninstall)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.m.S.DB.Script("CREATE TRIGGER fail_journal " + tc.fault + " BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END"); err != nil {
+				t.Fatal(err)
+			}
+			runtime := h.m.runtimeOf(app)
+			rms, volumes, networks := h.fe.CallsWith("rm"), h.fe.CallsWith("volume", "rm"), h.fe.CallsWith("network", "rm")
+			targetRemoves := h.fe.CallsWith("rm", "--force", runtime.ContainerID)
+			images := h.fe.CallsWith("image", "rm")
+			op, err := h.m.ConfirmLifecycle(context.Background(), preview.ID, preview.Digest, "remove")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.m.Wait()
+			op, err = h.m.Get(op.ID)
+			if err != nil || op.State != Applying || op.Error == nil || op.Error.Code != "journal_unavailable" {
+				t.Fatalf("expected a blocked active removal, got %+v, %v", op, err)
+			}
+			if _, err := h.m.Cancel(op.ID); err == nil {
+				t.Fatal("cancellation admitted cleanup while a journal failure awaits reconciliation")
+			}
+			if h.fe.CallsWith("rm", "--force", runtime.ContainerID) != targetRemoves+tc.wantRemove ||
+				h.fe.CallsWith("volume", "rm") != volumes || h.fe.CallsWith("network", "rm") != networks ||
+				h.fe.CallsWith("image", "rm") != images || tc.wantRemove == 0 && h.fe.CallsWith("rm") != rms {
+				t.Fatal("unexpected effects around the journal failure")
+			}
+			effects, err := h.m.Effects(op.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantRemove == 0 && len(effects) != 0 {
+				t.Fatalf("intent unexpectedly written: %+v", effects)
+			}
+			if tc.wantRemove == 1 {
+				if len(effects) == 0 {
+					t.Fatal("missing container intent")
+				}
+				last := effects[len(effects)-1]
+				if last["kind"] != "container" || last["state"] != effIntent {
+					t.Fatalf("journal does not preserve the original container intent: %+v", effects)
+				}
+			}
+		})
+	}
+}
+
+func TestInterruptedReinstallKeepsAppReservedWithoutRollback(t *testing.T) {
+	h := newHarness(t)
+	app := h.installApp("install")
+	if op := h.lifecycle(app, ActRemoveKeep, "remove"); op.State != Succeeded {
+		t.Fatalf("remove failed: %+v", op.Error)
+	}
+	now := "2026-12-06T00:00:00Z"
+	const id = "op_interrupted_reinstall"
+	if _, _, err := h.m.S.DB.Exec(`INSERT INTO operation(id,app_id,action,state,request_sha256,request_json,created_at,updated_at)
+VALUES(?,?,'reinstall','applying','x','{}',?,?)`, id, app, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.m.journalEffect(id, 1, Item{Kind: "container", Name: "runtime"}, "create", effIntent, ""); err != nil {
+		t.Fatal(err)
+	}
+	listed, removed := h.fe.CallsWith("ps"), h.fe.CallsWith("rm")
+	h.m.Reconcile(context.Background())
+	op, err := h.m.Get(id)
+	if err != nil || op.State != Interrupted || h.m.allowed(op, "cleanup") || h.m.allowed(op, "resume") {
+		t.Fatalf("expected reserved recovery, got %+v, %v", op, err)
+	}
+	if _, err := h.m.Cancel(id); err == nil {
+		t.Fatal("cancel started cleanup without a reconciled runtime")
+	}
+	if h.fe.CallsWith("ps") != listed || h.fe.CallsWith("rm") != removed {
+		t.Fatal("interrupted reinstall used legacy label-based rollback")
 	}
 }

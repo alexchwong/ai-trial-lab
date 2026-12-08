@@ -33,6 +33,13 @@ rename in the metadata filesystem before applying migrations. The snapshot conta
 Transfer item intent must commit before copying. A journal error after publication stops the attempt
 and leaves the original intent and any already published destination files available for inspection.
 
+The schema-3 store migration creates the ownership, live-reference and maintenance tables,
+extends the existing journals and carries forward the legacy bootstrap attempt as interrupted
+evidence. The supervisor uses schema 2 until migration and engine admission are implemented.
+Installation and lifecycle execution stop when a journal write fails. Unfinished install
+steps require reconciliation before reuse. Interrupted reinstall reserves the app and preserves
+the observed resources for recovery.
+
 Managed container creation requests Docker's per-container `json-file` driver with `max-size=10m`
 and `max-file=3`. The normal create path checks the returned container's policy before attaching
 additional networks. Existing containers may require a separately approved recreate to obtain it.

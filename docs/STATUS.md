@@ -421,3 +421,9 @@ SQLite durability, migration snapshot publication, selected transfer journal che
 container log configuration are implemented. Packages are test-only. See the
 [unified acceptance checklist](ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt)
 for evidence and open requirements. Schema 3, lab claims and lifecycle maintenance are pending.
+
+The follow-up from `de941336aff52536b28494f0210ec830eeaa5a93` adds the isolated store
+migration, preserves interrupted bootstrap evidence and links effect journals to future
+ownership or maintenance records. The supervisor retains schema 2 admission. Installation
+and lifecycle workers stop when they cannot record intent or results. An interrupted
+reinstall keeps the app reserved for recovery. Claim/preflight and runtime ownership are pending.

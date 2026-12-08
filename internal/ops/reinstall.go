@@ -269,23 +269,46 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 		fail("grant_activation", err)
 		return
 	}
+	imageItem := Item{Kind: "image", Name: rec.ImageRef, Identity: rec.ImageID}
 	if plan.DownloadRequired {
 		m.step(op.ID, "pull")
-		m.journalEffect(op.ID, 0, Item{Kind: "image", Name: rec.ImageRef, Identity: rec.ImageID}, "pull", effIntent, "")
+		if err := m.journalEffect(op.ID, 0, imageItem, "pull", effIntent, ""); err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
 		if err := m.E.Pull(ctx, rec.ImageRef); err != nil {
-			m.journalEffect(op.ID, 0, Item{Kind: "image", Name: rec.ImageRef}, "pull", effFailed, err.Error())
+			if journalErr := m.journalEffect(op.ID, 0, imageItem, "pull", effFailed, err.Error()); journalErr != nil {
+				m.recordJournalFailure(op.ID, journalErr)
+				return
+			}
 			fail("pull_failed", err)
 			return
 		}
-		m.journalEffect(op.ID, 0, Item{Kind: "image", Name: rec.ImageRef, Identity: rec.ImageID}, "pull", effDone, "pulled by digest")
 	}
 	id, _, err := m.E.ImageInfo(ctx, rec.ImageRef)
 	if err != nil || id != rec.ImageID {
-		fail("artifact_mismatch", fmt.Errorf("the image at %s is not the verified image (%s); nothing substituted", rec.ImageRef, id))
+		err := fmt.Errorf("the image at %s is not the verified image (%s); nothing substituted", rec.ImageRef, id)
+		if plan.DownloadRequired {
+			if journalErr := m.journalEffect(op.ID, 0, imageItem, "pull", effUnresolved, err.Error()); journalErr != nil {
+				m.recordJournalFailure(op.ID, journalErr)
+				return
+			}
+		}
+		fail("artifact_mismatch", err)
 		return
+	}
+	if plan.DownloadRequired {
+		if err := m.journalEffect(op.ID, 0, imageItem, "pull", effDone, "observed verified image"); err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
 	}
 	rt, man, results, err := m.recreateAndVerify(ctx, op, rec, true)
 	if err != nil {
+		if errors.Is(err, errJournalUnavailable) {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
 		fail("verification_failed", err)
 		return
 	}
@@ -317,7 +340,7 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 		return setStateTx(tx, op.ID, Succeeded, map[string]any{"current_step": nil})
 	})
 	if err != nil {
-		fail("commit_failed", err)
+		m.recordJournalFailure(op.ID, fmt.Errorf("%w: commit reinstalled runtime: %v", errJournalUnavailable, err))
 		return
 	}
 	if l := man.Launch; l.Kind == "service" && man.InterfaceKind == "api" && l.PortName != nil {
@@ -346,14 +369,21 @@ func (m *Manager) recreateAndVerify(ctx context.Context, op *Op, rec *ReinstallR
 		st.grants[g.ID] = g
 	}
 	m.step(op.ID, "create")
-	m.journalEffect(op.ID, 1, Item{Kind: "container", Name: "runtime"}, "create", effIntent, "")
+	target := Item{Kind: "container", Name: "runtime"}
+	if err := m.journalEffect(op.ID, 1, target, "create", effIntent, ""); err != nil {
+		return nil, nil, nil, err
+	}
 	svc := rec.Service
 	rt, err := m.createService(ctx, st, &svc)
 	if err != nil {
-		m.journalEffect(op.ID, 1, Item{Kind: "container", Name: "runtime"}, "create", effFailed, err.Error())
+		if journalErr := m.journalEffect(op.ID, 1, target, "create", effFailed, err.Error()); journalErr != nil {
+			return nil, nil, nil, journalErr
+		}
 		return nil, nil, nil, err
 	}
-	m.journalEffect(op.ID, 1, Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}, "create", effDone, "created")
+	if err := m.journalEffect(op.ID, 1, Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}, "create", effDone, "created"); err != nil {
+		return rt, nil, nil, err
+	}
 	m.step(op.ID, "start")
 	if err := m.startRuntime(ctx, rt, op.ID); err != nil {
 		return rt, nil, nil, err

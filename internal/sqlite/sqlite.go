@@ -61,20 +61,10 @@ var ErrNoRows = errors.New("sqlite: no rows")
 
 // Open opens or creates a database with WAL, foreign keys and a busy timeout.
 func Open(path string) (*DB, error) {
-	cpath := C.CString(path)
-	defer C.free(unsafe.Pointer(cpath))
-	var h *C.sqlite3
-	rc := C.sqlite3_open_v2(cpath, &h, C.SQLITE_OPEN_READWRITE|C.SQLITE_OPEN_CREATE|C.SQLITE_OPEN_FULLMUTEX, nil)
-	if rc != C.SQLITE_OK {
-		msg := "open failed"
-		if h != nil {
-			msg = C.GoString(C.sqlite3_errmsg(h))
-			C.sqlite3_close_v2(h)
-		}
-		return nil, fmt.Errorf("sqlite open %s: %s", path, msg)
+	d, err := connect(path, C.SQLITE_OPEN_READWRITE|C.SQLITE_OPEN_CREATE)
+	if err != nil {
+		return nil, err
 	}
-	C.sqlite3_busy_timeout(h, 5000)
-	d := &DB{db: h, path: path}
 	for _, p := range []string{"PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON", "PRAGMA synchronous=FULL"} {
 		if _, err := d.Query(p); err != nil {
 			d.Close()
@@ -91,6 +81,28 @@ func Open(path string) (*DB, error) {
 		return nil, errors.New("sqlite: synchronous FULL was not applied")
 	}
 	return d, nil
+}
+
+// OpenReadOnly inspects an existing database without creating or migrating it.
+func OpenReadOnly(path string) (*DB, error) {
+	return connect(path, C.SQLITE_OPEN_READONLY)
+}
+
+func connect(path string, flags C.int) (*DB, error) {
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+	var h *C.sqlite3
+	rc := C.sqlite3_open_v2(cpath, &h, flags|C.SQLITE_OPEN_FULLMUTEX, nil)
+	if rc != C.SQLITE_OK {
+		msg := "open failed"
+		if h != nil {
+			msg = C.GoString(C.sqlite3_errmsg(h))
+			C.sqlite3_close_v2(h)
+		}
+		return nil, fmt.Errorf("sqlite open %s: %s", path, msg)
+	}
+	C.sqlite3_busy_timeout(h, 5000)
+	return &DB{db: h, path: path}, nil
 }
 
 // Path returns the database file path.
@@ -115,6 +127,9 @@ func (d *DB) Script(sql string) error {
 }
 
 func (d *DB) script(sql string) error {
+	if d.db == nil {
+		return errors.New("sqlite: closed")
+	}
 	cs := C.CString(sql)
 	defer C.free(unsafe.Pointer(cs))
 	var errmsg *C.char
@@ -189,7 +204,15 @@ func (d *DB) Tx(fn func(*Tx) error) (err error) {
 			_ = d.script("ROLLBACK")
 			return
 		}
-		err = d.script("COMMIT")
+		if err = d.script("COMMIT"); err != nil {
+			// A failed COMMIT can leave the transaction active. Clear it
+			// before releasing the connection to another workflow.
+			if rollbackErr := d.script("ROLLBACK"); rollbackErr != nil && C.sqlite3_get_autocommit(d.db) == 0 {
+				err = errors.Join(err, rollbackErr)
+				C.sqlite3_close_v2(d.db)
+				d.db = nil
+			}
+		}
 	}()
 	return fn(&Tx{d: d})
 }

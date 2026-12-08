@@ -3,6 +3,8 @@ package ops
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
@@ -211,6 +213,10 @@ func (m *Manager) runPrivatize(ctx context.Context, op *Op) {
 	}
 	rt, man, results, err := m.recreateAndVerify(ctx, op, &nrec, false)
 	if err != nil {
+		if errors.Is(err, errJournalUnavailable) {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
 		failed(err.Error())
 		return
 	}
@@ -240,7 +246,7 @@ func (m *Manager) runPrivatize(ctx context.Context, op *Op) {
 		}
 		return putRecordTx(tx, &nrec)
 	}); err != nil {
-		failed(err.Error())
+		m.recordJournalFailure(op.ID, fmt.Errorf("%w: commit private runtime: %v", errJournalUnavailable, err))
 		return
 	}
 	for _, pm := range rt.Ports {

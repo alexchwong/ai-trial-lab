@@ -93,15 +93,22 @@ func (m *Manager) runLifecycle(ctx context.Context, opID string) {
 		}
 	}
 	m.step(opID, op.Action)
-	_, _, _ = m.S.DB.Exec(`INSERT INTO operation_step(operation_id,revision,step_id,seq,action,ownership_label,state,started_at)
-VALUES(?,0,?,0,?,?,'intent',?) ON CONFLICT(operation_id,revision,step_id) DO UPDATE SET state='intent'`, opID, op.Action, op.Action,
-		engine.LabelApp+"="+op.AppID, store.Now())
+	if _, _, err := m.S.DB.Exec(`INSERT INTO operation_step(operation_id,revision,step_id,seq,action,ownership_label,state,started_at)
+VALUES(?,0,?,0,?,?,'intent',?)`, opID, op.Action, op.Action, engine.LabelApp+"="+op.AppID, store.Now()); err != nil {
+		m.recordJournalFailure(opID, fmt.Errorf("%w: write lifecycle step intent: %v", errJournalUnavailable, err))
+		return
+	}
 	note, err := m.doLifecycle(ctx, op)
 	state := "done"
 	if err != nil {
 		state = "failed"
 	}
-	_, _, _ = m.S.DB.Exec("UPDATE operation_step SET state=?, output=?, finished_at=? WHERE operation_id=? AND revision=0 AND step_id=?", state, note, store.Now(), opID, op.Action)
+	_, changed, journalErr := m.S.DB.Exec("UPDATE operation_step SET state=?, output=?, finished_at=? WHERE operation_id=? AND revision=0 AND step_id=? AND state='intent'",
+		state, note, store.Now(), opID, op.Action)
+	if journalErr != nil || changed != 1 {
+		m.recordJournalFailure(opID, fmt.Errorf("%w: write lifecycle step receipt (updated %d): %v", errJournalUnavailable, changed, journalErr))
+		return
+	}
 	if err != nil {
 		var e *Error
 		code := "lifecycle_failed"

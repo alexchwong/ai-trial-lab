@@ -55,9 +55,7 @@ func TestOneActiveMutationPerApp(t *testing.T) {
 // approvals made under the superseded private disclosure rules are discarded.
 func TestMigrationV2MapsLegacyRecordsConservatively(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "atl.db")
-	SchemaVersion = 1
-	s, err := Open(p)
-	SchemaVersion = 2
+	s, err := openAtSchema(p, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +71,7 @@ func TestMigrationV2MapsLegacyRecordsConservatively(t *testing.T) {
 		}
 	}
 	s.Close()
-	s, err = Open(p)
+	s, err = OpenLegacy(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,10 +98,7 @@ func TestMigrationV2MapsLegacyRecordsConservatively(t *testing.T) {
 
 func TestMigrationSnapshotFailurePreservesOriginal(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "atl.db")
-	current := SchemaVersion
-	SchemaVersion = 1
-	s, err := Open(p)
-	SchemaVersion = current
+	s, err := openAtSchema(p, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,9 +124,7 @@ func TestMigrationSnapshotFailurePreservesOriginal(t *testing.T) {
 		t.Fatalf("publication changed existing contents: %q, %v", got, err)
 	}
 
-	SchemaVersion = 1
-	s, err = Open(p)
-	SchemaVersion = current
+	s, err = openAtSchema(p, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

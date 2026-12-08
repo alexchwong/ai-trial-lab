@@ -1191,3 +1191,36 @@ func TestPlainLanguageCheckNeedsTypedProbe(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallStopsOnUnavailableStepJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name, fault string
+		wantPull    int
+	}{
+		{"before intent", "BEFORE INSERT ON operation_step", 0},
+		{"after effect", "BEFORE UPDATE ON operation_step", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			op := h.create("install", nil)
+			op = h.waitState(op.ID, AwaitingApproval)
+			if err := h.m.S.DB.Script("CREATE TRIGGER fail_journal " + tc.fault + " WHEN NEW.action='pull_image' BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END"); err != nil {
+				t.Fatal(err)
+			}
+			pulls, creates := h.fe.CallsWith("pull"), h.fe.CallsWith("create")
+			h.approve(op)
+			h.m.Wait()
+			op, err := h.m.Get(op.ID)
+			if err != nil || op.State != Applying || op.Error == nil || op.Error.Code != "journal_unavailable" {
+				t.Fatalf("expected a blocked active installation, got %+v, %v", op, err)
+			}
+			if h.fe.CallsWith("pull") != pulls+tc.wantPull || h.fe.CallsWith("create") != creates {
+				t.Fatal("installation issued an effect after the journal failure")
+			}
+			rows, err := h.m.S.DB.Query("SELECT state FROM operation_step WHERE operation_id=? AND action='pull_image'", op.ID)
+			if err != nil || len(rows) != tc.wantPull || len(rows) == 1 && rows[0].Str("state") != "intent" {
+				t.Fatalf("journal does not preserve the original intent: %+v, %v", rows, err)
+			}
+		})
+	}
+}

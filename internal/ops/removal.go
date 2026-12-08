@@ -39,10 +39,36 @@ type Result struct {
 	MeasurementSource    string `json:"measurement_source"`
 }
 
-func (m *Manager) journalEffect(opID string, seq int, it Item, effect, state, detail string) {
-	_, _, _ = m.S.DB.Exec(`INSERT INTO lifecycle_effect(operation_id,seq,kind,name,identity,effect,state,detail,at) VALUES(?,?,?,?,?,?,?,?,?)
-ON CONFLICT(operation_id,seq) DO UPDATE SET state=excluded.state, detail=excluded.detail, at=excluded.at`,
-		opID, seq, it.Kind, it.Name, it.Identity, effect, state, nullable(redact.String(detail)), store.Now())
+var errJournalUnavailable = errors.New("journal unavailable")
+
+// recordJournalFailure leaves the operation active for observation on restart.
+// It cannot settle the app or release its mutation lock while an effect may
+// still be unresolved. The diagnostic itself is best effort on a failing DB.
+func (m *Manager) recordJournalFailure(opID string, err error) {
+	body, _ := json.Marshal(&Error{Code: "journal_unavailable", Reason: redact.String(err.Error())})
+	_, _, _ = m.S.DB.Exec("UPDATE operation SET error_json=?, updated_at=? WHERE id=? AND state IN ('applying','verifying')",
+		string(body), store.Now(), opID)
+}
+
+func (m *Manager) journalEffect(opID string, seq int, it Item, effect, state, detail string) error {
+	if state == effIntent {
+		_, _, err := m.S.DB.Exec(`INSERT INTO lifecycle_effect(operation_id,seq,kind,name,identity,effect,state,detail,at)
+VALUES(?,?,?,?,?,?,?,?,?)`, opID, seq, it.Kind, it.Name, it.Identity, effect, state, nil, store.Now())
+		if err != nil {
+			return fmt.Errorf("%w: write lifecycle intent: %v", errJournalUnavailable, err)
+		}
+		return nil
+	}
+	_, changed, err := m.S.DB.Exec(`UPDATE lifecycle_effect SET name=?, identity=?, state=?, detail=?, at=?
+WHERE operation_id=? AND seq=? AND effect=? AND kind=? AND state<>'done'`,
+		it.Name, it.Identity, state, nullable(redact.String(detail)), store.Now(), opID, seq, effect, it.Kind)
+	if err != nil {
+		return fmt.Errorf("%w: write lifecycle receipt: %v", errJournalUnavailable, err)
+	}
+	if changed != 1 {
+		return fmt.Errorf("%w: lifecycle intent is missing or changed", errJournalUnavailable)
+	}
+	return nil
 }
 
 // Effects returns an operation's per-resource journal (receipts).
@@ -96,13 +122,15 @@ func (m *Manager) runManaged(ctx context.Context, opID string, p *Preview) {
 // incomplete removal.
 func (m *Manager) removeInventory(ctx context.Context, op *Op, inv *Inventory) {
 	before := m.Capacity()
-	if m.OnRevoke != nil {
-		m.OnRevoke(op.AppID) // close displays and research access first
+	row, err := m.S.DB.QueryRow("SELECT COALESCE(MAX(seq), -1) + 1 AS next FROM lifecycle_effect WHERE operation_id=?", op.ID)
+	if err != nil {
+		m.recordJournalFailure(op.ID, fmt.Errorf("%w: allocate lifecycle sequence: %v", errJournalUnavailable, err))
+		return
 	}
 	res := &Result{Unit: "bytes"}
-	seqBase := 0
-	if r, err := m.S.DB.QueryRow("SELECT COUNT(*) AS n FROM lifecycle_effect WHERE operation_id=?", op.ID); err == nil {
-		seqBase = int(r.Int("n"))
+	seqBase := int(row.Int("next"))
+	if m.OnRevoke != nil && len(inv.Remove) == 0 {
+		m.OnRevoke(op.AppID)
 	}
 	stopped := false
 	for i, it := range inv.Remove {
@@ -112,9 +140,18 @@ func (m *Manager) removeInventory(ctx context.Context, op *Op, inv *Inventory) {
 			return
 		}
 		m.step(op.ID, "remove "+it.Kind)
-		m.journalEffect(op.ID, seq, it, "remove", effIntent, "")
+		if err := m.journalEffect(op.ID, seq, it, "remove", effIntent, ""); err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
+		if i == 0 && m.OnRevoke != nil {
+			m.OnRevoke(op.AppID) // close displays and research access first
+		}
 		state, detail := m.removeOne(ctx, op.AppID, it)
-		m.journalEffect(op.ID, seq, it, "remove", state, detail)
+		if err := m.journalEffect(op.ID, seq, it, "remove", state, detail); err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
 		if state == effDone {
 			res.Completed = append(res.Completed, it)
 			if it.Bytes != nil {
@@ -202,7 +239,7 @@ func (m *Manager) settleRemoval(op *Op, inv *Inventory, res *Result, rj string) 
 		return setStateTx(tx, op.ID, Succeeded, map[string]any{"current_step": nil, "recovery_json": rj})
 	})
 	if err != nil {
-		m.fail(op.ID, Failed, "commit_failed", err.Error())
+		m.recordJournalFailure(op.ID, fmt.Errorf("%w: settle removal: %v", errJournalUnavailable, err))
 		return
 	}
 	_ = m.S.SetSetting("cleanup:"+op.AppID, "", -1)
@@ -454,18 +491,28 @@ func (m *Manager) RetryCleanup(ctx context.Context, appID, idemKey string) (*Op,
 // found active at restart: it revokes live exposure, inspects each journalled
 // intent and reports completed and outstanding items. Nothing is replayed.
 func (m *Manager) reconcileLifecycle(ctx context.Context, op *Op) {
-	if m.OnRevoke != nil {
-		m.OnRevoke(op.AppID)
-	}
 	if op.Action == ActReinstall {
-		if m.reinstallRollback(ctx, op) {
-			m.fail(op.ID, Failed, "reinstall_interrupted", "the supervisor restarted during reinstall; the attempt's runtime objects were removed and the retained data is unchanged")
-		} else {
-			m.fail(op.ID, Failed, "cleanup_incomplete", "the supervisor restarted during reinstall; some runtime objects could not be removed. Use Retry cleanup.")
+		// An interrupted reinstall may have started a writer even when
+		// its last receipt is missing. Keep the app reserved for recovery.
+		recovery, _ := json.Marshal(map[string]any{
+			"previous_state": op.State, "actions": []string{},
+			"detail": "The reinstall was interrupted. Runtime and retained data require identity checks before further effects.",
+		})
+		if err := m.setState(op.ID, []string{Applying, Verifying}, Interrupted, map[string]any{
+			"recovery_json": string(recovery), "current_step": nil,
+		}); err != nil {
+			m.recordJournalFailure(op.ID, fmt.Errorf("%w: reserve interrupted reinstall for recovery: %v", errJournalUnavailable, err))
 		}
 		return
 	}
-	rows, _ := m.S.DB.Query("SELECT * FROM lifecycle_effect WHERE operation_id=? ORDER BY seq", op.ID)
+	if m.OnRevoke != nil {
+		m.OnRevoke(op.AppID)
+	}
+	rows, err := m.S.DB.Query("SELECT * FROM lifecycle_effect WHERE operation_id=? ORDER BY seq", op.ID)
+	if err != nil {
+		m.recordJournalFailure(op.ID, fmt.Errorf("%w: read lifecycle journal: %v", errJournalUnavailable, err))
+		return
+	}
 	res := &Result{Unit: "bytes", MeasurementSource: "unknown: interrupted"}
 	journalled := map[string]bool{}
 	for _, r := range rows {
@@ -477,10 +524,16 @@ func (m *Manager) reconcileLifecycle(ctx context.Context, op *Op) {
 		default:
 			gone := m.observedAbsent(ctx, it)
 			if gone {
-				m.journalEffect(op.ID, int(r.Int("seq")), it, r.Str("effect"), effDone, "observed absent after restart")
+				if err := m.journalEffect(op.ID, int(r.Int("seq")), it, r.Str("effect"), effDone, "observed absent after restart"); err != nil {
+					m.recordJournalFailure(op.ID, err)
+					return
+				}
 				res.Completed = append(res.Completed, it)
 			} else {
-				m.journalEffect(op.ID, int(r.Int("seq")), it, r.Str("effect"), effUnresolved, "uncertain after restart; not replayed")
+				if err := m.journalEffect(op.ID, int(r.Int("seq")), it, r.Str("effect"), effUnresolved, "uncertain after restart; not replayed"); err != nil {
+					m.recordJournalFailure(op.ID, err)
+					return
+				}
 				res.Outstanding = append(res.Outstanding, it)
 			}
 		}
