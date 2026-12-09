@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Invoke from WSL2. Windows PowerShell performs all host-side VM operations.
 set -euo pipefail
-if [[ $# != 2 ]]; then
+automatic=false
+if [[ $# == 1 && $1 == --automatic ]]; then
+  automatic=true
+elif [[ $# != 2 ]]; then
   echo "Usage: $0 <offline Windows 11 template VHDX> <guest PSCredential CLIXML> (WSL paths)" >&2
   exit 2
 fi
-base=$(realpath -m -- "$1")
-credential=$(realpath -m -- "$2")
+if ! $automatic; then
+  base=$(realpath -m -- "$1")
+  credential=$(realpath -m -- "$2")
+fi
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 mkdir -p dist/windows-qualification
@@ -21,6 +26,8 @@ finish() {
   python3 "$root/scripts/package-wsl-qualification.py" "$staging/evidence" "$bundle" "$commit" "$stage" "$result"
   rm -rf -- "$staging"
   printf 'Windows 11 diagnostics: %s/%s\n' "$root" "$bundle"
+  if $automatic; then explorer.exe /select,"$(wslpath -w "$bundle")" >/dev/null 2>&1 || true; fi
+  if $automatic && ((result != 0)); then exit 20; fi
   exit "$result"
 }
 trap finish EXIT
@@ -30,12 +37,26 @@ if ! command -v powershell.exe >/dev/null || ! command -v wslpath >/dev/null ||
   echo 'Run from a Windows 11 WSL2 session with Windows interop enabled.' | tee "$staging/evidence/host-error.txt" >&2
   exit 1
 fi
-if [[ ! -f "$base" || ! -f "$credential" ]]; then
+if ! $automatic && [[ ! -f "$base" || ! -f "$credential" ]]; then
   echo 'Provide the offline Windows 11 template and its local administrator credential.' | tee "$staging/evidence/host-error.txt" >&2
   exit 1
 fi
+if $automatic; then
+  stage=github-access
+  if ! command -v gh >/dev/null; then
+    archive=gh_2.83.2_linux_amd64
+    curl -fsSL "https://github.com/cli/cli/releases/download/v2.83.2/$archive.tar.gz" -o "$staging/gh.tgz"
+    printf '%s  %s\n' ca6e7641214fbd0e21429cec4b64a7ba626fd946d8f9d6d191467545b092015e "$staging/gh.tgz" | sha256sum -c -
+    tar -xzf "$staging/gh.tgz" -C "$staging" "$archive/bin/gh"
+    export PATH="$staging/$archive/bin:$PATH"
+  fi
+  if ! gh auth status --hostname github.com >/dev/null 2>&1; then
+    export GH_CONFIG_DIR="$staging/gh-config"
+    gh auth login --hostname github.com --git-protocol https --web --insecure-storage
+  fi
+fi
 stage=download-exact-ci-artifacts
-run=$(gh run list --repo alexchwong/ai-trial-lab --workflow windows-host.yml --commit "$commit" --event push \
+run=$(gh run list --repo alexchwong/ai-trial-lab --workflow windows-host.yml --commit "$commit" --event push --branch devel --status success \
   --limit 1 --json databaseId --jq '.[0].databaseId // empty')
 if [[ ! "$run" =~ ^[0-9]+$ ]]; then
   echo 'The checkout has no pushed Windows package-build run.' | tee "$staging/evidence/host-error.txt" >&2
@@ -53,8 +74,13 @@ python3 scripts/check_artifact.py --expect-commit "$commit" --lifecycle-candidat
 printf '%s\n' "$run" > "$staging/evidence/github-run.txt"
 git archive --format=zip -o "$staging/source.zip" "$commit"
 git show "$commit:scripts/qualify-windows11.ps1" > "$staging/qualify-windows11.ps1"
+if $automatic; then
+  git show "$commit:scripts/qualify-windows11-template.ps1" > "$staging/qualify-windows11-template.ps1"
+  host_args=(-Automatic)
+else
+  host_args=(-BaseDisk "$(wslpath -wa "$base")" -GuestCredential "$(wslpath -wa "$credential")")
+fi
 stage=hyperv-qualification
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(wslpath -w "$staging/qualify-windows11.ps1")" \
-  -InputRoot "$(wslpath -w "$staging")" -Commit "$commit" -BaseDisk "$(wslpath -wa "$base")" \
-  -GuestCredential "$(wslpath -wa "$credential")"
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "$(wslpath -w "$staging/qualify-windows11.ps1")" \
+  -InputRoot "$(wslpath -w "$staging")" -Commit "$commit" "${host_args[@]}"
 stage=completed

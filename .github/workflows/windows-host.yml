@@ -7,7 +7,8 @@ on:
       - '.github/workflows/windows-host.yml'
       - 'scripts/check-wsl2-host.ps1'
       - 'scripts/*wsl*qualification*'
-      - 'scripts/qualify-windows11.*'
+      - 'Qualify Windows 11.cmd'
+      - 'scripts/*qualify-windows11*'
       - 'scripts/check-wsl-migration-fixture.py'
       - 'cmd/ailab-win/**'
       - 'internal/release/**'
@@ -32,6 +33,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
+      - run: powershell.exe -NoProfile -File scripts/test-qualify-windows11-disk.ps1
       - run: go test -count=1 ./cmd/ailab-win ./internal/release -run 'TestBootstrapCheckpoint|TestVerifyWindowsPackage|TestLauncherLogBoundsAndRedaction|TestWindowsLoopbackReadiness|TestSameGenerationReconnectAfterChildExit'
   wsl2-host:
     runs-on: windows-2025
@@ -51,6 +53,7 @@ jobs:
         with:
           go-version: '1.24'
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-wsl-qualification.py
+      - run: python3 -B scripts/test-qualify-windows11-click.py
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
       - name: Build three complete Windows packages
         run: |

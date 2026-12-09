@@ -1,8 +1,9 @@
 param(
     [Parameter(Mandatory)][string]$InputRoot,
     [Parameter(Mandatory)][string]$Commit,
-    [Parameter(Mandatory)][string]$BaseDisk,
-    [Parameter(Mandatory)][string]$GuestCredential
+    [Parameter(Mandatory,ParameterSetName="Template")][string]$BaseDisk,
+    [Parameter(Mandatory,ParameterSetName="Template")][string]$GuestCredential,
+    [Parameter(Mandatory,ParameterSetName="Automatic")][switch]$Automatic
 )
 $ErrorActionPreference = 'Stop'
 $run = [guid]::NewGuid().ToString('N')
@@ -22,6 +23,17 @@ try {
     Import-Module Hyper-V
     $switch = Get-VMSwitch -Name 'Default Switch'
     if ($switch.SwitchType -ne 'Internal') { throw 'Expected the Hyper-V Default Switch.' }
+    $work = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP "atl-win11-$run")).FullName
+    if ($Automatic) {
+        . (Join-Path $PSScriptRoot 'qualify-windows11-template.ps1')
+        $random = [byte[]]::new(32)
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($random) } finally { $rng.Dispose() }
+        $secure = ConvertTo-SecureString ('aA1!' + [Convert]::ToBase64String($random)) -AsPlainText -Force
+        $credential = [pscredential]::new('ATLGuest',$secure)
+        New-QualificationTemplate $work $credential
+        $BaseDisk = Join-Path $work 'template.vhdx'
+    }
     $base = Get-Item -LiteralPath $BaseDisk
     if ($base.PSIsContainer -or $base.Extension -ne '.vhdx' -or $base.FullName -notmatch '^[A-Z]:\\' -or
         ($base.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -29,12 +41,11 @@ try {
     }
     $disk = Get-VHD -Path $base.FullName
     if ($disk.Attached -or $disk.VhdType -eq 'Differencing') { throw 'The template disk must be standalone and offline.' }
-    $credential = Import-Clixml -LiteralPath $GuestCredential
+    if (-not $Automatic) { $credential = Import-Clixml -LiteralPath $GuestCredential }
     if ($credential -isnot [pscredential] -or $credential.UserName -notmatch '^(?:\.\\)?[A-Za-z0-9_-]+$') {
         throw 'Use an Export-Clixml PSCredential for the disposable guest local admin.'
     }
 
-    $work = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP "atl-win11-$run")).FullName
     Copy-Item -LiteralPath (Join-Path $InputRoot 'source.zip') -Destination $work
     Copy-Item -LiteralPath (Join-Path $InputRoot 'artifacts') -Destination $work -Recurse
 
@@ -62,7 +73,7 @@ try {
             Enable-VMTPM -VMName $vm.Name
             Start-VM -VM $vm | Out-Null
             $phase = 'connect-powershell-direct'
-            $deadline = (Get-Date).AddMinutes(5)
+            $deadline = (Get-Date).AddMinutes(20)
             do {
                 try {
                     $session = New-PSSession -VMId $vm.Id -Credential $credential -ErrorAction Stop
@@ -70,7 +81,18 @@ try {
                     Start-Sleep -Seconds 5
                 }
             } until ($session -or (Get-Date) -gt $deadline)
-            if (-not $session) { throw 'The guest did not accept PowerShell Direct within five minutes.' }
+            if (-not $session) { throw 'The guest did not accept PowerShell Direct within twenty minutes.' }
+            if ($Automatic) {
+                $phase = 'prepare-guest-tools'
+                Invoke-Command -Session $session -ScriptBlock {
+                    $ErrorActionPreference = 'Stop'
+                    $env:Path = "C:\ATL-Tools\go\bin;$env:Path"
+                    $msi = Start-Process msiexec.exe -ArgumentList '/i C:\ATL-Tools\wsl.msi /quiet /norestart' -Wait -PassThru
+                    if ($msi.ExitCode -ne 0) { throw "WSL installer exited $($msi.ExitCode)." }
+                    & go.exe version
+                    if ($LASTEXITCODE) { throw 'Guest Go toolchain unavailable.' }
+                }
+            }
             $phase = 'stage-exact-inputs'
             $runtime = Invoke-Command -Session $session -ScriptBlock {
                 $path = Join-Path $env:TEMP ("atl-test-" + [guid]::NewGuid().ToString('N'))

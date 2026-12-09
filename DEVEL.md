@@ -92,8 +92,22 @@ activation check on GitHub Actions. Windows Server provides WSL2 integration
 evidence. The Windows 11 WSL2 qualification matrix still requires its own
 disposable host and the exact candidate under test.
 
-From an elevated WSL2 terminal on Windows 11 x64, use the pushed candidate's
-checkout and run:
+For the owner run, open the repository in Explorer and double-click
+**Qualify Windows 11.cmd**. Approve elevation and select an official English
+Windows 11 x64 Pro or Enterprise ISO. [Microsoft Windows 11 media](https://www.microsoft.com/software-download/windows11) or [Enterprise evaluation media](https://www.microsoft.com/evalcenter/evaluate-windows-11-enterprise) can be used.
+The launcher can enable Hyper-V with consent and resume at sign-in after a
+required reboot. It uses the checkout's WSL distro for Git, Python and artifact
+download. GitHub can request a browser sign-in. No cloud subscription is required.
+
+The launcher builds a temporary boot disk, generates a guest administrator
+password, and provisions checksum-verified Go and WSL tools inside the guest
+image. Each route gets a fresh VM with 8 GiB RAM, four virtual CPUs and nested
+virtualization. Docker and distro provisioning run inside those guests.
+Explorer selects the diagnostic ZIP at the end. An early Windows preflight
+failure writes a small ZIP to the desktop. Review both route receipts before
+making a separate rollout decision.
+
+The prepared-template invocation is also available in elevated WSL2:
 
 ```bash
 scripts/qualify-windows11.sh /mnt/c/ATL-VM/Windows11.vhdx /mnt/c/ATL-VM/guest-credential.xml
@@ -117,8 +131,7 @@ new differencing disk. PowerShell Direct copies the committed fixture scripts
 and packages into the guest and collects the redacted records before destroying
 that guest. Upload the ZIP printed by the command under dist/windows-qualification/ for review. It
 contains the job and candidate identities, route results, and available launcher
-and activation diagnostics. A blocked preflight also writes a ZIP. The command
-requires the prepared guest template even when the laptop already runs WSL2.
+and activation diagnostics. A blocked preflight also writes a ZIP. The two-argument invocation requires the prepared guest template.
 A passing scenario run is reviewed against the unified acceptance checklist
 before declaring Windows qualification or approving rollout.
 

@@ -14,7 +14,10 @@ The Windows launcher stages and verifies the whole package in WSL before switchi
 For a qualified upgrade, choose **Quit AI Trial Lab** in the old build, extract the
 complete new archive into a separate folder, then open **Start AI Lab** there.
 If startup asks you to retry, reopen that same verified archive. Windows 11 WSL2
-qualification and normal rollout approval are still open.
+qualification and normal rollout approval are still open. To run qualification
+on a Windows 11 x64 laptop, double-click **Qualify Windows 11.cmd** in the
+repository and select an official English Windows 11 Pro or Enterprise x64 ISO.
+Explorer selects the diagnostic ZIP for review. [Qualification guide](DEVEL.md#installation-lifecycle-safety)
 See the [unified acceptance checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
 
 ## Install and launch
