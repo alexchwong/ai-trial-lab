@@ -80,7 +80,7 @@ def check(path: Path, expect_commit: str | None, lifecycle_candidate_test: bool 
             problems.append(f"manifest must declare {expected_disposition}")
         candidate_kind = "candidate" if lifecycle_rollout_candidate else "dev"
         if is_lifecycle_candidate and (osname not in ("linux", "windows") or man.get("kind") != candidate_kind):
-            problems.append(f"lifecycle qualification requires a native Linux {candidate_kind} archive")
+            problems.append(f"lifecycle qualification requires a Linux or Windows {candidate_kind} archive")
         if is_lifecycle_candidate and "atl_test_engine.py" not in files:
             problems.append("missing the packaged disposable-engine verifier")
         commit = man.get("source", {}).get("commit", "")

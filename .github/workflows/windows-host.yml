@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
-      - run: go test -count=1 ./cmd/ailab-win ./internal/release -run 'TestBootstrapCheckpoint|TestVerifyWindowsPackage'
+      - run: go test -count=1 ./cmd/ailab-win ./internal/release -run 'TestBootstrapCheckpoint|TestVerifyWindowsPackage|TestLauncherLogBoundsAndRedaction'
   wsl2-host:
     runs-on: windows-2025
     timeout-minutes: 15
@@ -71,7 +71,7 @@ jobs:
       - name: Exercise the packaged activation and live supervisor lock
         run: |
           $distro = "ATL-CI-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          wsl.exe -d $distro -u root --exec useradd --create-home --shell /bin/bash atl-ci
+          wsl.exe -d $distro -u root --exec /usr/sbin/useradd --create-home --shell /bin/bash atl-ci
           if ($LASTEXITCODE -ne 0) { throw 'Could not create the fixture supervisor user.' }
           wsl.exe --manage $distro --set-default-user atl-ci
           if ($LASTEXITCODE -ne 0) { throw 'Could not select the fixture supervisor user.' }
