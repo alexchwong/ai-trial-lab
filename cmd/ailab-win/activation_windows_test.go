@@ -49,10 +49,21 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		}
 	}
 	labDistro = name
-	appDir = filepath.Join(t.TempDir(), "AILab")
+	// The real launcher opens the guest's default browser. Its temporary
+	// profile belongs to the disposable VM and can stay open after ATL quits.
+	profile, err := os.MkdirTemp("", "atl-wsl-launcher-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appDir = filepath.Join(profile, "AILab")
 	if err := os.Mkdir(appDir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(appDir); err != nil {
+			t.Errorf("could not remove the test launcher state: %v", err)
+		}
+	})
 	defer saveWSLEvidence(t)
 	kernel, err := wslOut(name, "root", "uname", "-r")
 	if err != nil || !strings.Contains(strings.ToLower(kernel), "wsl2") {
