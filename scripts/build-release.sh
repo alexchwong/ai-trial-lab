@@ -54,6 +54,14 @@ if [ "${AILAB_SAFETY_CANDIDATE_TEST:-0}" = 1 ] || [ "${AILAB_SAFETY_ROLLOUT_CAND
     HELPER_LDFLAGS="$HELPER_LDFLAGS -buildid=atl-lifecycle-$AILAB_TEST_HELPER_VARIANT"
     DIST="$DIST/variant-$AILAB_TEST_HELPER_VARIANT"
   fi
+elif [ -n "${AILAB_TEST_HELPER_VARIANT:-}" ]; then
+  case "$KIND:${TARGETS[*]}:$AILAB_TEST_HELPER_VARIANT" in
+    dev:windows-amd64:[123]|dev:windows-arm64:[123])
+      HELPER_LDFLAGS="-s -w -buildid=atl-wsl-activation-$AILAB_TEST_HELPER_VARIANT"
+      DIST="$DIST/wsl-activation-variant-$AILAB_TEST_HELPER_VARIANT"
+      ;;
+    *) echo 'A WSL activation variant requires one Windows dev target and variant 1, 2 or 3.' >&2; exit 2 ;;
+  esac
 fi
 mkdir -p "$DIST"
 SIGNLOG="$DIST/SIGNING.txt"; : >> "$SIGNLOG"

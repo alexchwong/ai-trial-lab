@@ -227,6 +227,34 @@ def repair_generation(state, pending):
     return active
 
 
+def finish_prune(journal):
+    prune = journal.get("pruning")
+    if not prune:
+        return
+    record = prune["record"]
+    if record not in journal["retired"] or record["digest"] in {
+        r["digest"] for r in [journal["active"], journal["previous"]] if r
+    }:
+        raise ValueError("update_recovery_required: pruning record conflicts with active generation")
+    src = GENERATIONS / record["digest"]
+    target = BASE / (".pruning-" + record["attempt"])
+    if src.exists() or src.is_symlink():
+        if target.exists() or target.is_symlink() or directory_id(src) != prune["identity"]:
+            raise ValueError("update_recovery_required: prune source evidence differs")
+        verify_tree(src, record["digest"])
+        os.rename(src, target)
+        sync_dir(BASE)
+        sync_dir(GENERATIONS)
+    if target.exists() or target.is_symlink():
+        if directory_id(target) != prune["identity"]:
+            raise ValueError("update_recovery_required: interrupted prune evidence differs")
+        shutil.rmtree(target)
+        sync_dir(BASE)
+    journal["retired"].remove(record)
+    journal.pop("pruning")
+    persist(journal)
+
+
 def activate(source, digest, installation, uid, paths, receipt):
     if not DIGEST.fullmatch(digest) or not ID.fullmatch(installation) or uid == 0:
         raise ValueError("invalid activation arguments")
@@ -294,6 +322,7 @@ def activate(source, digest, installation, uid, paths, receipt):
                 journal["previous"] = active
                 pending.pop("stage_identity", None)
                 pending["phase"] = "launch_attempted"
+                journal["retired"] = [r for r in journal["retired"] if r["digest"] != pending["digest"]]
                 journal.update(active=pending, pending=None)
                 persist(journal)
                 active = pending
@@ -328,20 +357,24 @@ def activate(source, digest, installation, uid, paths, receipt):
                     active["phase"] = "ready"
                     persist(journal)
                 if digest == active["digest"]:
+                    finish_prune(journal)
                     return active
                 if active["phase"] != "ready":
                     raise ValueError("update_recovery_required: reopen the current verified package before switching")
+        finish_prune(journal)
         preserved = {r["digest"] for r in (active, journal["previous"]) if r}
         for retired in list(journal["retired"]):
             if retired["digest"] in preserved or retired["digest"] == digest:
                 continue
             path = GENERATIONS / retired["digest"]
-            if path.exists():
+            if path.exists() or path.is_symlink():
                 verify_tree(path, retired["digest"])
-                shutil.rmtree(path)
-                sync_dir(GENERATIONS)
-            journal["retired"].remove(retired)
-            persist(journal)
+                journal["pruning"] = {"record": retired, "identity": directory_id(path)}
+                persist(journal)
+                finish_prune(journal)
+            else:
+                journal["retired"].remove(retired)
+                persist(journal)
         dest = GENERATIONS / digest
         reusable = any(r and r["digest"] == digest for r in [journal["previous"], *journal["retired"]])
         if repair_identity is None and (dest.exists() or dest.is_symlink()):
@@ -392,6 +425,7 @@ def activate(source, digest, installation, uid, paths, receipt):
             journal["retired"].append(journal["previous"])
         journal["previous"] = active
         candidate["phase"] = "launch_attempted"
+        journal["retired"] = [r for r in journal["retired"] if r["digest"] != candidate["digest"]]
         journal.update(active=candidate, pending=None)
         persist(journal)
         return candidate

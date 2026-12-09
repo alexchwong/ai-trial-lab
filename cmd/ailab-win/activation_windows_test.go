@@ -21,13 +21,13 @@ import (
 )
 
 func TestPackagedWSLActivation(t *testing.T) {
-	exe := os.Getenv("ATL_WINDOWS_TEST_PACKAGE")
-	if exe == "" {
+	raw := os.Getenv("ATL_WINDOWS_TEST_PACKAGE")
+	if raw == "" {
 		t.Skip("requires a disposable GitHub-hosted WSL2 job and a verified package")
 	}
 	name := os.Getenv("ATL_WINDOWS_TEST_DISTRO")
 	if os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || os.Getenv("RUNNER_OS") != "Windows" ||
-		!regexp.MustCompile(`^ATL-CI-[0-9]+-[0-9]+$`).MatchString(name) || !filepath.IsAbs(exe) {
+		!regexp.MustCompile(`^ATL-CI-[0-9]+-[0-9]+$`).MatchString(name) {
 		t.Fatal("invalid disposable WSL binding")
 	}
 	labDistro = name
@@ -39,17 +39,28 @@ func TestPackagedWSLActivation(t *testing.T) {
 	if _, err := wslOut(name, "root", "test", "!", "-e", "/opt/ailab"); err != nil {
 		t.Fatal("the disposable WSL environment already contains ATL")
 	}
-	previousResolve := launcherExecutable
-	launcherExecutable = func() (string, error) { return exe, nil }
-	t.Cleanup(func() { launcherExecutable = previousResolve })
-	packageBuild, err = release.VerifyWindows(exe, release.Identity{
-		Version: os.Getenv("ATL_WINDOWS_TEST_VERSION"), Commit: os.Getenv("GITHUB_SHA"),
-		Target: "windows-amd64", Disposition: "safety_test_only",
-	})
-	if err != nil {
-		t.Fatal(err)
+	executables := filepath.SplitList(raw)
+	if len(executables) != 3 {
+		t.Fatal("the fixture must supply three distinct complete packages")
 	}
-	t.Logf("package manifest %s, kernel %s", packageBuild.ManifestDigest, strings.TrimSpace(kernel))
+	previousResolve := launcherExecutable
+	t.Cleanup(func() { launcherExecutable = previousResolve })
+	builds := make([]release.Identity, len(executables))
+	digests := make(map[string]bool)
+	for i, exe := range executables {
+		if !filepath.IsAbs(exe) {
+			t.Fatal("expected an absolute packaged launcher path")
+		}
+		build, err := release.VerifyWindows(exe, release.Identity{
+			Version: os.Getenv("ATL_WINDOWS_TEST_VERSION"), Commit: os.Getenv("GITHUB_SHA"),
+			Target: "windows-amd64", Disposition: "safety_test_only",
+		})
+		if err != nil || digests[build.ManifestDigest] {
+			t.Fatalf("expected another complete package: %+v %v", build, err)
+		}
+		builds[i], digests[build.ManifestDigest] = build, true
+	}
+	t.Logf("Verified three package manifests on kernel %s.", strings.TrimSpace(kernel))
 	st := state{Engine: "existing:" + name, EngineDistro: name}
 	route := os.Getenv("ATL_WINDOWS_TEST_ROUTE")
 	if route == "dedicated" {
@@ -75,11 +86,39 @@ func TestPackagedWSLActivation(t *testing.T) {
 		t.Fatalf("could not bind the selected disposable engine: %v", err)
 	}
 	t.Logf("Verified normal-user Docker access on the %s route.", route)
-	g, err := activateGeneration(&st)
+	t.Cleanup(func() {
+		// Both environments were created for this job and are discarded by CI.
+		_, _ = runOut("wsl.exe", "--terminate", labDistro)
+	})
+	for cycle := 0; cycle <= 10; cycle++ {
+		variant := cycle % len(builds)
+		exe := executables[variant]
+		launcherExecutable = func() (string, error) { return exe, nil }
+		packageBuild = builds[variant]
+		runWSLCycle(t, &st, cycle)
+		generations, err := wslOut(labDistro, "", "/usr/bin/ls", "-1", "/opt/ailab/generations")
+		if err != nil || len(strings.Fields(generations)) > 3 {
+			t.Fatalf("generation retention exceeded the transient bound: %s %v", generations, err)
+		}
+		t.Logf("Cycle %d manifest %s, installed generations %d", cycle, packageBuild.ManifestDigest, len(strings.Fields(generations)))
+	}
+	engineAfter, err := wslOut(labDistro, "", "docker", "info", "--format", "{{.ID}}")
+	if err != nil || strings.TrimSpace(engineAfter) != strings.TrimSpace(engineBefore) {
+		t.Fatalf("selected Docker engine changed during the lifecycle test: %v", err)
+	}
+	if _, err := wslOut(name, "root", "uname", "-r"); err != nil {
+		t.Fatalf("host preflight distro is unavailable after lifecycle test: %v", err)
+	}
+}
+
+func runWSLCycle(t *testing.T, st *state, cycle int) {
+	t.Helper()
+
+	g, err := activateGeneration(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := activateGeneration(&st)
+	again, err := activateGeneration(st)
 	if err != nil || again != g {
 		t.Fatalf("repeated activation lost the exact attempt: %+v %v", again, err)
 	}
@@ -94,10 +133,6 @@ func TestPackagedWSLActivation(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		// This job owns the entire newly provisioned distro and never reuses it.
-		_, _ = runOut("wsl.exe", "--terminate", labDistro)
-	})
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	deadline := time.Now().Add(30 * time.Second)
@@ -118,7 +153,7 @@ func TestPackagedWSLActivation(t *testing.T) {
 		body, _ := os.ReadFile(filepath.Join(appDir, launcherLogName))
 		t.Fatalf("wrong live identity: %s %v\n%s", running, err, body)
 	}
-	if _, err := activateGeneration(&st); err == nil || !strings.Contains(err.Error(), "update_blocked_running") {
+	if _, err := activateGeneration(st); err == nil || !strings.Contains(err.Error(), "update_blocked_running") {
 		t.Fatalf("live supervisor did not block activation: %v", err)
 	}
 	bootstrap, err := wslOut(labDistro, "", generationExecutable(), "url")
@@ -136,35 +171,27 @@ func TestPackagedWSLActivation(t *testing.T) {
 	case <-time.After(45 * time.Second):
 		t.Fatal("supervisor stayed active after signed-in Quit")
 	}
-	if err := saveGenerationReady(&st, g); err != nil {
+	if err := saveGenerationReady(st, g); err != nil {
 		t.Fatal(err)
 	}
-	// Corrupt a known payload in this disposable generation. A repair must
-	// preserve the exact attempt and the damaged directory as evidence.
-	guide := strings.TrimSuffix(generationExecutable(), "linux/ailab") + "Owner_Guide.md.txt"
-	if _, err := wslOut(labDistro, "root", "/usr/bin/truncate", "-s", "0", guide); err != nil {
-		t.Fatal(err)
+	if cycle == 0 {
+		// Corrupt a known payload in this disposable generation. A repair must
+		// preserve the exact attempt and the damaged directory as evidence.
+		guide := strings.TrimSuffix(generationExecutable(), "linux/ailab") + "Owner_Guide.md.txt"
+		if _, err := wslOut(labDistro, "root", "/usr/bin/truncate", "-s", "0", guide); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wslOut(labDistro, "", generationExecutable(), "preflight"); err == nil {
+			t.Fatal("corrupt generation passed package verification")
+		}
+		repaired, err := activateGeneration(st)
+		if err != nil || repaired != g {
+			t.Fatalf("repair changed the original generation attempt: %+v %v", repaired, err)
+		}
+		if _, err := wslOut(labDistro, "", generationExecutable(), "preflight"); err != nil {
+			t.Fatalf("repaired generation failed complete verification: %v", err)
+		}
 	}
-	if _, err := wslOut(labDistro, "", generationExecutable(), "preflight"); err == nil {
-		t.Fatal("corrupt generation passed package verification")
-	}
-	repaired, err := activateGeneration(&st)
-	if err != nil || repaired != g {
-		t.Fatalf("repair changed the original generation attempt: %+v %v", repaired, err)
-	}
-	if _, err := wslOut(labDistro, "", generationExecutable(), "preflight"); err != nil {
-		t.Fatalf("repaired generation failed complete verification: %v", err)
-	}
-	engineAfter, err := wslOut(labDistro, "", "docker", "info", "--format", "{{.ID}}")
-	if err != nil || strings.TrimSpace(engineAfter) != strings.TrimSpace(engineBefore) {
-		t.Fatalf("selected Docker engine changed during the lifecycle test: %v", err)
-	}
-	if _, err := wslOut(name, "root", "uname", "-r"); err != nil {
-		t.Fatalf("host preflight distro is unavailable after lifecycle test: %v", err)
-	}
-
-	t.Log("Verified live activation refusal, signed-in Quit, and exact-manifest repair in WSL2.")
-
 }
 
 func quitPackagedWSL(raw string) error {

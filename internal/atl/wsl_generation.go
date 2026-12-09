@@ -36,6 +36,10 @@ type generationJournal struct {
 	Pending      *generationRecord  `json:"pending"`
 	Previous     *generationRecord  `json:"previous"`
 	Retired      []generationRecord `json:"retired"`
+	Pruning      *struct {
+		Record   generationRecord `json:"record"`
+		Identity []uint64         `json:"identity"`
+	} `json:"pruning,omitempty"`
 }
 
 func acquireGenerationLock(build release.Identity) (*os.File, error) {
