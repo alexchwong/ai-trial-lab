@@ -74,7 +74,11 @@ func TestApprovedLegacyMigrationAdoptsOnlyCorroboratedInventory(t *testing.T) {
 
 func TestMigrationApprovalBindsExactPackageEngineRootAndSnapshot(t *testing.T) {
 	ctx := t.Context()
-	root := filepath.Join(t.TempDir(), "config")
+	link := filepath.Join(t.TempDir(), "metadata-link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(link, "config")
 	path := filepath.Join(root, "atl.db")
 	s, err := store.OpenLegacy(path)
 	if err != nil {
@@ -115,7 +119,7 @@ func TestMigrationApprovalBindsExactPackageEngineRootAndSnapshot(t *testing.T) {
 	if err := ConfirmMigration(ctx, e, path, candidate, "wrong"); !errors.Is(err, ErrMigrationApproval) {
 		t.Fatalf("wrong challenge was approved: %v", err)
 	}
-	prepared, err := newIdentity(root, path, runner.id)
+	prepared, err := newIdentity(preview.Root, path, runner.id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +128,7 @@ func TestMigrationApprovalBindsExactPackageEngineRootAndSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	prepared.PreviewDigest = digest(encodedPreview)
-	if err := publishPrivateRecord(root, identityFile, prepared, false); err != nil {
+	if err := publishPrivateRecord(preview.Root, identityFile, prepared, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := OpenApprovedMigration(ctx, e, path, candidate); err == nil {
@@ -133,7 +137,7 @@ func TestMigrationApprovalBindsExactPackageEngineRootAndSnapshot(t *testing.T) {
 	if err := ConfirmMigration(ctx, e, path, candidate, preview.Challenge); err != nil {
 		t.Fatal(err)
 	}
-	if observed, err := readIdentity(root, path, runner.id); err != nil || observed != prepared {
+	if observed, err := readIdentity(preview.Root, path, runner.id); err != nil || observed != prepared {
 		t.Fatal("resuming interrupted approval changed the prepared identity")
 	}
 	if err := ConfirmMigration(ctx, e, path, candidate, preview.Challenge); !errors.Is(err, ErrMigrationApproval) {
