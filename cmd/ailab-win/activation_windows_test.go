@@ -149,15 +149,21 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		// Both environments were created for this job and are discarded by CI.
 		_, _ = runOut("wsl.exe", "--terminate", labDistro)
 	})
+	interruptions := map[int][]string{
+		1: {"staging", "generation-rename"},
+		2: {"verified", "current-link"},
+		3: {"activated"},
+		4: {"executable-copy"},
+		5: {"helper-copy"},
+		6: {"metadata-copy"},
+	}
 	for cycle := 0; cycle <= 10; cycle++ {
 		variant := cycle % len(builds)
 		exe := executables[variant]
 		launcherExecutable = func() (string, error) { return exe, nil }
 		packageBuild = builds[variant]
-		interruptions := []string{"", "staging", "verified", "activated", "executable-copy",
-			"helper-copy", "metadata-copy", "generation-rename", "current-link"}
-		if cycle < len(interruptions) && interruptions[cycle] != "" {
-			interruptActivation(t, &st, interruptions[cycle])
+		for _, phase := range interruptions[cycle] {
+			interruptActivation(t, &st, phase)
 			if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "resume"); err != nil {
 				t.Fatalf("activation interruption changed Docker inventory: %v", err)
 			}
@@ -465,16 +471,23 @@ func qualifyWindowsMigration(t *testing.T, st *state, fixture string) {
 		t.Fatalf("migration preview: %v", err)
 	}
 	var preview struct {
-		Challenge string           `json:"challenge"`
-		Build     release.Identity `json:"build"`
-		Engine    string           `json:"engine_id"`
-		Snapshot  struct {
+		Challenge    string           `json:"challenge"`
+		Build        release.Identity `json:"build"`
+		Engine       string           `json:"engine_id"`
+		MetadataRoot string           `json:"metadata_root"`
+		IdentityPath string           `json:"identity_path"`
+		Warning      string           `json:"warning"`
+		Snapshot     struct {
 			Schema int    `json:"schema"`
 			Digest string `json:"sha256"`
+			Path   string `json:"path"`
 		} `json:"snapshot"`
 	}
 	if err := json.Unmarshal([]byte(output), &preview); err != nil || preview.Challenge == "" ||
 		preview.Build.ManifestDigest != candidate.ManifestDigest || preview.Engine != os.Getenv("ATL_TEST_ENGINE_ID") ||
+		preview.MetadataRoot != g.MetadataRoot || !strings.Contains(preview.Warning, "older ATL builds") ||
+		!strings.HasPrefix(preview.Snapshot.Path, g.MetadataRoot+"/") ||
+		!strings.HasPrefix(preview.IdentityPath, g.MetadataRoot+"/") ||
 		preview.Snapshot.Schema != 2 || !hexDigest.MatchString(preview.Snapshot.Digest) {
 		t.Fatal("migration preview did not bind a schema-2 snapshot to the candidate and disposable engine")
 	}
@@ -516,6 +529,19 @@ func qualifyWindowsMigration(t *testing.T, st *state, fixture string) {
 	if err != nil || strings.TrimSpace(schema) != "3" {
 		t.Fatalf("expected exact candidate to complete schema 3: %q %v", schema, err)
 	}
+	snapshot, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", "-c", `
+import hashlib, pathlib, sqlite3, stat, sys
+root, snapshot, sidecar = (pathlib.Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+assert snapshot.is_relative_to(root) and sidecar.is_relative_to(root)
+assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+with sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True) as connection:
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+print(hashlib.sha256(snapshot.read_bytes()).hexdigest())
+`, g.MetadataRoot, preview.Snapshot.Path, preview.IdentityPath)
+	if err != nil || strings.TrimSpace(snapshot) != preview.Snapshot.Digest {
+		t.Fatalf("migration changed the exact v2 snapshot or lost its private identity sidecar: %v", err)
+	}
+	t.Logf("Retained v2 snapshot SHA-256 %s with its private identity sidecar.", preview.Snapshot.Digest)
 	checkPackagedWindowsLauncher(t, exe)
 	t.Logf("Migrated schema 2 to 3 after exact disposable approval of manifest %s.", candidate.ManifestDigest)
 }

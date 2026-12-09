@@ -13,7 +13,8 @@ NAMES = {
 }
 SENSITIVE = re.compile(
     r"authorization|password|passwd|api[_ -]?key|secret|bearer|csrf|cookie|"
-    r"(?:access|auth|refresh)[_ -]?token|challenge", re.I,
+    r"(?:access|auth|refresh)[_ -]?token|challenge|"
+    r"\b(?:sk-or-v1-|sk-ant-|gh[pousr]_|github_pat_)\S+|private key", re.I,
 )
 
 

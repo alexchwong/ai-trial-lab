@@ -22,7 +22,7 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
 
 # Keep only selected diagnostic files and redact before writing shareable evidence.
 function Write-Redacted([string]$Path, [string]$Text) {
-    $Text = $Text -replace '(?im)^.*(?:authorization|password|passwd|api[_ -]?key|secret|bearer|csrf|cookie|access[_ -]?token|challenge).*$', '[redacted sensitive line]'
+    $Text = $Text -replace '(?im)^.*(?:authorization|password|passwd|api[_ -]?key|secret|bearer|csrf|cookie|(?:access|auth|refresh)[_ -]?token|challenge|\b(?:sk-or-v1-|sk-ant-|gh[pousr]_|github_pat_)\S+|private key).*$', '[redacted sensitive line]'
     $Text = $Text -replace '(?i)(https?://[^\s?#"<>]+)[?#][^\s"<>]+', '$1?[redacted]'
     $Text = $Text -replace '(?i)[A-Z]:[\\/]Users[\\/][^\\/\s"]+', '[user-profile]'
     $Text = $Text -replace '(?i)/home/[^/\s"]+', '/home/[redacted]'
@@ -39,7 +39,7 @@ try {
     if ($GuestId) {
         $system = Get-CimInstance Win32_ComputerSystem
         if ($GuestId -notmatch '^[0-9a-f]{32}$' -or $system.Model -ne 'Virtual Machine' -or
-            $system.Manufacturer -ne 'Microsoft Corporation' -or $os.ProductType -ne 1 -or
+            $system.Manufacturer -ne 'Microsoft Corporation' -or $os.Caption -notmatch '\bWindows 11\b' -or $os.ProductType -ne 1 -or
             [int]$os.BuildNumber -lt 22000 -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
             throw 'Expected a disposable Windows 11 x64 Hyper-V guest.'
         }

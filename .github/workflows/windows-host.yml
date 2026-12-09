@@ -7,6 +7,7 @@ on:
       - '.github/workflows/windows-host.yml'
       - 'scripts/check-wsl2-host.ps1'
       - 'scripts/*wsl*qualification*'
+      - 'scripts/qualify-windows11.*'
       - 'scripts/check-wsl-migration-fixture.py'
       - 'cmd/ailab-win/**'
       - 'internal/release/**'

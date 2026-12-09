@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Path $evidence -Force | Out-Null
 
 try {
     $windows = Get-CimInstance Win32_OperatingSystem
-    if ($windows.ProductType -ne 1 -or [int]$windows.BuildNumber -lt 22000 -or
+    if ($windows.Caption -notmatch '\bWindows 11\b' -or $windows.ProductType -ne 1 -or [int]$windows.BuildNumber -lt 22000 -or
         $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'A Windows 11 x64 host is required.' }
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -84,11 +84,12 @@ try {
                 $ErrorActionPreference = 'Stop'
                 $src = Join-Path $Root 'source'
                 Expand-Archive -LiteralPath (Join-Path $Root 'source.zip') -DestinationPath $src
-                $argsForRoute = @{
-                    Route = $Route; Commit = $Commit; GuestId = $GuestId
-                    Artifacts = (Join-Path $Root 'artifacts'); Evidence = (Join-Path $Root 'evidence')
-                }
-                & (Join-Path $src 'scripts/run-wsl-qualification-route.ps1') @argsForRoute
+                $argsForRoute = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
+                    '-File',(Join-Path $src 'scripts/run-wsl-qualification-route.ps1'),
+                    '-Route',$Route,'-Commit',$Commit,'-GuestId',$GuestId,
+                    '-Artifacts',(Join-Path $Root 'artifacts'),'-Evidence',(Join-Path $Root 'evidence'))
+                & powershell.exe @argsForRoute
+                if ($LASTEXITCODE -ne 0) { throw "Guest qualification exited $LASTEXITCODE." }
             }
             $phase = 'collect-evidence'
         } catch {
