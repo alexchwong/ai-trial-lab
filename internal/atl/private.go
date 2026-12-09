@@ -705,6 +705,9 @@ func (l *Lab) cleanupDisplay(ctx context.Context, d *display, signal bool) error
 		if err != nil {
 			return err
 		}
+		if d.claim != "" && writer.Claim == "" {
+			return errors.New("recorded display writer evidence is missing")
+		}
 		if !ownsDisplay(c, d.AppID) || c.ID != d.Container || c.ImageID != d.boundary.ImageID {
 			return errors.New("display ownership could not be verified")
 		}

@@ -323,12 +323,8 @@ func TestPrivateDisplayReconcilesRecordedWriterBeforeReplacingIt(t *testing.T) {
 }
 
 func TestShutdownObservesPendingDisplayWithoutReplayingStopIntent(t *testing.T) {
-	for _, recordedStop := range []bool{false, true} {
-		name := "signal_unattempted_writer"
-		if recordedStop {
-			name = "preserve_uncertain_stop"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, state := range []string{"unattempted", "recorded_stop", "missing_record"} {
+		t.Run(state, func(t *testing.T) {
 			c := newClient(t)
 			app, fe := privateWebApp(t, c)
 			browser := testBrowserRef(t, c.l)
@@ -349,7 +345,8 @@ func TestShutdownObservesPendingDisplayWithoutReplayingStopIntent(t *testing.T) 
 			delete(c.l.disp.byID, opened.Instance)
 			c.l.disp.pending[app] = d
 			c.l.dmu().Unlock()
-			if recordedStop {
+			switch state {
+			case "recorded_stop":
 				writer, rev, err := c.l.readDisplayWriter(app)
 				if err != nil {
 					t.Fatal(err)
@@ -358,11 +355,15 @@ func TestShutdownObservesPendingDisplayWithoutReplayingStopIntent(t *testing.T) 
 				if err := c.l.saveDisplayWriter(app, rev, writer); err != nil {
 					t.Fatal(err)
 				}
+			case "missing_record":
+				if err := c.l.S.SetSetting(displayJournalPrefix+app, "", -1); err != nil {
+					t.Fatal(err)
+				}
 			}
 			pending := c.l.closeTemporarySessions(t.Context())
-			if recordedStop {
+			if state != "unattempted" {
 				if len(pending) != 1 || fe.CallsWith("kill", "--signal", "SIGTERM", d.Container) != 0 {
-					t.Fatalf("shutdown replayed the durable stop intent: %+v", pending)
+					t.Fatalf("shutdown signalled a writer with uncertain stop or ownership evidence: %+v", pending)
 				}
 			} else if len(pending) != 0 || fe.CallsWith("kill", "--signal", "SIGTERM", d.Container) != 1 {
 				t.Fatalf("shutdown did not stop the verified writer with no prior intent: %+v", pending)
