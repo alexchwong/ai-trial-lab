@@ -453,7 +453,8 @@ print(base / ("legacy-ailab-" + record["files"]["ailab"]["digest"]))
 	}
 	// Tests call the same post-activation launcher path while the real
 	// pre-Part-B process owns the lifetime lock.
-	if err := launchGeneration(st, g); err == nil || !strings.Contains(err.Error(), "another_build_started") {
+	if err := launchGeneration(st, g, func(string) { t.Error("the losing launcher opened a browser") }); err == nil ||
+		!strings.Contains(err.Error(), "another_build_started") {
 		t.Fatalf("launcher did not report the old build won: %v", err)
 	}
 	if st.Readiness != nil {
