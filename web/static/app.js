@@ -460,6 +460,22 @@ function openShutdown(quit) {
       controls.replaceChildren(button("Back", refresh));
     }
   };
+  const leaveRunning = async (review) => {
+    setKids(feedback, status("Checking browser and research sessions."));
+    controls.replaceChildren();
+    try {
+      const result = await api("POST", "/quit", { mode: "leave_running", review });
+      if (result.state === "shutting_down") {
+        closingLab(true);
+      } else if (result.state === "attention_required") {
+        setKids(feedback, status("ATL could not verify that these sessions stopped. Their data is kept.", "warn"),
+          el("ul", {}, ...result.temporary_sessions.map(session => el("li", {},
+            `${session.kind === "browser" ? "Browser" : "Research worker"} for ${session.app}`))));
+        controls.replaceChildren(button("Close ATL anyway", () => leaveRunning(result.review), "danger"));
+      }
+    } catch (e) { setKids(feedback, errorView(e)); }
+    return true;
+  };
   const actions = [{ label: stopLabel, kind: "danger", lockPending: true, run: async () => {
     clearTimeout(monitor);
     if (attempt) { await refresh(); return true; }
@@ -476,13 +492,7 @@ function openShutdown(quit) {
     }
     return true;
   } }];
-  if (quit) actions.push({ label: "Leave apps running and close ATL", lockPending: true, run: async () => {
-    try {
-      await api("POST", "/quit", { mode: "leave_running" });
-      closingLab(true);
-    } catch (e) { setKids(feedback, errorView(e)); }
-    return true;
-  } });
+  if (quit) actions.push({ label: "Leave apps running and close ATL", lockPending: true, run: () => leaveRunning() });
   dialog(stopLabel + "?", [state.wsl && quit ? el("p", {}, "Windows may stop running apps when its Linux environment becomes idle.") : null,
     feedback, controls], actions, "Keep open", true);
   document.getElementById("dialog").addEventListener("close", () => clearTimeout(monitor), { once: true });

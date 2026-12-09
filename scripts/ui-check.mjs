@@ -908,6 +908,20 @@ async function runShutdownAttention() {
     check("A15 Wait finishes the existing attempt after observing the stop",
       await waitFor('document.querySelector("#dialog").textContent.includes("Managed apps are stopped.")'));
   }
+  check("A15 Stop all releases the admission gate",
+    await waitFor(`fetch("/api/v1/maintenance/shutdown").then(r => r.json()).then(s => s.state === "idle")`));
+  for (const width of [1280, 375]) {
+    await click("Keep open", "#dialog");
+    await viewport(width);
+    await evaluate('document.getElementById("quit-lab").click()');
+    await click("Leave apps running and close ATL", "#dialog");
+    const reviewed = await waitFor(`document.querySelector("#dialog").open && document.querySelector("#dialog").textContent.includes("Browser for fixture") &&
+        [...document.querySelectorAll("#dialog button")].some(b => b.textContent === "Close ATL anyway")`);
+    check("A16 lists the unresolved browser before allowing Quit at " + width, reviewed,
+      reviewed ? undefined : await evaluate(`document.querySelector("#dialog").textContent.trim()`));
+    await overflow("A16 leave-running review " + width);
+    await shot("shutdown-leave-review-" + width);
+  }
 }
 
 // Progress spec A04/A10 on the seeded lab: a held lifecycle operation stays

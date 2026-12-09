@@ -18,6 +18,10 @@ type shutdownState struct {
 	mu                    sync.Mutex
 	closing               bool
 	leaveRunning          bool
+	preparingLeave        bool
+	leaveChecked          bool
+	leaveReview           leaveReview
+	osShutdown            bool
 	infrastructureSettled bool
 	effects               int
 	quit                  chan struct{}
@@ -42,7 +46,7 @@ func (l *Lab) beginEffect() (func(), error) {
 	if s.closing {
 		return nil, shuttingDown()
 	}
-	if s.maintenance != "" {
+	if s.maintenance != "" || s.preparingLeave {
 		return nil, maintenanceBusy()
 	}
 	if l.buildIdentity.Disposition == "safety_rollout_candidate" {
@@ -67,7 +71,7 @@ func (l *Lab) startSessionWorker() bool {
 	s := &l.shutdown
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || s.maintenance != "" {
+	if s.closing || s.maintenance != "" || s.preparingLeave {
 		return false
 	}
 	s.workers.Add(1)
@@ -76,18 +80,23 @@ func (l *Lab) startSessionWorker() bool {
 
 func (l *Lab) quit(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Mode string `json:"mode,omitempty"`
+		Mode   string `json:"mode,omitempty"`
+		Review string `json:"review,omitempty"`
 	}
 	if err := decode(r, &body); err != nil {
 		fail(w, err)
 		return
 	}
-	if body.Mode != "" && body.Mode != "leave_running" {
+	if body.Mode != "" && body.Mode != "leave_running" || body.Review != "" && body.Mode != "leave_running" {
 		fail(w, &apiError{Code: "malformed", Reason: "unknown Quit mode", HTTP: http.StatusBadRequest})
 		return
 	}
 	if l.safetyStore && body.Mode == "" {
 		l.requestShutdown(w, r, true)
+		return
+	}
+	if l.safetyStore {
+		l.quitLeavingApps(w, r, body.Review)
 		return
 	}
 
@@ -197,18 +206,20 @@ func (l *Lab) drainSessions() {
 
 	l.shutdown.mu.Lock()
 	leave, settled, active := l.shutdown.leaveRunning, l.shutdown.infrastructureSettled, l.shutdown.maintenance
+	checked, osShutdown := l.shutdown.leaveChecked, l.shutdown.osShutdown
 	l.shutdown.mu.Unlock()
 	var displayErr, researchErr error
-	if l.safetyStore && active != "" {
+	var unresolved []temporarySession
+	if l.safetyStore && (active != "" || checked) {
 		l.freezeShutdownSessions()
-		l.dmu().Lock()
-		displays := len(l.disp.byID) + len(l.disp.pending)
-		l.dmu().Unlock()
-		l.gw().mu.Lock()
-		gateways := len(l.gw().byID)
-		l.gw().mu.Unlock()
-		if displays+gateways != 0 {
+		unresolved = l.temporarySessions()
+		if len(unresolved) != 0 {
 			displayErr = errors.New("session runtime observations remain with the shutdown attempt")
+		}
+	} else if l.safetyStore {
+		unresolved = l.closeTemporarySessions(ctx)
+		if len(unresolved) != 0 {
+			displayErr = errors.New("temporary session cleanup could not be verified")
 		}
 	} else {
 		displayErr = l.closeDisplays(ctx, func(*display) bool { return true })
@@ -224,7 +235,7 @@ func (l *Lab) drainSessions() {
 		l.S.Audit("supervisor", "shutdown.temporary_cleanup_unknown", "", nil)
 		l.writeDiagnostic("AI Trial Lab closed. Temporary engine sessions could not be verified or cleaned up.")
 	}
-	if leave {
+	if leave || l.safetyStore && osShutdown && active == "" && !settled {
 		var receipt map[string]json.RawMessage
 		raw, _, _ := l.S.GetSetting("shutdown.receipt")
 		_ = json.Unmarshal([]byte(raw), &receipt)
@@ -232,12 +243,18 @@ func (l *Lab) drainSessions() {
 			receipt = map[string]json.RawMessage{}
 		}
 		receipt["mode"] = json.RawMessage(`"leave_running"`)
+		if !leave {
+			receipt = map[string]json.RawMessage{"mode": json.RawMessage(`"os_signal"`)}
+		}
 		receipt["stopped_all"] = json.RawMessage(`false`)
 		receipt["state"] = json.RawMessage(`"closed"`)
 		if l.safetyStore {
 			observation, survivors := l.observeLeaveSurvivors(ctx)
 			receipt["engine_observation"], _ = json.Marshal(observation)
 			receipt["survivors"], _ = json.Marshal(survivors)
+			if len(unresolved) != 0 {
+				receipt["temporary_sessions"], _ = json.Marshal(unresolved)
+			}
 		}
 		if displayErr != nil || researchErr != nil {
 			receipt["state"] = json.RawMessage(`"temporary_cleanup_unknown"`)

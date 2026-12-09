@@ -299,6 +299,11 @@ def check_packaged_stop_all(url, headers, env, owned, foreign, key):
 def check_packaged_leave_running(root, env, binary, db, writer, foreign):
     verify_supervisor(binary, env, lambda: installed.docker(env, "container", "inspect", "--format",
                                                             "{{.State.Running}}", writer) == "true")
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as sql:
+        receipt, = sql.execute("SELECT value FROM settings WHERE key='shutdown.receipt'").fetchone()
+    signaled = json.loads(receipt)
+    assert signaled["mode"] == "os_signal" and not signaled["stopped_all"]
+    assert signaled["engine_observation"] == "observed" and writer in {item["identity"] for item in signaled["survivors"]}
     assert installed.docker(env, "container", "inspect", "--format", "{{.State.Running}}", writer) == "true"
     preflight(env, "resume")
     with (root / "leave-running.log").open("w") as log:

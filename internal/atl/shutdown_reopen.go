@@ -17,7 +17,7 @@ func (l *Lab) recoverShutdown(ctx context.Context) error {
 	}
 	attempt, err := l.S.ActiveShutdown()
 	if errors.Is(err, sqlite.ErrNoRows) {
-		return nil
+		return l.observeInterruptedLeave(ctx)
 	}
 	if err != nil {
 		return err
@@ -62,4 +62,28 @@ func (l *Lab) recoverShutdown(ctx context.Context) error {
 	l.shutdown.maintenance = ""
 	l.shutdown.mu.Unlock()
 	return nil
+}
+
+func (l *Lab) observeInterruptedLeave(ctx context.Context) error {
+	raw, rev, err := l.S.GetSetting("shutdown.receipt")
+	if err != nil || rev == 0 {
+		return err
+	}
+	var receipt map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &receipt); err != nil {
+		return err
+	}
+	if string(receipt["mode"]) != `"leave_running"` || string(receipt["state"]) != `"accepted"` {
+		return nil
+	}
+	observation, survivors := l.observeLeaveSurvivors(ctx)
+	receipt["state"] = json.RawMessage(`"shutdown_interrupted"`)
+	receipt["stopped_all"] = json.RawMessage(`false`)
+	receipt["engine_observation"], _ = json.Marshal(observation)
+	receipt["survivors"], _ = json.Marshal(survivors)
+	data, err := json.Marshal(receipt)
+	if err != nil {
+		return err
+	}
+	return l.S.SetSetting("shutdown.receipt", string(data), rev)
 }

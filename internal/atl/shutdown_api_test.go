@@ -2,6 +2,7 @@ package atl
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -148,9 +149,81 @@ func TestLeaveRunningObservesExactSurvivorsWithoutSendingSignals(t *testing.T) {
 	if state, survivors := lab.observeLeaveSurvivors(ctx); state != "observed" || len(survivors) != 1 || survivors[0]["identity"] != id {
 		t.Fatalf("expected the sole exact observed survivor: %s %+v", state, survivors)
 	}
+	if err := lab.S.SetSetting("shutdown.receipt", `{"mode":"leave_running","state":"accepted","stopped_all":false}`, -1); err != nil {
+		t.Fatal(err)
+	}
+	if err := lab.recoverShutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := lab.S.GetSetting("shutdown.receipt")
+	var interrupted struct {
+		State     string              `json:"state"`
+		Survivors []map[string]string `json:"survivors"`
+	}
+	if err != nil || json.Unmarshal([]byte(raw), &interrupted) != nil || interrupted.State != "shutdown_interrupted" ||
+		len(interrupted.Survivors) != 1 || interrupted.Survivors[0]["identity"] != id {
+		t.Fatalf("interrupted Quit did not settle by observing its survivor: %q %v", raw, err)
+	}
 	fake.Down = true
 	if state, survivors := lab.observeLeaveSurvivors(ctx); state != "unverified" || len(survivors) != 0 || fake.CallsWith("kill") != 0 {
 		t.Fatalf("unavailable engine produced a stop effect or a verified receipt: %s %+v", state, survivors)
+	}
+}
+
+func TestLeaveRunningRequiresReviewOfUnresolvedSessions(t *testing.T) {
+	t.Setenv("AILAB_HOME", t.TempDir())
+	fake := testutil.NewFakeEngine()
+	lab, err := newLab(Options{Engine: fake, NoHelperImage: true, Port: 4321}, store.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lab.Close() })
+	owner := signInTestOwner(t, lab)
+	const path = "/api/v1/quit"
+	fake.Down = true
+	browser := strings.Repeat("b", 64)
+	lab.dmu().Lock()
+	lab.disp.pending["private-app"] = &display{AppID: "private-app", Container: browser}
+	lab.dmu().Unlock()
+	var result struct {
+		State     string             `json:"state"`
+		Review    string             `json:"review"`
+		Temporary []temporarySession `json:"temporary_sessions"`
+	}
+	leave := map[string]string{"mode": "leave_running"}
+	if code := owner.do("POST", path, leave, nil, &result); code != 200 || result.State != "attention_required" || result.Review == "" ||
+		len(result.Temporary) != 1 || result.Temporary[0].Identity != browser {
+		t.Fatalf("unresolved browser was not shown before Quit: %d %+v", code, result)
+	}
+	select {
+	case <-lab.shutdown.quit:
+		t.Fatal("Quit closed before the owner confirmed the unresolved browser")
+	default:
+	}
+	gws := lab.gw()
+	gws.mu.Lock()
+	gws.byID["private-app"] = &gateway{id: strings.Repeat("a", 64)}
+	gws.mu.Unlock()
+	leave["review"] = result.Review
+	if code := owner.do("POST", path, leave, nil, &result); code != 200 || result.State != "attention_required" ||
+		result.Review == leave["review"] || len(result.Temporary) != 2 {
+		t.Fatalf("stale review accepted after the session set changed: %d %+v", code, result)
+	}
+	leave["review"] = result.Review
+	if code := owner.do("POST", path, leave, nil, &result); code != 202 || result.State != "shutting_down" {
+		t.Fatalf("current reviewed shutdown refused: %d %+v", code, result)
+	}
+	lab.stopAdmissions()
+	lab.drainWork()
+	raw, _, err := lab.S.GetSetting("shutdown.receipt")
+	var saved struct {
+		State      string             `json:"state"`
+		StoppedAll bool               `json:"stopped_all"`
+		Temporary  []temporarySession `json:"temporary_sessions"`
+	}
+	if err != nil || json.Unmarshal([]byte(raw), &saved) != nil || saved.State != "temporary_cleanup_unknown" ||
+		saved.StoppedAll || len(saved.Temporary) != 2 || fake.CallsWith("kill") != 0 {
+		t.Fatalf("incorrect incomplete-shutdown receipt: %q %v", raw, err)
 	}
 }
 

@@ -241,6 +241,11 @@ func seedShutdownAttention(t *testing.T, l *Lab, fe *testutil.FakeEngine) {
 		t.Fatal(err)
 	}
 	l.shutdown.maintenance = attempt.ID
+	unknown := strings.Repeat("b", 64)
+	fe.Containers[unknown] = &testutil.FakeContainer{ID: unknown, Name: "fixture-browser", Networks: []string{"none"}, Running: true}
+	l.dmu().Lock()
+	l.disp.pending["fixture"] = &display{AppID: "fixture", Container: unknown}
+	l.dmu().Unlock()
 }
 
 // seedLab builds deterministic controlled state through the real managers.

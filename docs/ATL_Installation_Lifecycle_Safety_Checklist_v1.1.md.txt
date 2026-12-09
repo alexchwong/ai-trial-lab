@@ -318,6 +318,14 @@ Source anchors are from `80cacdb`. The compatibility paths operate under the exi
 | A04, A27 | Local guarded Docker pass | The creation worker was terminated immediately after Docker returned the created app container ID and before ATL received its creation receipt. A new store connection recovered the original ID and configuration, and the container remained stopped. |
 | A16 | Local browser pass on `840a47a` | Chromium displayed shutdown attention and Force confirmation at 1280 and 375 px. Wait recovered the existing stop attempt. Force displayed unverified consistency. The run had no horizontal overflow, JavaScript errors or CSP violations. |
 
+### Native populated migration and leave-running review
+
+| Cases | Status | Evidence and remaining exercise |
+|---|---|---|
+| A01, A03, A17, A25–A27, A31 | Hosted qualification pass on `86f2a6a` | Linux amd64 and arm64 migrated a populated v2 store and kept its exact stopped app, volume data and borrowed image across ten package changes. SIGTERM and explicit Leave running preserved the ordinary writer. Both native jobs passed interrupted cache and lab cleanup, exact last-marker approval, and foreign resource preservation. The macOS offline advisory also passed. |
+| A16–A17 | Shutdown fault tests | Unresolved browser and research workers retain their identities for review while ATL remains open. A changed session set invalidates that review. An interrupted leave-running acceptance settles by observation without repeating a stop. |
+| A16 | Local Chromium pass | The authenticated Leave running request listed the unresolved browser and offered Close ATL anyway at 1280 and 375 px. Both views stayed within the viewport without console errors, exceptions or CSP violations. |
+
 ### A28 source call-site census
 
 | Engine effect | Linux/shared call paths and disposition |

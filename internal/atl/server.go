@@ -259,6 +259,9 @@ func (l *Lab) serve(ctx context.Context, ln, ctl net.Listener) error {
 	}()
 	select {
 	case <-ctx.Done():
+		l.shutdown.mu.Lock()
+		l.shutdown.osShutdown = true
+		l.shutdown.mu.Unlock()
 	case <-l.shutdown.quit:
 	case err = <-errc:
 		if errors.Is(err, http.ErrServerClosed) {

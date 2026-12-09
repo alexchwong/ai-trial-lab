@@ -18,6 +18,7 @@
 - An isolated Firefox display waits for its browser to exit. ATL checks the recorded profile writer before launching its replacement.
 - ATL preserves an app’s borrowed images and refuses to remove a same-name helper or network whose recorded identity differs.
 - Leave-running Quit keeps the current installation assistant and search service available when the controller closes.
+- Leave-running Quit lists unresolved browser and research sessions before asking whether to close anyway.
 
 - Discover adds app cards with compatibility filters, public app discovery and locally saved results.
 - My apps shows verified runtime status, prominent launch actions and a management menu.
