@@ -178,16 +178,22 @@ def legacy_file(path, linked=False):
         return {"identity": [info.st_dev, info.st_ino], "digest": file_digest(file)}
 
 
+COMPATIBILITY_TARGET = "current/linux/ailab"
+
+
 def record_legacy(state):
     legacy = BASE / "ailab"
-    if state.get("legacy") or legacy.is_symlink():
+    converted = legacy.is_symlink()
+    if converted and legacy.readlink().as_posix() != COMPATIBILITY_TARGET:
+        raise ValueError("update_recovery_required: unexpected compatibility link")
+    if state.get("legacy"):
         return
     manifest = BASE / "MANIFEST.json"
     try:
         with os.fdopen(trusted_file(manifest, os.O_RDONLY), "rb") as file:
             body = file.read(1048577)
     except FileNotFoundError:
-        if legacy.exists():
+        if not converted and legacy.exists():
             raise ValueError("update_recovery_required: legacy executable has no manifest")
         return
     prior = decode(body)["files"]
@@ -199,8 +205,15 @@ def record_legacy(state):
         if name != "linux/ailab" and not re.fullmatch(r"linux/ailab-helper-linux-(amd64|arm64)", name):
             continue
         flat_name = name.split("/")[-1]
+        path = BASE / flat_name
+        if converted and flat_name == "ailab":
+            if not DIGEST.fullmatch(expected):
+                raise ValueError("update_recovery_required: invalid legacy executable digest")
+            # Earlier converters copied the executable and installed the link
+            # without recording the backup inode in the journal.
+            path = BASE / ("legacy-ailab-" + expected)
         try:
-            evidence = legacy_file(BASE / flat_name)
+            evidence = legacy_file(path)
         except FileNotFoundError:
             missing.append(flat_name)
             continue
@@ -208,7 +221,7 @@ def record_legacy(state):
             raise ValueError(f"update_recovery_required: legacy {flat_name} differs from its manifest")
         files[flat_name] = evidence
     if "ailab" not in files:
-        if legacy.exists():
+        if not converted and legacy.exists():
             raise ValueError("update_recovery_required: legacy executable ownership is uncertain")
         if "ailab" not in missing:
             missing.append("ailab")
@@ -218,7 +231,7 @@ def record_legacy(state):
 
 def compatibility_link(state, record):
     legacy = BASE / "ailab"
-    target = "current/linux/ailab"
+    target = COMPATIBILITY_TARGET
     if legacy.is_symlink():
         if legacy.readlink().as_posix() != target:
             raise ValueError("update_recovery_required: unexpected compatibility link")
@@ -468,6 +481,8 @@ def activate(source, digest, installation, uid, paths, receipt):
                 if active.get("identity") != repair_identity:
                     raise ValueError("update_recovery_required: damaged directory has no matching publication identity")
             if repair_identity is None:
+                if (BASE / "ailab").is_symlink():
+                    record_legacy(journal)
                 if "identity" not in active:
                     active["identity"] = identity
                     persist(journal)

@@ -7,13 +7,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/config"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
+	"github.com/alexchwong/ai-trial-lab/internal/release"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 	"github.com/alexchwong/ai-trial-lab/internal/testutil"
@@ -133,6 +136,49 @@ func (c *client) do(method, path string, body any, hdr map[string]string, out an
 		_ = json.NewDecoder(resp.Body).Decode(out)
 	}
 	return resp.StatusCode
+}
+
+func TestWindowsLaunchUsesScopedSessionAndIndependentBootstrap(t *testing.T) {
+	c := newClient(t)
+	control := httptest.NewRecorder()
+	c.l.controlHandler().ServeHTTP(control, httptest.NewRequest("GET", "/windows-launch", nil))
+	var launch release.WindowsLaunch
+	if err := json.Unmarshal(control.Body.Bytes(), &launch); err != nil || control.Code != http.StatusOK ||
+		launch.Identity != ControlIdentity(c.l.buildIdentity.ManifestDigest) || launch.Proof == "" {
+		t.Fatal("control socket did not return a proof for the live supervisor")
+	}
+	c.cookie = &http.Cookie{Name: sessionCookie, Value: launch.ProbeCookie}
+	var session map[string]any
+	if code := c.do("GET", release.ManagementSessionPath, nil, nil, &session); code != http.StatusOK || session["csrf"] != launch.Proof {
+		t.Fatal("authenticated management session did not return the matching proof")
+	}
+	c.csrf = launch.Proof
+	if code := c.do("POST", "/api/v1/quit", nil, nil, nil); code != http.StatusUnauthorized {
+		t.Fatalf("probe could request Quit (HTTP %d)", code)
+	}
+	if code := c.do("GET", "/", nil, nil, nil); code != http.StatusUnauthorized {
+		t.Fatalf("probe could access the management page (HTTP %d)", code)
+	}
+	c.l.sessions.mu.Lock()
+	probe := c.l.sessions.sessions[launch.ProbeCookie]
+	probe.created = time.Now().Add(-time.Minute)
+	c.l.sessions.sessions[launch.ProbeCookie] = probe
+	c.l.sessions.mu.Unlock()
+	if code := c.do("GET", release.ManagementSessionPath, nil, nil, nil); code != http.StatusUnauthorized {
+		t.Fatalf("expired probe was accepted (HTTP %d)", code)
+	}
+	browserURL, err := url.Parse(launch.BrowserURL)
+	if err != nil {
+		t.Fatal("malformed browser sign-in URL")
+	}
+	for _, status := range []int{http.StatusSeeOther, http.StatusForbidden} {
+		req := httptest.NewRequest("GET", browserURL.String(), nil)
+		response := httptest.NewRecorder()
+		c.l.Handler().ServeHTTP(response, req)
+		if response.Code != status {
+			t.Fatalf("browser sign-in returned HTTP %d, want %d", response.Code, status)
+		}
+	}
 }
 
 func TestGuardRefusesUnauthenticatedCrossOriginAndBadHost(t *testing.T) {

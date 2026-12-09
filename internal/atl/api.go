@@ -23,6 +23,7 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/models"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
 	"github.com/alexchwong/ai-trial-lab/internal/redact"
+	"github.com/alexchwong/ai-trial-lab/internal/release"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
@@ -106,7 +107,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		l.shutdownRoutes(mux)
 		l.labMaintenanceRoutes(mux)
 	}
-	h("GET "+p+"/session", func(w http.ResponseWriter, r *http.Request) (any, error) {
+	h("GET "+release.ManagementSessionPath, func(w http.ResponseWriter, r *http.Request) (any, error) {
 		s, _ := l.sessionFor(r)
 		return map[string]any{"csrf": s.csrf, "version": Version, "source_sha": SourceSHA, "platform": Platform(), "wsl": os.Getenv("WSL_DISTRO_NAME") != "",
 			"lifecycle_safety": l.safetyStore}, nil

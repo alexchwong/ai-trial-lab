@@ -54,6 +54,12 @@ func main() {
 		if err == nil {
 			fmt.Println(u)
 		}
+	case "windows-launch":
+		var launch string
+		launch, err = controlGet("/windows-launch")
+		if err == nil {
+			fmt.Println(launch)
+		}
 	case "install-desktop-entry":
 		err = installDesktopEntry()
 	case "preflight":

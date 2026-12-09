@@ -800,9 +800,9 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string) {
 			t.Fatalf("packaged Windows launcher exited before Quit: %v", err)
 		default:
 		}
-		if raw, err := wslOut(labDistro, "", generationExecutable(), "url"); err == nil {
-			bootstrap = strings.TrimSpace(raw)
-			if err := loopbackTest(bootstrap); err == nil {
+		if launch, err := readWindowsLaunch(); err == nil {
+			bootstrap, err = verifiedSignIn(launch, packageIdentity())
+			if err == nil {
 				break
 			}
 		}
@@ -814,6 +814,7 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string) {
 		t.Fatalf("packaged Windows launcher did not reach the exact authenticated control endpoint:\n%s", tailDiagnostic(body))
 	}
 	closeBrowserTab(t, strings.TrimSpace(bootstrap))
+	t.Log("Verified the exact supervisor through Windows loopback and signed in with the separate browser URL.")
 	second := command()
 	if err := second.Run(); err != nil {
 		t.Fatalf("the second packaged launch did not complete through the launcher mutex: %v", err)
@@ -889,6 +890,21 @@ func runWSLCycle(t *testing.T, st *state, cycle int, during func()) {
 	}
 	if _, err := activateGeneration(st); err == nil || !strings.Contains(err.Error(), "update_blocked_running") {
 		t.Fatalf("live supervisor did not block activation: %v", err)
+	}
+	if cycle == 0 {
+		priorLog := logFile
+		logFile = log
+		defer func() { logFile = priorLog }()
+		var reconnected bool
+		if err := launchGeneration(st, g, func(string) { reconnected = true }); err != nil || !reconnected {
+			t.Fatalf("same-generation supervisor won the lock but the launcher did not reconnect: %v", err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("reconnect displaced the winning supervisor: %v", err)
+		default:
+		}
+		t.Log("The winning same-generation WSL supervisor stayed active after the competing launcher reconnected.")
 	}
 	if during != nil {
 		during()

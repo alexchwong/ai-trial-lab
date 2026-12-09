@@ -67,7 +67,14 @@ The v2 snapshot contains metadata. Keep its owner-only identity sidecar with it.
 only into a disposable recovery environment that can verify the matching engine claim.
 
 On Windows, the launcher activates the complete package in WSL under
-`/opt/ailab/generations`. The owner can review and approve an exact qualified
+`/opt/ailab/generations`. The launcher records readiness after the Windows
+loopback session endpoint returns the proof issued by the exact supervisor
+over its owner-only WSL control socket. The browser receives a separate
+one-use sign-in URL. On activation, an already-converted flat layout can
+recover its legacy inventory from the verified manifest, executable backup
+and retained helpers.
+
+The owner can review and approve an exact qualified
 Windows candidate using the same lifecycle migration CLI through the registered
 current executable.
 

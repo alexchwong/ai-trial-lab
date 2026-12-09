@@ -136,6 +136,52 @@ class GenerationRecovery(unittest.TestCase):
         self.assertEqual(self.journal.read_bytes(), before)
         self.assertEqual(self.run_activation()["digest"], self.current)
 
+    def test_reopen_reconciles_legacy_copy_from_previous_converter(self):
+        executable = b"pre-Part-B executable"
+        digest = hashlib.sha256(executable).hexdigest()
+        legacy = self.base / "ailab"
+        legacy.symlink_to("current/linux/ailab")
+        copied = self.base / ("legacy-ailab-" + digest)
+        copied.write_bytes(b"different bytes")
+        unknown = self.base / ("legacy-ailab-" + "f" * 64)
+        unknown.write_bytes(b"foreign file")
+        helper = self.base / "ailab-helper-linux-amd64"
+        helper.write_bytes(b"legacy helper")
+        manifest = self.base / "MANIFEST.json"
+        manifest.write_text(json.dumps({"files": {
+            "linux/ailab": digest,
+            "linux/" + helper.name: hashlib.sha256(helper.read_bytes()).hexdigest(),
+        }}))
+        fstat = os.fstat
+        instance_inode = Path(self.paths["instance_lock"]).stat().st_ino
+
+        def fixture_owner(fd):
+            info = fstat(fd)
+            if info.st_ino == instance_inode:
+                return info
+            return SimpleNamespace(st_uid=0, st_mode=info.st_mode, st_nlink=info.st_nlink,
+                                   st_dev=info.st_dev, st_ino=info.st_ino)
+
+        before = self.journal.read_bytes()
+        with patch.object(os, "fstat", side_effect=fixture_owner):
+            with self.assertRaisesRegex(ValueError, "legacy ailab differs"):
+                self.run_activation()
+            self.assertEqual(self.journal.read_bytes(), before)
+            copied.write_bytes(executable)
+            inode = copied.stat()
+            self.assertEqual(self.run_activation(), self.active)
+            durable = json.loads(self.journal.read_bytes())
+            self.assertEqual(durable["legacy"]["missing"], [])
+            self.assertEqual(set(durable["legacy"]["files"]), {"ailab", helper.name, manifest.name})
+            self.assertEqual(durable["legacy"]["files"]["ailab"], {
+                "identity": [inode.st_dev, inode.st_ino], "digest": digest,
+            })
+            self.assertEqual(self.run_activation(), self.active)
+            self.assertEqual(json.loads(self.journal.read_bytes()), durable)
+        self.assertEqual(copied.stat().st_ino, inode.st_ino)
+        self.assertEqual(legacy.readlink(), Path("current/linux/ailab"))
+        self.assertEqual(unknown.read_bytes(), b"foreign file")
+
     def test_flat_inventory_survives_link_interruption(self):
         legacy = self.base / "ailab"
         helper = self.base / "ailab-helper-linux-amd64"

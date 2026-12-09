@@ -131,7 +131,7 @@ try {
     try {
         $go = Get-Command go.exe -CommandType Application -TotalCount 1 -ErrorAction Stop
         $testArgs = 'test', '-count=1', '-timeout=35m', '-v', './cmd/ailab-win', '-run',
-            'TestBootstrapCheckpoint|TestLauncherLogBoundsAndRedaction|TestWindowsLoopbackReadiness|^TestPackagedWSLActivation$'
+            'TestBootstrapCheckpoint|TestLauncherLogBoundsAndRedaction|TestWindowsLoopbackReadiness|TestSameGenerationReconnectAfterChildExit|^TestPackagedWSLActivation$'
         $originalPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'

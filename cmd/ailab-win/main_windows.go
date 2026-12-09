@@ -11,10 +11,9 @@ package main
 import (
 	"bytes"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -136,17 +135,22 @@ func reopenRunning() {
 		msg("A different AI Trial Lab build is already running. Open the older lab and choose Quit AI Trial Lab before starting this one.", mbIconInfo)
 		return
 	}
-	u, urlErr := wslOut(labDistro, "", generationExecutable(), "url")
+	launch, urlErr := readWindowsLaunch()
 	if urlErr != nil && strings.Contains(urlErr.Error(), closingMessage) {
 		msg(closingMessage, mbIconInfo)
 		return
 	}
-	if urlErr == nil && strings.HasPrefix(strings.TrimSpace(u), "http://lab.localhost:") {
+	if urlErr == nil {
 		if err != nil {
 			msg("An older AI Trial Lab build is already running. Close it before starting this one.", mbIconInfo)
 			return
 		}
-		openURL(strings.TrimSpace(u))
+		u, err := verifiedSignIn(launch, packageIdentity())
+		if err != nil {
+			msg(err.Error(), mbIconError)
+			return
+		}
+		openURL(u)
 		return
 	}
 	msg("AI Trial Lab is still starting. Please wait a moment and try again.", mbIconInfo)
@@ -173,12 +177,12 @@ func run() error {
 		if strings.TrimSpace(running) != packageIdentity() {
 			return errors.New("another_build_started: Quit the running AI Trial Lab build before activating this package")
 		}
-		u, err := wslOut(labDistro, "", generationExecutable(), "url")
+		launch, err := readWindowsLaunch()
 		if err != nil {
 			return err
 		}
-		u = strings.TrimSpace(u)
-		if err := loopbackTest(u); err != nil {
+		u, err := verifiedSignIn(launch, packageIdentity())
+		if err != nil {
 			return err
 		}
 		g, err := observeGeneration(&st)
@@ -195,10 +199,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	return launchGeneration(&st, g)
+	return launchGeneration(&st, g, openURL)
 }
 
-func launchGeneration(st *state, g generation) error {
+func launchGeneration(st *state, g generation, openBrowser func(string)) error {
 	// Keep the exact generation's WSL session open for the supervisor lifetime.
 	sup := exec.Command("wsl.exe", "-d", labDistro, "--cd", "~", "--exec", generationExecutable(), "supervise")
 	sup.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
@@ -211,19 +215,16 @@ func launchGeneration(st *state, g generation) error {
 	deadline := time.Now().Add(60 * time.Second)
 	var startErr error
 	for time.Now().Before(deadline) {
-		if u, err := wslOut(labDistro, "", generationExecutable(), "url"); err == nil {
-			u = strings.TrimSpace(u)
-			if err := loopbackTest(u); err != nil {
+		if launch, err := readWindowsLaunch(); err == nil {
+			u, err := verifiedSignIn(launch, packageIdentity())
+			if err != nil {
 				return err
 			}
 			if err := saveGenerationReady(st, g); err != nil {
 				return err
 			}
-			openURL(u)
-			if finished != nil {
-				return <-finished
-			}
-			return nil
+			openBrowser(u)
+			return finishReadyLaunch(finished)
 		}
 		if running, err := wslOut(labDistro, "", generationExecutable(), "running-identity"); err == nil && strings.TrimSpace(running) != packageIdentity() {
 			return errors.New("another_build_started: a different supervisor won the launch window")
@@ -244,6 +245,18 @@ func launchGeneration(st *state, g generation) error {
 		}
 	}
 	return errors.New("the lab supervisor did not respond; review launcher.log and reopen this same package")
+}
+
+// Readiness can belong to a same-generation supervisor which won the lock.
+// Keep our WSL session open while it runs and record late child failures in
+// diagnostics. Once we connected, the child exit does not decide startup.
+func finishReadyLaunch(finished <-chan error) error {
+	if finished != nil {
+		if err := <-finished; err != nil {
+			logf("WSL supervisor child exited after readiness observation: %v", err)
+		}
+	}
+	return nil
 }
 
 func preflight(st *state) error {
@@ -414,32 +427,16 @@ func chooseEngine(distros []string) string {
 	return "dedicated"
 }
 
-func loopbackTest(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.Hostname() != "lab.localhost" || u.User != nil ||
-		u.Port() == "" || u.Path != "/bootstrap" || u.Query().Get("t") == "" {
-		return errors.New("the supervisor returned an invalid sign-in URL")
-	}
-	req, err := http.NewRequest("GET", "http://127.0.0.1:"+u.Port()+"/", nil)
+func readWindowsLaunch() (release.WindowsLaunch, error) {
+	var launch release.WindowsLaunch
+	raw, err := wslOut(labDistro, "", generationExecutable(), "windows-launch")
 	if err != nil {
-		return err
+		return launch, err
 	}
-	req.Host = u.Host
-	c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil},
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := c.Do(req)
-	if err != nil {
-		return err
+	if err := json.Unmarshal([]byte(raw), &launch); err != nil {
+		return launch, errors.New("the supervisor returned invalid launch data")
 	}
-	if err := resp.Body.Close(); err != nil {
-		return err
-	}
-	// The lab's management page challenges unauthenticated clients here.
-	// Keep the single-use bootstrap URL available for the owner's browser.
-	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("Cache-Control") != "no-store" {
-		return fmt.Errorf("the Windows loopback endpoint did not return the lab sign-in response (HTTP %d)", resp.StatusCode)
-	}
-	return nil
+	return launch, nil
 }
 
 // ---- helpers ----

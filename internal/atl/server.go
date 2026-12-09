@@ -24,10 +24,11 @@ import (
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/catalogue"
+	"github.com/alexchwong/ai-trial-lab/internal/release"
 	"github.com/alexchwong/ai-trial-lab/web"
 )
 
-const sessionCookie = "ailab_session"
+const sessionCookie = release.ManagementSessionCookie
 
 type session struct {
 	discovered      []catalogue.Entry
@@ -35,6 +36,14 @@ type session struct {
 	discoveryCancel context.CancelFunc
 	csrf            string
 	created         time.Time
+	probe           bool
+}
+
+func (s session) expired() bool {
+	if s.probe {
+		return time.Since(s.created) > 15*time.Second
+	}
+	return time.Since(s.created) > 7*24*time.Hour
 }
 
 type sessionStore struct {
@@ -81,6 +90,28 @@ func (l *Lab) redeem(t string) (string, bool) {
 	return id, true
 }
 
+// windowsLaunch binds the sign-in URL and proof to this live supervisor.
+func (l *Lab) windowsLaunch() release.WindowsLaunch {
+	launch := release.WindowsLaunch{
+		Identity:    ControlIdentity(l.buildIdentity.ManifestDigest),
+		BrowserURL:  l.BootstrapURL(),
+		ProbeCookie: randomHex(32),
+		Proof:       randomHex(24),
+	}
+	l.sessions.mu.Lock()
+	defer l.sessions.mu.Unlock()
+	if l.sessions.sessions == nil {
+		l.sessions.sessions = map[string]session{}
+	}
+	for id, s := range l.sessions.sessions {
+		if s.probe && s.expired() {
+			delete(l.sessions.sessions, id)
+		}
+	}
+	l.sessions.sessions[launch.ProbeCookie] = session{csrf: launch.Proof, created: time.Now(), probe: true}
+	return launch
+}
+
 // sessionID returns the request's valid owner session ID.
 func (l *Lab) sessionID(r *http.Request) (string, bool) {
 	c, err := r.Cookie(sessionCookie)
@@ -98,7 +129,7 @@ func (l *Lab) sessionValid(id string) bool {
 	l.sessions.mu.Lock()
 	defer l.sessions.mu.Unlock()
 	s, ok := l.sessions.sessions[id]
-	return ok && time.Since(s.created) <= 7*24*time.Hour
+	return ok && !s.probe && !s.expired()
 }
 
 // endSession ends an owner session and everything bound to it.
@@ -126,8 +157,11 @@ func (l *Lab) sessionFor(r *http.Request) (session, bool) {
 	l.sessions.mu.Lock()
 	defer l.sessions.mu.Unlock()
 	s, ok := l.sessions.sessions[c.Value]
-	if ok && time.Since(s.created) > 7*24*time.Hour {
+	if ok && s.expired() {
 		delete(l.sessions.sessions, c.Value)
+		return session{}, false
+	}
+	if s.probe && (r.Method != http.MethodGet || r.URL.Path != release.ManagementSessionPath) {
 		return session{}, false
 	}
 	return s, ok
@@ -313,6 +347,15 @@ func (l *Lab) controlHandler() http.Handler {
 	})
 	mux.HandleFunc("GET /identity", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, ControlIdentity(l.buildIdentity.ManifestDigest))
+	})
+	mux.HandleFunc("GET /windows-launch", func(w http.ResponseWriter, _ *http.Request) {
+		l.shutdown.mu.Lock()
+		defer l.shutdown.mu.Unlock()
+		if l.shutdown.closing {
+			http.Error(w, ClosingMessage, http.StatusConflict)
+			return
+		}
+		writeJSON(w, l.windowsLaunch())
 	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 	return mux
