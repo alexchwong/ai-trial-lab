@@ -117,7 +117,15 @@ func TestPackagedWSLActivation(t *testing.T) {
 		}
 		t.Logf("Cycle %d manifest %s, installed generations %d", cycle, packageBuild.ManifestDigest, len(strings.Fields(generations)))
 	}
+	fixture := strings.TrimSuffix(verifier, "/atl_test_engine.py") + "/check-wsl-migration-fixture.py"
+	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "seed", generationExecutable()); err != nil {
+		t.Fatalf("could not establish the populated schema-2 test fixture: %v", err)
+	}
+
 	qualifyWindowsMigration(t, &st)
+	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "verify", generationExecutable()); err != nil {
+		t.Fatalf("migrated volume evidence changed: %v", err)
+	}
 	engineAfter, err := wslOut(labDistro, "", "docker", "info", "--format", "{{.ID}}")
 	if err != nil || strings.TrimSpace(engineAfter) != strings.TrimSpace(engineBefore) {
 		t.Fatalf("selected Docker engine changed during the lifecycle test: %v", err)
@@ -310,7 +318,11 @@ func runWSLCycle(t *testing.T, st *state, cycle int) {
 			t.Fatalf("supervisor quit: %v", err)
 		}
 	case <-time.After(45 * time.Second):
-		t.Fatal("supervisor stayed active after signed-in Quit")
+		body, _ := os.ReadFile(filepath.Join(appDir, launcherLogName))
+		receipt, _ := wslOut(labDistro, "", "/usr/bin/python3", "-I", "-c",
+			"import json,sqlite3,sys; db=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True); print(json.dumps(db.execute(\"select action,state,result_json from maintenance order by updated_at desc limit 3\").fetchall()))",
+			g.MetadataRoot+"/atl.db")
+		t.Fatalf("supervisor stayed active after signed-in Quit: %s\n%s", strings.TrimSpace(receipt), tailDiagnostic(body))
 	}
 	if err := saveGenerationReady(st, g); err != nil {
 		t.Fatal(err)
@@ -396,4 +408,12 @@ func quitPackagedWSL(raw string, migrated bool) error {
 		return fmt.Errorf("Quit admission returned HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func tailDiagnostic(body []byte) []byte {
+	const limit = 8192
+	if len(body) > limit {
+		return body[len(body)-limit:]
+	}
+	return body
 }
