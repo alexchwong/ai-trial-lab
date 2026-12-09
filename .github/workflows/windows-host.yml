@@ -32,7 +32,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
-      - run: go test -count=1 ./cmd/ailab-win ./internal/release -run 'TestBootstrapCheckpoint|TestVerifyWindowsPackage|TestLauncherLogBoundsAndRedaction'
+      - run: go test -count=1 ./cmd/ailab-win ./internal/release -run 'TestBootstrapCheckpoint|TestVerifyWindowsPackage|TestLauncherLogBoundsAndRedaction|TestWindowsLoopbackReadiness'
   wsl2-host:
     runs-on: windows-2025
     timeout-minutes: 15
@@ -45,10 +45,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
-      - run: PYTHONPYCACHEPREFIX=/tmp/atl-python-cache python3 -m py_compile cmd/ailab-win/activate.py
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-wsl-qualification.py
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
       - name: Build three complete Windows packages
         run: |
@@ -63,6 +65,21 @@ jobs:
         run: |
           AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
           python3 scripts/check_artifact.py --lifecycle-rollout-candidate dist/lifecycle-candidate/rollout/AI-Trial-Lab-*-windows-amd64-*.zip
+      - name: Build the pinned pre-Part-B Windows fixture
+        run: |
+          set -euo pipefail
+          legacy=ec03c4062ce30251dc34afd93704233dc5fcd102
+          source="$(mktemp -d)"
+          git archive "$legacy" | tar -xf - -C "$source"
+          (cd "$source" && AILAB_SOURCE_SHA="$legacy" AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" windows-amd64)
+          mkdir -p dist/wsl-legacy
+          cp "$source"/dist/AI-Trial-Lab-*-windows-amd64-*.zip dist/wsl-legacy/
+          python3 scripts/check_artifact.py --expect-commit "$legacy" dist/wsl-legacy/*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-pre-part-b-fixture
+          path: dist/wsl-legacy/*.zip
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: windows-migration-candidate
@@ -87,7 +104,7 @@ jobs:
     env:
       ATL_WINDOWS_TEST_ROUTE: ${{ matrix.route }}
     runs-on: windows-2025
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -105,6 +122,10 @@ jobs:
         with:
           name: windows-cache-qualification-packages
           path: ci-artifacts/cache
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-pre-part-b-fixture
+          path: ci-artifacts/legacy
       - name: Exercise the packaged activation and live supervisor lock
         shell: powershell
         run: ./scripts/run-wsl-qualification-route.ps1 -Route $env:ATL_WINDOWS_TEST_ROUTE -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence

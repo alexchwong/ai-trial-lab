@@ -195,6 +195,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	return launchGeneration(&st, g)
+}
+
+func launchGeneration(st *state, g generation) error {
 	// Keep the exact generation's WSL session open for the supervisor lifetime.
 	sup := exec.Command("wsl.exe", "-d", labDistro, "--cd", "~", "--exec", generationExecutable(), "supervise")
 	sup.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
@@ -205,25 +209,38 @@ func run() error {
 	finished := make(chan error, 1)
 	go func() { finished <- sup.Wait() }()
 	deadline := time.Now().Add(60 * time.Second)
+	var startErr error
 	for time.Now().Before(deadline) {
 		if u, err := wslOut(labDistro, "", generationExecutable(), "url"); err == nil {
 			u = strings.TrimSpace(u)
 			if err := loopbackTest(u); err != nil {
 				return err
 			}
-			if err := saveGenerationReady(&st, g); err != nil {
+			if err := saveGenerationReady(st, g); err != nil {
 				return err
 			}
 			openURL(u)
-			return <-finished
+			if finished != nil {
+				return <-finished
+			}
+			return nil
 		}
 		if running, err := wslOut(labDistro, "", generationExecutable(), "running-identity"); err == nil && strings.TrimSpace(running) != packageIdentity() {
 			return errors.New("another_build_started: a different supervisor won the launch window")
 		}
 		select {
 		case err := <-finished:
-			return fmt.Errorf("the lab supervisor exited during startup: %v", err)
+			startErr = fmt.Errorf("the lab supervisor exited during startup: %v", err)
+			finished = nil
 		case <-time.After(500 * time.Millisecond):
+		}
+		if finished == nil {
+			// Another process can hold the lifetime lock before its control
+			// socket is ready. Keep checking its identity while it owns the lock.
+			lock := g.MetadataRoot + "/run/supervisor.lock"
+			if _, err := wslOut(labDistro, "", "/usr/bin/flock", "-n", lock, "/usr/bin/true"); err == nil {
+				return startErr
+			}
 		}
 	}
 	return errors.New("the lab supervisor did not respond; review launcher.log and reopen this same package")
@@ -414,7 +431,15 @@ func loopbackTest(raw string) error {
 	if err != nil {
 		return err
 	}
-	return resp.Body.Close()
+	if err := resp.Body.Close(); err != nil {
+		return err
+	}
+	// The lab's management page challenges unauthenticated clients here.
+	// Keep the single-use bootstrap URL available for the owner's browser.
+	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("Cache-Control") != "no-store" {
+		return fmt.Errorf("the Windows loopback endpoint did not return the lab sign-in response (HTTP %d)", resp.StatusCode)
+	}
+	return nil
 }
 
 // ---- helpers ----

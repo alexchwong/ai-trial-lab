@@ -25,6 +25,7 @@ type generationRecord struct {
 	MetadataRoot   string   `json:"metadata_root"`
 	InstanceLock   string   `json:"instance_lock"`
 	DataRoot       string   `json:"data_root"`
+	Identity       []uint64 `json:"identity,omitempty"`
 	StageIdentity  []uint64 `json:"stage_identity,omitempty"`
 	RepairIdentity []uint64 `json:"repair_identity,omitempty"`
 }
@@ -41,6 +42,13 @@ type generationJournal struct {
 		Attempt  string   `json:"attempt"`
 		Identity []uint64 `json:"identity"`
 	} `json:"damaged,omitempty"`
+	Legacy *struct {
+		Files map[string]struct {
+			Identity []uint64 `json:"identity"`
+			Digest   string   `json:"digest"`
+		} `json:"files"`
+		Missing []string `json:"missing"`
+	} `json:"legacy,omitempty"`
 	Pruning *struct {
 		Record   generationRecord `json:"record"`
 		Identity []uint64         `json:"identity"`
@@ -110,6 +118,17 @@ func checkGenerationAdmission(build release.Identity, p config.Paths) error {
 	activeFile, activeErr := os.Stat(resolved)
 	if runErr != nil || activeErr != nil || !os.SameFile(running, activeFile) {
 		return errors.New("generation_superseded: the active executable changed before supervisor admission")
+	}
+
+	if len(record.Identity) != 0 {
+		info, err := os.Stat(filepath.Dir(filepath.Dir(resolved)))
+		if err != nil || len(record.Identity) != 2 {
+			return errors.New("generation_superseded: unreadable published generation identity")
+		}
+		dir := info.Sys().(*syscall.Stat_t)
+		if record.Identity[0] != uint64(dir.Dev) || record.Identity[1] != dir.Ino {
+			return errors.New("generation_superseded: published generation directory changed")
+		}
 	}
 
 	metadata, cfgErr := filepath.EvalSymlinks(p.Config)

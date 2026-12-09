@@ -95,7 +95,7 @@ scripts/qualify-windows11.sh /mnt/c/ATL-VM/Windows11.vhdx /mnt/c/ATL-VM/guest-cr
 The command requires Hyper-V with nested virtualization and its Default Switch.
 Supply an offline standalone Generation 2 Windows 11 VHDX for a disposable
 template, with WSL2 selected, WSL 2.4.4 or later installed, Go 1.24 available
-to the guest account, Internet access, and no registered WSL distros for that
+to the guest account, Microsoft Edge, Internet access, and no registered WSL distros for that
 account. A locally licensed template or a Windows evaluation image can be
 used without a subscription. Use a PowerShell PSCredential exported with
 Export-Clixml on the Windows host, by the Windows account invoking the script,
@@ -104,7 +104,8 @@ The WSL session needs GitHub CLI authenticated for artifact download, Python 3,
 and Windows interop.
 
 The command fetches the exact CI packages for the checkout SHA and runs
-each route in a separate temporary Hyper-V guest. Each guest writes only to a
+each route in a separate temporary Hyper-V guest. A separately verified
+pre-Part-B archive is used only as a disposable upgrade fixture. Each guest writes only to a
 new differencing disk. PowerShell Direct copies the committed fixture scripts
 and packages into the guest and collects the redacted records before destroying
 that guest. Upload the ZIP printed by the command under dist/windows-qualification/ for review. It

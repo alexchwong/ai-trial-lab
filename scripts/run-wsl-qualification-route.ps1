@@ -24,7 +24,7 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
 function Write-Redacted([string]$Path, [string]$Text) {
     $Text = $Text -replace '(?im)^.*(?:authorization|password|passwd|api[_ -]?key|secret|bearer|csrf|cookie|(?:access|auth|refresh)[_ -]?token|challenge|\b(?:sk-or-v1-|sk-ant-|gh[pousr]_|github_pat_)\S+|private key).*$', '[redacted sensitive line]'
     $Text = $Text -replace '(?i)(https?://[^\s?#"<>]+)[?#][^\s"<>]+', '$1?[redacted]'
-    $Text = $Text -replace '(?i)[A-Z]:[\\/]Users[\\/][^\\/\s"]+', '[user-profile]'
+    $Text = $Text -replace '(?i)[A-Z]:[\\/]+Users[\\/]+[^\\/\s"]+', '[user-profile]'
     $Text = $Text -replace '(?i)/home/[^/\s"]+', '/home/[redacted]'
     [IO.File]::WriteAllText($Path, $Text)
 }
@@ -98,7 +98,7 @@ try {
     $cachePackages = @()
     $archiveReceipts = @()
     $extract = Join-Path $env:TEMP ("atl-packages-" + [guid]::NewGuid().ToString('N'))
-    foreach ($variant in 'wsl-activation-variant-1','wsl-activation-variant-2','wsl-activation-variant-3','candidate',
+    foreach ($variant in 'wsl-activation-variant-1','wsl-activation-variant-2','wsl-activation-variant-3','candidate','legacy',
         'cache/variant-1','cache/variant-2','cache/variant-3') {
         $archives = @(Get-ChildItem (Join-Path $Artifacts $variant) -Filter '*.zip' -File)
         if ($archives.Count -ne 1) { throw "Expected one exact archive for $variant." }
@@ -114,6 +114,8 @@ try {
         }
         if ($variant -eq 'candidate') {
             $env:ATL_WINDOWS_MIGRATION_CANDIDATE = $launchers[0].FullName
+        } elseif ($variant -eq 'legacy') {
+            $env:ATL_WINDOWS_LEGACY_PACKAGE = $launchers[0].FullName
         } elseif ($variant.StartsWith('cache/')) {
             $cachePackages += $launchers[0].FullName
         } else {
@@ -128,8 +130,8 @@ try {
     Push-Location $env:GITHUB_WORKSPACE
     try {
         $go = Get-Command go.exe -CommandType Application -TotalCount 1 -ErrorAction Stop
-        $testArgs = 'test', '-count=1', '-timeout=25m', '-v', './cmd/ailab-win', '-run',
-            'TestBootstrapCheckpoint|TestLauncherLogBoundsAndRedaction|^TestPackagedWSLActivation$'
+        $testArgs = 'test', '-count=1', '-timeout=35m', '-v', './cmd/ailab-win', '-run',
+            'TestBootstrapCheckpoint|TestLauncherLogBoundsAndRedaction|TestWindowsLoopbackReadiness|^TestPackagedWSLActivation$'
         $originalPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'

@@ -22,7 +22,7 @@ def redact(text):
     return "\n".join(
         "[redacted sensitive line]" if SENSITIVE.search(line) else re.sub(
             r'(?i)(https?://[^\s?#"<>]+)[?#][^\s"<>]+', r'\1?[redacted]', re.sub(
-                r'(?i)[A-Z]:[\\/]Users[\\/][^\\/\s"]+|/home/[^/\s"]+',
+                r'(?i)[A-Z]:[\\/]+Users[\\/]+[^\\/\s"]+|/home/[^/\s"]+',
                 "[user-profile]", line,
             ),
         )

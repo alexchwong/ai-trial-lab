@@ -10,6 +10,11 @@ Packages marked `safety_test_only` in `MANIFEST.json` are for development and qu
 in an isolated test environment. The native Linux qualification archive exercises schema-3 lab
 ownership, exact cleanup reviews and graceful Stop all on a bound disposable Docker engine.
 Migration for a working lab remains gated on independent qualification and owner approval.
+The Windows launcher stages and verifies the whole package in WSL before switching.
+For a qualified upgrade, choose **Quit AI Trial Lab** in the old build, extract the
+complete new archive into a separate folder, then open **Start AI Lab** there.
+If startup asks you to retry, reopen that same verified archive. Windows 11 WSL2
+qualification and normal rollout approval are still open.
 See the [unified acceptance checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
 
 ## Install and launch

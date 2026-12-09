@@ -484,3 +484,14 @@ The owner-control checkpoint adds isolated schema-3 management controls for Stop
 Wait, Force stop, Cancel, and leave-running, plus the exact whole-lab cleanup and
 fresh-lab worker. Local Chromium exercises the shutdown attention and Force dialogs
 at desktop and 375 px. The build script continues to issue test-only packages.
+
+## Installation Lifecycle Safety v1.1 Part B
+
+The Windows launcher verifies complete package generations, guards activation and
+preserves interrupted recovery sets. A pinned pre-Part-B package is the fixture
+for flat-layout conversion and the live launch race. Windows Server 2025 runs
+both disposable WSL2 routes as prequalification. Windows 11 WSL2 qualification
+for both routes and explicit owner approval of the exact candidate remain open.
+The [unified checklist](ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt)
+records the acceptance criteria. The unattended Windows 11 command and
+diagnostic ZIP are documented in [DEVEL.md](../DEVEL.md#installation-lifecycle-safety).

@@ -191,6 +191,9 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 				t.Fatalf("activation interruption changed Docker inventory: %v", err)
 			}
 		}
+		if cycle == 0 {
+			checkLegacyLaunchWindow(t, &st, verifier)
+		}
 		runWSLCycle(t, &st, cycle, nil)
 		if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "checkpoint"); err != nil {
 			t.Fatalf("the disposable engine could not record the observed lifecycle effects: %v", err)
@@ -223,6 +226,10 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		t.Fatalf("migrated volume evidence changed: %v", err)
 	}
 	checkWSLCacheCycles(t, &st, fixture)
+	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "session-recovery", generationExecutable()); err != nil {
+		t.Fatalf("packaged WSL session recovery: %v", err)
+	}
+	t.Log("The packaged WSL supervisor expired its private display ticket, drained SIGTERM, and preserved ordinary and stopped app identities.")
 	// Query the Windows list without making a command inside either distro.
 	// WSL controls idle lifetime independently of a successful ATL Quit.
 	time.Sleep(10 * time.Second)
@@ -356,6 +363,129 @@ if p.exists():
 	}
 }
 
+const preGenerationSHA = "ec03c4062ce30251dc34afd93704233dc5fcd102"
+
+func checkLegacyLaunchWindow(t *testing.T, st *state, verifier string) {
+	t.Helper()
+	exe := os.Getenv("ATL_WINDOWS_LEGACY_PACKAGE")
+	identity, err := release.VerifyWindows(exe, release.Identity{Version: packageBuild.Version, Commit: preGenerationSHA,
+		Target: "windows-amd64", Disposition: "safety_test_only", Kind: "dev"})
+	if err != nil {
+		t.Fatalf("invalid pinned pre-Part-B package: %v", err)
+	}
+	source, err := wslOut(labDistro, "", "wslpath", "-a", filepath.Dir(exe))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "resume"); err != nil {
+		t.Fatal("legacy race requires the bound disposable engine")
+	}
+	const install = `
+import os, pathlib, shutil, sys
+source = pathlib.Path(sys.argv[1])
+base = pathlib.Path("/opt/ailab")
+base.mkdir()
+for src in [source / "MANIFEST.json", *sorted((source / "linux").iterdir())]:
+    target = base / src.name
+    shutil.copyfile(src, target)
+    target.chmod(0o644 if src.suffix == ".json" else 0o755)
+(base / "unrecognised").write_text("preserve me")
+`
+	if _, err := wslOut(labDistro, "root", "/usr/bin/python3", "-I", "-c", install, strings.TrimSpace(source)); err != nil {
+		t.Fatal(err)
+	}
+	interruptActivation(t, st, "legacy-backup")
+	g, err := activateGeneration(st)
+	if err != nil {
+		t.Fatalf("flat conversion did not recover after backing up the legacy inode: %v", err)
+	}
+	const inspect = `
+import hashlib, json, pathlib
+base = pathlib.Path("/opt/ailab")
+record = json.loads(pathlib.Path("/var/lib/ailab-bootstrap/update.json").read_text())["legacy"]
+assert set(record["files"]) == {"ailab", "ailab-helper-linux-amd64", "MANIFEST.json"}
+assert not record["missing"]
+for name, evidence in record["files"].items():
+    path = base / (name if name != "ailab" else "legacy-ailab-" + evidence["digest"])
+    info = path.stat()
+    assert evidence["identity"] == [info.st_dev, info.st_ino]
+    assert evidence["digest"] == hashlib.sha256(path.read_bytes()).hexdigest()
+assert (base / "unrecognised").read_text() == "preserve me"
+assert (base / "ailab").readlink().as_posix() == "current/linux/ailab"
+print(base / ("legacy-ailab-" + record["files"]["ailab"]["digest"]))
+`
+	old, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", "-c", inspect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
+	defer cancel()
+	old = strings.TrimSpace(old)
+	child := exec.CommandContext(ctx, "wsl.exe", "-d", labDistro, "--cd", "~", "--exec", old, "supervise")
+	log, err := openLauncherLog(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	logFile = log
+	defer func() { logFile = nil }()
+	child.Stdout, child.Stderr = log, log
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- child.Wait() }()
+	expected := identity.Version + " " + identity.Commit
+	deadline := time.Now().Add(35 * time.Second)
+	for {
+		if raw, err := wslOut(labDistro, "", old, "running-identity"); err == nil && strings.TrimSpace(raw) == expected {
+			break
+		}
+		select {
+		case err := <-done:
+			body, _ := os.ReadFile(filepath.Join(appDir, launcherLogName))
+			t.Fatalf("the old supervisor did not win its admission window: %v\n%s", err, tailDiagnostic(body))
+		case <-time.After(500 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the pinned old supervisor never reported its live build identity")
+		}
+	}
+	// Tests call the same post-activation launcher path while the real
+	// pre-Part-B process owns the lifetime lock.
+	if err := launchGeneration(st, g); err == nil || !strings.Contains(err.Error(), "another_build_started") {
+		t.Fatalf("launcher did not report the old build won: %v", err)
+	}
+	if st.Readiness != nil {
+		t.Fatal("the losing launcher recorded readiness")
+	}
+	if current, err := observeGeneration(st); err != nil || current != g {
+		t.Fatalf("the losing launcher changed the active generation: %v", err)
+	}
+	if raw, err := wslOut(labDistro, "", old, "running-identity"); err != nil || strings.TrimSpace(raw) != expected {
+		t.Fatal("the old supervisor was displaced")
+	}
+	url, err := wslOut(labDistro, "", old, "url")
+	if err != nil {
+		t.Fatal("the old supervisor lost its control endpoint")
+	}
+	if err := quitPackagedWSL(strings.TrimSpace(url), false); err != nil {
+		t.Fatalf("could not close the old supervisor through its UI: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the old supervisor did not exit after Quit")
+	}
+	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "checkpoint"); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Flat conversion retained exact legacy inodes. Pre-Part-B manifest %s won the launch window without being displaced.", identity.ManifestDigest)
+}
+
 func interruptActivation(t *testing.T, st *state, phase string) {
 	t.Helper()
 	original := activationScript
@@ -393,6 +523,13 @@ def rename(source, target, *args):
     if _cut == "generation-rename" and source.name.startswith(".staging-") and target.parent == GENERATIONS:
         stop()
 os.rename = rename
+
+_link = os.link
+def link(source, target, *args, **kwargs):
+    _link(source, target, *args, **kwargs)
+    if _cut == "legacy-backup":
+        stop()
+os.link = link
 
 _select = select_generation
 def select_generation(record):
@@ -676,6 +813,7 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string) {
 		body, _ := os.ReadFile(filepath.Join(appDir, launcherLogName))
 		t.Fatalf("packaged Windows launcher did not reach the exact authenticated control endpoint:\n%s", tailDiagnostic(body))
 	}
+	closeBrowserTab(t, strings.TrimSpace(bootstrap))
 	second := command()
 	if err := second.Run(); err != nil {
 		t.Fatalf("the second packaged launch did not complete through the launcher mutex: %v", err)

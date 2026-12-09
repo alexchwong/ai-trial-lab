@@ -6,6 +6,8 @@
 - Failed first installs have separate keep-data and discard reviews.
 - Failed updates block the previous runtime when a candidate may have written shared data.
 - The header offers Stop all, and Settings supports cache review, engine reconnect and whole-lab removal.
+- Windows stages and verifies complete WSL packages before activation and keeps the previous verified generation.
+- Windows retries the same failed activation and preserves damaged generation evidence.
 - Ordinary schema-3 migration remains gated. See the [acceptance evidence](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
 
 ## 0.1.0

@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import runpy
+import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -31,6 +33,102 @@ docker = native["installed"].docker
 def cache_images():
     rows = docker(os.environ, "image", "ls", "--format", "{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}", "atl/helper")
     return {line.split()[0]: line for line in rows.splitlines()}
+
+
+def check_session_recovery():
+    installed = native["installed"]
+    env = os.environ
+    app = "wsl-session-display"
+    network = "atl_app_" + app
+    image, _ = native["helper_ref"](manifest)
+    status = "{{.Id}}|{{.State.Status}}|{{.State.StartedAt}}"
+    legacy = json.loads(receipt.read_text())
+    stopped = docker(env, "inspect", "--format", status, legacy["writer"])
+    assert "|exited|" in stopped
+    docker(env, "network", "create", "--internal", "--label", "atl.app=" + app, network)
+    writer = docker(env, "run", "-d", "--pull=never", "--init", "--read-only", "--cap-drop=ALL",
+                    "--security-opt", "no-new-privileges:true", "--network", network, "--network-alias", app + "-web",
+                    "--label", "atl.managed=true", "--label", "atl.role=app", "--label", "atl.app=" + app,
+                    "--name", "atl_" + app + "_web", image, "fake-app")
+    runtime = {
+        "service_id": "web", "container_id": writer, "container_name": "atl_" + app + "_web",
+        "image_ref": image, "image_id": docker(env, "image", "inspect", "--format", "{{.Id}}", image),
+        "network": network, "ports": [{"name": "http", "container_port": 8080}], "private": True,
+    }
+    recorded_manifest = {
+        "schema_version": "atl.manifest/1", "app_id": app, "name": "Disposable display fixture",
+        "revision": 1, "management_kind": "managed", "interface_kind": "web", "operation_id": None,
+        "observed_version": None, "provider_route": {"observed": "none", "route_id": None},
+        "runtime_ids": [writer], "resources": [], "persistent_data": [], "health_checks": [],
+        "lifecycle_actions": [], "launch": {"kind": "service", "service_id": "web", "port_name": "http",
+                                             "target": "/", "argv": None},
+    }
+    ordinary = docker(env, "run", "-d", "--pull=never", "--init", "--read-only", "--cap-drop=ALL",
+                      "--security-opt", "no-new-privileges:true", "--network=none",
+                      "--label", "atl.managed=true", "--label", "atl.role=app", "--label", "atl.app=wsl-ordinary",
+                      "--name", "atl_wsl-ordinary_web", image, "fake-app")
+    ordinary_runtime = dict(runtime, container_id=ordinary, container_name="atl_wsl-ordinary_web",
+                            network="none", ports=[], private=False)
+    with sqlite3.connect(db) as sql:
+        sql.execute("""INSERT INTO app(id,name,target_json,management_kind,interface_kind,state,private,manifest_json,
+                        runtime_json,created_at,updated_at)
+                       VALUES(?,'Disposable display','{}','managed','web','ready',1,?,?,datetime('now'),datetime('now'))""",
+                    (app, json.dumps(recorded_manifest), json.dumps(runtime)))
+        sql.execute("""INSERT INTO app(id,name,target_json,management_kind,interface_kind,state,private,
+                        runtime_json,created_at,updated_at)
+                       VALUES('wsl-ordinary','Ordinary fixture','{}','managed','web','ready',0,?,datetime('now'),datetime('now'))""",
+                    (json.dumps(ordinary_runtime),))
+    preflight(env, "checkpoint")
+    running = docker(env, "inspect", "--format", status, ordinary)
+    assert "|running|" in running
+    starting = docker(env, "inspect", "--format", status, writer)
+    launch = "/api/v1/apps/" + app + "/launch"
+
+    def display(url, headers):
+        code, _, body = installed.request(url, "POST", launch, headers, b"{}", timeout=100)
+        parsed = json.loads(body)
+        assert code == 200 and parsed.get("kind") == "display", (code, parsed.get("code"), parsed.get("reason"))
+        return "/api/v1/display/" + parsed["instance"] + "/ws?ticket=" + parsed["ticket"]
+
+    def refused(url, headers, path):
+        code, _, body = installed.request(url, "GET", path, headers)
+        assert code == 403 and json.loads(body)["code"] == "display_refused", f"display refusal returned {code}"
+
+    def stop(child, signum):
+        child.send_signal(signum)
+        assert child.wait(timeout=60) == 0, "packaged WSL supervisor failed to drain SIGTERM"
+
+    with (root / "session-recovery.log").open("wb") as log:
+        child = subprocess.Popen([program, "supervise"], env=env, stdout=log, stderr=log)
+        try:
+            url = installed.wait_for_supervisor(program, env, child)
+            headers = installed.owner_session(url)
+            installed.approve_packaged_display(url, headers, manifest["source"]["commit"])
+            ticket = display(url, headers)
+            time.sleep(122)  # Production tickets expire after two minutes.
+            refused(url, headers, ticket)
+            fresh = display(url, headers)
+            assert fresh != ticket, "reopen reused the expired private display ticket"
+            stop(child, signal.SIGTERM)
+            assert docker(env, "inspect", "--format", status, ordinary) == running
+            assert docker(env, "inspect", "--format", status, writer) == starting
+            assert docker(env, "inspect", "--format", status, legacy["writer"]) == stopped
+            assert not docker(env, "ps", "-q", "--filter", "name=atl_" + app + "_display"), "display survived SIGTERM"
+            preflight(env, "checkpoint")
+            child = subprocess.Popen([program, "supervise"], env=env, stdout=log, stderr=log)
+            url = installed.wait_for_supervisor(program, env, child)
+            new_headers = installed.owner_session(url)
+            assert headers["Cookie"] != new_headers["Cookie"], "reopen reused owner authentication"
+            refused(url, new_headers, fresh)
+            assert docker(env, "inspect", "--format", status, ordinary) == running
+            assert docker(env, "inspect", "--format", status, writer) == starting
+            assert docker(env, "inspect", "--format", status, legacy["writer"]) == stopped
+            stop(child, signal.SIGTERM)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=15)
+    preflight(env, "checkpoint")
 
 
 if action == "seed":
@@ -142,5 +240,7 @@ elif action == "cycle-cache":
     cache.write_text(json.dumps(saved))
     preflight(os.environ, "checkpoint")
     print(f"PASS A26 WSL cycle {cycle}/10 helper {helper}, cache: {', '.join(sorted(images.values()))}")
+elif action == "session-recovery":
+    check_session_recovery()
 else:
     raise SystemExit("unknown WSL migration fixture action")

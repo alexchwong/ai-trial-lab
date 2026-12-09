@@ -20,6 +20,7 @@ LINK = BASE / "current"
 JOURNAL = STATE / "update.json"
 DIGEST = re.compile(r"[0-9a-f]{64}")
 ID = re.compile(r"[0-9a-f]{32}")
+JOURNAL_LIMIT = 64 * 1024
 
 
 def sync_dir(path):
@@ -60,10 +61,18 @@ def decode(body):
     return json.loads(body, object_pairs_hook=unique_keys)
 
 
+def journal_bytes(state):
+    data = (json.dumps(state, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    if len(data) > JOURNAL_LIMIT:
+        raise ValueError("update_recovery_required: activation journal is full; preserve the recorded recovery sets")
+    return data
+
+
 def persist(state):
+    data = journal_bytes(state)
     tmp = STATE / (".update-" + uuid.uuid4().hex)
     with tmp.open("xb") as file:
-        file.write((json.dumps(state, sort_keys=True) + "\n").encode())
+        file.write(data)
         file.flush()
         os.fsync(file.fileno())
     os.replace(tmp, JOURNAL)
@@ -158,33 +167,84 @@ def select_generation(record):
     sync_dir(BASE)
 
 
-def compatibility_link():
+def legacy_file(path, linked=False):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022 or (
+            info.st_nlink != 1 and not (linked and info.st_nlink == 2)
+        ):
+            raise ValueError(f"update_recovery_required: unverified legacy file {path.name}")
+        return {"identity": [info.st_dev, info.st_ino], "digest": file_digest(file)}
+
+
+def record_legacy(state):
     legacy = BASE / "ailab"
+    if state.get("legacy") or legacy.is_symlink() or not legacy.exists():
+        return
+    manifest = BASE / "MANIFEST.json"
+    with os.fdopen(trusted_file(manifest, os.O_RDONLY), "rb") as file:
+        body = file.read(1048577)
+    prior = decode(body)["files"]
+    files = {"MANIFEST.json": legacy_file(manifest)}
+    if hashlib.sha256(body).hexdigest() != files["MANIFEST.json"]["digest"]:
+        raise ValueError("update_recovery_required: legacy manifest changed")
+    missing = []
+    for name, expected in prior.items():
+        if name != "linux/ailab" and not re.fullmatch(r"linux/ailab-helper-linux-(amd64|arm64)", name):
+            continue
+        flat_name = name.split("/")[-1]
+        try:
+            evidence = legacy_file(BASE / flat_name)
+        except FileNotFoundError:
+            missing.append(flat_name)
+            continue
+        if evidence["digest"] != expected:
+            raise ValueError(f"update_recovery_required: legacy {flat_name} differs from its manifest")
+        files[flat_name] = evidence
+    if "ailab" not in files:
+        raise ValueError("update_recovery_required: legacy executable ownership is uncertain")
+    state["legacy"] = {"files": files, "missing": missing}
+    persist(state)
+
+
+def compatibility_link(state, record):
+    legacy = BASE / "ailab"
+    target = "current/linux/ailab"
     if legacy.is_symlink():
-        if legacy.readlink().as_posix() != "current/linux/ailab":
+        if legacy.readlink().as_posix() != target:
             raise ValueError("update_recovery_required: unexpected compatibility link")
         return
-    if legacy.exists():
-        with os.fdopen(trusted_file(legacy, os.O_RDONLY), "rb") as file:
-            observed = file_digest(file)
-        with os.fdopen(trusted_file(BASE / "MANIFEST.json", os.O_RDONLY), "rb") as f:
-            prior = decode(f.read(1048577))
-        if prior["files"].get("linux/ailab") != observed:
-            raise ValueError("update_recovery_required: legacy executable ownership is uncertain")
-        backup = BASE / ("legacy-ailab-" + observed)
-        if not backup.exists():
-            temp = BASE / (".legacy-copy-" + uuid.uuid4().hex)
-            with legacy.open("rb") as src, temp.open("xb") as output:
-                shutil.copyfileobj(src, output)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temp, backup)
-        with os.fdopen(trusted_file(backup, os.O_RDONLY), "rb") as file:
-            if file_digest(file) != observed:
-                raise ValueError("update_recovery_required: legacy backup differs")
-        sync_dir(BASE)
-    temporary = BASE / (".compatibility-" + uuid.uuid4().hex)
-    temporary.symlink_to("current/linux/ailab")
+    recovery = state.get("legacy")
+    for name, evidence in (recovery or {}).get("files", {}).items():
+        if name == "ailab":
+            continue
+        if name not in {"MANIFEST.json", "ailab-helper-linux-amd64", "ailab-helper-linux-arm64"} or (
+            legacy_file(BASE / name) != evidence
+        ):
+            raise ValueError("update_recovery_required: legacy recovery evidence differs")
+    if recovery:
+        evidence = recovery["files"]["ailab"]
+        if not DIGEST.fullmatch(evidence["digest"]):
+            raise ValueError("update_recovery_required: invalid legacy executable digest")
+        backup = BASE / ("legacy-ailab-" + evidence["digest"])
+        if not backup.exists() and not backup.is_symlink():
+            if legacy_file(legacy) != evidence:
+                raise ValueError("update_recovery_required: legacy executable changed")
+            # Same filesystem. The recorded original inode is retained atomically.
+            os.link(legacy, backup, follow_symlinks=False)
+            sync_dir(BASE)
+        if legacy_file(backup, linked=True) != evidence or (
+            not legacy.is_symlink() and legacy_file(legacy, linked=True) != evidence
+        ):
+            raise ValueError("update_recovery_required: legacy executable recovery evidence differs")
+    if not recovery and legacy.exists():
+        raise ValueError("update_recovery_required: legacy executable was not recorded")
+    temporary = BASE / (".compatibility-" + record["attempt"])
+    if not temporary.is_symlink():
+        temporary.symlink_to(target)
+    if temporary.readlink().as_posix() != target:
+        raise ValueError("update_recovery_required: unexpected compatibility temporary")
     os.replace(temporary, legacy)
     sync_dir(BASE)
 
@@ -206,7 +266,17 @@ def repair_generation(state, pending):
     stage = BASE / (".staging-" + pending["attempt"])
     damaged = BASE / (".damaged-" + pending["attempt"])
     dest = GENERATIONS / active["digest"]
-    if stage.exists():
+    retained = {
+        "digest": pending["digest"], "attempt": pending["attempt"],
+        "identity": pending["repair_identity"],
+    }
+    # Check capacity before moving either directory, including on recovery.
+    repaired = dict(active, identity=pending["stage_identity"])
+    next_state = dict(state, active=repaired, pending=None, damaged=[*state.get("damaged", []), retained])
+    journal_bytes(next_state)
+    if stage.exists() or stage.is_symlink():
+        if directory_id(stage) != repaired["identity"]:
+            raise ValueError("update_recovery_required: repair stage identity differs")
         verify_tree(stage, active["digest"])
         if not damaged.exists():
             if directory_id(dest) != pending["repair_identity"]:
@@ -221,14 +291,11 @@ def repair_generation(state, pending):
         sync_dir(BASE)
     if directory_id(damaged) != pending["repair_identity"]:
         raise ValueError("update_recovery_required: damaged package copy is missing")
+    if directory_id(dest) != repaired["identity"]:
+        raise ValueError("update_recovery_required: repaired generation identity differs")
     verify_tree(dest, active["digest"])
-    state.setdefault("damaged", []).append({
-        "digest": pending["digest"], "attempt": pending["attempt"],
-        "identity": pending["repair_identity"],
-    })
-    state["pending"] = None
-    persist(state)
-    return active
+    persist(next_state)
+    return repaired
 
 
 def finish_prune(journal):
@@ -245,7 +312,7 @@ def finish_prune(journal):
     if src.exists() or src.is_symlink():
         if target.exists() or target.is_symlink() or directory_id(src) != prune["identity"]:
             raise ValueError("update_recovery_required: prune source evidence differs")
-        verify_tree(src, record["digest"])
+        verify_published(src, record)
         os.rename(src, target)
         sync_dir(BASE)
         sync_dir(GENERATIONS)
@@ -259,6 +326,14 @@ def finish_prune(journal):
     persist(journal)
 
 
+def verify_published(path, record, stage_identity=None):
+    verify_tree(path, record["digest"])
+    identity = directory_id(path)
+    if record.get("identity", stage_identity or identity) != identity:
+        raise ValueError("update_recovery_required: published directory identity differs")
+    return identity
+
+
 def prune_retired(journal, retain):
     finish_prune(journal)
     preserved = {r["digest"] for r in (journal["active"], journal["previous"]) if r}
@@ -267,13 +342,21 @@ def prune_retired(journal, retain):
             continue
         path = GENERATIONS / retired["digest"]
         if path.exists() or path.is_symlink():
-            verify_tree(path, retired["digest"])
-            journal["pruning"] = {"record": retired, "identity": directory_id(path)}
+            identity = verify_published(path, retired)
+            journal["pruning"] = {"record": retired, "identity": identity}
             persist(journal)
             finish_prune(journal)
         else:
             journal["retired"].remove(retired)
             persist(journal)
+
+
+def launch_state(journal, candidate):
+    active = dict(candidate, phase="launch_attempted")
+    active.pop("stage_identity", None)
+    retired = [*journal["retired"], journal["previous"]]
+    return dict(journal, active=active, pending=None, previous=journal["active"],
+                retired=[record for record in retired if record and record["digest"] != candidate["digest"]])
 
 
 def activate(source, digest, installation, uid, paths, receipt):
@@ -297,7 +380,10 @@ def activate(source, digest, installation, uid, paths, receipt):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             with os.fdopen(trusted_file(JOURNAL, os.O_RDONLY), "rb") as f:
-                journal = decode(f.read(65537))
+                data = f.read(JOURNAL_LIMIT + 1)
+                if len(data) > JOURNAL_LIMIT:
+                    raise ValueError("update_recovery_required: oversized activation journal")
+                journal = decode(data)
         except FileNotFoundError:
             journal = dict(schema=1, installation=installation, active=None, pending=None, previous=None, retired=[])
         if journal["schema"] != 1 or journal["installation"] != installation:
@@ -327,26 +413,28 @@ def activate(source, digest, installation, uid, paths, receipt):
             stage = BASE / (".staging-" + pending["attempt"])
             dest = GENERATIONS / pending["digest"]
             if on_disk == (active and active["digest"]) and pending["phase"] == "verified" and dest.exists():
-                verify_tree(dest, pending["digest"])
+                existing = next((r for r in [journal["previous"], *journal["retired"]]
+                                 if r and r["digest"] == pending["digest"]), None)
+                pending["identity"] = verify_published(dest, existing or pending,
+                                                       None if existing else pending.get("stage_identity"))
                 if stage.exists():
                     if directory_id(stage) != pending.get("stage_identity"):
                         raise ValueError("update_recovery_required: staging identity differs")
                     shutil.rmtree(stage)
                     sync_dir(BASE)
+                record_legacy(journal)
+                journal_bytes(launch_state(journal, pending))
                 select_generation(pending)
                 on_disk = pending["digest"]
             if on_disk == pending["digest"] and not pending.get("repair_identity"):
-                verify_tree(dest, pending["digest"])
-                compatibility_link()
-                if journal["previous"]:
-                    journal["retired"].append(journal["previous"])
-                journal["previous"] = active
-                pending.pop("stage_identity", None)
-                pending["phase"] = "launch_attempted"
-                journal["retired"] = [r for r in journal["retired"] if r["digest"] != pending["digest"]]
-                journal.update(active=pending, pending=None)
-                persist(journal)
-                active = pending
+                pending["identity"] = verify_published(dest, pending, pending.get("stage_identity"))
+                record_legacy(journal)
+                next_state = launch_state(journal, pending)
+                journal_bytes(next_state)
+                compatibility_link(journal, pending)
+                persist(next_state)
+                journal = next_state
+                active = journal["active"]
             elif on_disk == (active and active["digest"]):
                 if stage.exists():
                     info = stage.lstat()
@@ -364,12 +452,17 @@ def activate(source, digest, installation, uid, paths, receipt):
         if active:
             current_dir = GENERATIONS / active["digest"]
             try:
-                verify_tree(current_dir, active["digest"])
+                identity = verify_published(current_dir, active)
             except (ValueError, OSError):
                 if digest != active["digest"]:
                     raise ValueError("update_recovery_required: repair the current manifest before switching")
                 repair_identity = directory_id(current_dir)
+                if active.get("identity") != repair_identity:
+                    raise ValueError("update_recovery_required: damaged directory has no matching publication identity")
             if repair_identity is None:
+                if "identity" not in active:
+                    active["identity"] = identity
+                    persist(journal)
                 if active["phase"] == "launch_attempted" and receipt and receipt.get("observed") and (
                     receipt.get("identity", "").endswith(" " + active["digest"])
                 ) and all(
@@ -383,17 +476,22 @@ def activate(source, digest, installation, uid, paths, receipt):
                     return active
                 if active["phase"] != "ready":
                     raise ValueError("update_recovery_required: reopen the current verified package before switching")
-        prune_retired(journal, digest)
+        if repair_identity is None:
+            prune_retired(journal, digest)
         dest = GENERATIONS / digest
-        reusable = any(r and r["digest"] == digest for r in [journal["previous"], *journal["retired"]])
+        reusable = next((r for r in [journal["previous"], *journal["retired"]] if r and r["digest"] == digest), None)
         if repair_identity is None and (dest.exists() or dest.is_symlink()):
             if not reusable:
                 raise ValueError("update_recovery_required: target generation already exists")
-            verify_tree(dest, digest)
+            verify_published(dest, reusable)
         candidate = dict(digest=digest, attempt=uuid.uuid4().hex, phase="staging", uid=uid, **binding)
         if repair_identity is not None:
             candidate["repair_identity"] = repair_identity
         journal["pending"] = candidate
+        # Reserve space for the staging inode and the final record before copying.
+        largest_inode = [2**64 - 1, 2**64 - 1]
+        journal_bytes(dict(journal, pending=dict(candidate, stage_identity=largest_inode, identity=largest_inode,
+                                                 phase="launch_attempted")))
         persist(journal)
         stage = BASE / (".staging-" + candidate["attempt"])
         stage.mkdir(mode=0o755)
@@ -418,26 +516,26 @@ def activate(source, digest, installation, uid, paths, receipt):
         persist(journal)
         if repair_identity is not None:
             return repair_generation(journal, candidate)
+        record_legacy(journal)
         if reusable and dest.exists():
-            verify_tree(dest, digest)
+            candidate["identity"] = verify_published(dest, reusable)
+            persist(journal)
             shutil.rmtree(stage)
         else:
+            candidate["identity"] = candidate["stage_identity"]
+            persist(journal)
             os.rename(stage, dest)
             sync_dir(GENERATIONS)
         sync_dir(BASE)
+        next_state = launch_state(journal, candidate)
+        journal_bytes(next_state)
         select_generation(candidate)
-        compatibility_link()
+        compatibility_link(journal, candidate)
         candidate.pop("stage_identity")
         candidate["phase"] = "activated"
         persist(journal)
-        if journal["previous"]:
-            journal["retired"].append(journal["previous"])
-        journal["previous"] = active
-        candidate["phase"] = "launch_attempted"
-        journal["retired"] = [r for r in journal["retired"] if r["digest"] != candidate["digest"]]
-        journal.update(active=candidate, pending=None)
-        persist(journal)
-        return candidate
+        persist(next_state)
+        return next_state["active"]
 
 
 def main():

@@ -41,10 +41,12 @@ if [[ ! "$run" =~ ^[0-9]+$ ]]; then
   echo 'The checkout has no pushed Windows package-build run.' | tee "$staging/evidence/host-error.txt" >&2
   exit 1
 fi
-mkdir -p "$staging/artifacts/candidate" "$staging/artifacts/cache"
+mkdir -p "$staging/artifacts/candidate" "$staging/artifacts/cache" "$staging/artifacts/legacy"
 gh run download "$run" --repo alexchwong/ai-trial-lab --name windows-activation-package --dir "$staging/artifacts"
 gh run download "$run" --repo alexchwong/ai-trial-lab --name windows-migration-candidate --dir "$staging/artifacts/candidate"
 gh run download "$run" --repo alexchwong/ai-trial-lab --name windows-cache-qualification-packages --dir "$staging/artifacts/cache"
+gh run download "$run" --repo alexchwong/ai-trial-lab --name windows-pre-part-b-fixture --dir "$staging/artifacts/legacy"
+python3 scripts/check_artifact.py --expect-commit ec03c4062ce30251dc34afd93704233dc5fcd102 "$staging"/artifacts/legacy/*.zip
 python3 scripts/check_artifact.py --expect-commit "$commit" "$staging"/artifacts/wsl-activation-variant-*/*.zip
 python3 scripts/check_artifact.py --expect-commit "$commit" --lifecycle-rollout-candidate "$staging"/artifacts/candidate/*.zip
 python3 scripts/check_artifact.py --expect-commit "$commit" --lifecycle-candidate-test "$staging"/artifacts/cache/variant-*/*.zip
