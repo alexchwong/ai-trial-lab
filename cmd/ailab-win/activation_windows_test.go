@@ -539,7 +539,11 @@ func qualifyWindowsMigration(t *testing.T, st *state, fixture string) {
 	if current, err := activateGeneration(st); err != nil || current != g {
 		t.Fatalf("same-manifest recovery lost the original launch attempt: %+v %v", current, err)
 	}
-	runWSLCycle(t, st, 11, nil)
+	checkPackagedWindowsLauncher(t, exe)
+	*st, err = loadState()
+	if err != nil {
+		t.Fatalf("could not reload the packaged launcher's readiness checkpoint: %v", err)
+	}
 	schema, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", "-c",
 		"import sqlite3,sys; print(sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True).execute('PRAGMA user_version').fetchone()[0])",
 		g.MetadataRoot+"/atl.db")
@@ -559,7 +563,6 @@ print(hashlib.sha256(snapshot.read_bytes()).hexdigest())
 		t.Fatalf("migration changed the exact v2 snapshot or lost its private identity sidecar: %v", err)
 	}
 	t.Logf("Retained v2 snapshot SHA-256 %s with its private identity sidecar.", preview.Snapshot.Digest)
-	checkPackagedWindowsLauncher(t, exe)
 	t.Logf("Migrated schema 2 to 3 after exact disposable approval of manifest %s.", candidate.ManifestDigest)
 }
 
@@ -647,7 +650,8 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string) {
 		time.Sleep(time.Second)
 	}
 	if bootstrap == "" {
-		t.Fatal("packaged Windows launcher did not reach the exact authenticated control endpoint")
+		body, _ := os.ReadFile(filepath.Join(appDir, launcherLogName))
+		t.Fatalf("packaged Windows launcher did not reach the exact authenticated control endpoint:\n%s", tailDiagnostic(body))
 	}
 	second := command()
 	if err := second.Run(); err != nil {
