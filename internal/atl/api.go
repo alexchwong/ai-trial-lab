@@ -458,11 +458,18 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		if err != nil {
 			return nil, err
 		}
+		result := map[string]any{"revoked": g.ID}
 		// Policy change: stop affected workloads and reconcile actual access.
 		if g.State == "committed" {
-			_, _ = l.Ops.Lifecycle(g.Subject, "stop", "grant-revoke-"+g.ID+"-"+fmt.Sprint(time.Now().UnixNano()))
+			stopping, err := l.Ops.Lifecycle(g.Subject, "stop", "grant-revoke-"+g.ID+"-"+fmt.Sprint(time.Now().UnixNano()))
+			if err != nil {
+				l.S.Audit("supervisor", "grant.stop_admission_unverified", g.ID, map[string]string{"app": g.Subject})
+				result["stop_state"] = "unverified"
+			} else {
+				result["stop_operation_id"], result["stop_state"] = stopping.ID, stopping.State
+			}
 		}
-		return map[string]any{"revoked": g.ID, "stopped_app": g.Subject}, nil
+		return result, nil
 	})
 	h("GET "+p+"/workspace", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.workspace(r.Context()) })
 	h("POST "+p+"/models/import-preview", func(w http.ResponseWriter, r *http.Request) (any, error) {

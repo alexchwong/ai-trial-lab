@@ -27,6 +27,30 @@ type client struct {
 	csrf   string
 }
 
+func TestGrantRevocationReportsUnverifiedStopAdmission(t *testing.T) {
+	t.Setenv("AILAB_HOME", t.TempDir())
+	lab, err := New(Options{Engine: testutil.NewFakeEngine(), NoHelperImage: true, Port: 4321})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lab.Close()
+	now := store.Now()
+	if _, _, err := lab.S.DB.Exec(`INSERT INTO grant_(id,resource_id,subject,mode,scope,state,created_at,updated_at)
+VALUES('revoke-fixture','res_loopback','missing-runtime','publish','runtime','committed',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	owner := signInTestOwner(t, lab)
+	var response map[string]any
+	if code := owner.do("POST", "/api/v1/grants/revoke-fixture/revoke", struct{}{}, nil, &response); code != 200 ||
+		response["revoked"] != "revoke-fixture" || response["stop_state"] != "unverified" || response["stopped_app"] != nil {
+		t.Fatalf("revocation misreported the stop outcome: %d %+v", code, response)
+	}
+	row, err := lab.S.DB.QueryRow("SELECT state FROM grant_ WHERE id='revoke-fixture'")
+	if err != nil || row.Str("state") != "revoked" {
+		t.Fatalf("stop admission failure changed the grant revocation: %+v %v", row, err)
+	}
+}
+
 func newClient(t *testing.T) *client {
 	t.Helper()
 	return newClientWith(t, Options{Engine: testutil.NewFakeEngine()})

@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -286,19 +287,26 @@ def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity, fo
     for subject, role in roles:
         token = f"qualification-{subject}-{role}-{suffix}"
         service_name = f"atl_qualification_{subject}_{role}_{suffix}"
-        cid = installed.docker(env, "run", "--detach", "--pull=never", "--init", "--network=none", "--read-only",
-                               "--name", service_name, "--label", "atl.managed=true", "--label", f"atl.app={subject}",
-                               "--label", f"atl.role={role}", "--label", f"atl.step={token}", image, "fake-app")
-        optional.append((token, service_name, cid, subject))
-    with sqlite3.connect(db) as sql:
-        sql.executemany("""INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,creation_token,observed_identity,
+        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as sql:
+            prior = sql.execute("SELECT observed_identity FROM owned_object WHERE id=? AND lab_id=? AND state='present'",
+                                (token, lab)).fetchone()
+        if prior is None:
+            cid = installed.docker(env, "run", "--detach", "--pull=never", "--init", "--network=none", "--read-only",
+                                   "--name", service_name, "--label", "atl.managed=true", "--label", f"atl.app={subject}",
+                                   "--label", f"atl.role={role}", "--label", f"atl.step={token}", image, "fake-app")
+            with sqlite3.connect(db) as sql:
+                sql.execute("""INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,creation_token,observed_identity,
 provenance,state,owner_scope,owner_id,expected_config_digest,created_at,updated_at)
-VALUES(?,?,?,'container',?,?,?,'created','present','app',?,'qualification-fixture',datetime('now'),datetime('now'))""", [
-            (token, lab, env["ATL_TEST_ENGINE_ID"], service, token, cid, subject) for token, service, cid, subject in optional
-        ])
+VALUES(?,?,?,'container',?,?,?,'created','present','app',?,'qualification-fixture',datetime('now'),datetime('now'))""",
+                            (token, lab, env["ATL_TEST_ENGINE_ID"], service_name, token, cid, subject))
+        else:
+            cid = prior[0]
+            observed = installed.docker(env, "container", "inspect", "--format", '{{.Id}}|{{.Name}}|{{index .Config.Labels "atl.step"}}', cid)
+            assert observed == f"{cid}|/{service_name}|{token}"
+        optional.append(cid)
     alien = installed.docker(env, "run", "--detach", "--pull=never", "--init", "--network=none", "--read-only",
-                             "--name", "qualification-foreign-" + suffix, foreign_image, "fake-app")
-    targets = [writer, *(row[2] for row in optional)]
+                             "--name", "qualification-foreign-" + suffix, "--label", "atl.managed=false", foreign_image, "fake-app")
+    targets = [writer, *optional]
     launch_env, marker = hold_removal(root, env, writer, "container")
     final_env, before_marker = hold_removal(root, env, "atl_lab_owner", "marker")
     preflight(env, "checkpoint")
@@ -307,7 +315,7 @@ VALUES(?,?,?,'container',?,?,?,'created','present','app',?,'qualification-fixtur
         try:
             url = installed.wait_for_supervisor(binary, launch_env, child)
             headers = installed.owner_session(url)
-            check_packaged_stop_all(url, headers, env, targets, alien, "stop-managed-" + suffix)
+            check_packaged_stop_all(url, headers, env, targets, alien, "stop-managed-" + secrets.token_hex(8))
             for target in targets:
                 installed.docker(env, "start", target)
             keep = approval(url, headers, "remove_lab", {}, "keep-lab-data")
