@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Reuse the native populated-v2 acceptance fixture inside disposable WSL."""
+import hashlib
 import json
 import os
 from pathlib import Path
