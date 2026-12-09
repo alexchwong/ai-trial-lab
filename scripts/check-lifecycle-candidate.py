@@ -152,7 +152,7 @@ def verify_cache(url, headers, attempt, interrupted):
     raise RuntimeError("cache cleanup did not finish")
 
 
-def check_legacy_cache(root, env, url, headers, legacy_identity, foreign_alias):
+def check_legacy_cache(root, env, url, headers, legacy_identity, foreign_alias, extra_references=()):
     unique = "atl/helper:unique-qualification"
     installed.docker(env, "image", "tag", LEGACY_ALIAS, foreign_alias)
     marker = root / "legacy-cache-fixture.txt"
@@ -163,7 +163,8 @@ def check_legacy_cache(root, env, url, headers, legacy_identity, foreign_alias):
     installed.docker(env, "import", str(archive), unique)
     stopped = installed.docker(env, "create", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", LEGACY_ALIAS)
     path = MAINTENANCE + "/cleanup_legacy_cache"
-    selection = {"legacy_image_references": [LEGACY_ALIAS, unique]}
+    selection = {"legacy_image_references": [LEGACY_ALIAS, unique, *extra_references]}
+    expected = set(selection["legacy_image_references"])
     try:
         images = owner_request(url, headers, "GET", MAINTENANCE + "/legacy-cache", 200)
         alias, = [image for image in images if image["reference"] == LEGACY_ALIAS]
@@ -173,17 +174,17 @@ def check_legacy_cache(root, env, url, headers, legacy_identity, foreign_alias):
         installed.docker(env, "container", "rm", stopped)
     plan = owner_request(url, headers, "POST", path + "/preview", 200, selection)
     selected = {image["reference"]: image for image in plan["preview"]["Images"]}
-    assert set(selected) == {LEGACY_ALIAS, unique} and selected[unique]["possible_loss"]
+    assert set(selected) == expected and selected[unique]["possible_loss"]
     checked = {"id": plan["id"], "digest": plan["digest"]}
     owner_request(url, headers, "POST", path + "/confirm", 409, checked, "legacy-no-loss-consent")
-    checked["acknowledged_loss"] = [unique]
+    checked["acknowledged_loss"] = sorted(ref for ref, image in selected.items() if image["possible_loss"])
     owner_request(url, headers, "POST", path + "/confirm", 202, checked, "legacy-confirmed")
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         status = owner_request(url, headers, "GET", MAINTENANCE + "/status/" + plan["id"], 200)
         if status["state"] != "running":
             assert status["state"] == "succeeded", status
-            assert {item["Locator"] for item in status["result"] if item["Outcome"] == "absent"} == {LEGACY_ALIAS, unique}
+            assert {item["Locator"] for item in status["result"] if item["Outcome"] == "absent"} == expected
             assert installed.docker(env, "image", "inspect", "--format", "{{.Id}}", foreign_alias) == legacy_identity
             print("PASS A26 opted-in legacy removal preserved the foreign alias and the stopped consumer, and required consent for the unique image", flush=True)
             return

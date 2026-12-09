@@ -25,6 +25,14 @@ db = Path(os.environ["AILAB_HOME"]) / "config" / "atl.db"
 receipt = root / ".wsldata-receipt.json"
 cache = root / ".wsl-cache-receipt.json"
 interrupted = root / ".wsl-cache-interrupted.json"
+docker = native["installed"].docker
+
+
+def cache_images():
+    rows = docker(os.environ, "image", "ls", "--format", "{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}", "atl/helper")
+    return {line.split()[0]: line for line in rows.splitlines()}
+
+
 if action == "seed":
     evidence = native["seed_legacy_app"](root, os.environ, program, manifest, db)
     evidence["content"] = evidence["content"].decode()
@@ -54,9 +62,11 @@ elif action == "interrupt-after-migration":
     preflight(os.environ, "checkpoint")
     print("PASS A20 killed the exact supervisor after schema 3 committed, before a Windows readiness receipt")
 elif action == "init-cache":
-    docker = native["installed"].docker
     previous, _ = native["helper_ref"](manifest)
     legacy_alias = native["LEGACY_ALIAS"]
+    starting_cache = cache_images()
+    assert starting_cache.pop(previous, None), "migrated candidate helper is absent"
+    assert starting_cache, "the schema-2 package changes did not leave a legacy cache inventory"
     docker(os.environ, "image", "tag", previous, legacy_alias)
     sentinel = docker(os.environ, "volume", "create", "qualification-wsl-foreign-sentinel")
     retained = Path(os.environ["AILAB_HOME"]) / "data" / "qualification-retained.txt"
@@ -66,6 +76,7 @@ elif action == "init-cache":
             "previous": previous,
             "claim": native["volume_identity"](os.environ, "atl_lab_owner"),
             "legacy": docker(os.environ, "image", "inspect", "--format", "{{.Id}}", legacy_alias),
+            "starting_cache": starting_cache,
             "sentinel": native["volume_identity"](os.environ, sentinel),
             "file": native["digest_file"](retained),
         }, file)
@@ -99,7 +110,6 @@ elif action == "cycle-cache":
     legacy = json.loads(receipt.read_text())
     legacy["content"] = legacy["content"].encode()
     owner = native["owner_request"]
-    docker = native["installed"].docker
     current, helper = native["helper_ref"](manifest)
     url = subprocess.check_output([program, "url"], text=True, timeout=20).strip()
     headers = native["installed"].owner_session(url)
@@ -113,18 +123,23 @@ elif action == "cycle-cache":
         owner(url, headers, "POST", path + "/confirm", 202, {"id": plan["id"], "digest": plan["digest"]},
               f"wsl-cache-cycle-{cycle}")
         native["verify_cache"](url, headers, plan["id"], False)
-    image_lines = docker(os.environ, "image", "ls", "--format", "{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}", "atl/helper").splitlines()
-    assert {line.split()[0] for line in image_lines} == {current, native["LEGACY_ALIAS"]}, image_lines
+    images = cache_images()
+    starting_cache = saved["starting_cache"]
+    assert set(images) == {current, native["LEGACY_ALIAS"], *starting_cache}, images
+    assert all(images[ref] == before for ref, before in starting_cache.items()), images
     assert native["volume_identity"](os.environ, "qualification-wsl-foreign-sentinel") == saved["sentinel"]
     assert native["volume_identity"](os.environ, "atl_lab_owner") == saved["claim"]
     assert native["digest_file"](Path(os.environ["AILAB_HOME"]) / "data" / "qualification-retained.txt") == saved["file"]
     assert docker(os.environ, "image", "inspect", "--format", "{{.Id}}", native["LEGACY_ALIAS"]) == saved["legacy"]
     native["verify_legacy_app"](os.environ, db, legacy, read_data=True)
     if cycle == 10:
-        native["check_legacy_cache"](root, os.environ, url, headers, saved["legacy"], "qualification/foreign:keep-wsl")
+        native["check_legacy_cache"](root, os.environ, url, headers, saved["legacy"],
+                                     "qualification/foreign:keep-wsl", sorted(starting_cache))
+        images = cache_images()
+        assert set(images) == {current}, images
     saved["previous"] = current
     cache.write_text(json.dumps(saved))
     preflight(os.environ, "checkpoint")
-    print(f"PASS A26 WSL cycle {cycle}/10 helper {helper}, managed cache: {', '.join(sorted(image_lines))}")
+    print(f"PASS A26 WSL cycle {cycle}/10 helper {helper}, cache: {', '.join(sorted(images.values()))}")
 else:
     raise SystemExit("unknown WSL migration fixture action")

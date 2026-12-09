@@ -75,7 +75,16 @@ try {
         & (Join-Path $PSScriptRoot 'check-wsl2-host.ps1') -DistroName $distro
     }
     $stage = 'route-provision'
+    $env:ATL_WINDOWS_TEST_SENTINEL = $distro
     if ($Route -eq 'existing') {
+        if ($GuestId) { $sentinel = "ATL-VM-$GuestId-sentinel" }
+        else { $sentinel = "ATL-CI-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-sentinel" }
+        $sentinelDir = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP $sentinel)).FullName
+        $seed = Join-Path $sentinelDir 'ubuntu.tar'
+        Invoke-Checked wsl.exe @('--export',$distro,$seed)
+        Invoke-Checked wsl.exe @('--import',$sentinel,(Join-Path $sentinelDir 'distro'),$seed,'--version','2')
+        Remove-Item -LiteralPath $seed
+        $env:ATL_WINDOWS_TEST_SENTINEL = $sentinel
         Invoke-Checked wsl.exe @('-d',$distro,'-u','root','--exec','/usr/bin/apt-get','update','-qq')
         Invoke-Checked wsl.exe @('-d',$distro,'-u','root','--exec','/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','install','-y','-qq','docker.io','docker-compose-v2')
         Invoke-Checked wsl.exe @('-d',$distro,'-u','root','--exec','/usr/sbin/useradd','--create-home','--shell','/bin/bash','--groups','docker','atl-ci')

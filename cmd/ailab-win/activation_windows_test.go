@@ -61,6 +61,18 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	if _, err := wslOut(name, "root", "test", "!", "-e", "/opt/ailab"); err != nil {
 		t.Fatal("the disposable WSL environment already contains ATL")
 	}
+	sentinel := os.Getenv("ATL_WINDOWS_TEST_SENTINEL")
+	if !regexp.MustCompile(`^ATL-(CI-[0-9]+-[0-9]+|VM-[0-9a-f]{32})(-sentinel)?$`).MatchString(sentinel) ||
+		(route == "existing" && sentinel == name) {
+		t.Fatal("expected a separate disposable WSL sentinel distro")
+	}
+	sentinelProcess := exec.Command("wsl.exe", "-d", sentinel, "-u", "root", "--exec", "/usr/bin/sleep", "1800")
+	if err := sentinelProcess.Start(); err != nil {
+		t.Fatalf("could not start the unrelated WSL sentinel process: %v", err)
+	}
+	defer sentinelProcess.Process.Kill()
+	sentinelDone := make(chan error, 1)
+	go func() { sentinelDone <- sentinelProcess.Wait() }()
 	executables := filepath.SplitList(raw)
 	if len(executables) != 3 {
 		t.Fatal("the fixture must supply three distinct complete packages")
@@ -204,8 +216,11 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	if err != nil || strings.TrimSpace(engineAfter) != strings.TrimSpace(engineBefore) {
 		t.Fatalf("selected Docker engine changed during the lifecycle test: %v", err)
 	}
-	if _, err := wslOut(name, "root", "uname", "-r"); err != nil {
-		t.Fatalf("host preflight distro is unavailable after lifecycle test: %v", err)
+	select {
+	case err := <-sentinelDone:
+		t.Fatalf("the original unrelated WSL sentinel process stopped during qualification: %v", err)
+	default:
+		t.Log("The unrelated WSL distro session stayed active through ATL Quit and reopen.")
 	}
 }
 
@@ -254,7 +269,9 @@ func checkCorruptWSLBootstrap(t *testing.T, st *state) {
 	if _, err := loadState(); !errors.Is(err, errBootstrapCorrupt) {
 		t.Fatal("launcher did not diagnose a damaged bootstrap state")
 	}
-	if _, err := recoverBootstrapCheckpoint(func(string) bool { return false }); !errors.Is(err, errBootstrapCorrupt) {
+	declined := false
+	if _, err := recoverBootstrapCheckpoint(func(string) bool { declined = true; return false }); err == nil || !declined ||
+		!strings.Contains(err.Error(), "Checkpoint recovery declined") {
 		t.Fatal("launcher did not respect declined checkpoint recovery")
 	}
 	if body, _ := os.ReadFile(path); string(body) != damaged {
