@@ -1,0 +1,40 @@
+name: Windows launcher and WSL2 host checks
+
+on:
+  push:
+    branches: [devel]
+    paths:
+      - '.github/workflows/windows-host.yml'
+      - 'scripts/check-wsl2-host.ps1'
+      - 'cmd/ailab-win/**'
+      - 'internal/release/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - run: go test -count=1 ./cmd/ailab-win ./internal/release -run 'TestBootstrapCheckpoint|TestVerifyWindowsPackage'
+  wsl2-host:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot Ubuntu and verify a WSL2 kernel
+        run: ./scripts/check-wsl2-host.ps1
