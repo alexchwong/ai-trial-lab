@@ -154,6 +154,9 @@ func reopenRunning() {
 
 func run() error {
 	st, err := loadState()
+	if errors.Is(err, errBootstrapCorrupt) {
+		st, err = recoverBootstrap()
+	}
 	if err != nil {
 		return err
 	}
