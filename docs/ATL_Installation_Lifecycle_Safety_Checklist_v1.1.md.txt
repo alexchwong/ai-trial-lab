@@ -334,3 +334,23 @@ Source anchors are from `80cacdb`. The compatibility paths operate under the exi
 | Forced signals | `atl/shutdown_force.go` uses the exact owner-confirmed Force target. `ops/lifecycle.go` and `sandbox/helper_receipt.go` invoke `engine.ContainRuntime` only for existing grant or access enforcement. All three use an explicit `SIGKILL` and observe the selected ID. The unused forced network disconnect path and unused raw bind probe were removed. |
 | Networks, volumes, image references, marker | `sandbox/network_receipt.go`, `ops/removal.go`, `atl/lab_cleanup.go` and `ownership/cache.go` verify their scoped targets. Image commands remove the named reference without force or global prune. `ownership/retirement.go` is the dedicated observed removal path for `atl_lab_owner`. `Engine.RemoveNetwork` by name is used only by test fixtures. |
 | Ephemeral helpers | `sandbox/sandbox.go` probes and `atl/research.go` streams use `Engine.RunOnce` or `RunStream`. The candidate records creates and attached starts. Test-only legacy operation retains daemon auto-removal of the isolated ephemeral helper. The native disposable test setup has its own guarded cleanup calls. |
+
+## Part B Windows package and bootstrap checkpoint
+
+The Part B implementation starts from the independently rechecked Part A commit
+`ec03c4062ce30251dc34afd93704233dc5fcd102`. The Windows launcher now checks
+the extracted package inventory and executable architectures before running
+WSL commands. Its bootstrap checkpoint uses a flushed same-directory replacement.
+Dedicated distro configuration requires matching launcher and root-owned WSL
+installation records. Existing working environments check Docker and Compose as
+their normal user.
+
+The package verifier has portable regressions for exact manifest identity,
+clean and dirty source metadata, the PE machine, case-insensitive inventory
+collisions and missing WSL payloads. Windows artifacts at this checkpoint
+retain `safety_test_only`. A18 still needs native Windows execution. A19–A22
+and the Windows portions of A17, A24 and A26–A31 remain open. Immutable
+activation, shared supervisor admission, interruption recovery, retention,
+bounded launcher logs and Windows rollout approval remain implementation
+work. Native qualification needs an authorised disposable Windows 11 WSL2
+environment for both routes.

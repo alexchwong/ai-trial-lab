@@ -11,18 +11,20 @@ package main
 import (
 	"bytes"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 	"unicode/utf16"
 	"unsafe"
+
+	"github.com/alexchwong/ai-trial-lab/internal/release"
 )
 
 //go:embed bootstrap.sh
@@ -30,8 +32,9 @@ var bootstrapScript []byte
 
 // Version and SourceSHA are set at build time.
 var (
-	Version   = "1.0.0-dev"
-	SourceSHA = "unknown"
+	Version           = "1.0.0-dev"
+	SourceSHA         = "unknown"
+	SafetyDisposition = "safety_test_only"
 )
 
 const distro = "ailab"
@@ -63,22 +66,31 @@ const (
 	createNoWindow = 0x08000000
 )
 
-type state struct {
-	Stage        string    `json:"stage"`
-	Engine       string    `json:"engine"` // dedicated, docker-desktop, existing:<distro>
-	EngineDistro string    `json:"engine_distro"`
-	Updated      time.Time `json:"updated"`
-	Notes        []string  `json:"notes"`
-}
-
 var (
 	appDir  string
 	logFile *os.File
 )
 
 func main() {
-	appDir = filepath.Join(os.Getenv("LOCALAPPDATA"), "AILab")
-	_ = os.MkdirAll(appDir, 0o700)
+	local := os.Getenv("LOCALAPPDATA")
+	if !filepath.IsAbs(local) {
+		msg("AI Trial Lab could not locate the Windows application data directory.", mbIconError)
+		return
+	}
+	appDir = filepath.Join(local, "AILab")
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		msg(err.Error(), mbIconError)
+		return
+	}
+	exe, err := os.Executable()
+	if err == nil {
+		_, err = release.VerifyWindows(exe, release.Identity{Version: Version, Commit: SourceSHA,
+			Target: "windows-" + runtime.GOARCH, Disposition: SafetyDisposition})
+	}
+	if err != nil {
+		msg("package_integrity_failed: "+err.Error()+" Extract the complete ATL package into a new folder.", mbIconError)
+		return
+	}
 	logFile, _ = os.OpenFile(filepath.Join(appDir, "launcher.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	logf("launcher %s starting", Version)
 
@@ -91,7 +103,12 @@ func main() {
 	}
 	defer syscall.CloseHandle(syscall.Handle(h))
 	if errors.Is(err, syscall.ERROR_ALREADY_EXISTS) {
-		if st := loadState(); st.EngineDistro != "" {
+		st, err := loadState()
+		if err != nil {
+			msg(err.Error(), mbIconError)
+			return
+		}
+		if st.EngineDistro != "" {
 			labDistro = st.EngineDistro
 		}
 		reopenRunning()
@@ -129,7 +146,10 @@ func reopenRunning() {
 }
 
 func run() error {
-	st := loadState()
+	st, err := loadState()
+	if err != nil {
+		return err
+	}
 	if err := preflight(&st); err != nil {
 		return err
 	}
@@ -191,11 +211,13 @@ func preflight(st *state) error {
 		if !ask("The lab needs Windows Subsystem for Linux (WSL). Install it now? Windows will ask for administrator permission once, and a restart will be needed.") {
 			return errors.New("setup cancelled: WSL is required")
 		}
+		st.Stage = "wsl_install_requested"
+		if err := saveState(st); err != nil {
+			return err
+		}
 		if err := shellRunAs("wsl.exe", "--install --no-distribution"); err != nil {
 			return fmt.Errorf("WSL could not be installed (%v). If your organisation blocks it, ask IT; the lab will not work around policy", err)
 		}
-		st.Stage = "wsl_install_requested"
-		saveState(st)
 		msg("WSL is being installed. When it finishes, restart Windows and double-click Start AI Lab again.", mbIconInfo)
 		os.Exit(0)
 	}
@@ -204,49 +226,82 @@ func preflight(st *state) error {
 
 // ensureDistro selects an engine without installing a second one.
 func ensureDistro(st *state) error {
-	distros := listDistros()
+	distros, err := listDistros()
+	if err != nil {
+		return err
+	}
 	if st.Engine == "" {
 		st.Engine = chooseEngine(distros)
 		if strings.HasPrefix(st.Engine, "existing:") {
 			st.EngineDistro = strings.TrimPrefix(st.Engine, "existing:")
 		}
-		saveState(st)
+		if err := saveState(st); err != nil {
+			return err
+		}
 	}
 	if st.EngineDistro != "" {
 		// Reusing the user's distro: do not rewrite its configuration or users.
 		if !contains(distros, st.EngineDistro) {
-			return fmt.Errorf("the Linux environment %q chosen earlier no longer exists; delete %s to choose again", st.EngineDistro, filepath.Join(appDir, "bootstrap.json"))
+			return fmt.Errorf("the previously selected Linux environment %q is missing. Restore it or use the lab engine recovery process", st.EngineDistro)
 		}
-		return nil
+		return verifyDockerUser(st.EngineDistro, "")
 	}
 	if !contains(distros, distro) {
+		if st.DistroCreation || len(st.Notes) != 0 || st.Stage == "ready" {
+			return errors.New("distro_ownership_unverified: The recorded WSL environment is missing. Review its installation before retrying.")
+		}
+		st.DistroCreation = true
+		if err := saveState(st); err != nil {
+			return err
+		}
 		logf("creating distro %s (engine choice %s)", distro, st.Engine)
 		if _, err := runOut("wsl.exe", "--install", "Ubuntu-24.04", "--name", distro, "--no-launch"); err != nil {
 			return fmt.Errorf("could not create the lab's Linux environment: %w. WSL 2.4.4 or later is required; run Windows Update", err)
 		}
+		if _, err := wslScript("record-installation", st.InstallationID); err != nil {
+			return fmt.Errorf("distro_ownership_unverified: Could not record the new environment: %w", err)
+		}
+	}
+	if !st.DistroCreation || !validInstallationID(st.InstallationID) {
+		return errors.New("distro_ownership_unverified: Select the distro as an existing working environment before using it.")
+	}
+	if _, err := wslScript("check-installation", st.InstallationID); err != nil {
+		return fmt.Errorf("distro_ownership_unverified: The WSL installation marker could not be verified: %w", err)
 	}
 	steps := []string{"user"}
 	if st.Engine == "dedicated" || st.Engine == "" {
 		steps = append(steps, "engine")
 	}
 	for _, s := range steps {
-		if st.Stage == "done:"+s || hasNote(st, "done:"+s) {
+		if s == "user" && (st.Stage == "done:"+s || hasNote(st, "done:"+s)) {
 			continue
 		}
 		logf("bootstrap stage %s", s)
-		if _, err := wslScript(s, ""); err != nil {
+		if _, err := wslScript(s, st.InstallationID); err != nil {
 			return fmt.Errorf("setup step %q failed: %w", s, err)
 		}
-		st.Notes = append(st.Notes, "done:"+s)
-		saveState(st)
+		if !hasNote(st, "done:"+s) {
+			st.Notes = append(st.Notes, "done:"+s)
+			if err := saveState(st); err != nil {
+				return err
+			}
+		}
 		if s == "user" {
-			_, _ = runOut("wsl.exe", "--terminate", distro) // apply wsl.conf (systemd, default user)
+			if _, err := runOut("wsl.exe", "--terminate", distro); err != nil { // Apply wsl.conf.
+				return err
+			}
 		}
 	}
 	if st.Engine == "docker-desktop" {
-		if _, err := wslOut(distro, "", "docker", "info", "--format", "{{.ServerVersion}}"); err != nil {
+		if err := verifyDockerUser(distro, ""); err != nil {
 			return errors.New("Docker Desktop is selected but is not connected to the lab. In Docker Desktop, open Settings → Resources → WSL integration, turn on \"ailab\", then double-click Start AI Lab again")
 		}
+	}
+	if st.Engine == "dedicated" {
+		if user, err := wslOut(distro, "", "id", "-un"); err != nil || strings.TrimSpace(user) != "ailab" {
+			return errors.New("The dedicated WSL environment did not start as the recorded supervisor user.")
+		}
+		return verifyDockerUser(distro, "")
 	}
 	return nil
 }
@@ -257,10 +312,10 @@ func chooseEngine(distros []string) string {
 		options = append(options, "docker-desktop")
 	}
 	for _, d := range distros {
-		if d == "docker-desktop" || d == "docker-desktop-data" || d == distro {
+		if d == "docker-desktop" || d == "docker-desktop-data" {
 			continue
 		}
-		if out, err := wslOut(d, "", "docker", "info", "--format", "{{.ServerVersion}}"); err == nil && strings.TrimSpace(out) != "" {
+		if verifyDockerUser(d, "") == nil {
 			options = append(options, "existing:"+d)
 		}
 	}
@@ -301,8 +356,7 @@ func ensureSupervisorBinary(st *state) error {
 		}
 	}
 	st.Stage = "ready"
-	saveState(st)
-	return nil
+	return saveState(st)
 }
 
 func loopbackTest(url string) error {
@@ -369,10 +423,19 @@ func wslReady() bool {
 	return err == nil
 }
 
-func listDistros() []string {
+func verifyDockerUser(d, user string) error {
+	for _, args := range [][]string{{"docker", "info", "--format", "{{.ID}}"}, {"docker", "compose", "version", "--short"}} {
+		if out, err := wslOut(d, user, args...); err != nil || strings.TrimSpace(out) == "" {
+			return fmt.Errorf("Docker and Compose must be available to the supervisor user in %q", d)
+		}
+	}
+	return nil
+}
+
+func listDistros() ([]string, error) {
 	out, err := runOut("wsl.exe", "--list", "--quiet")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var ds []string
 	for _, l := range strings.Split(out, "\n") {
@@ -380,7 +443,7 @@ func listDistros() []string {
 			ds = append(ds, l)
 		}
 	}
-	return ds
+	return ds, nil
 }
 
 func dockerDesktopRunning() bool {
@@ -462,21 +525,6 @@ func ask(text string) bool {
 	c, _ := syscall.UTF16PtrFromString("AI Trial Lab")
 	r, _, _ := pMessageBox.Call(0, uintptr(unsafe.Pointer(t)), uintptr(unsafe.Pointer(c)), mbYesNo|mbIconWarn)
 	return r == idYes
-}
-
-func loadState() state {
-	var s state
-	b, err := os.ReadFile(filepath.Join(appDir, "bootstrap.json"))
-	if err == nil {
-		_ = json.Unmarshal(b, &s)
-	}
-	return s
-}
-
-func saveState(s *state) {
-	s.Updated = time.Now()
-	b, _ := json.MarshalIndent(s, "", "  ")
-	_ = os.WriteFile(filepath.Join(appDir, "bootstrap.json"), b, 0o600)
 }
 
 func hasNote(s *state, n string) bool { return contains(s.Notes, n) }

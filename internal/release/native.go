@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"debug/elf"
+	"debug/pe"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -68,7 +69,45 @@ func VerifyNativeLinux(executable string, expected Identity) (Identity, error) {
 	if filepath.Base(real) != "ailab" {
 		return Identity{}, errors.New("package supervisor path must end in ailab")
 	}
-	root, err := os.OpenRoot(filepath.Dir(real))
+	helperMachine, helper, err := linuxTarget(expected.Target)
+	if err != nil {
+		return Identity{}, err
+	}
+	required := []string{"ailab", helper, "Owner_Guide.md.txt", "Start AI Lab.desktop"}
+	if expected.Disposition == "safety_rollout_candidate" {
+		required = append(required, "atl_test_engine.py")
+	}
+	return verifyPackage(filepath.Dir(real), expected, required, map[string]elf.Machine{"ailab": helperMachine, helper: helperMachine}, 0)
+}
+
+// VerifyWindows checks the complete extracted package, including the WSL payload.
+func VerifyWindows(executable string, expected Identity) (Identity, error) {
+	if !strings.EqualFold(filepath.Base(executable), "Start AI Lab.exe") {
+		return Identity{}, errors.New("unexpected Windows package launcher name")
+	}
+	var launcherMachine uint16
+	switch expected.Target {
+	case "windows-amd64":
+		launcherMachine = pe.IMAGE_FILE_MACHINE_AMD64
+	case "windows-arm64":
+		launcherMachine = pe.IMAGE_FILE_MACHINE_ARM64
+	default:
+		return Identity{}, errors.New("unsupported Windows package target")
+	}
+	machine, helper, err := linuxTarget("linux-" + strings.TrimPrefix(expected.Target, "windows-"))
+	if err != nil {
+		return Identity{}, err
+	}
+	helper = "linux/" + helper
+	required := []string{"Start AI Lab.exe", "linux/ailab", helper, "Owner_Guide.md.txt"}
+	if expected.Disposition == "safety_rollout_candidate" {
+		required = append(required, "atl_test_engine.py")
+	}
+	return verifyPackage(filepath.Dir(executable), expected, required, map[string]elf.Machine{"linux/ailab": machine, helper: machine}, launcherMachine)
+}
+
+func verifyPackage(dir string, expected Identity, required []string, elfFiles map[string]elf.Machine, launcherMachine uint16) (Identity, error) {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -87,25 +126,25 @@ func VerifyNativeLinux(executable string, expected Identity) (Identity, error) {
 		m.Source.Dirty == nil || (m.Kind != "dev" && m.Kind != "candidate" && m.Kind != "final") {
 		return Identity{}, errors.New("package metadata does not match this supervisor build")
 	}
-	machine, helper, err := linuxTarget(expected.Target)
-	if err != nil {
-		return Identity{}, err
-	}
-	required := []string{"ailab", helper, "Owner_Guide.md.txt", "Start AI Lab.desktop"}
-	if expected.Disposition == "safety_rollout_candidate" {
-		if m.Kind != expected.Kind || (m.Kind != "dev" && m.Kind != "candidate") {
-			return Identity{}, errors.New("native lifecycle candidate kind does not match the executable")
-		}
-		required = append(required, "atl_test_engine.py")
+	if expected.Disposition == "safety_rollout_candidate" && (m.Kind != expected.Kind || (m.Kind != "dev" && m.Kind != "candidate")) {
+		return Identity{}, errors.New("lifecycle candidate kind does not match the executable")
 	}
 	for _, name := range required {
 		if _, ok := m.Files[name]; !ok {
 			return Identity{}, fmt.Errorf("required package file %q is missing", name)
 		}
 	}
+	seenWindows := map[string]bool{"manifest.json": true, "sha256sums": true}
 	for name, digest := range m.Files {
 		if !validPath(name) || name == manifestName || name == checksumName || !hash.MatchString(digest) {
 			return Identity{}, fmt.Errorf("invalid manifest file entry %q", name)
+		}
+		if launcherMachine != 0 {
+			normalized := strings.ToLower(name)
+			if !validWindowsPath(name) || seenWindows[normalized] {
+				return Identity{}, fmt.Errorf("ambiguous Windows package entry %q", name)
+			}
+			seenWindows[normalized] = true
 		}
 	}
 	manifestSum := sha256.Sum256(body)
@@ -114,7 +153,7 @@ func VerifyNativeLinux(executable string, expected Identity) (Identity, error) {
 	if err := verifyChecksums(root, m.Files, expected.ManifestDigest); err != nil {
 		return Identity{}, err
 	}
-	if err := verifyFiles(root, m.Files, helper, machine); err != nil {
+	if err := verifyFiles(root, m.Files, elfFiles, launcherMachine); err != nil {
 		return Identity{}, err
 	}
 	return expected, nil
@@ -134,6 +173,23 @@ func linuxTarget(target string) (elf.Machine, string, error) {
 func validPath(name string) bool {
 	return name != "." && fs.ValidPath(name) && !strings.ContainsAny(name, "\\\r\n\x00")
 }
+
+func validWindowsPath(name string) bool {
+	for _, component := range strings.Split(name, "/") {
+		if strings.ContainsAny(component, `:<>"|?*`) || strings.TrimRight(component, " .") != component ||
+			!filepath.IsLocal(component) || windowsDevice.MatchString(component) {
+			return false
+		}
+		for _, r := range component {
+			if r < 32 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+var windowsDevice = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]) *(\.|$)`)
 
 func readMetadata(root *os.Root, path string) ([]byte, error) {
 	f, err := openRegular(root, path)
@@ -156,7 +212,7 @@ func openRegular(root *os.Root, name string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || isReparsePoint(info) {
 		return nil, fmt.Errorf("package file %q is not a regular file", name)
 	}
 	f, err := root.Open(name)
@@ -201,11 +257,20 @@ func verifyChecksums(root *os.Root, files map[string]string, manifestDigest stri
 	return nil
 }
 
-func verifyFiles(root *os.Root, files map[string]string, helper string, machine elf.Machine) error {
+func verifyFiles(root *os.Root, files map[string]string, elfFiles map[string]elf.Machine, launcherMachine uint16) error {
 	count := 0
 	err := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if launcherMachine != 0 {
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode()&fs.ModeSymlink != 0 || isReparsePoint(info) {
+				return fmt.Errorf("linked Windows package entry %q", name)
+			}
 		}
 		if name == manifestName || name == checksumName || entry.IsDir() {
 			return nil
@@ -214,7 +279,7 @@ func verifyFiles(root *os.Root, files map[string]string, helper string, machine 
 		if !listed {
 			return fmt.Errorf("unexpected package entry %q", name)
 		}
-		if err := verifyPayload(root, name, want, helper, machine); err != nil {
+		if err := verifyPayload(root, name, want, elfFiles[name], launcherMachine); err != nil {
 			return err
 		}
 		count++
@@ -229,7 +294,7 @@ func verifyFiles(root *os.Root, files map[string]string, helper string, machine 
 	return nil
 }
 
-func verifyPayload(root *os.Root, name, want, helper string, machine elf.Machine) error {
+func verifyPayload(root *os.Root, name, want string, machine elf.Machine, launcherMachine uint16) error {
 	f, err := openRegular(root, name)
 	if err != nil {
 		return err
@@ -242,11 +307,21 @@ func verifyPayload(root *os.Root, name, want, helper string, machine elf.Machine
 	if hex.EncodeToString(h.Sum(nil)) != want {
 		return fmt.Errorf("package file %q has a wrong digest", name)
 	}
-	if name == "ailab" || name == helper {
+	if machine != 0 {
 		binary, err := elf.NewFile(f)
 		if err != nil || binary.Class != elf.ELFCLASS64 || binary.Data != elf.ELFDATA2LSB || binary.Machine != machine ||
 			(binary.Type != elf.ET_EXEC && binary.Type != elf.ET_DYN) {
 			return fmt.Errorf("package executable %q has a wrong architecture or format", name)
+		}
+	}
+	if name == "Start AI Lab.exe" && launcherMachine != 0 {
+		binary, err := pe.NewFile(f)
+		if err != nil || binary.Machine != launcherMachine || binary.Characteristics&pe.IMAGE_FILE_EXECUTABLE_IMAGE == 0 ||
+			binary.Characteristics&pe.IMAGE_FILE_DLL != 0 {
+			return fmt.Errorf("package executable %q has a wrong architecture or format", name)
+		}
+		if _, ok := binary.OptionalHeader.(*pe.OptionalHeader64); !ok {
+			return fmt.Errorf("package executable %q is not PE32+", name)
 		}
 	}
 	return nil
