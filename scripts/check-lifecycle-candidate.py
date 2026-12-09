@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise an exact native Linux lifecycle candidate with isolated v2 metadata."""
 import argparse
+from contextlib import closing
 import hashlib
 import importlib.util
 import io
@@ -67,7 +68,7 @@ def verify_supervisor(binary, env, ready):
 
 
 def schema(db):
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
         return connection.execute("PRAGMA user_version").fetchone()[0]
 
 
@@ -252,7 +253,7 @@ def seed_legacy_app(root, env, binary, manifest, db):
                 "image_ref": image, "image_id": installed.docker(env, "image", "inspect", "--format", "{{.Id}}", image),
                 "network": "none", "volumes": [{"name": volume, "target": "/data", "identity":
                     installed.docker(env, "volume", "inspect", "--format", "{{.CreatedAt}}", volume) + "|" + operation}]}
-    with sqlite3.connect(db) as sql:
+    with closing(sqlite3.connect(db)) as sql, sql:
         sql.execute("""INSERT INTO app(id,name,target_json,management_kind,state,runtime_json,created_at,updated_at)
 VALUES(?,'Native legacy fixture','{}','managed','stopped',?,datetime('now'),datetime('now'))""", (app, json.dumps(recorded)))
         sql.execute("""INSERT INTO operation(id,app_id,action,state,request_sha256,request_json,created_at,updated_at)
@@ -266,7 +267,7 @@ def verify_legacy_app(env, db, legacy, read_data=False):
     status = installed.docker(env, "container", "inspect", "--format", "{{.State.Status}}|{{.State.StartedAt}}", legacy["writer"])
     assert status == "exited|" + legacy["last_start"], status
     assert volume_identity(env, legacy["volume"]) == legacy["identity"]
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as sql:
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as sql:
         found = sql.execute("""SELECT kind,provenance,observed_identity FROM owned_object
 WHERE locator IN (?,?,?) AND state='present' ORDER BY kind""", (legacy["name"], legacy["volume"], legacy["image"])).fetchall()
         assert [(kind, provenance) for kind, provenance, _ in found] == [
@@ -295,6 +296,33 @@ def check_packaged_stop_all(url, headers, env, owned, foreign, key):
     raise RuntimeError("Stop all did not settle on the disposable engine")
 
 
+def check_packaged_leave_running(root, env, binary, db, writer, foreign):
+    verify_supervisor(binary, env, lambda: installed.docker(env, "container", "inspect", "--format",
+                                                            "{{.State.Running}}", writer) == "true")
+    assert installed.docker(env, "container", "inspect", "--format", "{{.State.Running}}", writer) == "true"
+    preflight(env, "resume")
+    with (root / "leave-running.log").open("w") as log:
+        child = subprocess.Popen([binary, "supervise"], env=env, stdout=log, stderr=log)
+        try:
+            url = installed.wait_for_supervisor(binary, env, child)
+            owner_request(url, installed.owner_session(url), "POST", "/api/v1/quit", 202, {"mode": "leave_running"})
+            assert child.wait(timeout=50) == 0
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=65)
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as sql:
+        receipt, = sql.execute("SELECT value FROM settings WHERE key='shutdown.receipt'").fetchone()
+    saved = json.loads(receipt)
+    survivors = {item["identity"] for item in saved["survivors"]}
+    assert saved["engine_observation"] == "observed" and saved["state"] == "closed" and not saved["stopped_all"]
+    assert writer in survivors and foreign not in survivors
+    for cid in (writer, foreign):
+        assert installed.docker(env, "container", "inspect", "--format", "{{.State.Running}}", cid) == "true"
+    preflight(env, "resume")
+    print("PASS A17 packaged SIGTERM and explicit leave-running preserved the ordinary writer with an observed survivor receipt", flush=True)
+
+
 def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity, foreign_image, legacy=None):
     # Seed one already-recorded application boundary while the supervisor is closed.
     image, _ = helper_ref(manifest)
@@ -305,7 +333,7 @@ def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity, fo
     name, volume = "atl_qualification_writer_" + suffix, "atl_qualification_data_" + suffix
     app, volume_object = "qualification-writer-" + suffix, "qualification-volume-" + suffix
     content = b"Verified retained data from a real Docker volume.\n"
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as sql:
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as sql:
         recorded = sql.execute("SELECT observed_identity FROM owned_object WHERE id=? AND lab_id=? AND state='present'",
                                (app, lab)).fetchone()
     if recorded is not None:
@@ -324,7 +352,7 @@ def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity, fo
                                   "--name", name, "--label", "atl.managed=true", "--label", f"atl.app={app}",
                                   "--label", "atl.role=app", "--label", "atl.step=" + app,
                                   "--mount", f"type=volume,source={volume},target=/data", image, "fake-app")
-        with sqlite3.connect(db) as sql:
+        with closing(sqlite3.connect(db)) as sql, sql:
             sql.executemany("""INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,creation_token,observed_identity,
     provenance,state,owner_scope,owner_id,expected_config_digest,created_at,updated_at)
     VALUES(?,?,?,?,?,?,?,'created','present','app',?,'qualification-fixture',datetime('now'),datetime('now'))""", [
@@ -343,14 +371,14 @@ def check_lab_cleanup(root, env, binary, manifest, foreign, foreign_identity, fo
     for subject, role in roles:
         token = f"qualification-{subject}-{role}-{suffix}"
         service_name = f"atl_qualification_{subject}_{role}_{suffix}"
-        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as sql:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as sql:
             prior = sql.execute("SELECT observed_identity FROM owned_object WHERE id=? AND lab_id=? AND state='present'",
                                 (token, lab)).fetchone()
         if prior is None:
             cid = installed.docker(env, "run", "--detach", "--pull=never", "--init", "--network=none", "--read-only",
                                    "--name", service_name, "--label", "atl.managed=true", "--label", f"atl.app={subject}",
                                    "--label", f"atl.role={role}", "--label", f"atl.step={token}", image, "fake-app")
-            with sqlite3.connect(db) as sql:
+            with closing(sqlite3.connect(db)) as sql, sql:
                 sql.execute("""INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,creation_token,observed_identity,
 provenance,state,owner_scope,owner_id,expected_config_digest,created_at,updated_at)
 VALUES(?,?,?,'container',?,?,?,'created','present','app',?,'qualification-fixture',datetime('now'),datetime('now'))""",
@@ -367,8 +395,10 @@ VALUES(?,?,?,'container',?,?,?,'created','present','app',?,'qualification-fixtur
     final_env, before_marker = hold_removal(root, env, "atl_lab_owner", "marker")
     preflight(env, "checkpoint")
     with (root / "whole-lab-cleanup.log").open("w") as log:
-        child = subprocess.Popen([binary, "supervise"], env=launch_env, stdout=log, stderr=log)
+        child = None
         try:
+            check_packaged_leave_running(root, env, binary, db, writer, alien)
+            child = subprocess.Popen([binary, "supervise"], env=launch_env, stdout=log, stderr=log)
             url = installed.wait_for_supervisor(binary, launch_env, child)
             headers = installed.owner_session(url)
             check_packaged_stop_all(url, headers, env, targets, alien, "stop-managed-" + secrets.token_hex(8))
@@ -409,9 +439,6 @@ VALUES(?,?,?,'container',?,?,?,'created','present','app',?,'qualification-fixtur
             removed = cleanup_receipt(url, headers, purge)
             assert removed["state"] == "succeeded" and removed["result"]["retired"] and claim_absent(env), removed
             assert volume not in installed.docker(env, "volume", "ls", "--format", "{{.Name}}").splitlines()
-            with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as sql:
-                order = sql.execute("SELECT name FROM lifecycle_effect WHERE maintenance_id=? ORDER BY seq", (purge,)).fetchall()
-                assert order[-1] == ("atl_lab_owner",) and (volume,) in order[:-1], order
             if legacy:
                 assert legacy["volume"] not in installed.docker(env, "volume", "ls", "--format", "{{.Name}}").splitlines()
                 assert installed.docker(env, "image", "inspect", "--format", "{{.Id}}", legacy["image"]) == legacy["image_id"]
@@ -423,9 +450,12 @@ VALUES(?,?,?,'container',?,?,?,'created','present','app',?,'qualification-fixtur
             assert installed.docker(env, "container", "inspect", "--format", "{{.State.Running}}", alien) == "true"
             owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, "quit-fresh-lab-" + suffix)
             assert child.wait(timeout=50) == 0
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as sql:
+                order = sql.execute("SELECT name FROM lifecycle_effect WHERE maintenance_id=? ORDER BY seq", (purge,)).fetchall()
+                assert order[-1] == ("atl_lab_owner",) and (volume,) in order[:-1], order
             print("PASS A25 real lab cleanup recovered interrupted writer removal, retained and discarded the exact volume, and retried the last marker removal only after fresh confirmation", flush=True)
         finally:
-            if child.poll() is None:
+            if child is not None and child.poll() is None:
                 child.terminate()
                 child.wait(timeout=65)
             assert installed.docker(env, "container", "inspect", "--format", "{{.Name}}", alien) == "/qualification-foreign-" + suffix
@@ -497,13 +527,13 @@ def check_build_cycles(root, env, candidates, preview, legacy):
                 assert volume_identity(env, "atl_lab_owner") == claim
                 assert digest_file(snapshot) == snapshot_digest and digest_file(sidecar) == sidecar_digest
                 assert digest_file(retained) == retained_digest
-                if legacy:
-                    verify_legacy_app(env, Path(env["AILAB_HOME"]) / "config" / "atl.db", legacy, read_data=cycle == 10)
                 if cycle == 10:
                     check_legacy_cache(root, env, url, headers, legacy_identity, foreign_image)
                 owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, f"quit-cycle-{cycle}")
                 assert child.wait(timeout=50) == 0, "packaged Quit failed"
                 require(command(binary, env, "running-identity"), False)
+                if legacy:
+                    verify_legacy_app(env, Path(env["AILAB_HOME"]) / "config" / "atl.db", legacy, read_data=cycle == 10)
                 preflight(env, "checkpoint")
                 print(f"PASS A26 {manifest['target']} cycle {cycle}/10 helper {helper_digest}: {', '.join(sorted(image_lines))}", flush=True)
                 if marker is not None:
@@ -544,7 +574,8 @@ def main():
         offline = dict(env, DOCKER_HOST="unix://" + str(root / "unavailable.sock"))
         try:
             assert claim_absent(env)
-            verify_supervisor(old, offline, lambda: db.exists() and schema(db) == 2)
+            verify_supervisor(old, offline, db.exists)
+            assert schema(db) == 2
             initial = hashlib.sha256(db.read_bytes()).hexdigest()
             if new["kind"] == "candidate":
                 working_entry = {key: value for key, value in env.items() if not key.startswith("ATL_TEST_")}
@@ -561,13 +592,14 @@ def main():
             assert schema(db) == 2 and claim_absent(env)
             require(command(candidate, env, "lifecycle-migration", "approve", preview["challenge"]), True)
             assert schema(db) == 2 and claim_absent(env)
-            verify_supervisor(candidate, env, lambda: schema(db) == 3 and not claim_absent(env))
+            verify_supervisor(candidate, env, lambda: not claim_absent(env))
             preflight(env, "checkpoint")
             assert schema(db) == 3
             assert schema(Path(preview["snapshot"]["path"])) == 2
             assert Path(preview["identity_path"]).stat().st_mode & 0o777 == 0o600
             require(command(old, env, "supervise"), False)
-            verify_supervisor(candidate, env, lambda: schema(db) == 3 and not claim_absent(env))
+            verify_supervisor(candidate, env, lambda: not claim_absent(env))
+            assert schema(db) == 3
             print(f"PASS A31 {new['target']} {new['source']['commit']} {preview['build']['manifest_sha256']}: exact v2 snapshot and approved claim survived reopen")
             if legacy:
                 verify_legacy_app(env, db, legacy, read_data=True)
