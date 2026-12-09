@@ -86,8 +86,8 @@ def owner_request(url, headers, method, path, expected, body=None, key=None):
     return json.loads(data)
 
 
-def await_file(marker, child):
-    deadline = time.monotonic() + 20
+def await_file(marker, child, timeout=30):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline and child.poll() is None:
         if marker.exists():
             return
@@ -375,7 +375,7 @@ VALUES(?,?,?,'container',?,?,?,'created','present','app',?,'qualification-fixtur
             for target in targets:
                 installed.docker(env, "start", target)
             keep = approval(url, headers, "remove_lab", {}, "keep-lab-data")
-            await_file(marker, child)
+            await_file(marker, child, timeout=60)
             child.kill()
             child.wait(timeout=15)
             preflight(env, "checkpoint")

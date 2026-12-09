@@ -3,9 +3,11 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -166,38 +168,72 @@ func TestClaimedContainerCrashGapOnDisposableEngine(t *testing.T) {
 			}
 		}
 	}()
-	e := engine.Engine{R: ownership.ClaimedRunner{Underlying: raw.R, Store: s}, Ownership: ownership.Ledger{Engine: raw, Store: s}}
-	if err := s.DB.Script(`CREATE TRIGGER crash_gap BEFORE UPDATE ON owned_object
-WHEN NEW.kind='container' AND NEW.state='present' BEGIN SELECT RAISE(ABORT, 'simulated supervisor loss'); END`); err != nil {
+	if err := testutil.CheckDisposableEngine("checkpoint"); err != nil {
 		t.Fatal(err)
-	}
-	name := "atl_creation_gap_fixture"
-	id, err := e.Create(ctx, &engine.Spec{Name: name, Image: ref, Network: "none", Argv: []string{"fake-app"},
-		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: "app_fixture", engine.LabelRole: "app"}}, "")
-	if id != "" {
-		defer func() {
-			clean, stop := context.WithTimeout(context.Background(), 10*time.Second)
-			defer stop()
-			if observed, err := raw.ContainerState(clean, id); err == nil && observed.ID == id && observed.Name == name && observed.Labels[engine.LabelLab] == claim.LabID {
-				if err := raw.RemoveStopped(clean, id); err != nil {
-					t.Error(err)
-				}
-			}
-		}()
-	}
-	if id == "" || !errors.Is(err, engine.ErrOwnershipJournal) {
-		t.Fatalf("fixture did not stop at its uncommitted creation receipt: %v", err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
+	worker, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(root, "created-id")
+	child := exec.CommandContext(ctx, worker, "-test.run=^TestDisposableCreateReceiptWorker$")
+	child.Env = append(os.Environ(), "ATL_TEST_CREATE_RECEIPT_ROOT="+root, "AILAB_HOME="+root)
+	var diagnostics bytes.Buffer
+	child.Stdout, child.Stderr = &diagnostics, &diagnostics
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if child.ProcessState == nil {
+			_ = child.Process.Kill()
+			_ = child.Wait()
+		}
+	}()
+	var id string
+	deadline := time.Now().Add(40 * time.Second)
+	for ctx.Err() == nil && time.Now().Before(deadline) {
+		data, err := os.ReadFile(ready)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if len(strings.TrimSpace(string(data))) == 64 {
+			id = strings.TrimSpace(string(data))
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if id == "" {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+		t.Fatalf("worker never reached the Docker create receipt boundary: %s", diagnostics.String())
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Wait(); err == nil {
+		t.Fatal("fixture worker unexpectedly completed before termination")
+	}
+	name := "atl_creation_gap_fixture"
+	defer func() {
+		clean, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		if observed, err := raw.ContainerState(clean, id); err == nil && observed.ID == id && observed.Name == name && observed.Labels[engine.LabelLab] == claim.LabID {
+			if err := raw.RemoveStopped(clean, id); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
 	opened, err := store.OpenExistingSafety(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s = opened
-	if err := s.DB.Script(`DROP TRIGGER crash_gap`); err != nil {
-		t.Fatal(err)
+	objects, err := s.OwnedObjects(claim.LabID)
+	if err != nil || len(objects) != 2 {
+		t.Fatalf("the creation intent and image reference did not survive: %+v %v", objects, err)
 	}
 	ledger := ownership.Ledger{Engine: raw, Store: s}
 	if recovered, preserved, err := ledger.ReconcilePending(ctx); err != nil || recovered != 1 || preserved != 0 {
@@ -209,4 +245,49 @@ WHEN NEW.kind='container' AND NEW.state='present' BEGIN SELECT RAISE(ABORT, 'sim
 	if observed, err := raw.ContainerState(ctx, name); err != nil || observed.ID != id || observed.Running {
 		t.Fatalf("reconciliation replayed or started the workload: %v", err)
 	}
+	t.Log("PASS A04/A27 killed the isolated worker after Docker create and recovered the same ID before any Start")
+}
+
+type holdCreateReceipt struct {
+	engine.Runner
+	ready string
+}
+
+func (r holdCreateReceipt) Run(ctx context.Context, stdin []byte, args ...string) ([]byte, []byte, error) {
+	out, stderr, err := r.Runner.Run(ctx, stdin, args...)
+	if err == nil && args[0] == "create" {
+		if err := os.WriteFile(r.ready, out, 0o600); err != nil {
+			return nil, nil, err
+		}
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+	return out, stderr, err
+}
+
+func TestDisposableCreateReceiptWorker(t *testing.T) {
+	root := os.Getenv("ATL_TEST_CREATE_RECEIPT_ROOT")
+	if root == "" {
+		t.Skip("runs as a child of the guarded creation interruption fixture")
+	}
+	if root != os.Getenv("AILAB_HOME") {
+		t.Fatal("creation worker root did not match the fixture binding")
+	}
+	if err := testutil.CheckDisposableEngine("resume"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.OpenExistingSafety(filepath.Join(root, "atl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	raw := engine.Engine{R: engine.CLI{}}
+	guard := ownership.ClaimedRunner{Underlying: raw.R, Store: s}
+	e := engine.Engine{R: holdCreateReceipt{Runner: guard, ready: filepath.Join(root, "created-id")},
+		Ownership: ownership.Ledger{Engine: raw, Store: s}}
+	_, err = e.Create(ctx, &engine.Spec{Name: "atl_creation_gap_fixture", Image: "atl/helper:creation-gap", Network: "none",
+		Argv: []string{"fake-app"}, Labels: map[string]string{engine.LabelManaged: "true", engine.LabelApp: "app_fixture", engine.LabelRole: "app"}}, "")
+	t.Fatalf("creation receipt worker returned instead of being stopped: %v", err)
 }
