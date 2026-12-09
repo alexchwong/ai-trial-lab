@@ -83,12 +83,12 @@ func CleanupUnusedImages(ctx context.Context, e engine.Engine, s *store.Store, a
 		if err != nil {
 			return results, err
 		}
-		outcome, reason := removeUnusedImage(ctx, e, s, claim, object)
+		outcome, reason := removeUnusedImage(ctx, e, s, claim, object, m.ID, seq)
 		if err := s.ObserveCacheRemoval(m.ID, seq, outcome); err != nil {
 			return results, err
 		}
 		results = append(results, CacheResult{target.ID, outcome, reason})
-		if outcome == "unresolved" {
+		if outcome == "unresolved" || outcome == "not_dispatched" {
 			state = store.MaintenanceAttention
 			break
 		}
@@ -100,27 +100,30 @@ func CleanupUnusedImages(ctx context.Context, e engine.Engine, s *store.Store, a
 	return results, s.FinishMaintenance(m.ID, state, body)
 }
 
-func removeUnusedImage(ctx context.Context, e engine.Engine, s *store.Store, claim Claim, object store.OwnedObject) (string, string) {
+func removeUnusedImage(ctx context.Context, e engine.Engine, s *store.Store, claim Claim, object store.OwnedObject, attempt string, seq int) (string, string) {
 	if observed, err := VerifyEstablished(ctx, e, s); err != nil || observed != claim {
-		return "unresolved", "engine ownership changed"
+		return "not_dispatched", "engine ownership changed"
 	}
 	id, _, err := e.ImageInfo(ctx, object.Locator)
 	if errors.Is(err, engine.ErrNotFound) {
 		return "absent", "reference already absent"
 	}
 	if err != nil || id != object.Identity || !HelperContentMatches(ctx, e, object.Locator) {
-		return "unresolved", "image identity could not be verified"
+		return "not_dispatched", "image identity could not be verified"
 	}
 	users, err := e.ContainersUsingImage(ctx, id)
 	if err != nil {
-		return "unresolved", "image users could not be inspected"
+		return "not_dispatched", "image users could not be inspected"
 	}
 	if len(users) != 0 {
 		return "preserved", "running or stopped containers use this image"
 	}
 	current, _, err := e.ImageInfo(ctx, object.Locator)
 	if err != nil || current != id {
-		return "unresolved", "image identity changed before removal"
+		return "not_dispatched", "image identity changed before removal"
+	}
+	if err := s.BeginCacheRemovalDispatch(attempt, seq); err != nil {
+		return "not_dispatched", "removal dispatch could not be journalled"
 	}
 	removeErr := e.RemoveImageRef(ctx, object.Locator)
 	current, _, err = e.ImageInfo(ctx, object.Locator)
@@ -153,7 +156,7 @@ func ObserveInterruptedCache(ctx context.Context, e engine.Engine, s *store.Stor
 		if target.LabID != claim.LabID || target.EngineID != claim.EngineID || !CacheImageEligible(target) {
 			return store.ErrOwnershipChanged
 		}
-		r, err := s.DB.QueryRow(`SELECT state,owned_object_id,name,identity FROM lifecycle_effect WHERE maintenance_id=? AND seq=? AND effect='remove'`, attempt.ID, seq)
+		r, err := s.DB.QueryRow(`SELECT state,detail,owned_object_id,name,identity FROM lifecycle_effect WHERE maintenance_id=? AND seq=? AND effect='remove'`, attempt.ID, seq)
 		if errors.Is(err, sqlite.ErrNoRows) {
 			results = append(results, CacheResult{target.ID, "not_attempted", "a fresh review is required"})
 			state = store.MaintenanceAttention
@@ -168,6 +171,13 @@ func ObserveInterruptedCache(ctx context.Context, e engine.Engine, s *store.Stor
 		case "preserved":
 			results = append(results, CacheResult{target.ID, "preserved", "previous effect preserved this reference"})
 		case "intent", "unresolved":
+			if r.Str("state") == "intent" && r.Str("detail") == "pre_dispatch" {
+				if err := s.ObserveCacheRemoval(attempt.ID, seq, "not_dispatched"); err != nil {
+					return err
+				}
+				results = append(results, CacheResult{target.ID, "preserved", "removal was not dispatched"})
+				continue
+			}
 			_, _, err := e.ImageInfo(ctx, target.Locator)
 			if errors.Is(err, engine.ErrNotFound) {
 				if err := s.ObserveCacheRemoval(attempt.ID, seq, "absent"); err != nil {

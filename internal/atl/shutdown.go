@@ -87,11 +87,11 @@ func (l *Lab) quit(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if body.Mode != "" && body.Mode != "leave_running" || body.Review != "" && body.Mode != "leave_running" {
+	if body.Mode != "" && body.Mode != "stop_all" && body.Mode != "leave_running" || body.Review != "" && body.Mode != "leave_running" {
 		fail(w, &apiError{Code: "malformed", Reason: "unknown Quit mode", HTTP: http.StatusBadRequest})
 		return
 	}
-	if l.safetyStore && body.Mode == "" {
+	if l.safetyStore && body.Mode != "leave_running" {
 		l.requestShutdown(w, r, true)
 		return
 	}

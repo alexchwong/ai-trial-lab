@@ -12,6 +12,7 @@ import (
 )
 
 const maintenancePath = "/api/v1/maintenance/lab"
+const maintenancePreviewPath = "/api/v1/maintenance/preview"
 
 func knownLabMaintenance(action string) bool {
 	switch action {
@@ -24,6 +25,9 @@ func knownLabMaintenance(action string) bool {
 func (l *Lab) labControlPath(path string) bool {
 	if !l.safetyStore {
 		return false
+	}
+	if path == maintenancePreviewPath {
+		return true
 	}
 	route, ok := strings.CutPrefix(path, maintenancePath+"/")
 	if !ok {
@@ -56,6 +60,7 @@ func (l *Lab) labMaintenanceRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(w, images)
 	})
+	mux.HandleFunc("POST "+maintenancePreviewPath, l.previewMaintenance)
 	mux.HandleFunc("POST "+maintenancePath+"/{action}/preview", l.previewMaintenance)
 	mux.HandleFunc("POST "+maintenancePath+"/{action}/confirm", l.confirmMaintenance)
 	mux.HandleFunc("GET "+maintenancePath+"/status/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -102,6 +107,8 @@ func (l *Lab) observeMaintenance(w http.ResponseWriter, r *http.Request, cancelR
 		if err == nil && status != "retired" {
 			err = store.ErrMaintenanceUnreconciled
 		}
+	case "start_new_lab":
+		err = ownership.ObserveInterruptedFreshLab(ctx, l.claimEngine(), l.S, m)
 	case "reconnect_lab":
 		err = ownership.ObserveInterruptedReconnect(ctx, l.claimEngine(), l.S, m)
 	default:
@@ -132,19 +139,28 @@ func (l *Lab) observeMaintenance(w http.ResponseWriter, r *http.Request, cancelR
 
 func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 	action := r.PathValue("action")
-	if !knownLabMaintenance(action) {
-		http.NotFound(w, r)
-		return
-	}
 	var request struct {
-		DeleteData bool     `json:"delete_data,omitempty"`
-		LegacyRefs []string `json:"legacy_image_references,omitempty"`
-		Parent     string   `json:"parent,omitempty"`
+		Action            string   `json:"action,omitempty"`
+		DeleteData        bool     `json:"delete_data,omitempty"`
+		DeleteManagedData bool     `json:"delete_managed_data,omitempty"`
+		LegacyRefs        []string `json:"legacy_image_references,omitempty"`
+		Parent            string   `json:"parent,omitempty"`
 	}
 	if err := decode(r, &request); err != nil {
 		fail(w, err)
 		return
 	}
+	if action == "" {
+		action = request.Action
+	} else if request.Action != "" && request.Action != action {
+		fail(w, shutdownAPIError(store.ErrMaintenancePreview))
+		return
+	}
+	if !knownLabMaintenance(action) {
+		http.NotFound(w, r)
+		return
+	}
+	request.DeleteData = request.DeleteData || request.DeleteManagedData
 	s := &l.shutdown
 	s.mu.Lock()
 	defer s.mu.Unlock()

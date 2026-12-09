@@ -144,6 +144,8 @@ type containerOwnershipSpec struct {
 	Binds                   []Bind
 	ExtraNetworks           []string
 	Devices, Ports          []string
+	Command                 []string `json:",omitempty"`
+	CommandBound            bool     `json:",omitempty"`
 	WritableRoot            bool
 }
 
@@ -172,7 +174,14 @@ func (e Engine) expectedContainerOwnership(ctx context.Context, s *Spec) (contai
 	if err != nil || id == "" {
 		return containerOwnershipSpec{}, errors.New("container image identity could not be verified")
 	}
-	shape := containerOwnershipSpec{Image: s.Image, ImageID: id, Network: s.Network, WritableRoot: s.WritableRoot,
+	command := s.Argv
+	if len(command) == 0 {
+		out, _, err := e.R.Run(ctx, nil, "image", "inspect", "--format", "{{json .Config.Cmd}}", id)
+		if err != nil || json.Unmarshal(out, &command) != nil {
+			return containerOwnershipSpec{}, errors.New("image default command could not be verified")
+		}
+	}
+	shape := containerOwnershipSpec{CommandBound: true, Command: append([]string(nil), command...), Image: s.Image, ImageID: id, Network: s.Network, WritableRoot: s.WritableRoot,
 		Binds: append([]Bind(nil), s.Binds...), Volumes: append([]VolumeMount(nil), s.Volumes...), ExtraNetworks: append([]string(nil), s.ExtraNetworks...)}
 	for _, d := range s.Devices {
 		shape.Devices = append(shape.Devices, d.Path)
@@ -187,8 +196,15 @@ func (e Engine) expectedContainerOwnership(ctx context.Context, s *Spec) (contai
 // ObservedContainerOwnership verifies the safety policy and computes the
 // same identity digest as the recorded create specification.
 func ObservedContainerOwnership(c Container) (string, error) {
-	shape := containerOwnershipSpec{Image: c.ImageRef, ImageID: c.ImageID, Network: c.NetworkMode, WritableRoot: !c.ReadonlyRootfs,
+	return observedContainerOwnership(c, true)
+}
+
+func observedContainerOwnership(c Container, bindCommand bool) (string, error) {
+	shape := containerOwnershipSpec{CommandBound: bindCommand, Image: c.ImageRef, ImageID: c.ImageID, Network: c.NetworkMode, WritableRoot: !c.ReadonlyRootfs,
 		Devices: append([]string(nil), c.Devices...), Ports: append([]string(nil), c.Ports...)}
+	if bindCommand {
+		shape.Command = append([]string(nil), c.Command...)
+	}
 	for _, network := range c.Networks {
 		if network != c.NetworkMode {
 			shape.ExtraNetworks = append(shape.ExtraNetworks, network)
@@ -208,6 +224,18 @@ func ObservedContainerOwnership(c Container) (string, error) {
 	}
 	shape.normalise()
 	return objectConfigDigest(shape)
+}
+
+// MatchEstablishedContainerOwnership also accepts the old shape for a
+// container whose full ID was already committed. Pending creates must use
+// ObservedContainerOwnership and prove the command before adopting any ID.
+func MatchEstablishedContainerOwnership(c Container, digest string) bool {
+	actual, err := ObservedContainerOwnership(c)
+	if err != nil || actual == digest {
+		return err == nil
+	}
+	legacy, err := observedContainerOwnership(c, false)
+	return err == nil && legacy == digest
 }
 
 func ObservedNetworkOwnership(n NetworkInfo) (string, error) {

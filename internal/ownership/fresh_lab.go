@@ -122,16 +122,65 @@ func ConfirmFreshLab(ctx context.Context, e engine.Engine, s *store.Store, id, d
 	if err != nil {
 		return store.Maintenance{}, err
 	}
-	body, err = json.Marshal(claimResult(newRecord, marker))
-	if err != nil {
-		return store.Maintenance{}, err
-	}
-	live, err := json.Marshal(binding{State: "established", IdentityDigest: identityDigest(newRecord), CreatedAt: marker.CreatedAt})
-	if err != nil {
-		return store.Maintenance{}, err
-	}
-	if err := s.CompleteFreshLab(id, string(live), rev+1, body); err != nil {
+	if err := completeFreshLab(s, id, rev+1, newRecord, marker); err != nil {
 		return store.Maintenance{}, err
 	}
 	return s.Maintenance(id)
+}
+
+// ObserveInterruptedFreshLab settles only the exact marker created by an
+// approved attempt. An absent or foreign marker never authorizes another create.
+func ObserveInterruptedFreshLab(ctx context.Context, e engine.Engine, s *store.Store, m store.Maintenance) error {
+	var preview FreshLabPreview
+	if m.Action != "start_new_lab" || json.Unmarshal(m.Preview, &preview) != nil {
+		return store.ErrMaintenancePreview
+	}
+	root, err := canonicalRoot(s.DB.Path())
+	if err != nil || root != preview.Root || !labUUID.MatchString(preview.PreviousLab) {
+		return store.ErrOwnershipChanged
+	}
+	raw, rev, err := s.GetSetting(bindingKey)
+	var pending binding
+	if err != nil || json.Unmarshal([]byte(raw), &pending) != nil ||
+		pending.State != "fresh_lab_intent" || pending.MaintenanceID != m.ID {
+		return store.ErrMaintenanceUnreconciled
+	}
+	var retired sidecar
+	if err := readMigrationRecord(filepath.Join(root, "lab-identity-retired-"+preview.PreviousLab+".json"), &retired); err != nil ||
+		retired.LabID != preview.PreviousLab || identityDigest(retired) != pending.IdentityDigest {
+		return store.ErrOwnershipChanged
+	}
+	record, err := readIdentity(root, s.DB.Path(), preview.Engine)
+	if err != nil || record.EngineID != preview.Engine || record.LabID == retired.LabID ||
+		identityDigest(record) != pending.PendingIdentityDigest {
+		return store.ErrOwnershipChanged
+	}
+	effect, err := s.DB.QueryRow(`SELECT identity FROM lifecycle_effect WHERE maintenance_id=? AND seq=0
+AND kind='volume' AND name=? AND effect='start_new_lab' AND state='intent'`, m.ID, engine.LabOwnerVolume)
+	if err != nil || effect.Str("identity") != pending.PendingIdentityDigest {
+		return store.ErrMaintenanceUnreconciled
+	}
+	if id, err := e.ID(ctx); err != nil || id != preview.Engine {
+		return store.ErrOwnershipChanged
+	}
+	marker, err := e.VerifyLabClaim(ctx, record.LabID, record.Token, record.RootDigest)
+	if err != nil {
+		return err
+	}
+	if id, err := e.ID(ctx); err != nil || id != preview.Engine {
+		return store.ErrOwnershipChanged
+	}
+	return completeFreshLab(s, m.ID, rev, record, marker)
+}
+
+func completeFreshLab(s *store.Store, id string, rev int64, record sidecar, marker engine.VolumeInfo) error {
+	body, err := json.Marshal(claimResult(record, marker))
+	if err != nil {
+		return err
+	}
+	live, err := json.Marshal(binding{State: "established", IdentityDigest: identityDigest(record), CreatedAt: marker.CreatedAt})
+	if err != nil {
+		return err
+	}
+	return s.CompleteFreshLab(id, string(live), rev, body)
 }

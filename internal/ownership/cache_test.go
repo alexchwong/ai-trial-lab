@@ -14,13 +14,17 @@ import (
 
 type cacheTestEngine struct {
 	*testDaemon
-	images  map[string]string
-	users   map[string]string
-	removed []string
+	images      map[string]string
+	users       map[string]string
+	removed     []string
+	failInspect bool
 }
 
 func (e *cacheTestEngine) Run(ctx context.Context, stdin []byte, args ...string) ([]byte, []byte, error) {
 	if args[0] == "image" && args[1] == "inspect" {
+		if e.failInspect {
+			return nil, nil, fmt.Errorf("temporary image inspection failure")
+		}
 		ref := args[len(args)-1]
 		if id := e.images[ref]; id != "" {
 			if strings.Contains(args[3], "RepoTags") {
@@ -161,5 +165,61 @@ func TestCleanupRemovesExactUnusedDigestAndPreservesStoppedUser(t *testing.T) {
 	}
 	if !slices.Equal(r.removed, []string{locator("a")}) || r.images[locator("b")] == "" {
 		t.Fatalf("unsafe image removal: %v", r.removed)
+	}
+}
+
+func TestCacheInspectionFailureBeforeDeleteCanReleaseGate(t *testing.T) {
+	ctx := t.Context()
+	s := claimStore(t)
+	ref := "fixture/cache@sha256:" + strings.Repeat("a", 64)
+	id := "sha256:" + strings.Repeat("b", 64)
+	d := &cacheTestEngine{testDaemon: &testDaemon{id: "cache-fixture"}, images: map[string]string{ref: id}}
+	e := engine.Engine{R: d}
+	claim, err := AcquireFresh(ctx, e, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup, err := s.BeginBootstrapMaintenance("setup", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference := store.ObjectReference{OwnerType: "bootstrap", OwnerID: setup.ID, Role: "attempt"}
+	object, err := s.BeginObjectAcquisition(setup.ID, 0, store.OwnedObject{LabID: claim.LabID, EngineID: claim.EngineID,
+		Kind: "image_ref", Locator: ref, Provenance: "created", Scope: "setup", OwnerID: setup.ID, ConfigDigest: "fixture"}, reference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ObserveObjectAcquisition(setup.ID, 0, id, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateObjectReference(object.ID, object.Revision+1, reference, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishMaintenance(setup.ID, store.MaintenanceSucceeded, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := s.CreateCacheCleanupPreview(claim.LabID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := s.ConfirmMaintenance(preview.ID, preview.Digest, "clean", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.failInspect = true
+	results, err := CleanupUnusedImages(ctx, e, s, admitted)
+	if err != nil || len(results) != 1 || results[0].Outcome != "not_dispatched" {
+		t.Fatalf("inspection failure lost the dispatch boundary: %+v %v", results, err)
+	}
+	d.failInspect = false
+	attempt, err := s.ActiveMaintenance()
+	if err != nil || attempt.ID != preview.ID {
+		t.Fatalf("expected cleanup attention: %+v %v", attempt, err)
+	}
+	if err := ObserveInterruptedCache(ctx, e, s, attempt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ActiveMaintenance(); err == nil || len(d.removed) != 0 || d.images[ref] != id {
+		t.Fatal("Wait failed to release the gate without deleting the image")
 	}
 }

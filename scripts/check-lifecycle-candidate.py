@@ -534,7 +534,7 @@ def check_build_cycles(root, env, candidates, preview, legacy):
                 assert digest_file(retained) == retained_digest
                 if cycle == 10:
                     check_legacy_cache(root, env, url, headers, legacy_identity, foreign_image)
-                owner_request(url, headers, "POST", "/api/v1/quit", 202, {}, f"quit-cycle-{cycle}")
+                owner_request(url, headers, "POST", "/api/v1/quit", 202, {"mode": "stop_all"}, f"quit-cycle-{cycle}")
                 assert child.wait(timeout=50) == 0, "packaged Quit failed"
                 require(command(binary, env, "running-identity"), False)
                 if legacy:

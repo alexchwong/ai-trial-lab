@@ -83,3 +83,57 @@ func TestRetirementRetryRequiresNewApprovalOfExactMarker(t *testing.T) {
 		}
 	}
 }
+
+func TestFreshLabRecoversMarkerAfterReceiptFailure(t *testing.T) {
+	ctx := t.Context()
+	s := claimStore(t)
+	d := &retirementFixture{testDaemon: &testDaemon{id: "fresh-fixture"}}
+	e := engine.Engine{R: d}
+	old, err := AcquireFresh(ctx, e, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retire, err := s.CreateMaintenancePreview("remove_lab", "", 0, []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ConfirmMaintenance(retire.ID, retire.Digest, "retire", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := RetireLab(ctx, e, s, retire.ID, 0, []byte(`{"retired":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	fresh, _, err := PreviewFreshLab(ctx, e, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB.Script(`CREATE TRIGGER interrupt_start AFTER UPDATE ON maintenance
+WHEN NEW.action='start_new_lab' AND NEW.state='succeeded'
+BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfirmFreshLab(ctx, e, s, fresh.ID, fresh.Digest, "fresh"); err == nil || d.marker == nil {
+		t.Fatal("fixture did not interrupt the receipt after marker creation")
+	}
+	if err := s.DB.Script("DROP TRIGGER interrupt_start"); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := s.ActiveMaintenance()
+	if err != nil || attempt.ID != fresh.ID {
+		t.Fatalf("lost interrupted attempt: %+v %v", attempt, err)
+	}
+	marker := d.marker
+	d.marker = nil
+	creates := d.creates
+	if err := ObserveInterruptedFreshLab(ctx, e, s, attempt); err == nil || d.creates != creates {
+		t.Fatal("recovery replayed an absent marker")
+	}
+	d.marker = marker
+	if err := ObserveInterruptedFreshLab(ctx, e, s, attempt); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := VerifyEstablished(ctx, e, s)
+	if err != nil || claim.LabID == old.LabID || d.creates != creates {
+		t.Fatalf("expected new established claim without replay: %+v %v", claim, err)
+	}
+}

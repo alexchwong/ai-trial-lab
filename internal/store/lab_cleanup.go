@@ -222,7 +222,7 @@ func (s *Store) CompleteFreshLab(id, liveBinding string, bindingRevision int64, 
 		return ErrMaintenancePreview
 	}
 	return s.DB.Tx(func(tx *sqlite.Tx) error {
-		if _, err := tx.QueryRow("SELECT id FROM maintenance WHERE id=? AND action='start_new_lab' AND state='running'", id); err != nil {
+		if _, err := tx.QueryRow("SELECT id FROM maintenance WHERE id=? AND action='start_new_lab' AND state IN ('running','interrupted','attention_required')", id); err != nil {
 			return err
 		}
 		now := Now()

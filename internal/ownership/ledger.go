@@ -79,8 +79,7 @@ func (l Ledger) CanStart(ctx context.Context, id string) error {
 			return store.ErrOwnershipChanged
 		}
 		if object.Kind == "container" && object.Provenance == "created" {
-			actual, err := engine.ObservedContainerOwnership(*observed)
-			if err != nil || actual != object.ConfigDigest || observed.Labels[engine.LabelLab] != claim.LabID {
+			if !engine.MatchEstablishedContainerOwnership(*observed, object.ConfigDigest) || observed.Labels[engine.LabelLab] != claim.LabID {
 				return store.ErrOwnershipChanged
 			}
 		}

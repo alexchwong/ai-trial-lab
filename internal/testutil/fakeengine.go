@@ -197,6 +197,13 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 			delete(f.Images, ref)
 			return nil, nil, nil
 		}
+		if strings.Contains(strings.Join(args, " "), ".Config.Cmd") {
+			for _, id := range f.Images {
+				if id == ref {
+					return []byte("null"), nil, nil
+				}
+			}
+		}
 		if id, ok := f.Images[ref]; ok {
 			if strings.Contains(strings.Join(args, " "), ".Config.Volumes") {
 				out, err := json.Marshal(f.ImageVolumes[ref])
@@ -627,7 +634,7 @@ func (f *FakeEngine) inspect(c *FakeContainer) map[string]any {
 		imageID = "sha256:local"
 	}
 	return map[string]any{"Id": c.ID, "Name": "/" + c.Name, "Image": imageID, "Args": c.Cmd,
-		"Config": map[string]any{"Image": c.Image, "Labels": c.Labels, "Env": c.Env},
+		"Config": map[string]any{"Image": c.Image, "Labels": c.Labels, "Env": c.Env, "Cmd": c.Cmd},
 		"State":  map[string]any{"Status": status, "Running": c.Running, "ExitCode": c.ExitCode},
 		"HostConfig": map[string]any{"Privileged": c.Privileged, "CapAdd": c.CapAdd, "CapDrop": []string{"ALL"},
 			"SecurityOpt": []string{"no-new-privileges:true"}, "ReadonlyRootfs": c.ReadOnly, "NetworkMode": c.Networks[0],

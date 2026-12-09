@@ -298,3 +298,23 @@ func checkSchemaThreeForceStop(t *testing.T, lab *Lab, fake *testutil.FakeEngine
 		t.Fatalf("Force automatically continued the parent shutdown: %+v %v", m, err)
 	}
 }
+
+func TestDocumentedMaintenancePreviewAndExplicitStopAll(t *testing.T) {
+	t.Setenv("AILAB_HOME", t.TempDir())
+	lab, err := newLab(Options{Engine: testutil.NewFakeEngine(), NoHelperImage: true, Port: 4321}, store.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lab.Close() })
+	if _, err := ownership.AcquireFresh(t.Context(), lab.Eng, lab.S); err != nil {
+		t.Fatal(err)
+	}
+	owner := signInTestOwner(t, lab)
+	var result map[string]any
+	if code := owner.do("POST", "/api/v1/maintenance/preview", map[string]string{"action": "cleanup_unused"}, nil, &result); code != 200 || result["digest"] == nil {
+		t.Fatalf("documented preview request failed: %d %v", code, result)
+	}
+	if code := owner.do("POST", "/api/v1/quit", map[string]string{"mode": "stop_all"}, map[string]string{"Idempotency-Key": "explicit-stop-all"}, &result); code != 202 || result["id"] == nil {
+		t.Fatalf("explicit stop_all request failed: %d %v", code, result)
+	}
+}

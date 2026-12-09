@@ -254,8 +254,8 @@ AND NOT EXISTS (SELECT 1 FROM owned_object_reference r WHERE r.object_id=o.id AN
 		if changed != 1 {
 			return ErrOwnershipChanged
 		}
-		_, _, err = tx.Exec(`INSERT INTO lifecycle_effect(maintenance_id,seq,owned_object_id,kind,name,identity,effect,state,at)
-VALUES(?,?,?,?,?,?,'remove','intent',?)`, maintenanceID, seq, target.ID, target.Kind, target.Locator, target.Identity, now)
+		_, _, err = tx.Exec(`INSERT INTO lifecycle_effect(maintenance_id,seq,owned_object_id,kind,name,identity,effect,state,detail,at)
+VALUES(?,?,?,?,?,?,'remove','intent','pre_dispatch',?)`, maintenanceID, seq, target.ID, target.Kind, target.Locator, target.Identity, now)
 		return err
 	})
 	if err != nil {
@@ -266,6 +266,18 @@ VALUES(?,?,?,?,?,?,'remove','intent',?)`, maintenanceID, seq, target.ID, target.
 	return target, nil
 }
 
+// BeginCacheRemovalDispatch records that a Docker removal may follow.
+func (s *Store) BeginCacheRemovalDispatch(maintenanceID string, seq int) error {
+	_, changed, err := s.DB.Exec(`UPDATE lifecycle_effect SET detail='dispatch_intent',at=?
+WHERE maintenance_id=? AND seq=? AND effect='remove' AND state='intent' AND detail='pre_dispatch'
+AND EXISTS (SELECT 1 FROM maintenance WHERE id=? AND action='cleanup_unused' AND state='running')`,
+		Now(), maintenanceID, seq, maintenanceID)
+	if err != nil || changed != 1 {
+		return errors.Join(err, ErrMaintenanceUnreconciled)
+	}
+	return nil
+}
+
 // ObserveCacheRemoval settles the exact receipt after an external observation.
 // A still-unknown deletion remains excluded until recovery observes it.
 func (s *Store) ObserveCacheRemoval(maintenanceID string, seq int, observation string) error {
@@ -273,7 +285,7 @@ func (s *Store) ObserveCacheRemoval(maintenanceID string, seq int, observation s
 	switch observation {
 	case "absent":
 		state, effect = "absent", "done"
-	case "preserved":
+	case "preserved", "not_dispatched":
 		state, effect = "present", "preserved"
 	case "unresolved":
 		state, effect = "removing", "unresolved"

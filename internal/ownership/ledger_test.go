@@ -88,6 +88,7 @@ WHEN NEW.kind='container' AND NEW.state='present' BEGIN SELECT RAISE(ABORT, 'sto
 		t.Fatal(err)
 	}
 	spec.Name = "atl_fixture_uncommitted"
+	spec.Argv = []string{"approved", "argument"}
 	candidate, err := e.Create(ctx, spec, "")
 	if !errors.Is(err, engine.ErrOwnershipJournal) || candidate == "" {
 		t.Fatalf("post-create commit failure did not preserve uncertainty: %q %v", candidate, err)
@@ -110,6 +111,11 @@ WHEN NEW.kind='container' AND NEW.state='present' BEGIN SELECT RAISE(ABORT, 'sto
 		t.Fatalf("mismatched candidate was adopted: recovered %d, preserved %d, error %v", recovered, preserved, err)
 	}
 	container.Mounts = mounts
+	container.Cmd = []string{"replacement", "argument"}
+	if recovered, preserved, err := ledger.ReconcilePending(ctx); err != nil || recovered != 0 || preserved != 1 {
+		t.Fatalf("candidate with different command was adopted: %d %d %v", recovered, preserved, err)
+	}
+	container.Cmd = spec.Argv
 	creates := fake.CallsWith("create")
 	if recovered, preserved, err := ledger.ReconcilePending(ctx); err != nil || recovered != 1 || preserved != 0 {
 		t.Fatalf("matching candidate was not adopted: recovered %d, preserved %d, error %v", recovered, preserved, err)

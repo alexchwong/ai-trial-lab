@@ -342,6 +342,14 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		if !pr.Reachable {
 			return append(notes, "lifecycle ownership could not be observed on the selected engine")
 		}
+		if active, err := l.S.ActiveMaintenance(); err == nil && active.Action == "start_new_lab" {
+			if err := ownership.ObserveInterruptedFreshLab(ctx, l.engineAuthority, l.S, active); err != nil {
+				l.shutdown.mu.Lock()
+				l.shutdown.maintenance = active.ID
+				l.shutdown.mu.Unlock()
+				return append(notes, "the approved new lab marker still requires exact observation")
+			}
+		}
 		if retirement, err := ownership.ObserveLabRetirement(ctx, l.engineAuthority, l.S); retirement != "" || err != nil {
 			if retirement == "retired" && err == nil {
 				return append(notes, "the previous lab is retired; a new claim requires a separate approval")
