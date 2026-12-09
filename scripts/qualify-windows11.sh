@@ -9,11 +9,11 @@ base=$(realpath -m -- "$1")
 credential=$(realpath -m -- "$2")
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-mkdir -p dist
+mkdir -p dist/windows-qualification
 staging=$(mktemp -d)
 commit=$(git rev-parse HEAD)
 short=$(git rev-parse --short=7 HEAD)
-bundle=$(mktemp --suffix=.zip "dist/atl-win11-$short-XXXXXXXX")
+bundle=$(mktemp --suffix=.zip "dist/windows-qualification/atl-win11-$short-XXXXXXXX")
 stage=host-preflight
 finish() {
   result=$?
@@ -26,7 +26,7 @@ finish() {
 trap finish EXIT
 mkdir "$staging/evidence"
 if ! command -v powershell.exe >/dev/null || ! command -v wslpath >/dev/null ||
-   ! rg -qi 'microsoft.*wsl2' /proc/sys/kernel/osrelease; then
+   [[ $(uname -r) != *microsoft*WSL2* ]]; then
   echo 'Run from a Windows 11 WSL2 session with Windows interop enabled.' | tee "$staging/evidence/host-error.txt" >&2
   exit 1
 fi

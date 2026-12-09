@@ -118,10 +118,17 @@ try {
     $status = 'fail'
     Push-Location $env:GITHUB_WORKSPACE
     try {
-        # cmd combines stdout and stderr without Windows PowerShell turning stderr into terminating errors.
-        $go = Get-Command go.exe -CommandType Application -ErrorAction Stop
-        & $go.Source test -count=1 -timeout=25m -v ./cmd/ailab-win -run 'TestBootstrapCheckpoint|TestLauncherLogBoundsAndRedaction|^TestPackagedWSLActivation$' *> $raw
-        $testExit = $LASTEXITCODE
+        $go = Get-Command go.exe -CommandType Application -TotalCount 1 -ErrorAction Stop
+        $testArgs = 'test', '-count=1', '-timeout=25m', '-v', './cmd/ailab-win', '-run',
+            'TestBootstrapCheckpoint|TestLauncherLogBoundsAndRedaction|^TestPackagedWSLActivation$'
+        $originalPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $go.Source @testArgs 2>&1 | ForEach-Object { "$_" } | Set-Content -LiteralPath $raw
+            $testExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $originalPreference
+        }
     } finally {
         Pop-Location
     }

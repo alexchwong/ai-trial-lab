@@ -23,6 +23,8 @@ manifest["target"] = "linux-" + manifest["target"].split("-", 1)[1]
 manifest["files"] = {name.removeprefix("linux/"): digest for name, digest in manifest["files"].items()}
 db = Path(os.environ["AILAB_HOME"]) / "config" / "atl.db"
 receipt = root / ".wsldata-receipt.json"
+cache = root / ".wsl-cache-receipt.json"
+interrupted = root / ".wsl-cache-interrupted.json"
 if action == "seed":
     evidence = native["seed_legacy_app"](root, os.environ, program, manifest, db)
     evidence["content"] = evidence["content"].decode()
@@ -52,7 +54,6 @@ elif action == "interrupt-after-migration":
     preflight(os.environ, "checkpoint")
     print("PASS A20 killed the exact supervisor after schema 3 committed, before a Windows readiness receipt")
 elif action == "init-cache":
-    cache = root / ".wsl-cache-receipt.json"
     docker = native["installed"].docker
     previous, _ = native["helper_ref"](manifest)
     legacy_alias = native["LEGACY_ALIAS"]
@@ -69,9 +70,31 @@ elif action == "init-cache":
             "file": native["digest_file"](retained),
         }, file)
     preflight(os.environ, "checkpoint")
+elif action == "interrupt-cache":
+    saved = json.loads(cache.read_text())
+    env, reached = native["hold_removal"](root, os.environ, saved["previous"])
+    with (root / "interrupted-cache.log").open("wb") as log:
+        supervisor = subprocess.Popen([program, "supervise"], env=env, stdout=log, stderr=log)
+        try:
+            url = native["installed"].wait_for_supervisor(program, env, supervisor)
+            headers = native["installed"].owner_session(url)
+            path = native["MAINTENANCE"] + "/cleanup_unused"
+            owner = native["owner_request"]
+            plan = owner(url, headers, "POST", path + "/preview", 200, {})
+            assert [target["Locator"] for target in plan["preview"]] == [saved["previous"]]
+            owner(url, headers, "POST", path + "/confirm", 202, {"id": plan["id"], "digest": plan["digest"]},
+                  "wsl-cache-interrupted")
+            native["await_file"](reached, supervisor)
+            with interrupted.open("x") as file:
+                json.dump(plan["id"], file)
+        finally:
+            if supervisor.poll() is None:
+                supervisor.kill()
+            supervisor.wait(timeout=15)
+    preflight(os.environ, "checkpoint")
+    print("PASS A27 process interrupted after the daemon removed the exact approved cache reference")
 elif action == "cycle-cache":
     cycle = int(args[0])
-    cache = root / ".wsl-cache-receipt.json"
     saved = json.loads(cache.read_text())
     legacy = json.loads(receipt.read_text())
     legacy["content"] = legacy["content"].encode()
@@ -81,11 +104,15 @@ elif action == "cycle-cache":
     url = subprocess.check_output([program, "url"], text=True, timeout=20).strip()
     headers = native["installed"].owner_session(url)
     path = native["MAINTENANCE"] + "/cleanup_unused"
-    plan = owner(url, headers, "POST", path + "/preview", 200, {})
-    assert [target["Locator"] for target in plan["preview"]] == [saved["previous"]]
-    owner(url, headers, "POST", path + "/confirm", 202, {"id": plan["id"], "digest": plan["digest"]},
-          f"wsl-cache-cycle-{cycle}")
-    native["verify_cache"](url, headers, plan["id"], False)
+    if cycle == 2:
+        native["verify_cache"](url, headers, json.loads(interrupted.read_text()), True)
+        print("PASS A27 cache removal recovered by observation without replay")
+    else:
+        plan = owner(url, headers, "POST", path + "/preview", 200, {})
+        assert [target["Locator"] for target in plan["preview"]] == [saved["previous"]]
+        owner(url, headers, "POST", path + "/confirm", 202, {"id": plan["id"], "digest": plan["digest"]},
+              f"wsl-cache-cycle-{cycle}")
+        native["verify_cache"](url, headers, plan["id"], False)
     image_lines = docker(os.environ, "image", "ls", "--format", "{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}", "atl/helper").splitlines()
     assert {line.split()[0] for line in image_lines} == {current, native["LEGACY_ALIAS"]}, image_lines
     assert native["volume_identity"](os.environ, "qualification-wsl-foreign-sentinel") == saved["sentinel"]

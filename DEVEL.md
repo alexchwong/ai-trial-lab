@@ -107,7 +107,7 @@ The command fetches the exact CI packages for the checkout SHA and runs
 each route in a separate temporary Hyper-V guest. Each guest writes only to a
 new differencing disk. PowerShell Direct copies the committed fixture scripts
 and packages into the guest and collects the redacted records before destroying
-that guest. Upload the ZIP printed by the command from dist/ for review. It
+that guest. Upload the ZIP printed by the command under dist/windows-qualification/ for review. It
 contains the job and candidate identities, route results, and available launcher
 and activation diagnostics. A blocked preflight also writes a ZIP. The command
 requires the prepared guest template even when the laptop already runs WSL2.

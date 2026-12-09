@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -104,6 +105,9 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	if err := saveState(&st); err != nil {
 		t.Fatal(err)
 	}
+	if route == "dedicated" {
+		checkInterruptedPackageManager(t, &st)
+	}
 	if err := ensureDistro(&st); err != nil {
 		t.Fatal(err)
 	}
@@ -150,13 +154,13 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		exe := executables[variant]
 		launcherExecutable = func() (string, error) { return exe, nil }
 		packageBuild = builds[variant]
-		switch cycle {
-		case 1:
-			interruptActivation(t, &st, "staging")
-		case 2:
-			interruptActivation(t, &st, "verified")
-		case 3:
-			interruptActivation(t, &st, "activated")
+		interruptions := []string{"", "staging", "verified", "activated", "executable-copy",
+			"helper-copy", "metadata-copy", "generation-rename", "current-link"}
+		if cycle < len(interruptions) && interruptions[cycle] != "" {
+			interruptActivation(t, &st, interruptions[cycle])
+			if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "resume"); err != nil {
+				t.Fatalf("activation interruption changed Docker inventory: %v", err)
+			}
 		}
 		runWSLCycle(t, &st, cycle, nil)
 		if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "checkpoint"); err != nil {
@@ -197,6 +201,36 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	if _, err := wslOut(name, "root", "uname", "-r"); err != nil {
 		t.Fatalf("host preflight distro is unavailable after lifecycle test: %v", err)
 	}
+}
+
+func checkInterruptedPackageManager(t *testing.T, st *state) {
+	t.Helper()
+	original := bootstrapScript
+	defer func() { bootstrapScript = original }()
+	entry := []byte("engine)\n  check_installation \"${2:?installation ID}\"")
+	const seed = `
+  fixture=$(mktemp -d)
+  mkdir -p "$fixture/pkg/DEBIAN"
+  printf '%s\n' 'Package: atl-qualification-checkpoint' 'Version: 1' 'Architecture: all' 'Maintainer: ATL fixture' 'Description: Disposable package manager checkpoint' > "$fixture/pkg/DEBIAN/control"
+  dpkg-deb --build "$fixture/pkg" "$fixture/checkpoint.deb" >/dev/null
+  dpkg --unpack "$fixture/checkpoint.deb" >/dev/null
+`
+	// These bytes run only in the dedicated distro just created for this test.
+	bootstrapScript = bytes.ReplaceAll(bootstrapScript, []byte("\r\n"), []byte("\n"))
+	if !bytes.Contains(bootstrapScript, entry) {
+		t.Fatal("the owned engine bootstrap boundary moved")
+	}
+	bootstrapScript = bytes.Replace(bootstrapScript, entry, append(bytes.Clone(entry), seed...), 1)
+	if err := ensureDistro(st); err == nil || !strings.Contains(err.Error(), "package manager has an interrupted operation") {
+		t.Fatalf("bootstrap did not stop at the observed dpkg interruption: %v", err)
+	}
+	if hasNote(st, "done:engine") {
+		t.Fatal("bootstrap checkpoint advanced across incomplete package configuration")
+	}
+	if _, err := wslOut(labDistro, "root", "/usr/bin/dpkg", "--configure", "atl-qualification-checkpoint"); err != nil {
+		t.Fatal("could not complete the single disposable fixture package")
+	}
+	t.Log("Interrupted dpkg state was preserved and the engine checkpoint stayed pending.")
 }
 
 func checkCorruptWSLBootstrap(t *testing.T, st *state) {
@@ -282,24 +316,55 @@ func interruptActivation(t *testing.T, st *state, phase string) {
 	defer func() { activationScript = original }()
 	const entry = "if __name__ == \"__main__\":"
 	hook := fmt.Sprintf(`
+_cut = %q
+def stop():
+    print("CI activation interruption after", _cut, flush=True)
+    os._exit(71)
+
 _persist = persist
 def persist(state):
     _persist(state)
     pending = state.get("pending")
-    if pending and pending["phase"] == %q and (pending["phase"] != "staging" or pending.get("stage_identity")):
-        print("CI activation interruption after", pending["phase"], flush=True)
-        os._exit(71)
+    if pending and pending["phase"] == _cut and (_cut != "staging" or pending.get("stage_identity")):
+        stop()
+
+_copy = shutil.copyfileobj
+def copy(inp, out, *args):
+    name = pathlib.Path(out.name).name
+    if ((_cut == "executable-copy" and name == "ailab") or
+        (_cut == "helper-copy" and name.startswith("ailab-helper-linux-")) or
+        (_cut == "metadata-copy" and name == "Owner_Guide.md.txt")):
+        out.write(inp.read(4096))
+        out.flush()
+        os.fsync(out.fileno())
+        stop()
+    _copy(inp, out, *args)
+shutil.copyfileobj = copy
+
+_rename = os.rename
+def rename(source, target, *args):
+    _rename(source, target, *args)
+    if _cut == "generation-rename" and source.name.startswith(".staging-") and target.parent == GENERATIONS:
+        stop()
+os.rename = rename
+
+_select = select_generation
+def select_generation(record):
+    _select(record)
+    if _cut == "current-link":
+        stop()
 `, phase)
 	activationScript = []byte(strings.Replace(string(original), entry, hook+"\n"+entry, 1))
 	if _, err := activateGeneration(st); err == nil || !strings.Contains(err.Error(), "CI activation interruption after "+phase) {
 		t.Fatalf("expected durable %s interruption: %v", phase, err)
 	}
-	if phase == "activated" {
+	if phase == "activated" || phase == "current-link" {
 		if _, err := wslOut(labDistro, "", "/usr/bin/timeout", "10", generationExecutable(), "supervise"); err == nil ||
 			!strings.Contains(err.Error(), "generation_superseded") {
 			t.Fatalf("candidate became runnable before its launch admission was journalled: %v", err)
 		}
 	}
+	t.Logf("Interrupted real WSL activation at %s and verified its admission boundary.", phase)
 }
 
 func bindDisposableWSLEngine(t *testing.T, engineID string) string {
@@ -343,6 +408,34 @@ func bindDisposableWSLEngine(t *testing.T, engineID string) string {
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "begin"); err != nil {
 		t.Fatalf("disposable-engine preflight: %v", err)
 	}
+	label := "atl.fixture.run=" + entries["ATL_TEST_RUN_ID"]
+	if _, err := wslOut(labDistro, "", "docker", "volume", "create", "--label", label, "atl_lab_owner"); err != nil {
+		t.Fatal("could not create the isolated foreign marker fixture")
+	}
+	before, err := wslOut(labDistro, "", "docker", "volume", "inspect", "atl_lab_owner")
+	if err != nil {
+		t.Fatal("could not inspect the isolated foreign marker fixture")
+	}
+	other, err := wslOut(labDistro, "", "/usr/bin/mktemp", "-d")
+	if err != nil {
+		t.Fatal("could not establish the separate test root for negative preflight")
+	}
+	other = strings.TrimSpace(other)
+	if _, err := wslOut(labDistro, "", "/usr/bin/env", "ATL_TEST_ROOT="+other, "AILAB_HOME="+other+"/lab",
+		"/usr/bin/python3", "-I", verifier, "begin"); err == nil || !strings.Contains(err.Error(), "pre-existing container, claim or volume") {
+		t.Fatalf("preflight did not refuse the exact foreign marker: %v", err)
+	}
+	after, err := wslOut(labDistro, "", "docker", "volume", "inspect", "atl_lab_owner")
+	if err != nil || before != after || !strings.Contains(after, entries["ATL_TEST_RUN_ID"]) {
+		t.Fatal("the foreign marker was not preserved exactly")
+	}
+	if _, err := wslOut(labDistro, "", "docker", "volume", "rm", "atl_lab_owner"); err != nil {
+		t.Fatal("could not remove the recorded test-only marker")
+	}
+	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "resume"); err != nil {
+		t.Fatalf("negative bootstrap preflight changed the leased engine inventory: %v", err)
+	}
+	t.Log("Missing binding, wrong engine, mismatched root, and a foreign production marker were refused.")
 	return verifier
 }
 
@@ -451,6 +544,17 @@ func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
 		i := (cycle - 1) % len(packages)
 		packageBuild = builds[i]
 		launcherExecutable = func() (string, error) { return packages[i], nil }
+		if cycle == 2 {
+			if _, err := activateGeneration(st); err != nil {
+				t.Fatal(err)
+			}
+			body, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture,
+				"interrupt-cache", generationExecutable())
+			if err != nil {
+				t.Fatalf("could not interrupt the approved cache removal: %v", err)
+			}
+			t.Log(strings.TrimSpace(body))
+		}
 		runWSLCycle(t, st, cycle, func() {
 			body, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture,
 				"cycle-cache", generationExecutable(), fmt.Sprint(cycle))
