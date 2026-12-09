@@ -64,10 +64,21 @@ def check_setup_inventory(env, lock, before):
     next_networks = {n["Name"]: n for n in after["networks"]}
     assert previous_networks.items() <= next_networks.items()
     assert next_networks.keys() - previous_networks.keys() == {"atl_app_search", "atl_app_installer", "atl_egress"}
-    repositories = {lock["image"]["repository"], lock["infrastructure"]["searxng"]["repository"]}
     assert set(before["images"]) <= set(after["images"])
     changes = set(after["images"]) - set(before["images"])
-    assert {ref.split()[1].rsplit(":", 1)[0] for ref in changes} == repositories
+    # Docker can display a Docker Hub reference without its docker.io prefix.
+    # Compare actual image IDs obtained from the two approved immutable refs.
+    expected = {}
+    for image in (lock["image"], lock["infrastructure"]["searxng"]):
+        repository = image["repository"]
+        ref = repository + "@" + image["digests"][env["ATL_EXPECT_PLATFORM"]]
+        image_id = docker(env, "image", "inspect", "--format", "{{.Id}}", ref)
+        expected[image_id] = repository.removeprefix("docker.io/")
+    assert {line.split()[0] for line in changes} == expected.keys(), "unexpected image IDs after locked setup"
+    for row in changes:
+        image_id, tagged, _ = row.split()
+        repository = tagged.rsplit(":", 1)[0].removeprefix("docker.io/")
+        assert repository in (expected[image_id], "<none>"), "unexpected alias appeared on a locked image"
     return after
 
 
