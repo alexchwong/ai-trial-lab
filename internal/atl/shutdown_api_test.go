@@ -112,6 +112,48 @@ func TestSchemaThreeShutdownAdmissionAndAttentionAcrossOwnerTabs(t *testing.T) {
 	t.Fatal("Stop all did not restore mutation admission")
 }
 
+func TestLeaveRunningObservesExactSurvivorsWithoutSendingSignals(t *testing.T) {
+	t.Setenv("AILAB_HOME", t.TempDir())
+	fake := testutil.NewFakeEngine()
+	lab, err := newLab(Options{Engine: fake, NoHelperImage: true, Port: 4321}, store.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lab.Close() })
+	ctx := t.Context()
+	claim, err := ownership.AcquireFresh(ctx, lab.Eng, lab.S)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup, err := lab.S.BeginBootstrapMaintenance("leave-fixture", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "atl_leave_fixture"
+	id := strings.Repeat("d", 64)
+	_, err = lab.S.BeginObjectAcquisition(setup.ID, 0, store.OwnedObject{LabID: claim.LabID, EngineID: claim.EngineID,
+		Kind: "container", Locator: name, Provenance: "created", Scope: "app", OwnerID: "leave-fixture",
+		Creation: "fixture-step", ConfigDigest: "approved"}, store.ObjectReference{OwnerType: "app", OwnerID: "leave-fixture", Role: "runtime"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lab.S.ObserveObjectAcquisition(setup.ID, 0, id, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := lab.S.FinishMaintenance(setup.ID, store.MaintenanceSucceeded, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	fake.Containers[id] = &testutil.FakeContainer{ID: id, Name: name, Running: true, Networks: []string{"none"},
+		Labels: map[string]string{engine.LabelManaged: "true", engine.LabelRole: "app", engine.LabelApp: "leave-fixture", engine.LabelStep: "fixture-step"}}
+	if state, survivors := lab.observeLeaveSurvivors(ctx); state != "observed" || len(survivors) != 1 || survivors[0]["identity"] != id {
+		t.Fatalf("expected the sole exact observed survivor: %s %+v", state, survivors)
+	}
+	fake.Down = true
+	if state, survivors := lab.observeLeaveSurvivors(ctx); state != "unverified" || len(survivors) != 0 || fake.CallsWith("kill") != 0 {
+		t.Fatalf("unavailable engine produced a stop effect or a verified receipt: %s %+v", state, survivors)
+	}
+}
+
 func checkSchemaThreeForceStop(t *testing.T, lab *Lab, fake *testutil.FakeEngine, owner, other *client, id string) {
 	t.Helper()
 	ctx := t.Context()

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/ownership"
 )
 
@@ -129,6 +130,32 @@ func (l *Lab) quit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// observeLeaveSurvivors reports the exact inventory after session cleanup.
+func (l *Lab) observeLeaveSurvivors(ctx context.Context) (string, []map[string]string) {
+	observe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	plan, err := l.planShutdown(observe, false)
+	if err != nil {
+		return "unverified", nil
+	}
+	status := "observed"
+	survivors := make([]map[string]string, 0, len(plan.Targets))
+	for _, target := range plan.Targets {
+		c, err := l.Eng.ContainerState(observe, target.Identity)
+		if errors.Is(err, engine.ErrNotFound) {
+			continue
+		}
+		if err != nil || c.ID != target.Identity || c.Name != target.Name {
+			status = "partial"
+			continue
+		}
+		if c.Running {
+			survivors = append(survivors, map[string]string{"identity": c.ID, "name": c.Name})
+		}
+	}
+	return status, survivors
+}
+
 // quitBusy is called with admission locked. These counts represent work in
 // memory, so a saved draft or interrupted operation does not block Quit.
 func (l *Lab) quitBusy() bool {
@@ -207,6 +234,11 @@ func (l *Lab) drainSessions() {
 		receipt["mode"] = json.RawMessage(`"leave_running"`)
 		receipt["stopped_all"] = json.RawMessage(`false`)
 		receipt["state"] = json.RawMessage(`"closed"`)
+		if l.safetyStore {
+			observation, survivors := l.observeLeaveSurvivors(ctx)
+			receipt["engine_observation"], _ = json.Marshal(observation)
+			receipt["survivors"], _ = json.Marshal(survivors)
+		}
 		if displayErr != nil || researchErr != nil {
 			receipt["state"] = json.RawMessage(`"temporary_cleanup_unknown"`)
 		}

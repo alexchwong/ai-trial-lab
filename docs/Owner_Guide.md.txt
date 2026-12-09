@@ -67,7 +67,7 @@ Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to reo
 
 ### Lifecycle controls in the disposable Linux qualification archive
 
-In the schema-3 qualification lab, **Stop all managed apps** stops the verified apps and services and leaves the ATL page open. **Quit AI Trial Lab** also closes ATL after the stop is observed. If a writer is still running, **Wait** checks it again. **Force stop** requires a separate review for the selected IDs and leaves their data consistency unverified.
+In the schema-3 qualification lab, **Stop all managed apps** stops the verified apps and services and leaves the ATL page open. **Quit AI Trial Lab** also closes ATL after the stop is observed. If a writer is still running, **Wait** checks it again. **Force stop** requires a separate review for the selected IDs and leaves their data consistency unverified. The leave-running receipt lists surviving apps and services when ATL can verify them.
 
 Open **Settings → Lab maintenance** to review unused cache, reconnect the recorded engine or remove the lab's managed apps and services. Whole-lab removal keeps app data by default. Select permanent data deletion separately and review the exact volumes before confirming. Check recorded effects after an interruption. If the last ownership marker remains, review that exact marker before retrying. **Start a new lab here** requires verified retirement of the previous claim.
 
