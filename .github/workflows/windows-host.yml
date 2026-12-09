@@ -8,6 +8,9 @@ on:
       - 'scripts/check-wsl2-host.ps1'
       - 'cmd/ailab-win/**'
       - 'internal/release/**'
+      - 'internal/atl/**'
+      - 'cmd/ailab/**'
+      - 'scripts/build-release.sh'
   workflow_dispatch:
 
 permissions:
@@ -28,13 +31,56 @@ jobs:
           go-version: '1.24'
       - run: go test -count=1 ./cmd/ailab-win ./internal/release -run 'TestBootstrapCheckpoint|TestVerifyWindowsPackage'
   wsl2-host:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-11-arm, windows-2025]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2025
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Boot Ubuntu and verify a WSL2 kernel
         run: ./scripts/check-wsl2-host.ps1
+  package-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - run: AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+      - run: python3 scripts/check_artifact.py dist/AI-Trial-Lab-*-windows-amd64-*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-activation-package
+          path: dist/AI-Trial-Lab-*-windows-amd64-*.zip
+          if-no-files-found: error
+  wsl2-activation:
+    needs: package-build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-activation-package
+          path: ci-artifacts
+      - name: Boot the disposable WSL2 distro
+        run: ./scripts/check-wsl2-host.ps1
+      - name: Exercise the packaged activation and live supervisor lock
+        run: |
+          $distro = "ATL-CI-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          wsl.exe -d $distro -u root --exec useradd --create-home --shell /bin/bash atl-ci
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the fixture supervisor user.' }
+          wsl.exe --manage $distro --set-default-user atl-ci
+          if ($LASTEXITCODE -ne 0) { throw 'Could not select the fixture supervisor user.' }
+          wsl.exe --terminate $distro
+          if ($LASTEXITCODE -ne 0) { throw 'Could not restart the disposable distro.' }
+          $archive = Get-ChildItem ci-artifacts -Filter '*.zip' | Select-Object -First 1
+          Expand-Archive $archive.FullName -DestinationPath ci-artifacts/extracted
+          $exe = Get-ChildItem ci-artifacts/extracted -Recurse -Filter 'Start AI Lab.exe' | Select-Object -First 1
+          $env:ATL_WINDOWS_TEST_PACKAGE = $exe.FullName
+          $env:ATL_WINDOWS_TEST_DISTRO = $distro
+          $env:ATL_WINDOWS_TEST_VERSION = (Get-Content VERSION -Raw).Trim()
+          go test -count=1 -v ./cmd/ailab-win -run '^TestPackagedWSLActivation$'

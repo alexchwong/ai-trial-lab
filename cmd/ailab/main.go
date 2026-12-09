@@ -145,7 +145,7 @@ func runningMatches(expected string) (bool, string) {
 }
 
 func matchingControlURL() (string, error) {
-	if strings.HasPrefix(atl.PackageTarget, "linux-") {
+	if strings.HasPrefix(atl.PackageTarget, "linux-") || strings.HasPrefix(atl.PackageTarget, "windows-") {
 		build, err := atl.LocalBuildIdentity()
 		if err != nil {
 			return "", err

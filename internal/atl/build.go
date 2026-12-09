@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -29,7 +30,8 @@ func LocalBuildIdentity() (release.Identity, error) {
 	if SafetyDisposition != "safety_test_only" && SafetyDisposition != "safety_rollout_candidate" {
 		return release.Identity{}, errors.New("package_integrity_failed: unsupported safety disposition for this build")
 	}
-	if !strings.HasPrefix(PackageTarget, "linux-") {
+	windows := strings.HasPrefix(PackageTarget, "windows-")
+	if !windows && !strings.HasPrefix(PackageTarget, "linux-") {
 		if SafetyDisposition != "safety_test_only" {
 			return release.Identity{}, errors.New("package_integrity_failed: this platform has no approved lifecycle rollout path")
 		}
@@ -38,7 +40,7 @@ func LocalBuildIdentity() (release.Identity, error) {
 		}
 		return identity, nil
 	}
-	if PackageTarget != runtime.GOOS+"-"+runtime.GOARCH {
+	if PackageTarget != runtime.GOOS+"-"+runtime.GOARCH && !(runtime.GOOS == "linux" && PackageTarget == "windows-"+runtime.GOARCH) {
 		return release.Identity{}, errors.New("package_integrity_failed: compiled supervisor target does not match the package target")
 	}
 	exe, err := os.Executable()
@@ -53,7 +55,16 @@ func LocalBuildIdentity() (release.Identity, error) {
 	if err != nil || !os.SameFile(running, selected) {
 		return release.Identity{}, errors.New("package_integrity_failed: executable path differs from the running file")
 	}
-	verified, err := release.VerifyNativeLinux(exe, identity)
+	var verified release.Identity
+	if windows {
+		real, resolveErr := filepath.EvalSymlinks(exe)
+		if resolveErr != nil || filepath.Base(real) != "ailab" || filepath.Base(filepath.Dir(real)) != "linux" {
+			return release.Identity{}, errors.New("package_integrity_failed: use a complete Windows generation installed by the launcher")
+		}
+		verified, err = release.VerifyWindows(filepath.Join(filepath.Dir(filepath.Dir(real)), "Start AI Lab.exe"), identity)
+	} else {
+		verified, err = release.VerifyNativeLinux(exe, identity)
+	}
 	if err != nil {
 		return release.Identity{}, fmt.Errorf("package_integrity_failed: %w", err)
 	}

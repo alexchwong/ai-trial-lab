@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,7 +69,7 @@ const (
 
 var (
 	appDir  string
-	logFile *os.File
+	logFile *launcherLog
 )
 
 func main() {
@@ -84,15 +85,13 @@ func main() {
 	}
 	exe, err := os.Executable()
 	if err == nil {
-		_, err = release.VerifyWindows(exe, release.Identity{Version: Version, Commit: SourceSHA,
+		packageBuild, err = release.VerifyWindows(exe, release.Identity{Version: Version, Commit: SourceSHA,
 			Target: "windows-" + runtime.GOARCH, Disposition: SafetyDisposition})
 	}
 	if err != nil {
 		msg("package_integrity_failed: "+err.Error()+" Extract the complete ATL package into a new folder.", mbIconError)
 		return
 	}
-	logFile, _ = os.OpenFile(filepath.Join(appDir, "launcher.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	logf("launcher %s starting", Version)
 
 	// Single instance: a second double-click only opens the page.
 	name, _ := syscall.UTF16PtrFromString("Local\\AILabLauncher")
@@ -114,6 +113,13 @@ func main() {
 		reopenRunning()
 		return
 	}
+	logFile, err = openLauncherLog(appDir)
+	if err != nil {
+		msg(err.Error(), mbIconError)
+		return
+	}
+	defer logFile.Close()
+	logf("launcher %s starting", Version)
 	if err := run(); err != nil {
 		logf("error: %v", err)
 		msg(err.Error(), mbIconError)
@@ -124,12 +130,12 @@ func main() {
 const closingMessage = "AI Trial Lab is closing. Please wait a moment, then open it again."
 
 func reopenRunning() {
-	id, err := wslOut(labDistro, "", "/opt/ailab/ailab", "running-identity")
-	if err == nil && strings.TrimSpace(id) != Version+" "+SourceSHA {
+	id, err := wslOut(labDistro, "", generationExecutable(), "running-identity")
+	if err == nil && strings.TrimSpace(id) != packageIdentity() {
 		msg("A different AI Trial Lab build is already running. Open the older lab and choose Quit AI Trial Lab before starting this one.", mbIconInfo)
 		return
 	}
-	u, urlErr := wslOut(labDistro, "", "/opt/ailab/ailab", "url")
+	u, urlErr := wslOut(labDistro, "", generationExecutable(), "url")
 	if urlErr != nil && strings.Contains(urlErr.Error(), closingMessage) {
 		msg(closingMessage, mbIconInfo)
 		return
@@ -159,37 +165,51 @@ func run() error {
 	if st.EngineDistro != "" {
 		labDistro = st.EngineDistro
 	}
-	if err := ensureSupervisorBinary(&st); err != nil {
+	if running, err := wslOut(labDistro, "", generationExecutable(), "running-identity"); err == nil {
+		if strings.TrimSpace(running) != packageIdentity() {
+			return errors.New("another_build_started: Quit the running AI Trial Lab build before activating this package")
+		}
+		reopenRunning()
+		return nil
+	}
+	g, err := activateGeneration(&st)
+	if err != nil {
 		return err
 	}
-	// Keep a WSL session open for the supervisor's lifetime: WSL may
-	// idle-terminate a distro when no Windows-side session is attached.
-	sup := exec.Command("wsl.exe", "-d", labDistro, "--cd", "~", "--", "/opt/ailab/ailab", "supervise")
+	// Keep the exact generation's WSL session open for the supervisor lifetime.
+	sup := exec.Command("wsl.exe", "-d", labDistro, "--cd", "~", "--exec", generationExecutable(), "supervise")
 	sup.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	sup.Stdout, sup.Stderr = logFile, logFile
 	if err := sup.Start(); err != nil {
 		return fmt.Errorf("could not start the lab supervisor: %w", err)
 	}
-	var url string
+	finished := make(chan error, 1)
+	go func() { finished <- sup.Wait() }()
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		if u, err := wslOut(labDistro, "", "/opt/ailab/ailab", "url"); err == nil && strings.HasPrefix(strings.TrimSpace(u), "http") {
-			url = strings.TrimSpace(u)
-			break
+		if u, err := wslOut(labDistro, "", generationExecutable(), "url"); err == nil {
+			u = strings.TrimSpace(u)
+			if err := loopbackTest(u); err != nil {
+				return err
+			}
+			st.Readiness = &readiness{generation: g, Installation: st.InstallationID, Identity: packageIdentity(), Observed: time.Now().UTC()}
+			st.Stage = "ready"
+			if err := saveState(&st); err != nil {
+				return err
+			}
+			openURL(u)
+			return <-finished
 		}
-		time.Sleep(500 * time.Millisecond)
+		if running, err := wslOut(labDistro, "", generationExecutable(), "running-identity"); err == nil && strings.TrimSpace(running) != packageIdentity() {
+			return errors.New("another_build_started: a different supervisor won the launch window")
+		}
+		select {
+		case err := <-finished:
+			return fmt.Errorf("the lab supervisor exited during startup: %v", err)
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
-	if url == "" {
-		_ = sup.Process.Kill()
-		return errors.New("the lab supervisor did not respond. Details are in " + filepath.Join(appDir, "launcher.log"))
-	}
-	if err := loopbackTest(url); err != nil {
-		_ = sup.Process.Kill()
-		return fmt.Errorf("Windows cannot reach the lab inside WSL (%v). Check that WSL localhost forwarding is enabled (it is on by default) and that security software is not blocking it", err)
-	}
-	openURL(url)
-	logf("supervisor running; holding WSL session")
-	return sup.Wait()
+	return errors.New("the lab supervisor did not respond; review launcher.log and reopen this same package")
 }
 
 func preflight(st *state) error {
@@ -335,45 +355,24 @@ func chooseEngine(distros []string) string {
 	return "dedicated"
 }
 
-func ensureSupervisorBinary(st *state) error {
-	// The installed supervisor is reused only when it is this exact
-	// candidate (version and source SHA), never a same-version rebuild.
-	if out, err := wslOut(labDistro, "", "/opt/ailab/ailab", "version"); err == nil && sameCandidate(out, Version, SourceSHA) {
-		return nil
+func loopbackTest(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "lab.localhost" || u.User != nil ||
+		u.Port() == "" || u.Path != "/bootstrap" || u.Query().Get("t") == "" {
+		return errors.New("the supervisor returned an invalid sign-in URL")
 	}
-	exe, _ := os.Executable()
-	rel := filepath.Dir(exe)
-	linuxPath, err := runOut("wsl.exe", "-d", labDistro, "-u", "root", "--", "wslpath", "-a", rel)
+	req, err := http.NewRequest("GET", "http://127.0.0.1:"+u.Port()+"/", nil)
 	if err != nil {
 		return err
 	}
-	if _, err := wslScript("supervisor", strings.TrimSpace(linuxPath)); err != nil {
-		return fmt.Errorf("could not install the lab supervisor: %w", err)
-	}
-	if st.Engine == "dedicated" {
-		if _, err := wslScript("verify", ""); err != nil {
-			return fmt.Errorf("the container engine did not start: %w", err)
-		}
-	}
-	st.Stage = "ready"
-	return saveState(st)
-}
-
-func loopbackTest(url string) error {
-	// url is http://lab.localhost:PORT/bootstrap?t=...; test reachability
-	// without spending the one-use token.
-	rest := strings.TrimPrefix(url, "http://")
-	host := rest[:strings.Index(rest, "/")]
-	port := host[strings.LastIndex(host, ":")+1:]
-	req, _ := http.NewRequest("GET", "http://127.0.0.1:"+port+"/", nil)
-	req.Host = host
-	c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	req.Host = u.Host
+	c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := c.Do(req)
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
-	return nil
+	return resp.Body.Close()
 }
 
 // ---- helpers ----
@@ -401,7 +400,7 @@ func wslOut(d, user string, args ...string) (string, error) {
 	if user != "" {
 		a = append(a, "-u", user)
 	}
-	a = append(a, "--")
+	a = append(a, "--cd", "~", "--exec")
 	return runOut("wsl.exe", append(a, args...)...)
 }
 
@@ -550,11 +549,4 @@ func logf(f string, a ...any) {
 	if logFile != nil {
 		fmt.Fprintf(logFile, time.Now().Format(time.RFC3339)+" "+f+"\n", a...)
 	}
-}
-
-// sameCandidate reports whether `ailab version` output ("<version> <os/arch>
-// <sha>") names exactly this build.
-func sameCandidate(out, version, sha string) bool {
-	f := strings.Fields(strings.TrimSpace(out))
-	return len(f) == 3 && f[0] == version && f[2] == sha && sha != "unknown"
 }

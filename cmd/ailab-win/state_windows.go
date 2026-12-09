@@ -19,14 +19,15 @@ import (
 const bootstrapSchema = 1
 
 type state struct {
-	Schema         int       `json:"schema"`
-	InstallationID string    `json:"installation_id"`
-	Stage          string    `json:"stage"`
-	Engine         string    `json:"engine"`
-	EngineDistro   string    `json:"engine_distro"`
-	Updated        time.Time `json:"updated"`
-	Notes          []string  `json:"notes"`
-	DistroCreation bool      `json:"distro_creation,omitempty"`
+	Schema         int        `json:"schema"`
+	InstallationID string     `json:"installation_id"`
+	Stage          string     `json:"stage"`
+	Engine         string     `json:"engine"`
+	EngineDistro   string     `json:"engine_distro"`
+	Updated        time.Time  `json:"updated"`
+	Notes          []string   `json:"notes"`
+	DistroCreation bool       `json:"distro_creation,omitempty"`
+	Readiness      *readiness `json:"readiness,omitempty"`
 }
 
 func loadState() (state, error) {

@@ -1,0 +1,355 @@
+"""Root-side WSL generation transaction, sent by the verified Windows launcher."""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import uuid
+
+STATE = pathlib.Path("/var/lib/ailab-bootstrap")
+BASE = pathlib.Path("/opt/ailab")
+GENERATIONS = BASE / "generations"
+LINK = BASE / "current"
+JOURNAL = STATE / "update.json"
+DIGEST = re.compile(r"[0-9a-f]{64}")
+ID = re.compile(r"[0-9a-f]{32}")
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def trusted_dir(path, create=False):
+    if create:
+        path.mkdir(mode=0o755, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_mode & 0o022:
+        raise ValueError(f"unverified installation directory {path}")
+
+
+def trusted_file(path, mode):
+    fd = os.open(path, mode | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022 or info.st_nlink != 1:
+        os.close(fd)
+        raise ValueError(f"unverified installation file {path}")
+    return fd
+
+
+def unique_keys(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError(f"duplicate JSON key {key}")
+        data[key] = value
+    return data
+
+
+def decode(body):
+    return json.loads(body, object_pairs_hook=unique_keys)
+
+
+def persist(state):
+    tmp = STATE / (".update-" + uuid.uuid4().hex)
+    with tmp.open("xb") as file:
+        file.write((json.dumps(state, sort_keys=True) + "\n").encode())
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(tmp, JOURNAL)
+    sync_dir(STATE)
+
+
+def file_digest(file):
+    digest = hashlib.sha256()
+    for block in iter(lambda: file.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_tree(directory, digest, source=None):
+    """Verify paths from the exact manifest already checked on Windows."""
+    trusted_dir(directory)
+    origin = source or directory
+    body = (origin / "MANIFEST.json").read_bytes()
+    if hashlib.sha256(body).hexdigest() != digest:
+        raise ValueError("package_integrity_failed: manifest changed")
+    files = decode(body)["files"]
+    checksums = (origin / "SHA256SUMS").read_bytes()
+    expected = {**files, "MANIFEST.json": digest}
+    parsed = {}
+    for line in checksums.decode().splitlines():
+        value, name = line.split("  ", 1)
+        if name in parsed:
+            raise ValueError("duplicate checksum")
+        parsed[name] = value
+    if parsed != expected:
+        raise ValueError("package_integrity_failed: checksum inventory changed")
+    if source is None:
+        actual = set()
+        for base, dirs, names in os.walk(directory, followlinks=False):
+            for entry in dirs + names:
+                path = pathlib.Path(base) / entry
+                if path.is_symlink():
+                    raise ValueError("unexpected link in generation")
+            actual.update((pathlib.Path(base) / n).relative_to(directory).as_posix() for n in names)
+        if actual != set(files) | {"MANIFEST.json", "SHA256SUMS"}:
+            raise ValueError("package_integrity_failed: generation inventory changed")
+    for name, desired in files.items():
+        path = pathlib.PurePosixPath(name)
+        if path.is_absolute() or path.as_posix() != name or ".." in path.parts or not DIGEST.fullmatch(desired):
+            raise ValueError("invalid manifest path")
+        with os.fdopen(os.open(origin / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as inp:
+            if not stat.S_ISREG(os.fstat(inp.fileno()).st_mode):
+                raise ValueError("unexpected package file type")
+            if source is not None:
+                target = directory / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as out:
+                    shutil.copyfileobj(inp, out)
+                    os.fchmod(out.fileno(), 0o755 if path.parts[0] == "linux" else 0o644)
+                    out.flush()
+                    os.fsync(out.fileno())
+                with target.open("rb") as copied:
+                    observed = file_digest(copied)
+            else:
+                observed = file_digest(inp)
+            if observed != desired:
+                raise ValueError(f"package_integrity_failed: payload differs for {name}")
+    if source is not None:
+        for name, data in (("MANIFEST.json", body), ("SHA256SUMS", checksums)):
+            with (directory / name).open("xb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+        for base, _, _ in os.walk(directory, topdown=False):
+            sync_dir(base)
+
+
+def current_digest():
+    try:
+        target = LINK.readlink().as_posix()
+    except FileNotFoundError:
+        return None
+    if not target.startswith("generations/") or not DIGEST.fullmatch(target.split("/", 1)[1]):
+        raise ValueError("update_recovery_required: unexpected current link")
+    return target.split("/", 1)[1]
+
+
+def select_generation(record):
+    temporary = BASE / (".current-" + record["attempt"])
+    target = "generations/" + record["digest"]
+    if temporary.is_symlink():
+        if temporary.readlink().as_posix() != target:
+            raise ValueError("update_recovery_required: unexpected activation link")
+    else:
+        temporary.symlink_to(target)
+    os.replace(temporary, LINK)
+    sync_dir(BASE)
+
+
+def compatibility_link():
+    legacy = BASE / "ailab"
+    if legacy.is_symlink():
+        if legacy.readlink().as_posix() != "current/linux/ailab":
+            raise ValueError("update_recovery_required: unexpected compatibility link")
+        return
+    if legacy.exists():
+        with os.fdopen(trusted_file(legacy, os.O_RDONLY), "rb") as file:
+            observed = file_digest(file)
+        with os.fdopen(trusted_file(BASE / "MANIFEST.json", os.O_RDONLY), "rb") as f:
+            prior = decode(f.read(1048577))
+        if prior["files"].get("linux/ailab") != observed:
+            raise ValueError("update_recovery_required: legacy executable ownership is uncertain")
+        backup = BASE / ("legacy-ailab-" + observed)
+        if not backup.exists():
+            temp = BASE / (".legacy-copy-" + uuid.uuid4().hex)
+            with legacy.open("rb") as src, temp.open("xb") as output:
+                shutil.copyfileobj(src, output)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temp, backup)
+        with os.fdopen(trusted_file(backup, os.O_RDONLY), "rb") as file:
+            if file_digest(file) != observed:
+                raise ValueError("update_recovery_required: legacy backup differs")
+        sync_dir(BASE)
+    temporary = BASE / (".compatibility-" + uuid.uuid4().hex)
+    temporary.symlink_to("current/linux/ailab")
+    os.replace(temporary, legacy)
+    sync_dir(BASE)
+
+
+def activate(source, digest, installation, uid, paths, receipt):
+    if not DIGEST.fullmatch(digest) or not ID.fullmatch(installation) or uid == 0:
+        raise ValueError("invalid activation arguments")
+    account = pwd.getpwuid(uid)
+    env = {"HOME": paths["home"], "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    env.update(paths["overrides"])
+    normal = dict(user=uid, group=account.pw_gid, extra_groups=os.getgrouplist(account.pw_name, account.pw_gid), env=env, cwd=account.pw_dir)
+    binding = {k: paths[k] for k in ("metadata_root", "instance_lock", "data_root")}
+    for value in binding.values():
+        if not pathlib.Path(value).is_absolute() or str(pathlib.Path(value).resolve()) != value:
+            raise ValueError("WSL lab paths are not canonical")
+    lock_path = pathlib.Path(binding["instance_lock"])
+    if lock_path != pathlib.Path(binding["metadata_root"]) / "run" / "supervisor.lock":
+        raise ValueError("invalid WSL instance lock")
+    for path in (STATE, BASE, GENERATIONS):
+        trusted_dir(path, create=True)
+    with contextlib.ExitStack() as stack:
+        lock = stack.enter_context(os.fdopen(trusted_file(STATE / "update.lock", os.O_CREAT | os.O_RDWR), "rb"))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with os.fdopen(trusted_file(JOURNAL, os.O_RDONLY), "rb") as f:
+                journal = decode(f.read(65537))
+        except FileNotFoundError:
+            journal = dict(schema=1, installation=installation, active=None, pending=None, previous=None, retired=[])
+        if journal["schema"] != 1 or journal["installation"] != installation:
+            raise ValueError("update_recovery_required: installation ownership differs")
+        for record in [journal["active"], journal["pending"], journal["previous"], *journal["retired"]]:
+            if record is not None and (not DIGEST.fullmatch(record["digest"]) or not ID.fullmatch(record["attempt"]) or
+                                       record["uid"] != uid or any(record[key] != value for key, value in binding.items())):
+                raise ValueError("update_recovery_required: recorded generation binding differs")
+        # Make only the admission directory/file under the actual user.
+        subprocess.run(["/usr/bin/python3", "-c",
+                        "import os,sys; p=sys.argv[1]; os.makedirs(os.path.dirname(p),mode=0o700,exist_ok=True);"
+                        "f=os.open(p,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600); os.close(f)", str(lock_path)],
+                       check=True, **normal)
+        instance = stack.enter_context(os.fdopen(os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"))
+        info = os.fstat(instance.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1:
+            raise ValueError("unverified WSL supervisor lock")
+        fcntl.flock(instance, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        active = journal["active"]
+        pending = journal["pending"]
+        on_disk = current_digest()
+        if pending:
+            stage = BASE / (".staging-" + pending["attempt"])
+            dest = GENERATIONS / pending["digest"]
+            if on_disk == (active and active["digest"]) and pending["phase"] == "verified" and dest.exists():
+                verify_tree(dest, pending["digest"])
+                select_generation(pending)
+                on_disk = pending["digest"]
+            if on_disk == pending["digest"]:
+                verify_tree(dest, pending["digest"])
+                compatibility_link()
+                if journal["previous"]:
+                    journal["retired"].append(journal["previous"])
+                journal["previous"] = active
+                pending.pop("stage_identity", None)
+                pending["phase"] = "launch_attempted"
+                journal.update(active=pending, pending=None)
+                persist(journal)
+                active = pending
+            elif on_disk == (active and active["digest"]):
+                if stage.exists():
+                    info = stage.lstat()
+                    if [info.st_dev, info.st_ino] != pending.get("stage_identity"):
+                        raise ValueError("update_recovery_required: inspect the interrupted staging directory")
+                    shutil.rmtree(stage)
+                    sync_dir(BASE)
+                journal["pending"] = None
+                persist(journal)
+            else:
+                raise ValueError("update_recovery_required: current link differs from the journal")
+        elif on_disk == (active and active["digest"]):
+                # Preserve an interrupted tree if it cannot be proven to be the
+                # recorded staging inode. A published tree can be verified.
+                if stage.exists():
+                    info = stage.lstat()
+                    if [info.st_dev, info.st_ino] != pending.get("stage_identity"):
+                        raise ValueError("update_recovery_required: inspect the interrupted staging directory")
+                    shutil.rmtree(stage)
+                    sync_dir(BASE)
+                if dest.exists():
+                    verify_tree(dest, pending["digest"])
+                    journal["retired"].append(pending)
+                journal["pending"] = None
+                persist(journal)
+            else:
+                raise ValueError("update_recovery_required: current link differs from the journal")
+        elif on_disk != (active and active["digest"]):
+            raise ValueError("update_recovery_required: current generation differs from the journal")
+        if active:
+            verify_tree(GENERATIONS / active["digest"], active["digest"])
+            if active["phase"] == "launch_attempted" and receipt and receipt.get("observed") and (
+                receipt.get("identity", "").endswith(" " + active["digest"])
+            ) and all(
+                receipt.get(k) == active[k] for k in ("digest", "attempt", "metadata_root")
+            ) and receipt.get("installation") == installation:
+                active["phase"] = "ready"
+                persist(journal)
+            if digest == active["digest"]:
+                return active
+            if active["phase"] != "ready":
+                raise ValueError("update_recovery_required: reopen the current verified package before switching")
+        preserved = {r["digest"] for r in (active, journal["previous"]) if r}
+        for retired in list(journal["retired"]):
+            if retired["digest"] in preserved or retired["digest"] == digest:
+                continue
+            path = GENERATIONS / retired["digest"]
+            if path.exists():
+                verify_tree(path, retired["digest"])
+                shutil.rmtree(path)
+                sync_dir(GENERATIONS)
+            journal["retired"].remove(retired)
+            persist(journal)
+        dest = GENERATIONS / digest
+        if dest.exists() or dest.is_symlink():
+            raise ValueError("update_recovery_required: target generation already exists")
+        candidate = dict(digest=digest, attempt=uuid.uuid4().hex, phase="staging", uid=uid, **binding)
+        journal["pending"] = candidate
+        persist(journal)
+        stage = BASE / (".staging-" + candidate["attempt"])
+        stage.mkdir(mode=0o755)
+        info = stage.lstat()
+        candidate["stage_identity"] = [info.st_dev, info.st_ino]
+        persist(journal)
+        verify_tree(stage, digest, source=source)
+        verify_tree(stage, digest)
+        observed = decode(subprocess.check_output([str(stage / "linux/ailab"), "preflight"], **normal))
+        if observed["schema"] != "ailab.preflight/1" or observed["build"]["manifest_sha256"] != digest or any(
+            observed[k] != v for k, v in binding.items()
+        ):
+            raise ValueError("verified candidate disagrees with the existing WSL lab paths")
+        candidate["phase"] = "verified"
+        persist(journal)
+        os.rename(stage, dest)
+        sync_dir(GENERATIONS)
+        sync_dir(BASE)
+        select_generation(candidate)
+        compatibility_link()
+        candidate.pop("stage_identity")
+        candidate["phase"] = "activated"
+        persist(journal)
+        if journal["previous"]:
+            journal["retired"].append(journal["previous"])
+        journal["previous"] = active
+        candidate["phase"] = "launch_attempted"
+        journal.update(active=candidate, pending=None)
+        persist(journal)
+        return candidate
+
+
+def main():
+    try:
+        os.umask(0o022)
+        source, digest, installation, uid, paths, receipt = sys.argv[1:]
+        print(json.dumps(activate(pathlib.Path(source), digest, installation, int(uid), decode(paths), decode(receipt))))
+    except BlockingIOError:
+        sys.exit("update_blocked_running: Quit the active supervisor and retry activation.")
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as err:
+        sys.exit(f"WSL package activation failed: {err}")
+
+
+if __name__ == "__main__":
+    main()

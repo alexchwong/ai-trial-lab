@@ -354,3 +354,11 @@ activation, shared supervisor admission, interruption recovery, retention,
 bounded launcher logs and Windows rollout approval remain implementation
 work. Native qualification needs an authorised disposable Windows 11 WSL2
 environment for both routes.
+
+The Windows Server 2025 x64 GitHub Actions image booted a WSL2 kernel.
+The Windows 11 Arm64 hosted image ran the launcher tests and returned
+`HCS_E_HYPERV_NOT_INSTALLED` while creating the WSL VM. The packaged
+activation test on Windows Server exercises the exact extracted manifest,
+the current generation admission and the live supervisor lock. This is
+prequalification evidence. Native Windows 11 WSL2, the two Docker routes,
+ten-cycle recovery and Windows schema migration remain separate open gates.

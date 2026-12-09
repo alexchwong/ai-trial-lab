@@ -2,8 +2,8 @@
 # AI Trial Lab: prepare the dedicated "ailab" WSL distro.
 # Runs as root inside the distro, invoked by the Windows launcher with a
 # fixed argument vector. Idempotent: each stage records a checkpoint.
-#   $1 = stage: user | engine | supervisor | verify
-#   $2 = (supervisor stage) Linux path of the release folder
+#   $1 = stage: record-installation | check-installation | user | engine
+#   $2 = installation ID
 set -euo pipefail
 STAGE="${1:?stage}"
 CHK=/var/lib/ailab-bootstrap
@@ -57,6 +57,10 @@ EOF
   ;;
 engine)
   check_installation "${2:?installation ID}"
+  if runuser -u "$LAB_USER" -- docker info --format '{{.ID}}' >/dev/null 2>&1 &&
+     runuser -u "$LAB_USER" -- docker compose version --short >/dev/null 2>&1; then
+    exit 0
+  fi
   if docker info >/dev/null 2>&1 && docker compose version --short >/dev/null 2>&1; then
     usermod -aG docker "$LAB_USER"
     runuser -u "$LAB_USER" -- docker info --format '{{.ID}}'
@@ -93,20 +97,6 @@ engine)
   systemctl enable docker >/dev/null 2>&1 || true
   docker version --format '{{.Server.Version}}' > "$CHK/engine.version" 2>/dev/null || true
   done_stage engine
-  ;;
-supervisor)
-  SRC="${2:?release folder}"
-  install -d -m 0755 "$CHK" /opt/ailab
-  install -m 0755 "$SRC/linux/ailab" /opt/ailab/ailab
-  for h in "$SRC"/linux/ailab-helper-linux-*; do install -m 0755 "$h" /opt/ailab/; done
-  # The package manifest identifies this exact candidate to qualification.
-  if [ -f "$SRC/MANIFEST.json" ]; then install -m 0644 "$SRC/MANIFEST.json" /opt/ailab/MANIFEST.json; fi
-  done_stage supervisor
-  ;;
-verify)
-  systemctl is-active --quiet docker || systemctl start docker
-  runuser -u "$LAB_USER" -- docker info --format '{{.ID}}'
-  runuser -u "$LAB_USER" -- docker compose version --short
   ;;
 *)
   echo "unknown stage $STAGE" >&2; exit 2;;

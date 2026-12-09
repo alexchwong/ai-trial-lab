@@ -119,10 +119,11 @@ type Lab struct {
 	gws             *gateways
 	gwInit          sync.Once
 	// Research is the Web Research broker (amendment §5).
-	Research *research.Broker
-	lock     *os.File
-	ctx      context.Context
-	cancel   context.CancelFunc
+	Research       *research.Broker
+	lock           *os.File
+	generationLock *os.File
+	ctx            context.Context
+	cancel         context.CancelFunc
 }
 
 // New opens (or initialises) the supervisor for the current user.
@@ -138,6 +139,16 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	if err := checkQualificationPackage(build); err != nil {
 		return nil, err
 	}
+	generationLock, err := acquireGenerationLock(build)
+	if err != nil {
+		return nil, err
+	}
+	keepLocks := false
+	defer func() {
+		if !keepLocks && generationLock != nil {
+			generationLock.Close()
+		}
+	}()
 	p, err := config.Resolve()
 	if err != nil {
 		return nil, err
@@ -147,6 +158,14 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	}
 	lockF, err := acquireInstanceLock(p.InstanceLockPath())
 	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !keepLocks {
+			lockF.Close()
+		}
+	}()
+	if err := checkGenerationAdmission(build, p); err != nil {
 		return nil, err
 	}
 	run := opt.Engine
@@ -196,7 +215,7 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	if arch == "" {
 		arch = runtime.GOARCH
 	}
-	l := &Lab{Paths: p, S: s, Eng: engine.Engine{R: run, LocalFiles: s}, Host: h, lock: lockF, helperPath: opt.HelperPath, noHelper: opt.NoHelperImage,
+	l := &Lab{Paths: p, S: s, Eng: engine.Engine{R: run, LocalFiles: s}, Host: h, lock: lockF, generationLock: generationLock, helperPath: opt.HelperPath, noHelper: opt.NoHelperImage,
 		HelperImage: "atl/helper:" + Version, buildIdentity: build, startedAt: time.Now(), safetyStore: schema.Int("user_version") == store.SchemaVersion,
 		engineAuthority: rawEngine, diagnostics: opt.Diagnostics}
 	if build.Disposition == "safety_rollout_candidate" {
@@ -274,6 +293,7 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 	l.shutdown.quit = make(chan struct{})
 	l.Ops.Start(l.ctx)
+	keepLocks = true
 	return l, nil
 }
 
@@ -292,6 +312,9 @@ func (l *Lab) Close() error {
 	err := l.S.Close()
 	if l.lock != nil {
 		l.lock.Close()
+	}
+	if l.generationLock != nil {
+		l.generationLock.Close()
 	}
 	return err
 }
