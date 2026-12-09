@@ -1,5 +1,5 @@
 // Package ownership binds one metadata root to one engine. The caller holds
-// the supervisor lifetime lock and must complete migration/engine admission
+// the supervisor lifetime lock and must complete metadata/engine admission
 // before acquiring a fresh claim.
 package ownership
 
@@ -55,6 +55,10 @@ var secretToken = regexp.MustCompile(`^[A-Z2-7]{26}$`)
 // observed. An interrupted claim attempt is observed but never issued again.
 // Existing matching claims are verified and returned without an engine write.
 func AcquireFresh(ctx context.Context, e engine.Engine, s *store.Store) (Claim, error) {
+	return acquireFresh(ctx, e, s, "")
+}
+
+func acquireFresh(ctx context.Context, e engine.Engine, s *store.Store, expectedEngine string) (Claim, error) {
 	row, err := s.DB.QueryRow("PRAGMA user_version")
 	if err != nil || row.Int("user_version") != int64(store.SchemaVersion) {
 		return Claim{}, errors.New("lab ownership requires the admitted schema-3 store")
@@ -70,6 +74,9 @@ func AcquireFresh(ctx context.Context, e engine.Engine, s *store.Store) (Claim, 
 	id, err := e.ID(ctx)
 	if err != nil {
 		return Claim{}, err
+	}
+	if expectedEngine != "" && expectedEngine != id {
+		return Claim{}, errors.New("lab_engine_conflict: engine changed after initialization")
 	}
 	record, err := readIdentity(root, s.DB.Path(), id)
 	if rev != 0 {
@@ -107,6 +114,9 @@ func AcquireFresh(ctx context.Context, e engine.Engine, s *store.Store) (Claim, 
 		return Claim{}, err
 	}
 	if err := writeBinding(s, 0, binding{IdentityDigest: identityDigest(record), State: "claim_intent"}); err != nil {
+		return Claim{}, err
+	}
+	if err := e.RequireUnclaimedEngine(ctx); err != nil {
 		return Claim{}, err
 	}
 	marker, err := e.CreateLabClaim(ctx, id, record.LabID, record.Token, record.RootDigest)

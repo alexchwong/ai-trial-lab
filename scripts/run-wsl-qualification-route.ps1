@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('dedicated','existing')][string]$Route,
+    [Parameter(Mandatory)][ValidateSet('dedicated','existing','fresh')][string]$Route,
     [Parameter(Mandatory)][string]$Commit,
     [Parameter(Mandatory)][string]$Artifacts,
     [Parameter(Mandatory)][string]$Evidence,
@@ -56,6 +56,7 @@ try {
     if ($Route -eq 'existing') { $distro = 'ailab' }
     $env:ATL_WINDOWS_TEST_GUEST_ID = $GuestId
     $env:ATL_WINDOWS_TEST_ROUTE = $Route
+    if ($Route -eq 'fresh') { $env:ATL_WINDOWS_TEST_FRESH = '1' }
     $env:ATL_WINDOWS_TEST_DISTRO = $distro
     $env:ATL_WINDOWS_TEST_EVIDENCE = $Evidence
     $env:GITHUB_SHA = $Commit
@@ -94,44 +95,50 @@ try {
     }
 
     $stage = 'packages'
-    $packages = @()
-    $cachePackages = @()
-    $archiveReceipts = @()
-    $extract = Join-Path $env:TEMP ("atl-packages-" + [guid]::NewGuid().ToString('N'))
-    foreach ($variant in 'wsl-activation-variant-1','wsl-activation-variant-2','wsl-activation-variant-3','candidate','legacy',
-        'cache/variant-1','cache/variant-2','cache/variant-3') {
-        $archives = @(Get-ChildItem (Join-Path $Artifacts $variant) -Filter '*.zip' -File)
-        if ($archives.Count -ne 1) { throw "Expected one exact archive for $variant." }
-        $destination = Join-Path $extract $variant
-        Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath $destination
-        $launchers = @(Get-ChildItem $destination -Recurse -Filter 'Start AI Lab.exe' -File)
-        if ($launchers.Count -ne 1) { throw "Expected one complete extracted launcher for $variant." }
-        $archiveReceipts += [pscustomobject]@{
-            name = $archives[0].Name
-            fixture = $variant
-            sha256 = (Get-FileHash -LiteralPath $archives[0].FullName).Hash.ToLowerInvariant()
-            manifest = (Get-FileHash -LiteralPath (Join-Path $launchers[0].DirectoryName 'MANIFEST.json')).Hash.ToLowerInvariant()
+    $wslVersion = @(Invoke-Checked wsl.exe @('--version'))[0]
+    $observedVersion = [regex]::Match($wslVersion, '\d+\.\d+(?:\.\d+)*').Value
+    if (-not $observedVersion) { throw 'WSL did not report a version.' }
+    @{ caption = $os.Caption; build = "$($os.BuildNumber)"; architecture = $env:PROCESSOR_ARCHITECTURE; wsl_version = $observedVersion } |
+        ConvertTo-Json | Set-Content (Join-Path $Evidence 'host.json')
+    $archives = @(Get-ChildItem (Join-Path $Artifacts 'candidate') -Filter '*.zip' -File)
+    if ($archives.Count -ne 1) { throw 'Expected one raw rollout candidate ZIP.' }
+    $candidate = $archives[0].FullName
+    $fixtures = Join-Path $Artifacts 'cache'
+    $receiptTool = Join-Path $PSScriptRoot 'windows_qualification.py'
+    $fixtureArgs = @()
+    if ($Route -ne 'fresh') { $fixtureArgs = @('--fixtures', $fixtures) }
+    Invoke-Checked python (@($receiptTool, 'compare', $candidate) + $fixtureArgs) | Out-Null
+    $extract = Join-Path $env:TEMP ("ATL packages " + [guid]::NewGuid().ToString('N'))
+    Expand-Archive -LiteralPath $candidate -DestinationPath (Join-Path $extract 'candidate')
+    $launchers = @(Get-ChildItem (Join-Path $extract 'candidate') -Recurse -Filter 'Start AI Lab.exe' -File)
+    if ($launchers.Count -ne 1) { throw 'Expected exactly one normal candidate launcher.' }
+    $env:ATL_WINDOWS_ROLLOUT_CANDIDATE = $launchers[0].FullName
+    if ($Route -eq 'fresh') {
+        $testOnlyArchives = @(Get-ChildItem (Join-Path $Artifacts 'test-only') -Filter '*.zip' -File)
+        if ($testOnlyArchives.Count -ne 1) { throw 'Expected one test-only refusal fixture.' }
+        Expand-Archive -LiteralPath $testOnlyArchives[0].FullName -DestinationPath (Join-Path $extract 'test-only')
+        $testOnlyLaunchers = @(Get-ChildItem (Join-Path $extract 'test-only') -Recurse -Filter 'Start AI Lab.exe' -File)
+        if ($testOnlyLaunchers.Count -ne 1) { throw 'Expected one test-only launcher.' }
+        $env:ATL_WINDOWS_TEST_ONLY_PACKAGE = $testOnlyLaunchers[0].FullName
+    } else {
+        $packages = foreach ($variant in 1..3) {
+            $archives = @(Get-ChildItem (Join-Path $fixtures "variant-$variant") -Filter '*.zip' -File)
+            if ($archives.Count -ne 1) { throw "Expected exactly one fixture archive for $variant." }
+            $destination = Join-Path $extract "fixture-$variant"
+            Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath $destination
+            $launchers = @(Get-ChildItem $destination -Recurse -Filter 'Start AI Lab.exe' -File)
+            if ($launchers.Count -ne 1) { throw "Expected exactly one fixture launcher for $variant." }
+            $launchers[0].FullName
         }
-        if ($variant -eq 'candidate') {
-            $env:ATL_WINDOWS_MIGRATION_CANDIDATE = $launchers[0].FullName
-        } elseif ($variant -eq 'legacy') {
-            $env:ATL_WINDOWS_LEGACY_PACKAGE = $launchers[0].FullName
-        } elseif ($variant.StartsWith('cache/')) {
-            $cachePackages += $launchers[0].FullName
-        } else {
-            $packages += $launchers[0].FullName
-        }
+        $env:ATL_WINDOWS_CACHE_QUALIFICATION_PACKAGES = $packages -join ';'
     }
-    $archiveReceipts | ConvertTo-Json | Set-Content (Join-Path $Evidence 'packages.json')
-    $env:ATL_WINDOWS_TEST_PACKAGE = $packages -join ';'
-    $env:ATL_WINDOWS_CACHE_QUALIFICATION_PACKAGES = $cachePackages -join ';'
     $stage = 'lifecycle'
     $status = 'fail'
     Push-Location $env:GITHUB_WORKSPACE
     try {
         $go = Get-Command go.exe -CommandType Application -TotalCount 1 -ErrorAction Stop
-        $testArgs = 'test', '-count=1', '-timeout=35m', '-v', './cmd/ailab-win', '-run',
-            'TestBootstrapCheckpoint|TestLauncherLogBoundsAndRedaction|TestWindowsLoopbackReadiness|TestSameGenerationReconnectAfterChildExit|^TestPackagedWSLActivation$'
+        $testName = if ($Route -eq 'fresh') { 'TestPackagedWSLFreshCandidate' } else { 'TestPackagedWSLActivation' }
+        $testArgs = 'test', '-count=1', '-timeout=35m', '-v', './cmd/ailab-win', '-run', ('^' + $testName + '$')
         $originalPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
@@ -143,7 +150,7 @@ try {
     } finally {
         Pop-Location
     }
-    if ($testExit -ne 0 -or (Get-Content $raw -Raw) -notmatch '(?m)^--- PASS: TestPackagedWSLActivation ') {
+    if ($testExit -ne 0 -or (Get-Content $raw -Raw) -notmatch ("(?m)^--- PASS: " + $testName + " ")) {
         throw 'The packaged lifecycle suite failed or skipped. See lifecycle.txt.'
     }
     $stage = 'lifecycle-scenarios-finished'
@@ -167,4 +174,7 @@ try {
     }
     @{ route = $Route; status = $status; stage = $stage; commit = $Commit } |
         ConvertTo-Json | Set-Content (Join-Path $Evidence 'result.json')
+    if ($candidate -and $receiptTool -and $env:ATL_QUALIFICATION_BUILD) {
+        Invoke-Checked python (@($receiptTool, 'route', $candidate, $Route, $Evidence) + $fixtureArgs) | Out-Null
+    }
 }

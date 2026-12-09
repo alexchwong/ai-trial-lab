@@ -1,0 +1,451 @@
+# ATL — Windows installation and exact-package acceptance on GitHub Actions
+
+**Technical specification v1.2 · 9 December 2026 · ADP REVISE SPEC · Part B**
+
+**Status:** complete revised specification; implementation and new acceptance evidence are pending. This revision changes no application code or repository state. Product `VERSION` remains `0.1.0`.
+
+**Repository:** `alexchwong/ai-trial-lab` · **branch:** `devel` · **inspected baseline:** `9a7a2d48fc14b78f3713905a4c05651c1be84a9f`, rechecked on 9 December 2026. Supersedes Windows Part B v1.1. Its explicit amendments to the shared Part A v1.1, unified checklist v1.1 and release instructions are specified below; their other runtime protections remain binding. 🟦 requirement · 🟩 verification · 🟨 decision · 🟥 risk.
+
+## 🟦 1. Outcome and verified baseline
+
+Provide a straightforward Windows x64 installation through `Start AI Lab.exe`, recommending a dedicated ATL WSL2 environment for new installations. Establish acceptance through repeatable execution of the exact distributable package on the existing standard GitHub-hosted `windows-2025` runner with real WSL2. No Azure account, self-hosted runner, paid runner, owner laptop, separate Windows 11 test machine or recurring owner-run qualification is required.
+
+ATL is unreleased and has no users, as clarified by the owner. There is no production installed base requiring a legacy database upgrade programme. Required behaviour is fresh current-schema initialization, safe continued use of compatible development installations, and preservation/refusal of incompatible or uncertain state. A new installation must not require a migration command or a typed assertion that its package passed CI.
+
+The inspected repository already implements substantial Part A/Part B safety and hosted WSL tests. Do not reimplement completed work from the older v1.1 baseline. Reconcile the current `devel` head and existing audit findings before coding. The evidence below describes the inspected baseline, not acceptance of this revision. [R1–R9]
+
+| Observed at the inspected SHA | Consequence for this revision |
+|---|---|
+| Windows run `48268818937` succeeded, including real WSL2 activation on dedicated and existing working Docker-engine routes. The observed integration host was Windows Server 2025 Datacenter x64, build 26100, WSL 3.0.5.0, kernel 6.18.58.1-microsoft-standard-WSL2. | Use this existing infrastructure. Record actual versions on each run; these observations are not future version pins. |
+| Existing tests cover package activation, locks, interruptions, ownership refusal, normal-user Docker access, repeated package changes, Windows browser/control access, Quit and reopen. | Retain the relevant protections and tests; substitute current-schema fixtures where legacy fixtures are no longer necessary. |
+| The activation harness supplies launcher state and calls setup functions before later launching the packaged executable. | This does not establish an unseeded first installation through the shipped executable. Add that acceptance path. |
+| Real OpenClaw/search runs in native Linux CI. Windows lifecycle tests use controlled application fixtures. | Add a genuine OpenClaw/search smoke against the supervisor installed and launched by the Windows candidate. |
+| `newLab` sends a missing database through `OpenApprovedMigration`; startup also uses `ActivateWithLegacy` before a first binding. | Decouple genuinely fresh initialization and claim establishment from legacy migration approval at both integration points. |
+| Current Windows workflow path filters omit some packaged/runtime inputs. Separate workflows produce different archives and manifest provenance, even at the same commit. | Run the required Windows workflow on every `devel` push and bind acceptance to archive and manifest hashes, not source SHA alone. |
+
+## 🟨 2. Owner decisions, precedence and revision dispositions
+
+### 2.1 Binding decisions
+
+1. **Hosted acceptance replaces the Windows 11 qualification prerequisite.** Real WSL2 on the existing standard hosted Windows x64 runner is the required Windows integration environment. Windows 11 desktop-specific gaps are disclosed in §15 and do not become owner tasks.
+2. **Dedicated WSL is the recommended new-install route.** Preserve explicit existing-environment choices and valid saved selections. Do not migrate an established installation to the recommended route automatically.
+3. **Fresh installation is not legacy migration.** Initialize the current metadata schema and establish the scoped lab claim through normal setup. No historical-schema conversion, old-release fixture, migration snapshot or qualification acknowledgement is required for a new lab.
+4. **Preservation does not mean universal backward compatibility.** Compatible current-schema development installations continue with their identities and data. Older, newer, corrupt or ambiguous development state remains intact and is refused by the normal path. Existing explicit experimental migration tooling may remain; it is not onboarding or required first-release compatibility.
+5. **Lifecycle and ownership protections remain.** Keep exact package identity, locked activation, checked state publication, safe Quit, engine binding, writer exclusion, scoped cleanup, application approvals and conservative recovery.
+6. **Complete Windows removal is a separate assignment.** This change neither implements nor promises deletion of the dedicated distro, its virtual disk, Windows installation state or shared prerequisites.
+
+### 2.2 Explicit precedence over inherited requirements
+
+For Windows Part B, this revision replaces every earlier requirement that makes execution on a Windows 11 host, owner-run qualification, a self-hosted runner, a Hyper-V qualification VM, Azure or a paid runner a prerequisite for implementation completion or Windows installation/lifecycle acceptance. The Windows features needed by WSL2 itself are unaffected. Required hosted checks and independent audit still apply; missing, skipped or failed required checks block acceptance.
+
+For the first-install work in this revision, it also replaces the common Part A/Part B B2 requirement that an empty lab must pass a legacy migration preview, snapshot and typed approval before initializing or claiming its selected engine. Exact-package testing and independent audit are engineering gates. Installing users are not required to attest that those gates ran. Normal setup authorizes only its disclosed, bounded effects; all other operation approvals remain.
+
+Apply these overrides consistently during implementation:
+
+| Earlier authority | Required disposition |
+|---|---|
+| Part B v1.1 delivery/B2, §§11–14 and recommended next step | Replace native Windows 11/owner qualification and mandatory migration rollout with this document. Retain package/bootstrap/lifecycle safety. |
+| Part A v1.1 common B2, §§2.2, 4.1–4.2 and Windows qualification references | Remove mandatory legacy conversion/approval from fresh initialization and normal current-schema reopen. Retain identity, claim, durability and engine-effect barriers. Preserve legacy tooling safeguards if retained. |
+| Checklist A01–A03 and A31 | Fresh/current-schema success and safe refusal replace mandatory legacy conversion/adoption/snapshot-restoration evidence for this assignment. Keep wrong-root, engine, claim, uncertain-effect and test-only refusal coverage. |
+| Checklist A20 | Interrupt after actual fresh initialization or current-schema writes before readiness; successful legacy migration is no longer the required trigger. |
+| Checklist A21–A22 and Windows portions of A17–A20, A24, A26–A31 | Execute applicable safety checks on hosted Windows/real WSL2. Dedicated and existing WSL+Docker Engine are the exercised routes; do not imply Docker Desktop coverage. |
+| Checklist A26–A27 | Keep repeated changes, interruption and retention checks using a populated current-schema lab. Historical package/schema fixtures are not a prerequisite. |
+| `DEVEL.md`, README, Owner Guide, `docs/STATUS.md`, `docs/releases.md` Gate E and repeat-owner-check wording | Remove indirect owner/Windows 11/migration obligations for this Windows installation/lifecycle scope. State exact-package hosted acceptance and remaining gaps. Other provider/device claims retain their own evidence scope without recreating a Windows owner qualification gate. |
+| Historical evidence recorded as Server “prequalification” | Preserve its original result and date. Add the superseding policy and new evidence; do not relabel old runs as satisfying new first-install/OpenClaw checks. |
+
+Do not weaken unrelated Linux, privacy, application-update, billing or publication requirements. A known defect is not excused by an accepted platform coverage gap. A legacy-only compatibility test may be outside this gate; a failure that demonstrates destruction or broken ownership on the supported path remains blocking.
+
+### 2.3 Material revision dispositions
+
+| Finding or proposal | Decision and reason |
+|---|---|
+| Require periodically repeated Windows 11 qualification despite passing hosted WSL2 tests | **Replace.** The owner accepts the documented desktop coverage limits and rejects the infrastructure/operational burden. |
+| Treat any green CI or same-commit rebuild as accepted | **Reject.** The exact downloadable archive must be the subject of the required checks. |
+| Make a dedicated WSL environment the default for all installations | **Modify.** Recommend it only for genuinely new installs; established selections remain authoritative. |
+| Keep production database migration as a release prerequisite | **Remove.** ATL is unreleased with no users. Fresh creation and data-preserving refusal are sufficient. |
+| Remove all migration SQL, old tests or recovery helpers | **Defer.** Internal schema construction and useful regression code can remain. Remove their mandatory onboarding/gate role without a cleanup rewrite. |
+| Disable consent/ownership checks to automate tests | **Reject.** Automate narrow setup and existing operation approvals on a verified disposable target. |
+| Add complete Windows uninstall now | **Defer to §14.** It is a separate destructive-lifecycle assignment. |
+
+## 🟨 3. Five-step engineering audit
+
+| Step | Application |
+|---|---|
+| Question requirements | Require a friendly installer and reliable lifecycle. Windows 11 host execution and legacy user migration are not necessary acceptance conditions for this unreleased product. |
+| Remove unnecessary work | No Azure/VM fleet, recurring owner test ritual, production migration programme, general installer framework, second supervisor or complete host uninstaller. |
+| Simplify | Keep the thin Windows launcher, one selected WSL environment, current ownership modules, immutable package generations and existing hosted workflow. Reuse existing OpenClaw smoke helpers. |
+| Shorten feedback | Check arguments, selection policy, metadata admission and evidence validation before real WSL. Run one real fresh OpenClaw smoke on the recommended route. |
+| Automate justified work | Test every candidate-bearing `devel` change, exact-package installation, current-data continuity and failure recovery. Publish bounded evidence without secrets. |
+
+## 🟦 4. Scope, architecture and protected boundaries
+
+The Windows executable remains the native bootstrap and launcher. The supervisor/helper and application environment remain Linux inside WSL2, with Docker providing the existing application isolation boundary. This standardizes ATL's runtime, packaging and application lifecycle across its Linux and Windows routes; it does not depend on claiming that all or most AI applications require Linux. No native Windows application backend is added.
+
+In scope: new-install choice order; deterministic execution of the shipped launcher; fresh/current metadata admission; hosted exact-package first-install and real OpenClaw checks; retained Windows activation/current-install tests; evidence and documentation alignment.
+
+Out of scope: complete Windows removal; automatic distro transfer or adoption; new engine switching/multi-lab management; Windows ARM64 runtime qualification; Docker Desktop integration qualification; GPU/provider qualification; new backup service; application-schema migration redesign; publication, signing service or release-pipeline redesign.
+
+Protected assets are existing WSL distributions and their configuration, unrelated Docker resources, ATL identity/metadata, application configuration and volumes, credentials, model libraries, browser sessions, unresolved recovery records and the last verified complete package. Preserve Part A stop/reconnect, one-lab-per-engine, effect-journal, private/search, writer-barrier and cleanup rules. Never use global Docker prune, global `wsl --shutdown`, unqualified path deletion, a name-only ownership claim or automatic `wsl --unregister`.
+
+## 🟦 5. Windows user journey and environment selection
+
+### 5.1 New installation
+
+Double-clicking `Start AI Lab.exe` remains the normal route. Verify the extracted package first. Where Windows WSL prerequisites are missing, retain the existing clear prerequisite explanation and explicit consent before elevation/installation; tell the user if Windows requires a restart. Do not describe that cold Windows prerequisite flow as exercised by the hosted fresh-install check. [R2, D1–D2]
+
+On a genuinely new ATL installation, present **“Create a dedicated ATL environment — recommended”** first. Explain briefly that ATL will create its own WSL distribution and install its Linux runtime/Docker there, while existing distributions stay separate. The existing explicit alternatives remain accessible: use a selected working WSL environment or the existing Docker Desktop route. Do not prefer Desktop merely because it is installed. Do not install Desktop automatically or introduce a new wizard framework.
+
+Use the existing dedicated distro name, bootstrap layout, normal Linux user and supported base image. Reuse current package/key verification and normal-user Docker/Compose checks. A dedicated environment is a recommended installation layout, not a backup or proof of complete removability.
+
+The setup choice authorizes its disclosed metadata, program-file and fresh ownership-marker creation in that selected target. It does not approve application plans, paid services, destructive maintenance, adoption of existing resources or switching an established engine. App setup still uses its existing plan/approval path.
+
+### 5.2 Existing or interrupted installation
+
+Valid saved engine/distro selection wins over the new default. Reopen the same environment and current-schema lab; do not create another distro, reinstall Docker or mint another identity because an updated launcher recommends dedicated WSL.
+
+Corrupt state, a missing selected distro, inaccessible engine, partial bootstrap or incompatible metadata is not a fresh install. Preserve and diagnose it; resume only a verified matching attempt. An explicit unattended engine/distro argument conflicting with the saved selection returns `installation_selection_conflict` before changing that selection or either environment.
+
+A pre-existing unowned distro named `ailab` is a collision, not ownership evidence. Refuse dedicated provisioning without changing it. The user may explicitly choose it as an existing working environment if it already meets that route's requirements; that permits only disclosed ATL paths and a verified lab claim, not system repair or distro adoption.
+
+For an existing working WSL route, require Docker and Compose access as the actual supervisor user. Missing access is an actionable refusal; do not change that user's groups, replace their engine or rewrite system configuration. Preserve the existing Desktop choice and saved Desktop installations, while stating that Desktop integration is outside this revision's hosted end-to-end coverage.
+
+## 🟦 6. Fresh metadata and ownership admission
+
+### 6.1 Required state classification
+
+Use the shared store/ownership modules for these decisions; the Windows wrapper supplies the selected target and bounded setup intent rather than duplicating database logic.
+
+| Observed state | Normal behaviour |
+|---|---|
+| Genuinely new authorized target | Create the current metadata schema and establish the fresh lab claim with existing checked identity/intent/marker mechanisms. No legacy snapshot, migration command or qualification assertion. |
+| Supported current-schema lab with matching established identity | Open it without conversion; verify/reconcile its recorded claim and reuse data, credentials, objects and selected route. |
+| Proven interrupted first initialization | Reconcile that exact initialization, root, identity and observed engine effects. No duplicate claim or silent reset. |
+| Older/newer schema; existing schema-zero/empty/unknown file; corrupt database; mismatched or orphaned identity | Preserve and refuse normal operational startup with an actionable diagnostic. |
+| Verified retired current-schema lab | Keep restricted management available for the existing separately approved start-new-lab action. Refuse helper/app effects and automatic fresh claim creation; do not strand that action by refusing all management startup. |
+
+`MetadataSchema()==0` is not freshness proof. Require actual database absence and absence of contradictory local identity/recovery evidence, plus observation of the selected engine and its claim/inventory. A deleted database with a surviving claim is not a new lab. Preserve unknown files; do not invent an empty database to replace them.
+
+### 6.2 Fresh initialization and claim integrity
+
+Keep verified package/generation admission and the lifetime lock before database opening. Initialize a new store to the current schema, with no product/schema version bump required by this revision. Existing SQL construction steps may be reused. Do not intentionally create an old user database and then ask the user to migrate it.
+
+Record and recover a first-initialization intent using the existing checked installation/ownership state. The current SQL initialization can commit intermediate schema steps; interruption must therefore be distinguishable from an arbitrary old database. Either publish a fully initialized fresh database atomically using the existing checked publication mechanism, or resume intermediate initialization only when the preserved intent proves the exact new target and attempt. In both cases, a generic schema-1/2 database receives no automatic conversion authority. Test the chosen publication boundary; no second general journal/service is required.
+
+Decouple both `newLab`'s store dispatch and startup claim admission from mandatory `OpenApprovedMigration`/`ActivateWithLegacy` evidence on the fresh path. Reuse `AcquireFresh` and established-claim verification, preserving the canonical root, actual engine ID, stable lab identity/token, private identity sidecar, durable `claim_intent`, exact marker verification and observation of interrupted creation. A retry must not repeat an uncertain engine effect. Verify the selected engine again before claiming; an engine change or conflicting ATL marker/inventory blocks effects. Keep the claimed runner and ownership ledger around subsequent runtime mutations. [R6]
+
+The initial explicit installation selection supplies bounded setup authorization. Both the ordinary interactive choice and its unattended equivalent must create the same narrow, checked intent; later resume uses that verified intent, not the absence of a dialog as consent. It is not a generic `--yes` bypass and does not require a typed claim that CI succeeded. Remove that ceremony only from ordinary fresh initialization/current-schema reopening. Keep distinct approvals for apps, recovery/rebinding, retirement, force stop, irreversible updates and data removal. Preserve the normal native Linux launch/setup entry point when changing shared admission; do not require Windows-only state for Linux setup.
+
+An incomplete `safety_test_only` build remains barred from ordinary current-schema initialization/claim creation. Preserve compiled/manifest disposition checks and existing disposable-test admission. Do not promote such a build by changing a manifest string or using the unattended interface.
+
+### 6.3 Compatibility boundary
+
+An older development package may have used an older metadata schema. “Preserve existing installations” means its state is kept intact; it does not promise that the new normal launcher can open every earlier schema. Do not offer automatic reset as the remedy. Explicit experimental legacy migration/recovery code may remain with its existing safeguards, outside normal setup and mandatory Windows acceptance. Retain cheap tests of retained code; historical upgrade support is not a prerequisite for this first release.
+
+Current-schema app data can still be changed by running software. Keep the no-automatic-downgrade rule after possible writes, independently of removing legacy database migration from the supported install path.
+
+## 🟦 7. Deterministic interface on the shipped Windows executable
+
+Add a narrow unattended mode to the same packaged executable, using the same production choice, verification, provisioning, activation, admission and readiness functions as double-click execution. No test-only executable or alternate installer qualifies the package.
+
+```text
+Start AI Lab.exe --unattended --engine dedicated --prepare-only --result-file <absolute-new-file>
+Start AI Lab.exe --unattended --engine dedicated --result-file <absolute-new-file>
+Start AI Lab.exe --unattended --engine existing --distro <exact-name> --result-file <absolute-new-file>
+Start AI Lab.exe --unattended --result-file <absolute-new-file>
+```
+
+The first two forms explicitly authorize a new dedicated install if genuinely fresh. The existing form authorizes only the selected working environment. The last form resumes a valid saved selection or verified pending setup; it must not choose a new environment implicitly. `--prepare-only` may also accompany an explicit existing route or valid saved selection. It is a bounded pause of the normal setup pipeline, not a separate installation implementation.
+
+Interactive and explicit unattended selection call the same checked authorization/checkpoint transition before provisioning. Preparation records the installation/distro and observed engine/user but does not bind or create the metadata root. Continuation resolves and durably binds the exact canonical root before database/claim effects. After binding, retry or environment overrides cannot change it. A saved selection alone cannot authorize replacing missing metadata or ownership evidence.
+
+| Contract | Required result |
+|---|---|
+| No arguments | Existing interactive launch; recommendation changed as in §5. |
+| Unknown, duplicate, contradictory or incomplete arguments | Fail before installation effects. `--distro` requires `--engine existing`; no unattended Desktop provisioning added. |
+| Missing/unusable WSL prerequisite | `prerequisite_required`; no dialog, elevation, automatic WSL feature enablement or reboot in unattended mode. |
+| Saved selection conflicts with explicit arguments | `installation_selection_conflict`; no target/selection mutation. |
+| Corrupt/unrecognised local state | Existing precise corruption/recovery code, or `metadata_unsupported`; preserve evidence without reset or silent recovery. |
+| `--prepare-only` | Complete normal package verification, selected-environment provisioning/readiness; return `prepared` before generation activation, metadata-root admission paths, supervisor start, database initialization, lab claim or helper/app effects. Preserve a resumable checkpoint. |
+| Full launch | Start or reconnect to the exact verified supervisor; report installation `ready` only after the normal authenticated Windows-to-WSL identity/readiness proof and successful required ownership admission. Restricted retired-lab management is not a fresh-install pass; unattended mode may report `blocked`/`retired_lab`, while interactive mode keeps the existing management recovery action accessible. |
+
+The prepare boundary lets CI bind its disposable-engine guard after the launcher has created a real engine and before activation or supervisor/claim effects. It must precede `activateGeneration`, which otherwise creates metadata-root admission paths before the guard can verify an empty root. It does not preseed launcher state or bypass production bootstrap. Ordinary interactive setup runs these same stages continuously. Preparing the runtime must not activate a package, invent a supervisor launch or mark it ready; the existing journal records `launch_attempted` before actual permission to spawn on continuation.
+
+Use existing production paths and profile isolation (`%LOCALAPPDATA%` in the test process). CI may use the existing `AILAB_HOME`/WSL environment bridge within its guarded temporary root; do not add a general data-root relocation feature. Unattended mode suppresses native dialogs and automatic browser launch. CI separately opens the production authenticated UI URL in real Windows Edge. Sensitive URLs and control tokens are obtained through existing owner-only channels and never written to public result/evidence files.
+
+Require an absolute, non-existing result path in an accessible owning directory; reject stale files and unsafe link targets. Publish checked atomic JSON using schema `atl.windows.setup/1`. Include attempt ID, status (`prepared`, `ready`, `blocked`, `failed`), stage/code and verified source/manifest/route identity when available; include started/reconnected disposition and verified supervisor identity for `ready`. Do not claim a package identity before verification or include credentials, session URLs or private tokens. Failure to publish the required result is an error, not readiness success; preserve the installation evidence and report the write failure.
+
+The launcher that starts the supervisor retains its normal WSL-session lifetime after writing `ready`; CI polls that receipt, performs its checks and requests authenticated Quit. A reconnecting launcher may exit after verified reconnection, without terminating the original session. Exit `0` means successful preparation, verified reconnect, or normal completion after Quit according to the invocation; exit `2` means a preserved prerequisite/selection/recovery refusal; exit `1` means bad arguments, unexpected execution or I/O failure. The harness must check both the appropriate receipt and process behaviour, never exit code alone.
+
+## 🟦 8. Hosted workflow, package identity and application smoke
+
+### 8.1 Required workflow shape
+
+Extend `.github/workflows/windows-host.yml` on the existing standard hosted runners. Run on every `devel` push and retain `workflow_dispatch`; remove incomplete push path filters. Superseded runs may be cancelled, but cancellation is not acceptance. Keep permissions minimal and use no Azure credentials, owner secrets or new runner subscriptions.
+
+| Job/artifact | Required responsibility |
+|---|---|
+| `launcher` | Retain native Windows launcher/package tests, including existing Windows ARM unit checks; add focused selection, argument, result and safe-refusal checks. ARM unit success does not qualify ARM WSL. |
+| `wsl2-host` | Prove actual WSL2 kernel/virtualization availability on `windows-2025`. Missing capability is a blocked/failed required job, not a mock pass or owner fallback. |
+| `package-build` → `windows-rollout-candidate` | Build one normal-helper `windows-amd64`, `kind=candidate`, `safety_rollout_candidate` archive; verify and upload it once with identity outputs. Rename the migration-centred artifact/step. |
+| `windows-current-schema-fixtures` | Distinct, verified disposable-test variants for the existing three-manifest/ten-cycle checks. Mark all fixture evidence separately from the normal rollout candidate. |
+| `wsl2-current-install`, matrix `dedicated` / `existing` | Retain activation, current-data, ownership, concurrency, browser/lifecycle, interruption, repair and retention checks. Exercise the exact normal candidate as well as explicitly identified fixtures. |
+| `wsl2-fresh-candidate` | Unseeded first setup by the exact Windows executable, followed by real pinned OpenClaw/search and Quit/reopen on its installed runtime. |
+| `windows-qualification` | An `if: always()` aggregate requiring every declared mandatory dependency and check receipt. Reject failure, skip, cancellation, missing evidence or identity mismatch. Upload the combined receipt. |
+
+Use current-schema fixtures in the required activation/cache sequence. Preserve at least three distinct complete manifests/helper contents and ten build-change cycles per exercised WSL route, with real persistent state and foreign sentinels. Replace the old populated-v2 seed and post-migration interruption with current-schema initialization/write exposure before readiness. Existing legacy-only fixtures may remain as separately named optional regression jobs; they must not remain hidden inside a mandatory combined migration test. This is removal of obsolete compatibility scope, not permission to disable a failing current-safety test.
+
+Retain required native Linux amd64/arm64, real Docker, browser and OpenClaw/private-boundary regression gates against the final combined source SHA. macOS remains advisory under existing policy. The Windows aggregate is the Windows evidence gate, not a substitute for shared regression or independent audit.
+
+Related changes to shared fresh/current-schema admission must also be exercised on native Linux amd64 and arm64. Obsolete legacy-only fixtures in an affected required job may be replaced with current-schema fixtures or moved to optional regression coverage; retain the native jobs and their current-path ownership, persistence, lifecycle and refusal checks. Do not fork a Windows-only database policy to preserve an obsolete migration gate.
+
+### 8.2 Fresh installation procedure
+
+Begin a disposable hosted job with Windows WSL2 available but no ATL distro, ATL Windows checkpoint, registered generation, ATL database, lab claim or installed/cached OpenClaw. Snapshot relevant host/distro state. Unrelated distro/browser sentinels may be created before engine admission; same-engine sentinels must be created after the initial guard admits the empty engine, then independently verified and checkpointed. No owner's environments are used.
+
+1. Download the exact candidate by artifact identity, recompute raw ZIP and manifest hashes, verify the package and extract into a new Windows directory containing spaces. Use an isolated Windows launcher profile without manufacturing `bootstrap.json` or selecting an engine through test internals.
+2. Run its shipped executable with the dedicated unattended prepare form. The launcher itself creates its owned distro, configures its normal user, installs/checks Docker and Compose. Assert `prepared` and the absence of activated generations, metadata-root admission paths, database/claim/helper/app effects. Record the selected distro and actual supervisor user; keep any raw engine identity in private local guard input, with only its hash in uploaded evidence.
+3. Create an empty, normal-user-owned, mode-0700 temporary `ATL_TEST_ROOT` inside that newly provisioned distro, set `AILAB_HOME` to an as-yet-uncreated strict child (for example, `<ATL_TEST_ROOT>/lab`) using the existing WSL environment bridge, and run the existing disposable-engine preflight `begin` against its actual engine ID, canonical test root and verified target. Do not set the two roots equal or populate the test root before `begin`. Keep the same lab root for activation, application checks and reopen. The guard must reject a live/default ambiguous daemon, wrong root/ID, foreign claim or unexpected existing ATL state. Provisioning the new empty environment is the earlier bounded setup action; no destructive/runtime test effects precede this binding.
+4. Resume the same shipped executable from its own saved checkpoint. Verify fresh current-schema creation and exactly one matching claim, with no migration preview/approval command or snapshot ceremony. Keep production package disposition checks enabled. Test isolation variables must not select an alternate store/claim path, seed ownership or suppress ordinary operation approvals. Observe real normal-user Docker and authenticated Windows loopback readiness for the exact manifest.
+5. Run the real application checks in §8.3 against this supervisor. Exercise the existing-route executable separately in the current-install matrix, using a pre-provisioned working test distro whose engine is bound before invocation.
+6. Request normal authenticated Quit, verify the defined shutdown and launcher exit, reopen the same archive and verify the persisted lab/application state. Check one supervisor, no duplicate resources, fresh authentication, preserved unrelated distro/session sentinels and accurate retained-file reporting.
+
+After each admitted inventory-changing phase (initial claim/helper creation, app setup and shutdown), independently verify its expected identities/effects and only then write the guard's existing `checkpoint` before a later `resume` or launcher reopen. Do not checkpoint unexplained inventory changes. Otherwise the resume guard would correctly reject the difference between the original empty inventory and newly created resources.
+
+This test covers ATL's first installation on a host with working WSL2. The deliberate prepare/resume boundary covers real checkpoint continuation. It does not claim a consumer's cold Windows feature-enable/UAC/reboot flow or native dialog visual interaction. Unit coverage must demonstrate that normal interactive and unattended execution use the same setup stages and recommendation policy.
+
+### 8.3 Real OpenClaw and search smoke
+
+Run the genuine locked OpenClaw image and existing search integration, not a fake container, static web page, version-only command or mocked gateway. Reuse/refactor the existing credential-free checks in `scripts/check-installed-shutdown.py` and supporting helpers. That script currently assumes a native package layout and starts its own supervisor; merely passing it a Windows ZIP or launching a second extracted Linux supervisor is not acceptable. Attach its reusable API/probe logic to the already running, registered Windows-installed generation. [R7]
+
+Required smoke: obtain and approve the normal setup plan; verify stale/mismatched plan refusal; pull the package's actual pinned images/plugin; start and health-check real OpenClaw; verify expected image/configuration/plugin identity and the locked policy; perform an authenticated gateway web-search operation through ATL's real search relay/service with usable results and observed expected transport. Resolve authoritative lock contents from the verified packaged implementation and matching source; do not silently use a newer checkout or hardcode unrelated dependency versions.
+
+Exercise the Windows authenticated UI/control route in real headless Edge. Persist recognizable synthetic application configuration/state through supported application operations and verify it after Quit/reopen, together with ATL metadata, claim and application-volume identities. A marker file alone does not establish that the application worked. Ordinary stopped apps remain stopped until their normal Start action; do not add automatic restart merely for the test. Revalidate running/restarted infrastructure under existing policy without duplication.
+
+Use no provider sign-in, paid inference, cloud account credentials or real user documents. Public package/image downloads and the existing public search check require network access. Unavailable dependencies or search transport produce a truthful failed/blocked required check; do not substitute a fixture and call it real acceptance. Run this full fresh smoke once on the recommended dedicated route; keep the broader existing native Linux suite rather than multiplying every application scenario across every Windows fixture.
+
+### 8.4 Evidence and exact-byte acceptance
+
+Publish a versioned JSON receipt (`atl.windows-qualification/1`) from each integration route and the aggregate. Required fields are:
+
+- Full source commit and repository; candidate filename, target, version, package kind and safety disposition.
+- Build workflow/run ID/run attempt and artifact ID; **SHA-256 of the raw distributable ZIP**, not the Actions wrapper; **SHA-256 of the exact `MANIFEST.json` bytes**.
+- Acceptance workflow/run ID/run attempt/job and route, separately from build provenance so rerunning tests on the same stored artifact remains possible.
+- Observed Windows caption/build/architecture, WSL version and kernel, distro release, Docker/Compose versions and a non-secret engine identity hash.
+- Explicit check IDs, status (`pass`, `fail`, `blocked`, `not_run`), evidence references and subject (`rollout_candidate` or `fixture`). Fixture checks identify their own manifests. The combined receipt names the normal candidate and all required checks.
+
+The aggregate validates the expected check list and independently compared identity values. No omitted check defaults to pass. A passing variant/migration fixture, unrelated job or same-source rebuild cannot supply missing normal-candidate evidence. Include negative tests for mixed archives, stale/mismatched manifests, wrong target/commit and skipped jobs. Upload redacted diagnostic logs on failure; never publish bearer tokens, sign-in URLs, identity secrets or unredacted credentials.
+
+The Windows aggregate requires the automated Windows job/check receipts. Final-SHA shared regression and independent implementation audit are separate final-delivery conditions in the engineering checklist; the CI aggregate does not wait for an external audit to finish.
+
+The accepted deliverable is the exact uploaded rollout-candidate archive. Existing PR/main builds are separate objects, often with different manifest provenance and safety disposition. They do not inherit acceptance merely because their source or payload looks similar. A rebuild, signing change, repack or different manifest requires acceptance against that new distributable. Do not rebuild only to stamp a “qualified” flag; keep evidence beside immutable bytes. Keep any reproducibility comparison from replacing the accepted original archive.
+
+This assignment delivers candidate acceptance and updates the release contract. It does not redesign publication or authorize a release. Any later final-package publication must execute the same applicable acceptance on its own final bytes or promote the already accepted bytes unchanged where the release contract permits. If the current publication pipeline cannot do that, record that publication integration as future release work, not a reason to add owner-run Windows qualification or to claim the rebuild accepted. No remote attestation service or runtime GitHub login is needed.
+
+## 🟦 9. Atomic Windows/WSL package activation and bootstrap
+
+### 9.1 Complete package identity and layout
+
+This section retains the existing activation safety contract. Legacy flat-layout handling, where already implemented, remains conservative recovery code; it does not make historical installation conversion a required acceptance fixture. Fresh/current-schema admission is governed by §6.
+
+Use SHA-256 of the exact `MANIFEST.json` bytes as the package-generation identity, with version, source commit, target and architecture cross-checks; report clean-source flag accurately without refusing dirty AILAB_KIND=dev packages. Validate the existing `ailab.release/1` format and SHA256SUMS. Verify every listed file and required companion; reject missing/extra payloads, duplicate normalized names/JSON keys, traversal, absolute paths and symlink/reparse escapes. Only the manifest/checksum metadata are excluded from their own file inventory.
+
+The installed generation contains the complete Windows package tree, preserving its `linux/` layout:
+
+| Path | Meaning |
+|---|---|
+| `/opt/ailab/generations/<manifest-sha256>/` | Immutable complete verified package |
+| `/opt/ailab/.staging-<attempt-id>/` | Recorded incomplete candidate; never selected for execution |
+| `/opt/ailab/current` | Relative symlink to the active generation |
+| `/opt/ailab/ailab` | Stable compatibility symlink to `current/linux/ailab` |
+| `/var/lib/ailab-bootstrap/update.json` | Atomic durable activation state and current/previous identities |
+| `/var/lib/ailab-bootstrap/update.lock` | Stable installation-lock inode, outside generations |
+
+The existing helper lookup and manifest discovery follow the actual executable/parents and must continue to work. Do not update one file in a published generation. Reuse checks verify complete installed bytes, not only the supervisor's version/commit. Same version/commit with a different manifest is a different package. [R2, R3]
+
+For native Linux, retain the existing extracted-package workflow: verify the whole package and launch from a separate completed extraction directory against the stable lab data root. No new Linux installer/service is added. Never recommend extracting over a running or partially copied package.
+
+### 9.2 Activation and exact lock order
+
+These installation locks and current-generation admission rules apply only to a **registered WSL generation-managed installation**. Native Linux extracted packages use the existing per-root lifetime lock and full package identity; they must not require/create root-owned /opt or /var/lib installation state.
+
+The update lock is readable/lockable by the selected normal supervisor user and writable only by the owning installer. Never unlink/recreate its inode during updates or cleanup. Every supervisor entrypoint for the registered installation, including direct Unix invocation, uses the same lock; changing AILAB_HOME cannot create a separate installation lock.
+
+Before lock acquisition, validate source package without executing it. Resolve lock paths using the trusted existing installed resolver or fixed existing config-path rules, as actual supervisor user, not a candidate on /mnt/c. If paths cannot be established safely, refuse activation. The candidate preflight executes only from the verified staging copy under both locks; it must confirm identical paths and must not open/migrate the database. If the instance-lock parent/file is new, create only those required admission paths as that user under the recorded installation intent; never leave root-owned files in the user's config root. Recheck the same binding on supervisor admission.
+
+Updater admission then takes the installation lock **exclusive**, then the existing per-lab supervisor lock **exclusive**, both non-blocking. Failure returns `update_blocked_running`; do not terminate the old process. The second lock also catches legacy supervisors. Owning bootstrap directories must be traversable and the stable lock readable by the selected user without giving that user write authority over root installation metadata.
+
+While holding both locks:
+
+1. Persist intent and verify source package identity. Before staging a different generation, when a previously activated current exists, prune only verified older recorded generations after that current has a durable readiness observation. First conversion from flat layout/first install with no managed current uses the legacy recovery set and does not require a nonexistent readiness receipt. Hold both exclusive locks; preserve current, previous, unresolved and legacy recovery sets. If prior current is not proven ready after possible launch, no ordinary switch or prune. Pre-launch failure can restore a verified predecessor only under §9.3.
+2. Copy into the recorded sibling staging directory. Hash **destination bytes**, check the full manifest and expected architecture, and flush files and relevant directories.
+3. Run only verified non-mutating version/preflight as the actual supervisor user, never root. Preflight must not open/migrate the database. Resolve configured paths through this fixed typed interface, not a guessed home or interpolated shell string.
+4. Rename the complete stage into its immutable generation on the same filesystem. Atomically rename a temporary `current` symlink over the old one; flush the parent metadata and record the observed result.
+5. Commit `launch_attempted` for the exact activated generation under both locks **before** releasing them and permitting spawn. A crash before actual spawn is conservatively a possible launch. Release the per-lab lock then installation lock; spawn the requested exact generation, not a mutable unverified source path. If only reconnecting to a verified existing process, no new launch effect is issued.
+
+The new supervisor acquires the installation lock **shared**, then the existing supervisor lock **exclusive**, before `store.Open`. Under those locks it verifies its full manifest matches the registered current generation and lab-root binding. It retains both locks for its entire lifetime through worker drain and database close. It releases the supervisor lock first. Launchers do not hold a shared lock while spawning another process that must acquire it.
+
+This deliberate launch window needs no descriptor-transfer protocol. A same-generation winner is reconnected after full identity verification. An inactive/superseded generation refuses before database opening. If an old binary without the new generation check wins the window, detect its different live identity and report `another_build_started`; never kill it, switch again underneath it or claim the new build started. Old binaries using arbitrary other metadata roots cannot be made safe retroactively.
+
+Add full manifest identity to control/start/reconnect comparisons for packaged builds. A source checkout without a manifest is identified as a development build and cannot satisfy a managed-package activation/reuse claim.
+
+**No root finalize-ready stage and no shared-lock pruning.** When launcher observes normal authenticated readiness of exact live identity, persist the matching readiness observation in the checked Windows launcher state (installation ID, attempt, manifest, root binding, observed supervisor identity and timestamp). This is a readiness receipt, not authority to switch or prune. On subsequent activation under both exclusive locks, revalidate receipt against immutable current/attempt and complete package, then update authoritative `update.json` and prune proven older generations. If no durable matching receipt exists, allow unchanged current relaunch to obtain one; block switching. Never execute candidate from source or require the running supervisor to write root metadata. Keep current plus one verified previous after pruning; a just-activated third may remain until the next safe activation. Unknown/unresolved recovery sets are preserved and itemised. No shared lock pruning, no new finalisation service.
+
+### 9.3 Interrupted activation and retention
+
+Persist states `staging`, `verified`, `activated`, `launch_attempted`, `ready`, plus bounded error/detail. `ready` in authoritative update.json can be advanced on the next exclusive activation using the matching durable readiness receipt; it is not a root live-finalisation stage. Set `launch_attempted` durably under both exclusive locks before the first permitted call that could start `supervise`, because store opening can initialize or write metadata. An unchanged current relaunch uses the same recorded activation identity and already-durable possible-launch status; it must not regress a valid receipt or allocate a fresh activation attempt. If an activated record lacks a launch intent after interruption, reconcile and record it under both locks before spawning. Direct registered supervisor admission refuses before store.Open if no matching durable possible-launch intent exists; provide the existing normal launcher retry path rather than letting direct invocation bypass the journal.
+
+`update.json` is the authoritative **pre-database** attempt/ownership journal for WSL package files, with intended paths and observed file/generation identities. Any database projection is written only after successful store opening. Package staging must not open/migrate ATL's database merely to populate the new owned_object table.
+
+| Interruption/failure | Retry behaviour |
+|---|---|
+| Before activation | A previous complete current remains active if one exists; discard/rebuild only the recorded incomplete stage after identity checks. A first install or already-broken flat installation may have no launchable generation and must say so. |
+| After symlink change, before checkpoint | Inspect actual target/manifest and reconcile; no blind switch or mixed-file repair. |
+| Verified preflight fails before supervise could run | Keep/restore the previous verified file generation, with a checked receipt. |
+| After any supervise attempt without matching readiness | Preserve candidate, previous generation and metadata; report `update_recovery_required` for switching. **Relaunch the same complete current generation** after verifying identity, locks, root and admission; retry is not a switch. No automatic binary downgrade or DB restore. Successful later readiness supplies the receipt. |
+| New supervisor ready with matching full identity | Persist readiness receipt. At next safe activation under both exclusive locks, reconcile receipt and prune older proven-owned generations before staging next. |
+
+An unchanged current retry never bypasses corruption, ownership, unsupported schema or package-disposition refusal. It may not start another supervisor alongside the existing one. If current bytes are corrupt, reacquire/stage the exact authorised manifest, verify it completely, and repair only after both exclusive locks and verified ownership/identity. Do not mutate a published generation in place: preserve the damaged directory as a recorded recovery set, then atomically install the verified replacement at its exact generation path; journal/reconcile the intermediate absence before any supervisor admission. Do not substitute an older generation. If identity is uncertain, preserve and refuse rather than renaming unowned paths. A switch after possible metadata/application writes requires a compatible forward recovery or independently established safe compatibility/backup; no warning-only downgrade. Readiness requires the new supervisor's normal authenticated control/UI path, not merely a version command. Before first conversion from flat `/opt/ailab`, stage the new generation and record exact old known files as a recovery set. Replace the compatibility executable atomically; preserve unknown extras. A partial flat installation is evidence, not a verified rollback target. Do not recursively replace the directory or guess that a filename belongs to ATL.
+
+### 9.4 Bootstrap checkpoints and distro ownership
+
+Windows bootstrap state includes schema version, installation ID, selected distro/engine, stage observations and timestamps. Write same-directory temporary state, flush and atomically replace using the platform API; check every error. Corrupt JSON yields `bootstrap_state_corrupt` and preserves the original, not a reset to default choices. Offer read-only diagnosis and retry from a verified matching last-known-good checkpoint/installation markers if available after explicit confirmation. If matching identity cannot be verified, preserve the recorded state and refuse automatic recovery or reselection. The existing working-environment option applies to an explicitly selected genuinely new installation; it must not reset, replace or adopt an unresolved recorded installation. Never blindly delete bootstrap.json or silently change engine; use Part A Reconnect this lab to its engine when a selected engine changes.
+
+A new dedicated distro receives matching Windows and root-owned WSL installation markers immediately after creation and before configuration changes. A pre-existing distro named `ailab` without that evidence is **not owned**: return `distro_ownership_unverified`; do not rewrite wsl.conf, users/groups, engine packages or startup. Offer the existing working-environment route, explicitly including an unowned distro named `ailab` rather than filtering it out. Selecting it permits the disclosed scoped installation/update of ATL program files under /opt/ailab and its bootstrap journal, subject to collision checks; it does not confer ownership of the distro or permission to repair its engine/system configuration. Preserve unknown existing files. A crash before distro-ownership recording is an inspection/recovery case, not permission to recreate/delete it. This assignment does not add a general legacy-distro adoption wizard or automatic distro removal.
+
+Revalidate actual end-state for each completed stage. On an owned dedicated distro, Docker/Compose must work as the real supervisor user; root docker info or a .done marker is insufficient. Complete missing group membership/configuration even if root access already works. Detect package-manager activity/interrupted state; do not kill it, delete its locks or run a competing install. Resume only the fixed required package set in that owned environment, without unrelated upgrades/removals. On shared/user distros or Docker Desktop, report missing access/integration and leave their users, engine and system configuration unchanged.
+
+Keep verified signing-key/source handling. Do not skip engine validation because package identity matches. Actual OS user/process rights and shell-safe argument passing remain mandatory.
+
+## 🟦 10. Windows-specific durability, temporary files and logs
+
+Apply Part A §10 checked publication rules; pre-database package staging and update/bootstrap state use their owning atomic journals, not the SQLite object ledger. Check every write/flush/rename error, including Windows launcher checkpoint saves. Reconcile stage identity and process/lock liveness before removal. Never sweep /opt, /var/lib, Windows user folders or arbitrary WSL paths. The owning installation root and expected file identities must match. Bound Windows launcher logs to 5 MiB per file, three files including active, using verified owning directory and redaction; preserve app data/internal logs. No universal new 256 MiB headroom requirement; maintain existing size policy and actual failure handling. Preserve previous and candidate bytes on failed writes. Distinguish logical WSL file cleanup from Windows VHD space return.
+
+## 🟦 11. Lifecycle, user-facing results and preserved safeguards
+
+Reuse the existing singleton mutex, authenticated control identity, normal browser handoff and local error surface. No second UI, scheduler, authentication mechanism or lifetime manager is added. Readiness proves the exact live manifest through Windows loopback; the browser receives its separate one-use sign-in URL. Do not open arbitrary error text as a URL.
+
+Keep actionable `package_integrity_failed`, `update_blocked_running`, `another_build_started`, `generation_superseded`, `update_recovery_required`, `bootstrap_state_corrupt`, `distro_ownership_unverified` and applicable shared errors. New selection/prerequisite/metadata errors must identify the preserved condition and safe next action. An error cannot silently choose another engine, discard recovery evidence or report successful installation.
+
+Default Quit stops the defined ATL-managed application/infrastructure scope under Part A's existing graceful-stop rules. Explicit Leave running, browser-tab close, external termination and reconnect retain their distinct meanings. A graceful timeout is not permission for hidden force kill; force stop does not automatically continue deletion or an update. Reopening restores management and verified existing identities; it does not replay an entire session or start all stopped applications.
+
+Keep one ATL lab per selected engine, exact ownership checks, effect intents/receipts, interrupted-effect observation, writer exposure and no unsafe binary/data downgrade after possible writes. Preserve ordinary operation and deletion previews, app permissions, private/search boundaries and foreign resources. Removing a legacy-migration obligation does not weaken any of these invariants.
+
+Keep current/previous generation retention, bounded abandoned-stage recovery and log rotation under §§9–10. Existing runtime cleanup reports retained `/opt` paths, Windows bootstrap files and the WSL distro truthfully. Neither deleting an extracted ZIP folder nor current lab cleanup is described as complete Windows uninstall. WSL can stop independently; no uptime or host-disk-space-return promise is added.
+
+## 🟩 12. Observable acceptance and gate mapping
+
+These are the Windows v1.2 acceptance requirements, applied with the unchanged shared protections in the unified checklist. They explicitly replace the inherited Windows host and legacy-migration prerequisites in §2.2. Every case must have an actual outcome and an evidence subject. None of the new cases is claimed passed by authoring this specification.
+
+| ID | Exercise | Required observation |
+|---|---|---|
+| W01 | Inspect required workflows, docs and handoff | Hosted exact-package acceptance is the Windows gate. No Windows 11 execution, Azure, owner-run qualification or migration ceremony survives as a direct/indirect prerequisite. No publication authority is implied. |
+| W02 | Fresh interactive selection policy; saved dedicated/existing/Desktop selections; conflicting overrides | Dedicated is recommended for new installs. Interactive and unattended choices create the same bounded setup intent; native dialog automation is not needed to test that shared transition. Valid saved selections remain unchanged. Conflict refuses before environment effects; corrupt/missing state does not become fresh. |
+| W03 | Shipped EXE arguments, invalid inputs, result publication, prerequisite absence | Deterministic errors without dialogs/elevation; stale/unsafe result path refused; checked JSON reports true state; early exit does not masquerade as readiness. |
+| W04 | Exact candidate prepare/resume from no ATL distro/profile/state | Executable itself provisions the owned environment. Prepare stops before activation/lab effects; guard binds the actual empty target; resume activates the exact package and reaches authenticated Windows readiness without seeded bootstrap state. |
+| W05 | Genuine fresh target and test-only package negative | Current schema and one verified claim established by normal setup. No legacy snapshot/challenge/qualification acknowledgement. Same setup intent cannot promote `safety_test_only` or mismatched manifest/executable disposition. |
+| W06 | Supported current-schema install, populated persistent state, package changes and reopen | Same root/lab/claim/settings/credentials/app-data identities; no new claim, implicit route switch or database replacement. Preserve existing current-schema generations/working paths. |
+| W07 | Older/newer/corrupt/schema-zero/empty unknown DB; missing DB with surviving identity/claim; retired lab | Preserve original metadata and engine resources; incompatible/uncertain state refuses operational startup without conversion/reset/adoption. No file is fresh merely because schema is zero. Retired current-schema management still exposes the existing explicit start-new-lab action, without runtime effects or automatic claim recreation. |
+| W08 | Interrupt fresh database initialization and claim creation before receipt | Resume only a proven attempt or refuse with preserved evidence. No generic old-schema conversion, duplicate claim, unobserved effect replay or helper/app effects without established ownership. |
+| W09 | Real locked OpenClaw/search on the exact Windows-installed runtime | Production setup plan/approval, pinned image/plugin/config identity, genuine health and authenticated search with usable results and observed transport. Stale plan refused; no mock substituted for real smoke. |
+| W10 | Real Windows Edge/UI, authenticated Quit, reopen and external-stop cases | Correct full manifest, one supervisor, fresh authentication, real persisted application configuration/data and expected stopped/running states. Unrelated browser tab/distro remain intact. Existing SIGTERM/leave-running and privacy/session behaviour retained. |
+| W11 | Missing/tampered companions, wrong architecture, same SHA/different manifest, unsafe paths; copy/rename/checkpoint interruptions; simultaneous launch/update | Full validation before execution, complete immutable generations, exact lock ordering, no kill-to-update, no mixed package or root execution of candidate preflight. Both current-install WSL routes exercised. |
+| W12 | Interrupt after actual current-schema write/possible supervisor launch before readiness | Preserve candidate/previous/metadata; same-generation retry can recover; another-generation switch remains blocked until safe. No automatic older-binary/DB restore. This replaces the mandatory real-legacy-migration trigger in A20. |
+| W13 | Owned root-only Docker access; interrupted package manager; corrupt checkpoint; unowned `ailab`; foreign engine claim/wrong-root tests | Repair only proven-owned dedicated environment, normal-user Docker/Compose works; no lock deletion, competing package manager, guessed adoption, global shutdown or mutation of foreign targets. Unsafe disposable bindings refuse before engine test effects. |
+| W14 | Three distinct current-schema fixture manifests and ten change/cache cycles on dedicated/existing routes, including interruptions | Retain live data/object and foreign sentinel identities, safe reconciliation, scoped cache cleanup and bounded proven-owned generations/stages/logs. Record counts/sizes; do not promise VHD compaction. At least the required normal-candidate observations identify that candidate separately. |
+| W15 | Aggregate with missing/skipped/cancelled/failed checks, mixed ZIP/manifest/commit/target receipts, fixture substitution, same-source different archive | Every invalid combination rejects acceptance. Only complete passing evidence for the exact normal candidate succeeds. Build and test provenance are distinguishable. No secret/session URL in diagnostics. |
+| W16 | Required native Linux amd64/arm64 and shared browser/Docker/OpenClaw/privacy checks on final SHA; independent implementation audit | Shared fresh/current admission changes and Windows refactoring cause no regression in preserved protections. Audit checks actual final code and evidence, not a promise of future owner qualification. macOS remains advisory. |
+| W17 | Documentation and scope audit | Coverage accurately identifies Server 2025/real WSL2, limited ARM unit checks and unqualified Desktop integration. Unsupported old development state is preserved, not promised compatible. Complete Windows removal is a separate scoped follow-up and not a gate here. |
+
+Required execution uses disposable hosted environments without owner input or paid inference. The prepare phase has an explicit disposable-host/empty-target check; subsequent engine tests retain the existing engine/root guard. Synthetic sentinels are created only within the guard's allowed sequence. Do not run destructive acceptance on the owner's valuable distro to clear a blocker.
+
+The current passing run is historical baseline coverage. Final implementation must rerun the required workflow and affected shared matrix at its actual final SHA, record the exact candidate/archive/manifest and complete an independent audit. A required host capability, external download or test failure is reported as blocked/failed and investigated in CI; there is no fallback obligation to qualify manually on Windows 11.
+
+## 🟦 13. Implementation sequence, deliverables and authority
+
+### 13.1 Bounded implementation sequence
+
+1. Recheck `devel`, `AGENTS.md`, `DEVEL.md`, current Part A/Part B audit status and outstanding findings. Record the actual starting SHA and preserve intervening work. Resolve any real shared-safety blocker; do not restart already completed Part A or require its superseded migration/Windows 11 gate.
+2. Implement fresh/current/unsupported admission and narrow first-install authorization through existing shared modules. Verify refusal and interrupted initialization before real engine effects. Keep `safety_test_only`, ownership and lifecycle barriers.
+3. Update new-install recommendation and the shipped unattended/prepare interface. Reuse the existing bootstrap/activation pipeline, profile and WSL environment bridge.
+4. Refactor required WSL tests onto current-schema fixtures; add exact-candidate fresh and real OpenClaw checks; implement explicit evidence validation and the aggregate. Remove incomplete workflow path filters and obsolete required legacy dependencies.
+5. Align authoritative docs/checklist, run the affected shared/Windows gates on the final source, and obtain independent implementation audit. Fix confirmed findings against the same contract; repeat only affected evidence with exact identity tracking.
+
+### 13.2 Expected change surface
+
+| Area | Expected change |
+|---|---|
+| `cmd/ailab-win` | Choice policy, argument/result handling, runtime preparation boundary, checked continuation, shared production/test path; focused tests. |
+| `internal/atl/atl.go`, relevant store/ownership admission helpers | Separate fresh/current/unsupported store opening and claim admission. Reuse checked fresh claim and recorded recovery; keep existing effect enforcement. |
+| `.github/workflows/windows-host.yml`, WSL route/test harness | Every-push execution, current-schema fixtures, exact candidate, unseeded executable first install, real app smoke, strict aggregate/evidence. |
+| `scripts/check-installed-shutdown.py` or a small shared helper | Reuse real app probes against an already running Windows-installed supervisor without weakening native Linux checks or creating a second application installer. |
+| README, Owner Guide, `DEVEL.md`, `docs/STATUS.md`, NEWS, `docs/releases.md`, applicable specs/checklist | Record v1.2 precedence, new first-run flow, precise evidence and platform limits; remove mandatory owner/migration/Win11 instructions. Preserve historical evidence with dated supersession. |
+
+No file must be deleted solely to produce v1.2. The old v1.1 document is historical, no longer the active Part B link. Existing Windows 11 qualification scripts and pinned legacy fixtures may remain explicitly optional and outside required jobs; do not maintain/promote them as the default process. Report any files actually made obsolete during implementation and why. Do not delete existing migration/recovery code gratuitously.
+
+Deliver: final source/diff identity; actual changed/obsolete files; candidate artifact download identity, raw ZIP and manifest digests; per-job and combined receipts; required Linux/Windows outcomes; independent audit and fixes; current blockers and accepted coverage gaps. Keep evidence portable and redacted. No status may imply that a different PR/main/final archive has passed these tests.
+
+### 13.3 Git and release authority
+
+This ADP REVISE SPEC assignment produces the revised document only. It does not authorize application edits, commits or pushes. Under the owner's standing instruction, a subsequent **ADP IMPLEMENT SPEC** authorizes implementing the approved specification and committing/pushing to `devel`, subject to repository rules; no extra confirmation is needed between ordinary internal checkpoints.
+
+Use one writer and an isolated checkout on `devel`; no task branch, history rewrite or force push. Use `Alex Chit Hei Wong <80015046+alexchwong@users.noreply.github.com>` as author and committer, accurate AI co-authorship and no AI session URLs/trailers. Inspect outgoing raw metadata and verify the remote SHA after push. No PR is required by this specification. Changes to `main`, merge, tags, publication, version bump or new external infrastructure are not authorized by implication. Product `VERSION` remains `0.1.0`.
+
+Acceptance removes the owner-run Windows qualification requirement, not ordinary approval for publishing a product or consent for a destructive runtime operation.
+
+## 🟦 14. Separate follow-up assignment: complete Windows removal
+
+Record a subsequent **ADP SPEC RISKY — Complete ATL Windows removal** assignment. It is outside v1.2 implementation and not a prerequisite for this candidate's acceptance. Its eventual design must address:
+
+- Discovery of verified ATL-owned Windows state, extracted/program paths, dedicated distro registration and virtual disk, without guessing from a familiar name.
+- Graceful stop and exact inventory, separate choices for retaining/exporting data or deleting it, and explicit confirmation of permanent loss before any destructive operation.
+- Removal only of the selected, proven-owned distro and proven-owned Windows artifacts; preserve shared WSL features, Docker Desktop, unrelated distros, externally chosen data/model folders and unrelated workloads.
+- Resumable interruption/partial-failure reporting, truthful retained-item and disk-space results, and no claim that current runtime cleanup already performs complete removal.
+- Disposable automated install/interruption/remove/reinstall checks with foreign sentinels; honest Windows 11 desktop coverage limits, without adding an owner laptop test requirement.
+
+Do not implement `wsl --unregister`, a Windows uninstaller, host prerequisite removal, automatic VHD compaction or a backup subsystem in this assignment. Unregistering a distro destroys its stored data and belongs to the future explicitly scoped removal contract. [D3]
+
+## 🟥 15. Accepted coverage limits and residual risks
+
+| Limit | Meaning and treatment |
+|---|---|
+| Hosted Windows Server rather than Windows 11 desktop | Establishes real Windows/WSL2 integration for the tested environment. It does not establish every Windows 11 shell, policy or hardware combination. This is a disclosed accepted gap, not a pending owner qualification task. |
+| WSL already available on the runner | Cold feature enablement, consumer UAC, firmware settings, SmartScreen, Windows restart and first-login behaviour are not exercised end to end. Preserve the supported prerequisite flow and test its deterministic decisions where possible. GitHub Windows VMs also have different privilege/UAC defaults. [D1–D2] |
+| Hosted transient machine | Sleep/resume, abrupt physical power loss, VPN/firewall/security software and long-lived host drift are not comprehensively covered. Injected process/filesystem faults establish only their stated cases. |
+| Docker Desktop and Windows ARM64 runtime | Existing choices/selection preservation and relevant unit tests remain. No full Desktop integration or ARM64 WSL application claim follows from this x64 Docker Engine acceptance. |
+| Incompatible older development state | Preserved and diagnosed, with no promise of automatic conversion or safe in-place downgrade. A separately requested recovery can be considered if an actual need appears. |
+| Mutable external dependencies | Record observed host/runtime versions and pinned application identities; external registry/search/network failures can block CI. They cannot be replaced with a passing mock. |
+| Application and host data | Graceful shutdown, ownership and recovery reduce risk but do not establish universal application backups or lossless forced-stop recovery. Current metadata snapshots, where retained, are not app-data backups. |
+| Retained Windows installation files/distro | Complete host removal is deferred. Logical file cleanup does not guarantee reclaimed Windows VHD space. Unknown recovery evidence may exceed normal retention bounds. |
+| Package authenticity and later rebuilds | Hashes prove checked identity/integrity, not publisher authenticity. A later final/repacked archive is unaccepted until checked against its own exact bytes. |
+
+Recommended coverage statement for user/developer documentation:
+
+> Windows x64 installation and lifecycle are automatically tested on GitHub-hosted Windows Server 2025 with real WSL2. Windows 11 desktop-specific behaviour and first-time Windows prerequisite installation are not independently qualified. Dedicated WSL is the recommended new-install route.
+
+Do not show repeated qualification-acknowledgement dialogs to installing users. Do not describe Windows 11 as fully hardware-qualified. These accepted limits never excuse a known failing supported-path test, data-loss defect or broken ownership boundary.
+
+## 🟦 16. Source record and evidence limits
+
+Repository links below are pinned to the inspected commit. They substantiate baseline observations; proposed behaviour in this specification is not a claim of existing implementation or new test success. Source inspection and historical CI review were read-only. No Windows installation, engine mutation or fresh acceptance run was performed while preparing this revision.
+
+- **R1 — baseline and authority:** [Inspected devel tree](https://github.com/alexchwong/ai-trial-lab/tree/9a7a2d48fc14b78f3713905a4c05651c1be84a9f); [AGENTS.md](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/AGENTS.md); [DEVEL.md](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/DEVEL.md).
+- **R2 — Windows production path:** [main_windows.go](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/cmd/ailab-win/main_windows.go); [bootstrap.sh](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/cmd/ailab-win/bootstrap.sh); [generation_windows.go](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/cmd/ailab-win/generation_windows.go); [activate.py](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/cmd/ailab-win/activate.py).
+- **R3 — packaging/provenance:** [build-release.sh](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/scripts/build-release.sh); [check_artifact.py](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/scripts/check_artifact.py); [.github/workflows](https://github.com/alexchwong/ai-trial-lab/tree/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/.github/workflows).
+- **R4 — current hosted Windows workflow:** [windows-host.yml](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/.github/workflows/windows-host.yml); [route harness](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/scripts/run-wsl-qualification-route.ps1).
+- **R5 — current activation/test isolation:** [activation_windows_test.go](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/cmd/ailab-win/activation_windows_test.go); [atl_test_engine.py](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/scripts/atl_test_engine.py); [migration fixture](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/scripts/check-wsl-migration-fixture.py).
+- **R6 — fresh/migration coupling and reusable ownership:** [atl.go](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/internal/atl/atl.go); [store.go](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/internal/store/store.go); [claim.go](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/internal/ownership/claim.go); [migration.go](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/internal/ownership/migration.go).
+- **R7 — native real OpenClaw smoke:** [check-installed-shutdown.py](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/scripts/check-installed-shutdown.py); [installer locks/code](https://github.com/alexchwong/ai-trial-lab/tree/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/internal/installer).
+- **R8 — inherited contracts:** [Windows Part B v1.1](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/docs/ATL_Installation_Lifecycle_Safety_Windows_Spec_v1.1.md.txt); [Shared Part A v1.1](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/docs/ATL_Installation_Lifecycle_Safety_Shared_Spec_v1.1.md.txt); [unified checklist v1.1](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt); [releases.md](https://github.com/alexchwong/ai-trial-lab/blob/9a7a2d48fc14b78f3713905a4c05651c1be84a9f/docs/releases.md).
+- **R9 — historical baseline runs:** [Windows run 48268818937](https://github.com/alexchwong/ai-trial-lab/actions/runs/48268818937); [native CI 48268818892](https://github.com/alexchwong/ai-trial-lab/actions/runs/48268818892); [macOS advisory 48268818993](https://github.com/alexchwong/ai-trial-lab/actions/runs/48268818993).
+- **P1 — process:** supplied *AI Development Playbook v1.2.1*, specification/review/revision/implementation contracts. Owner's current instructions and unreleased/no-user clarification are authoritative scope decisions.
+- **D1 — hosted runner environment:** [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), including Windows images and hosted Windows administrator/UAC differences; consulted 9 December 2026.
+- **D2 — WSL prerequisites:** [Microsoft WSL installation](https://learn.microsoft.com/en-us/windows/wsl/install), including initial administrator setup/restart requirements; consulted 9 December 2026.
+- **D3 — WSL commands/removal:** [Microsoft WSL basic commands](https://learn.microsoft.com/en-us/windows/wsl/basic-commands), including unregister data-loss semantics; consulted 9 December 2026.
+
+Derive actual dependency identities and environment observations during implementation/acceptance. Never invent an owner's machine configuration or claim a newer candidate passed based on these baseline links.
+
+## 🟨 Recommended next step
+
+**ADP IMPLEMENT SPEC: ATL Installation Lifecycle Safety v1.2 Part B — implement the attached specification on current devel, including fresh/current-schema admission without legacy migration approval, dedicated WSL recommendation, exact-package hosted acceptance and real OpenClaw smoke; commit and push to devel under existing policy.**
+
+**Intelligence: Deep.** The change crosses launcher/bootstrap, shared metadata/ownership admission and acceptance identity. Complete the required automated evidence and independent implementation audit; do not reintroduce owner-run Windows 11 qualification. Complete Windows removal remains the separate §14 assignment.

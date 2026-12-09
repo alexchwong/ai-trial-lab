@@ -1,0 +1,77 @@
+import copy
+import os
+import unittest
+from unittest.mock import patch
+
+from windows_qualification import JOBS, ROUTES, SCHEMA, validate
+
+
+class QualificationReceiptTest(unittest.TestCase):
+    def setUp(self):
+        self.build = {
+            "candidate": {"commit": "a" * 40, "zip_sha256": "b" * 64,
+                          "manifest_sha256": "c" * 64, "target": "windows-amd64"},
+            "fixtures": [{"manifest_sha256": str(i) * 64} for i in range(1, 4)],
+            "build": {"artifact_id": "111", "run_id": "123", "run_attempt": "1"},
+        }
+        self.acceptance = {"repository": "owner/repo", "workflow": "qualification", "run_id": "124", "run_attempt": "2"}
+        self.jobs = dict.fromkeys(JOBS, "success")
+        self.routes = {}
+        for route, checks in ROUTES.items():
+            self.routes[route] = {
+                **copy.deepcopy(self.build), "schema": SCHEMA, "route": route, "status": "pass",
+                "acceptance": {**self.acceptance, "job": "wsl2-fresh-candidate" if route == "fresh" else "wsl2-current-install"},
+                "target": {"kernel": "microsoft-WSL2", "engine_sha256": "e" * 64, "docker": "28",
+                           "compose": "2.30", "distro": "Ubuntu 24.04"},
+                "host": {"caption": "Windows Server 2025 Datacenter", "architecture": "AMD64",
+                         "build": "26100", "wsl_version": "3.0.5"},
+                "checks": [{"id": name, "subject": subject, "status": "pass", "evidence": ["check.txt"],
+                            "manifests": ["c" * 64] if subject == "rollout_candidate" else
+                            [variant["manifest_sha256"] for variant in self.build["fixtures"]]}
+                           for name, subject in checks.items()],
+            }
+        environment = patch.dict(os.environ, GITHUB_SHA=self.build["candidate"]["commit"])
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_complete(self):
+        validate(self.routes, self.build, self.acceptance, self.jobs)
+
+    def test_missing_and_unsuccessful_jobs(self):
+        for status in ("failure", "cancelled", "skipped", None):
+            with self.subTest(status=status):
+                jobs = dict(self.jobs)
+                if status is None:
+                    del jobs["launcher"]
+                else:
+                    jobs["launcher"] = status
+                with self.assertRaises(ValueError):
+                    validate(self.routes, self.build, self.acceptance, jobs)
+
+    def test_candidate_identity_mismatch(self):
+        for key in ("zip_sha256", "manifest_sha256", "commit", "target"):
+            with self.subTest(key=key):
+                routes = copy.deepcopy(self.routes)
+                routes["existing"]["candidate"][key] = "different"
+                with self.assertRaises(ValueError):
+                    validate(routes, self.build, self.acceptance, self.jobs)
+
+    def test_stale_missing_and_fixture_substitution(self):
+        for change in ("stale", "missing", "failed", "substitute"):
+            with self.subTest(change=change):
+                routes = copy.deepcopy(self.routes)
+                if change == "stale":
+                    routes["fresh"]["acceptance"]["run_attempt"] = "1"
+                elif change == "missing":
+                    routes["fresh"]["checks"].pop()
+                elif change == "failed":
+                    routes["fresh"]["checks"][0]["status"] = "blocked"
+                else:
+                    routes["fresh"]["checks"][0]["subject"] = "fixture"
+                    routes["fresh"]["checks"][0]["manifests"] = ["1" * 64]
+                with self.assertRaises(ValueError):
+                    validate(routes, self.build, self.acceptance, self.jobs)
+
+
+if __name__ == "__main__":
+    unittest.main()

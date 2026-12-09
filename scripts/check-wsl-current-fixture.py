@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reuse the native populated-v2 acceptance fixture inside disposable WSL."""
+"""Exercise continuity, interruption and cache retention on disposable WSL."""
 import hashlib
 import json
 import os
@@ -150,25 +150,31 @@ def check_session_recovery():
 
 
 if action == "seed":
-    evidence = native["seed_legacy_app"](root, os.environ, program, manifest, db)
+    evidence = native["seed_current_app"](root, os.environ, program, manifest, db)
     evidence["content"] = evidence["content"].decode()
     with receipt.open("x") as file:
         json.dump(evidence, file)
 elif action == "verify":
     evidence = json.loads(receipt.read_text())
     evidence["content"] = evidence["content"].encode()
-    native["verify_legacy_app"](os.environ, db, evidence, read_data=True)
+    native["verify_current_app"](os.environ, db, evidence, read_data=True)
     preflight(os.environ, "checkpoint")
-elif action == "interrupt-after-migration":
+elif action == "interrupt-after-write":
     # Start only this admitted, exact launch and stop its process after the
     # real schema commit, before the Windows host records startup readiness.
-    with (root / "interrupted-migration.log").open("wb") as log:
+    with (root / "interrupted-write.log").open("wb") as log:
         supervisor = subprocess.Popen([program, "supervise"], env=os.environ, stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + 30
-            while native["schema"](db) != 3:
+            def wrote_database():
+                if not db.exists() or native["schema"](db) != 3:
+                    return False
+                with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as db_read:
+                    return db_read.execute("SELECT 1 FROM settings WHERE key='port'").fetchone() is not None
+
+            while not wrote_database():
                 if supervisor.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("the exact interrupted supervisor never reached schema 3")
+                    raise RuntimeError("the exact interrupted supervisor never wrote current-schema metadata")
                 time.sleep(0.1)
             assert supervisor.poll() is None
         finally:
@@ -176,13 +182,12 @@ elif action == "interrupt-after-migration":
                 supervisor.kill()
             supervisor.wait(timeout=15)
     preflight(os.environ, "checkpoint")
-    print("PASS A20 killed the exact supervisor after schema 3 committed, before a Windows readiness receipt")
+    print("PASS A20 killed the exact supervisor after a current-schema write, before a Windows readiness receipt")
 elif action == "init-cache":
     previous, _ = native["helper_ref"](manifest)
     legacy_alias = native["LEGACY_ALIAS"]
     starting_cache = cache_images()
-    assert starting_cache.pop(previous, None), "migrated candidate helper is absent"
-    assert starting_cache, "the schema-2 package changes did not leave a legacy cache inventory"
+    assert starting_cache.pop(previous, None), "exact candidate helper is absent"
     docker(os.environ, "image", "tag", previous, legacy_alias)
     sentinel = docker(os.environ, "volume", "create", "qualification-wsl-foreign-sentinel")
     retained = Path(os.environ["AILAB_HOME"]) / "data" / "qualification-retained.txt"
@@ -247,7 +252,7 @@ elif action == "cycle-cache":
     assert native["volume_identity"](os.environ, "atl_lab_owner") == saved["claim"]
     assert native["digest_file"](Path(os.environ["AILAB_HOME"]) / "data" / "qualification-retained.txt") == saved["file"]
     assert docker(os.environ, "image", "inspect", "--format", "{{.Id}}", native["LEGACY_ALIAS"]) == saved["legacy"]
-    native["verify_legacy_app"](os.environ, db, legacy, read_data=True)
+    native["verify_current_app"](os.environ, db, legacy, read_data=True)
     if cycle == 10:
         protected = native["check_legacy_cache"](root, os.environ, url, headers, saved["legacy"],
                                                   "qualification/foreign:keep-wsl", sorted(starting_cache),

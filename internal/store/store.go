@@ -179,6 +179,14 @@ func openAtSchemaWithSnapshot(path string, target int, approved *MigrationSnapsh
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	return openWithSchema(path, target, approved)
+}
+
+func openFreshStage(path string) (*Store, error) {
+	return openWithSchema(path, SchemaVersion, nil)
+}
+
+func openWithSchema(path string, target int, approved *MigrationSnapshot) (*Store, error) {
 	db, err := sqlite.Open(path)
 	if err != nil {
 		return nil, err
@@ -227,7 +235,7 @@ func MetadataSchema(path string) (int, error) {
 	return int(row.Int("user_version")), nil
 }
 
-// OpenExistingSafety only opens an already migrated store.
+// OpenExistingSafety only opens a database already at the current schema.
 func OpenExistingSafety(path string) (*Store, error) {
 	version, err := MetadataSchema(path)
 	if err != nil {
@@ -236,7 +244,15 @@ func OpenExistingSafety(path string) (*Store, error) {
 	if version != SchemaVersion {
 		return nil, fmt.Errorf("existing schema %d is not the admitted safety schema", version)
 	}
-	return openAtSchema(path, SchemaVersion)
+	db, err := sqlite.OpenExisting(path)
+	if err != nil {
+		return nil, err
+	}
+	row, err := db.QueryRow("PRAGMA user_version")
+	if err != nil || row.Int("user_version") != SchemaVersion {
+		return nil, errors.Join(errors.New("metadata schema changed before opening"), err, db.Close())
+	}
+	return &Store{DB: db, path: path}, nil
 }
 
 func checkSchemaVersion(current, target int) error {

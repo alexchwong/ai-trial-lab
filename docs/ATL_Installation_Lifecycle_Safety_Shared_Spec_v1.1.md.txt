@@ -1,5 +1,11 @@
 # ATL — Shared installation, lifecycle and cleanup safety
 
+[Windows Part B v1.2](ATL_Installation_Lifecycle_Safety_Windows_Spec_v1.2.md.txt)
+supersedes the Windows host gate and the common fresh/current-schema migration
+requirements identified in its §2.2. Its first-install admission applies to
+both Windows and native Linux. Retain the identity, claim, durability and
+engine-effect protections in this shared specification.
+
 **Technical specification v1.1 · 8 December 2026 · ADP REVISE SPEC · Part A**
 
 **Status: complete revised specification for approval; no code or repository changes authorised by this revision. Product VERSION remains 0.1.0.**

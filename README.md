@@ -4,28 +4,28 @@ AI Trial Lab (ATL) lets you try AI applications on your own computer without a t
 
 Version 0.1.0 is a clean redo of the 1.x lab. It keeps its state in a new location and leaves any 1.x state untouched.
 
-## Installation lifecycle safety development builds
+## Installation lifecycle safety
 
-Packages marked `safety_test_only` in `MANIFEST.json` are for development and qualification work
-in an isolated test environment. The native Linux qualification archive exercises schema-3 lab
-ownership, exact cleanup reviews and graceful Stop all on a bound disposable Docker engine.
-Migration for a working lab remains gated on independent qualification and owner approval.
-The Windows launcher stages and verifies the whole package in WSL before switching.
-For a qualified upgrade, choose **Quit AI Trial Lab** in the old build, extract the
-complete new archive into a separate folder, then open **Start AI Lab** there.
-If startup asks you to retry, reopen that same verified archive. Windows 11 WSL2
-qualification and normal rollout approval are still open. To run qualification
-on a Windows 11 x64 laptop, double-click **Qualify Windows 11.cmd** in the
-repository and select an official English Windows 11 Pro or Enterprise x64 ISO.
-Explorer selects the diagnostic ZIP for review. [Qualification guide](DEVEL.md#installation-lifecycle-safety)
-See the [unified acceptance checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
+Use the complete rollout candidate archive for current-schema setup. Development
+packages marked `safety_test_only` in `MANIFEST.json` are for isolated checks.
+Windows verifies the whole archive before activating a generation. For a compatible
+development installation, Quit AI Trial Lab, extract the new archive into a
+separate folder and open **Start AI Lab.exe** there. If startup pauses after
+activation, reopen that same verified archive. Incompatible or uncertain lab
+state is preserved for inspection.
+
+The Windows x64 acceptance gate exercises the exact ZIP on GitHub-hosted Windows
+Server 2025 with real WSL2. See the [unified acceptance checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt).
+Windows 11 desktop behavior, first-time Windows prerequisite installation and
+Docker Desktop integration fall outside that hosted coverage. Complete Windows
+removal is a separate follow-up.
 
 ## Install and launch
 
 Prerequisites:
 
 - **Linux:** Docker Engine 25.0.5 or later.
-- **Windows 11:** hardware virtualisation; the launcher prepares WSL and an engine as in 1.x.
+- **Windows x64:** hardware virtualisation and WSL2. For a new install, choose **Create a dedicated ATL environment** to keep ATL and its Docker engine in a separate WSL distribution. The launcher reuses a saved selection.
 - **macOS:** Docker Desktop or another local Docker context.
 
 1. Download the archive for your computer and extract it into a folder you will keep.

@@ -1,0 +1,252 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/release"
+)
+
+func TestPackagedWSLFreshCandidate(t *testing.T) {
+	if os.Getenv("ATL_WINDOWS_TEST_FRESH") != "1" {
+		t.Skip("requires a disposable hosted Windows job and exact candidate")
+	}
+	if os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || os.Getenv("RUNNER_OS") != "Windows" {
+		t.Fatal("fresh provisioning requires a disposable GitHub-hosted Windows runner")
+	}
+	exe := os.Getenv("ATL_WINDOWS_ROLLOUT_CANDIDATE")
+	candidate, err := release.VerifyWindows(exe, release.Identity{
+		Version: os.Getenv("ATL_WINDOWS_TEST_VERSION"), Commit: os.Getenv("GITHUB_SHA"),
+		Target: "windows-amd64", Kind: "candidate", Disposition: "safety_rollout_candidate",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	packageBuild, labDistro = candidate, distro
+	distros, err := listDistros()
+	if err != nil || contains(distros, distro) {
+		t.Fatalf("fresh test requires the ATL distro to be absent: %v", err)
+	}
+	sentinel := os.Getenv("ATL_WINDOWS_TEST_SENTINEL")
+	if !strings.HasPrefix(sentinel, "ATL-CI-") || !contains(distros, sentinel) {
+		t.Fatal("fresh test requires the separate provisioned WSL sentinel")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 32*time.Minute)
+	defer cancel()
+	unrelated := exec.CommandContext(ctx, "wsl.exe", "-d", sentinel, "--exec", "/usr/bin/sleep", "1920")
+	if err := unrelated.Start(); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedDone := make(chan error, 1)
+	go func() { unrelatedDone <- unrelated.Wait() }()
+
+	profile, err := os.MkdirTemp(t.TempDir(), "fresh ATL profile ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appDir = filepath.Join(profile, "AILab")
+	defer saveWSLEvidence(t)
+	testOnly := os.Getenv("ATL_WINDOWS_TEST_ONLY_PACKAGE")
+	if _, err := release.VerifyWindows(testOnly, release.Identity{
+		Version: candidate.Version, Commit: candidate.Commit, Target: candidate.Target,
+		Kind: "dev", Disposition: "safety_test_only",
+	}); err != nil {
+		t.Fatal("missing independently verified test-only refusal package")
+	}
+	testOnlyResult := filepath.Join(profile, "test-only.json")
+	refused := exec.CommandContext(ctx, testOnly, "--unattended", "--engine", "dedicated", "--result-file", testOnlyResult)
+	refused.Env = append(os.Environ(), "LOCALAPPDATA="+profile)
+	if ee, ok := refused.Run().(*exec.ExitError); !ok || ee.ExitCode() != 2 ||
+		readSetupReceipt(t, testOnlyResult).Code != "metadata_unsupported" {
+		t.Fatal("the setup option bypassed the test-only package disposition")
+	}
+	distros, err = listDistros()
+	if _, profileErr := os.Lstat(appDir); !os.IsNotExist(profileErr) || err != nil || contains(distros, distro) {
+		t.Fatal("the test-only refusal performed installation effects")
+	}
+	command := func(path string, args ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, exe, append([]string{"--unattended", "--result-file", path}, args...)...)
+		cmd.Env = append(os.Environ(), "LOCALAPPDATA="+profile)
+		return cmd
+	}
+	prepared := filepath.Join(profile, "prepared.json")
+	if err := command(prepared, "--engine", "dedicated", "--prepare-only").Run(); err != nil {
+		t.Fatalf("shipped launcher failed fresh prepare: %v", err)
+	}
+	p := readSetupReceipt(t, prepared)
+	if p.Status != "prepared" || p.Commit != candidate.Commit || p.Manifest != candidate.ManifestDigest ||
+		p.Route != "dedicated" || p.Distro != distro || p.User != "ailab" {
+		t.Fatal("launcher preparation receipt differs from the expected dedicated setup")
+	}
+	state, err := loadState()
+	if err != nil || state.SetupPaths != nil || state.Readiness != nil || !state.SetupPending {
+		t.Fatalf("prepare activated or bound a metadata root: %v", err)
+	}
+	if _, err := wslOut(distro, "", "/usr/bin/sh", "-c",
+		`test ! -e /opt/ailab && test ! -e /var/lib/ailab-bootstrap/update.json && test ! -e "$HOME/.config/ailab-0.1"`); err != nil {
+		t.Fatal("prepare crossed the generation or metadata boundary")
+	}
+	id, err := wslOut(distro, "", "docker", "info", "--format", "{{.ID}}")
+	if err != nil || strings.TrimSpace(id) != state.SetupEngine {
+		t.Fatal("prepare did not bind the actual Docker engine")
+	}
+	verifier := bindDisposableWSLEngine(t, strings.TrimSpace(id))
+
+	conflict := filepath.Join(profile, "conflict.json")
+	err = command(conflict, "--engine", "existing", "--distro", sentinel, "--prepare-only").Run()
+	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 || readSetupReceipt(t, conflict).Code != "installation_selection_conflict" {
+		t.Fatal("explicit conflicting selection did not receive a preserved refusal")
+	}
+	run := func(path string) <-chan error {
+		cmd := command(path)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		deadline := time.After(105 * time.Second)
+		for {
+			if _, err := os.Lstat(path); err == nil {
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("Windows launcher exited before publishing readiness: %v", err)
+			case <-deadline:
+				t.Fatal("timed out waiting for exact Windows readiness")
+			case <-time.After(time.Second):
+			}
+		}
+		r := readSetupReceipt(t, path)
+		if r.Status != "ready" || r.Manifest != candidate.ManifestDigest || r.SupervisorIdentity != packageIdentity() ||
+			r.Disposition != "started" || r.Attempt == p.Attempt {
+			t.Fatalf("reported setup %s/%s before exact owned readiness", r.Status, r.Code)
+		}
+		return done
+	}
+	observe := func() string {
+		launch, bootstrap, err := observedLaunch()
+		if err != nil || launch.Admission != "established" {
+			t.Fatal("exact authenticated Windows control endpoint is unavailable")
+		}
+		closeBrowserTab(t, bootstrap)
+		return bootstrap
+	}
+	quit := func(done <-chan error) {
+		_, bootstrap, err := observedLaunch()
+		if err != nil {
+			t.Fatal("could not obtain a fresh Quit session")
+		}
+		if err := quitPackagedWSL(bootstrap, true); err != nil {
+			t.Fatalf("Windows authenticated Quit failed: %v", err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("the launcher did not exit cleanly after Quit: %v", err)
+			}
+		case <-time.After(65 * time.Second):
+			t.Fatal("the launcher did not exit after Quit")
+		}
+	}
+	smoke := func(action string) {
+		path := strings.TrimSuffix(verifier, "/atl_test_engine.py") + "/check-wsl-openclaw.py"
+		body, err := wslOut(distro, "", "/usr/bin/python3", "-I", path, action,
+			generationExecutable(), candidate.Commit, candidate.ManifestDigest)
+		if err != nil {
+			t.Fatalf("real Windows-installed OpenClaw %s: %s", action, tailDiagnostic([]byte(err.Error())))
+		}
+		t.Log(body)
+	}
+	done := run(filepath.Join(profile, "activated.json"))
+	first := observe()
+	verifyFreshInventory(t, verifier, strings.TrimSpace(id))
+	smoke("smoke")
+	quit(done)
+	smoke("after-quit")
+	done = run(filepath.Join(profile, "reopened.json"))
+	if observe() == first {
+		t.Fatal("reopen reused a consumed Windows sign-in URL")
+	}
+	smoke("reopened")
+	quit(done)
+	smoke("after-quit")
+	select {
+	case err := <-unrelatedDone:
+		t.Fatalf("the unrelated WSL session was stopped: %v", err)
+	default:
+	}
+	writeWSLTarget(t, strings.TrimSpace(id))
+}
+
+func readSetupReceipt(t *testing.T, path string) setupResult {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r setupResult
+	if err := json.Unmarshal(body, &r); err != nil || r.Schema != "atl.windows.setup/1" || r.Attempt == "" {
+		t.Fatal("invalid launcher result receipt")
+	}
+	return r
+}
+
+func verifyFreshInventory(t *testing.T, verifier, engineID string) {
+	t.Helper()
+	check := `
+import json, os, pathlib, sqlite3
+from atl_test_engine import describe_engine, preflight
+root = pathlib.Path(os.environ["AILAB_HOME"]) / "config"
+with sqlite3.connect((root / "atl.db").as_uri() + "?mode=ro", uri=True) as db:
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+    claim = json.loads(db.execute("SELECT value FROM settings WHERE key='lifecycle.lab_binding'").fetchone()[0])
+    assert claim["state"] == "established"
+assert not list(root.glob("*.snapshot")) and not list(root.glob("lifecycle-migration*"))
+assert (root / "lab-identity.json").stat().st_mode & 0o777 == 0o600
+expected = describe_engine(os.environ)
+assert expected["engine"] == os.environ["ATL_TEST_ENGINE_ID"]
+i = expected["inventory"]
+assert not i["containers"] and [entry[0] for entry in i["volumes"]] == ["atl_lab_owner"]
+assert {n["Name"] for n in i["networks"]} == {"bridge", "host", "none"}
+assert len(i["images"]) == 1 and all("atl/helper:" in image for image in i["images"])
+preflight(os.environ, "checkpoint")
+`
+	if _, err := wslOut(distro, "", "/usr/bin/python3", "-c",
+		"import sys; sys.path.insert(0, sys.argv[1]);\n"+check, strings.TrimSuffix(verifier, "/atl_test_engine.py")); err != nil {
+		t.Fatalf("new lab inventory did not match the approved setup effects (engine %x): %v", sha256.Sum256([]byte(engineID)), err)
+	}
+}
+
+func writeWSLTarget(t *testing.T, engineID string) {
+	t.Helper()
+	values := make(map[string]string)
+	for _, check := range []struct {
+		name string
+		args []string
+	}{
+		{"kernel", []string{"uname", "-r"}},
+		{"distro", []string{"/usr/bin/python3", "-c", `import platform; print(platform.freedesktop_os_release()["PRETTY_NAME"])`}},
+		{"docker", []string{"docker", "version", "--format", "{{.Server.Version}}"}},
+		{"compose", []string{"docker", "compose", "version", "--short"}},
+	} {
+		value, err := wslOut(labDistro, "", check.args...)
+		if err != nil || strings.TrimSpace(value) == "" {
+			t.Fatalf("missing observed %s version: %v", check.name, err)
+		}
+		values[check.name] = strings.TrimSpace(value)
+	}
+	values["engine_sha256"] = fmt.Sprintf("%x", sha256.Sum256([]byte(engineID)))
+	body, err := json.Marshal(values)
+	if err != nil || os.WriteFile(filepath.Join(os.Getenv("ATL_WINDOWS_TEST_EVIDENCE"), "target.json"), body, 0600) != nil {
+		t.Fatal("could not publish observed WSL target")
+	}
+}

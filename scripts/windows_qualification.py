@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Produce and validate exact-archive Windows qualification receipts."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import zipfile
+
+SCHEMA = "atl.windows-qualification/1"
+ROUTES = {
+    "fresh": {"W04": "rollout_candidate", "W05": "rollout_candidate",
+              "W09": "rollout_candidate", "W10": "rollout_candidate"},
+    "dedicated": {"W06": "fixture", "W10": "rollout_candidate", "W11": "fixture",
+                  "W12": "rollout_candidate", "W13": "rollout_candidate", "W14": "fixture"},
+    "existing": {"W06": "fixture", "W10": "rollout_candidate", "W11": "fixture",
+                 "W12": "rollout_candidate", "W13": "rollout_candidate", "W14": "fixture"},
+}
+JOBS = {"launcher", "wsl2-host", "package-build", "wsl2-current-install", "wsl2-fresh-candidate"}
+
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def archive_identity(path):
+    with zipfile.ZipFile(path) as archive:
+        name, = [n for n in archive.namelist() if n.count("/") == 1 and n.endswith("/MANIFEST.json")]
+        body = archive.read(name)
+    manifest = json.loads(body)
+    return {
+        "filename": path.name, "zip_sha256": file_digest(path),
+        "manifest_sha256": hashlib.sha256(body).hexdigest(),
+        "commit": manifest["source"]["commit"], "target": manifest["target"],
+        "version": manifest["version"], "kind": manifest["kind"],
+        "disposition": manifest["safety_disposition"],
+    }
+
+
+def run_identity():
+    return {"repository": os.environ["GITHUB_REPOSITORY"], "workflow": os.environ["GITHUB_WORKFLOW"],
+            "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
+
+
+def identity(candidate, fixtures):
+    result = archive_identity(candidate)
+    if (result["target"], result["kind"], result["disposition"]) != (
+        "windows-amd64", "candidate", "safety_rollout_candidate"
+    ) or result["commit"] != os.environ["GITHUB_SHA"]:
+        raise ValueError("build output is not the normal Windows rollout candidate")
+    variants = [archive_identity(path) for path in sorted(fixtures.glob("variant-*/*.zip"))]
+    if len(variants) != 3 or len({v["manifest_sha256"] for v in variants}) != 3:
+        raise ValueError("expected three distinct fixture manifests")
+    if any((v["kind"], v["disposition"]) != ("dev", "safety_rollout_candidate") or
+           any(v[key] != result[key] for key in ("commit", "target", "version"))
+           for v in variants):
+        raise ValueError("fixture provenance differs from the expected source and kind")
+    return {"candidate": result, "fixtures": variants, "build": run_identity()}
+
+
+def expected_build():
+    result = json.loads(os.environ["ATL_QUALIFICATION_BUILD"])
+    artifact = os.environ["ATL_QUALIFICATION_ARTIFACT"]
+    if not artifact.isdigit() or int(artifact) <= 0:
+        raise ValueError("normal candidate artifact has no upload identity")
+    result["build"]["artifact_id"] = artifact
+    return result
+
+
+def compare_downloads(build, candidate, fixtures):
+    if archive_identity(candidate) != build["candidate"]:
+        raise ValueError("downloaded ZIP or manifest differs from the uploaded candidate")
+    if fixtures is not None:
+        variants = [archive_identity(path) for path in sorted(fixtures.glob("variant-*/*.zip"))]
+        if variants != build["fixtures"]:
+            raise ValueError("downloaded fixture identity differs from its verified build")
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def route_receipt(route, evidence, build, candidate, fixtures):
+    observed = read_json(evidence / "result.json")
+    status = observed["status"]
+    if observed["route"] != route or observed["commit"] != build["candidate"]["commit"]:
+        raise ValueError("route result belongs to a different check")
+    if status == "pass":
+        compare_downloads(build, candidate, fixtures)
+    return {
+        "schema": SCHEMA, "route": route, "status": status, **build,
+        "acceptance": {**run_identity(), "job": os.environ["GITHUB_JOB"]},
+        "target": read_json(evidence / "target.json") if (evidence / "target.json").exists() else {},
+        "host": read_json(evidence / "host.json") if (evidence / "host.json").exists() else {},
+        "checks": [
+            {"id": key, "subject": subject,
+             "status": "pass" if status == "pass" else "not_run",
+             "evidence": ["lifecycle.txt", "activation.json"],
+             "manifests": [build["candidate"]["manifest_sha256"]] if subject == "rollout_candidate"
+             else [v["manifest_sha256"] for v in build["fixtures"]]}
+            for key, subject in ROUTES[route].items()
+        ],
+    }
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def validate(routes, build, acceptance, results):
+    require(set(results) == JOBS, "required job list differs")
+    require(all(result == "success" for result in results.values()), "a required job failed, skipped or was cancelled")
+    require(set(routes) == set(ROUTES), "missing or extra route evidence")
+    require(build["candidate"]["commit"] == os.environ["GITHUB_SHA"], "wrong candidate commit")
+    for route, receipt in routes.items():
+        require(receipt["schema"] == SCHEMA and receipt["route"] == route and receipt["status"] == "pass",
+                f"{route}: route failed, skipped or has the wrong identity")
+        require(all(receipt[key] == value for key, value in build.items()),
+                f"{route}: archive, manifest, target or build provenance differs")
+        job = "wsl2-fresh-candidate" if route == "fresh" else "wsl2-current-install"
+        require(receipt["acceptance"] == {**acceptance, "job": job},
+                f"{route}: stale or unrelated acceptance receipt")
+        host, target = receipt["host"], receipt["target"]
+        require("Server 2025" in host["caption"] and host["architecture"] == "AMD64" and
+                host["build"].isdigit() and re.match(r"^\d+\.\d+", host["wsl_version"]) and
+                "wsl2" in target["kernel"].lower() and
+                all(target[key] for key in ("distro", "docker", "compose")) and
+                re.fullmatch(r"[0-9a-f]{64}", target["engine_sha256"]), f"{route}: incomplete observed host identity")
+        require(len(receipt["checks"]) == len(ROUTES[route]), f"{route}: missing or duplicate checks")
+        checks = {check["id"]: check for check in receipt["checks"]}
+        require(set(checks) == set(ROUTES[route]), f"{route}: unexpected check IDs")
+        for key, subject in ROUTES[route].items():
+            check = checks[key]
+            manifests = [build["candidate"]["manifest_sha256"]] if subject == "rollout_candidate" else [
+                v["manifest_sha256"] for v in build["fixtures"]]
+            require(check["status"] == "pass" and check["subject"] == subject and
+                    check["evidence"] and check["manifests"] == manifests,
+                    f"{route}/{key}: missing passing evidence for the exact subject")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for command in ("build", "compare", "route"):
+        cmd = sub.add_parser(command)
+        cmd.add_argument("candidate", type=Path)
+        cmd.add_argument("--fixtures", type=Path, required=command == "build")
+        if command == "route":
+            cmd.add_argument("route", choices=sorted(ROUTES))
+            cmd.add_argument("evidence", type=Path)
+    combined = sub.add_parser("aggregate")
+    combined.add_argument("receipts", type=Path)
+    combined.add_argument("output", type=Path)
+    args = parser.parse_args()
+    if args.command == "build":
+        print(json.dumps(identity(args.candidate, args.fixtures), separators=(",", ":")))
+    elif args.command == "compare":
+        compare_downloads(expected_build(), args.candidate, args.fixtures)
+    elif args.command == "route":
+        receipt = route_receipt(args.route, args.evidence, expected_build(), args.candidate, args.fixtures)
+        write_json(args.evidence / "qualification.json", receipt)
+    else:
+        output = {"schema": SCHEMA, "status": "fail", "acceptance": run_identity(), "routes": {}}
+        try:
+            build = expected_build()
+            output.update(build)
+            jobs = json.loads(os.environ["ATL_QUALIFICATION_JOBS"])
+            output["jobs"] = jobs
+            for route in ROUTES:
+                output["routes"][route] = read_json(args.receipts / f"wsl2-diagnostics-{route}-{output['acceptance']['run_attempt']}" / "qualification.json")
+            validate(output["routes"], build, output["acceptance"], jobs)
+            output["status"] = "pass"
+        except (KeyError, ValueError, OSError) as err:
+            output["reason"] = str(err)
+            raise
+        finally:
+            write_json(args.output, output)
+
+
+if __name__ == "__main__":
+    main()

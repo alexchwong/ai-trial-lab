@@ -495,3 +495,20 @@ for both routes and explicit owner approval of the exact candidate remain open.
 The [unified checklist](ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt)
 records the acceptance criteria. The unattended Windows 11 command and
 diagnostic ZIP are documented in [DEVEL.md](../DEVEL.md#installation-lifecycle-safety).
+
+## Installation Lifecycle Safety v1.2 Part B
+
+Windows Server 2025 with real WSL2 is the Windows x64 acceptance environment.
+The workflow exercises dedicated and existing WSL Docker Engine routes and a
+fresh installation by the exact distributable EXE, then attaches real
+OpenClaw/search probes to that installed supervisor. Its acceptance receipt
+identifies the raw ZIP and exact manifest separately from the test run.
+Prior Windows Server results remain historical v1.1 evidence.
+
+Fresh initialization and compatible current-schema reopen use the normal setup
+path. Incompatible, missing-with-surviving-evidence and uncertain metadata
+remain preserved. Windows 11 desktop behavior, cold WSL setup, Docker Desktop
+integration and Windows ARM64 runtime are outside the hosted acceptance scope.
+Complete Windows removal remains a separate assignment. See the
+[unified checklist](ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt) for
+the implementation criteria and exact-package evidence gate.

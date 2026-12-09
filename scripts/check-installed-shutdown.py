@@ -400,7 +400,7 @@ def check_live_search_transport(env, lock, container):
                       "platform": env["ATL_EXPECT_PLATFORM"], "usable_results": usable,
                       "relay_connections": relayed, "connect_destinations": sorted(set(destinations))}), flush=True)
 
-def openclaw_bootstrap(url, headers, env, lock):
+def openclaw_bootstrap(url, headers, env, lock, *, initial_only=False):
     infra = lock["infrastructure"]
     plugin = infra["search_plugin"]
     xng = infra["searxng"]
@@ -573,6 +573,10 @@ def openclaw_bootstrap(url, headers, env, lock):
     assert api()["bootstrap"]["state"] == "ready", "gateway failed its post-configuration health check"
     names = docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines()
     assert "atl_personal_openclaw" not in names and "atl_privinstaller_openclaw" not in names, names
+
+    if initial_only:
+        check_live_search_transport(env, lock, container)
+        return result["record"]
 
     # Exercise failure and repair through the same entry points the owner uses.
     running_installer = inspect(env, container)

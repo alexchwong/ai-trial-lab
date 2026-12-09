@@ -61,7 +61,16 @@ var ErrNoRows = errors.New("sqlite: no rows")
 
 // Open opens or creates a database with WAL, foreign keys and a busy timeout.
 func Open(path string) (*DB, error) {
-	d, err := connect(path, C.SQLITE_OPEN_READWRITE|C.SQLITE_OPEN_CREATE)
+	return openWritable(path, C.SQLITE_OPEN_READWRITE|C.SQLITE_OPEN_CREATE)
+}
+
+// OpenExisting opens an existing database without creating a replacement.
+func OpenExisting(path string) (*DB, error) {
+	return openWritable(path, C.SQLITE_OPEN_READWRITE)
+}
+
+func openWritable(path string, flags C.int) (*DB, error) {
+	d, err := connect(path, flags)
 	if err != nil {
 		return nil, err
 	}

@@ -10,10 +10,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,58 +75,86 @@ var (
 )
 
 func main() {
+	opt, err := parseSetup(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	var report *setupReport
+	if opt.unattended {
+		report, err = newSetupReport(opt.resultFile)
+		if err != nil {
+			os.Exit(reportSetupFailure(nil, err))
+		}
+	}
+	if err := runLauncher(opt, report); err != nil {
+		if opt.unattended {
+			os.Exit(reportSetupFailure(report, err))
+		}
+		msg(err.Error(), mbIconError)
+		os.Exit(1)
+	}
+}
+
+func runLauncher(opt setupOptions, report *setupReport) error {
 	local := os.Getenv("LOCALAPPDATA")
 	if !filepath.IsAbs(local) {
-		msg("AI Trial Lab could not locate the Windows application data directory.", mbIconError)
-		return
+		return errors.New("AI Trial Lab could not locate the Windows application data directory")
 	}
 	appDir = filepath.Join(local, "AILab")
-	if err := os.MkdirAll(appDir, 0o700); err != nil {
-		msg(err.Error(), mbIconError)
-		return
-	}
 	exe, err := os.Executable()
 	if err == nil {
 		packageBuild, err = release.VerifyWindows(exe, release.Identity{Version: Version, Commit: SourceSHA,
 			Target: "windows-" + runtime.GOARCH, Disposition: SafetyDisposition, Kind: BuildKind})
 	}
 	if err != nil {
-		msg("package_integrity_failed: "+err.Error()+" Extract the complete ATL package into a new folder.", mbIconError)
-		return
+		return fmt.Errorf("package_integrity_failed: %w. Extract the complete ATL package into a new folder", err)
+	}
+	if report != nil {
+		report.result.Commit = packageBuild.Commit
+		report.result.Manifest = packageBuild.ManifestDigest
+		report.result.Stage = "selection"
+	}
+	if opt.unattended && !opt.prepare && packageBuild.Disposition != "safety_rollout_candidate" {
+		return errors.New("metadata_unsupported: this package cannot establish a current-schema installation")
 	}
 
-	// Single instance: a second double-click only opens the page.
+	// The mutex still covers the full supervised lifetime of a started child.
 	name, _ := syscall.UTF16PtrFromString("Local\\AILabLauncher")
 	h, _, err := pCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(name)))
 	if h == 0 {
-		msg("AI Trial Lab could not check whether it is already running.", mbIconError)
-		os.Exit(1)
+		return errors.New("AI Trial Lab could not check whether it is already running")
 	}
 	defer syscall.CloseHandle(syscall.Handle(h))
 	if errors.Is(err, syscall.ERROR_ALREADY_EXISTS) {
 		st, err := loadState()
 		if err != nil {
-			msg(err.Error(), mbIconError)
-			return
+			return err
 		}
-		if st.EngineDistro != "" {
-			labDistro = st.EngineDistro
+		if err := validateSelection(st, opt); err != nil {
+			return err
+		}
+		selectDistro(&st)
+		if opt.unattended {
+			return reconnectUnattended(&st, opt, report)
 		}
 		reopenRunning()
-		return
+		return nil
+	}
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		return err
 	}
 	logFile, err = openLauncherLog(appDir)
 	if err != nil {
-		msg(err.Error(), mbIconError)
-		return
+		return err
 	}
 	defer logFile.Close()
 	logf("launcher %s starting", Version)
-	if err := run(); err != nil {
+	err = run(opt, report)
+	if err != nil {
 		logf("error: %v", err)
-		msg(err.Error(), mbIconError)
-		os.Exit(1)
 	}
+	return err
 }
 
 const closingMessage = "AI Trial Lab is closing. Please wait a moment, then open it again."
@@ -156,32 +186,113 @@ func reopenRunning() {
 	msg("AI Trial Lab is still starting. Please wait a moment and try again.", mbIconInfo)
 }
 
-func run() error {
+func validateSelection(st state, opt setupOptions) error {
+	if opt.unattended && st.Engine != "" && opt.selection() != "" && opt.selection() != st.Engine {
+		return errors.New("installation_selection_conflict: explicitly requested route differs from saved setup")
+	}
+	if opt.unattended && st.Engine == "" && opt.selection() == "" {
+		return errors.New("installation_selection_required: select a dedicated or existing WSL environment")
+	}
+	return nil
+}
+
+func selectDistro(st *state) {
+	labDistro = distro
+	if st.EngineDistro != "" {
+		labDistro = st.EngineDistro
+	}
+}
+
+func setSetupRoute(report *setupReport, st *state) {
+	if report == nil {
+		return
+	}
+	report.result.Route = st.Engine
+	if st.EngineDistro != "" {
+		report.result.Route = "existing"
+	}
+	report.result.Distro = labDistro
+}
+
+func reconnectUnattended(st *state, opt setupOptions, report *setupReport) error {
+	if opt.prepare {
+		return errors.New("update_blocked_running: another launcher owns the installation")
+	}
+	setSetupRoute(report, st)
+	launch, _, err := observedLaunch()
+	if err != nil {
+		return fmt.Errorf("update_blocked_running: %w", err)
+	}
+	if packageBuild.Disposition != "safety_rollout_candidate" || launch.Admission != "established" {
+		if launch.Admission == "retired_lab" {
+			return errors.New("retired_lab: use the management page to inspect this retired lab")
+		}
+		return errors.New("lab_engine_conflict: the running supervisor has no verified current claim")
+	}
+	report.result.Stage = "authenticated_readiness"
+	report.result.SupervisorIdentity = launch.Identity
+	report.result.Disposition = "reconnected"
+	return report.publish("ready", "ready")
+}
+
+func run(opt setupOptions, report *setupReport) error {
 	st, err := loadState()
-	if errors.Is(err, errBootstrapCorrupt) {
+	if errors.Is(err, errBootstrapCorrupt) && !opt.unattended {
 		st, err = recoverBootstrap()
 	}
 	if err != nil {
 		return err
 	}
-	if err := preflight(&st); err != nil {
+	if err := validateSelection(st, opt); err != nil {
 		return err
+	}
+	if err := preflight(&st, opt.unattended); err != nil {
+		return err
+	}
+	if st.Engine == "" {
+		choice := opt.selection()
+		if choice == "" {
+			distros, err := listDistros()
+			if err != nil {
+				return err
+			}
+			choice = chooseEngine(distros)
+		}
+		if choice == "" {
+			return errors.New("setup cancelled")
+		}
+		st.Engine = choice
+		st.EngineDistro = strings.TrimPrefix(choice, "existing:")
+		if st.EngineDistro == choice {
+			st.EngineDistro = ""
+		}
+		st.SetupPending = packageBuild.Disposition == "safety_rollout_candidate"
+		if err := saveState(&st); err != nil {
+			return err
+		}
+	}
+	selectDistro(&st)
+	setSetupRoute(report, &st)
+	if report != nil {
+		report.result.Stage = "prepare_environment"
 	}
 	if err := ensureDistro(&st); err != nil {
 		return err
 	}
-	if st.EngineDistro != "" {
-		labDistro = st.EngineDistro
+	if err := bindSetupEnvironment(&st, report, opt.prepare); err != nil {
+		return err
+	}
+	if opt.prepare {
+		return report.publish("prepared", "prepared")
+	}
+	if report != nil {
+		report.result.Stage = "activate_generation"
 	}
 	if running, err := wslOut(labDistro, "", generationExecutable(), "running-identity"); err == nil {
 		if strings.TrimSpace(running) != packageIdentity() {
 			return errors.New("another_build_started: Quit the running AI Trial Lab build before activating this package")
 		}
-		launch, err := readWindowsLaunch()
-		if err != nil {
-			return err
-		}
-		u, err := verifiedSignIn(launch, packageIdentity())
+		launch, u, err := observedLaunch()
 		if err != nil {
 			return err
 		}
@@ -189,24 +300,56 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		if err := saveGenerationReady(&st, g); err != nil {
-			return err
-		}
-		openURL(u)
-		return nil
+		return completeLaunch(&st, g, launch, u, "reconnected", report, openURL)
 	}
 	g, err := activateGeneration(&st)
 	if err != nil {
 		return err
 	}
-	return launchGeneration(&st, g, openURL)
+	if report != nil {
+		report.result.Stage = "start_supervisor"
+	}
+	return launchAndObserve(&st, g, report, openURL)
+}
+
+func observedLaunch() (release.WindowsLaunch, string, error) {
+	launch, err := readWindowsLaunch()
+	if err != nil {
+		return launch, "", err
+	}
+	u, err := verifiedSignIn(launch, packageIdentity())
+	return launch, u, err
+}
+
+func completeLaunch(st *state, g generation, launch release.WindowsLaunch, u, disposition string, report *setupReport, openBrowser func(string)) error {
+	if report == nil && packageBuild.Disposition == "safety_rollout_candidate" && launch.Admission != "established" {
+		// Existing management recovery remains reachable. No installation
+		// readiness is recorded for restricted management.
+		openBrowser(u)
+		return nil
+	}
+	if err := report.ready(st, g, launch, disposition); err != nil {
+		return err
+	}
+	if report == nil {
+		openBrowser(u)
+	}
+	return nil
 }
 
 func launchGeneration(st *state, g generation, openBrowser func(string)) error {
-	// Keep the exact generation's WSL session open for the supervisor lifetime.
-	sup := exec.Command("wsl.exe", "-d", labDistro, "--cd", "~", "--exec", generationExecutable(), "supervise")
+	return launchAndObserve(st, g, nil, openBrowser)
+}
+
+func launchAndObserve(st *state, g generation, report *setupReport, openBrowser func(string)) error {
+	// Distinguish the child started here from a same-generation lock winner.
+	startID := rand.Text()
+	sup := exec.Command("wsl.exe", "-d", labDistro, "--cd", "~", "--exec",
+		"/usr/bin/env", "AILAB_WINDOWS_START_ID="+startID, generationExecutable(), "supervise")
 	sup.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	sup.Stdout, sup.Stderr = logFile, logFile
+	sup.Stdout = logFile
+	var diagnostic startupDiagnostic
+	sup.Stderr = io.MultiWriter(logFile, &diagnostic)
 	if err := sup.Start(); err != nil {
 		return fmt.Errorf("could not start the lab supervisor: %w", err)
 	}
@@ -220,10 +363,19 @@ func launchGeneration(st *state, g generation, openBrowser func(string)) error {
 			if err != nil {
 				return err
 			}
-			if err := saveGenerationReady(st, g); err != nil {
+			disposition := "reconnected"
+			if launch.StartID == startID {
+				disposition = "started"
+			}
+			if err := completeLaunch(st, g, launch, u, disposition, report, openBrowser); err != nil {
 				return err
 			}
-			openBrowser(u)
+			if disposition == "reconnected" {
+				return finishReadyLaunch(finished)
+			}
+			if report != nil && finished != nil {
+				return <-finished
+			}
 			return finishReadyLaunch(finished)
 		}
 		if running, err := wslOut(labDistro, "", generationExecutable(), "running-identity"); err == nil && strings.TrimSpace(running) != packageIdentity() {
@@ -231,7 +383,7 @@ func launchGeneration(st *state, g generation, openBrowser func(string)) error {
 		}
 		select {
 		case err := <-finished:
-			startErr = fmt.Errorf("the lab supervisor exited during startup: %v", err)
+			startErr = diagnostic.failure(err)
 			finished = nil
 		case <-time.After(500 * time.Millisecond):
 		}
@@ -259,16 +411,22 @@ func finishReadyLaunch(finished <-chan error) error {
 	return nil
 }
 
-func preflight(st *state) error {
+func preflight(st *state, unattended bool) error {
 	if b := windowsBuild(); b != 0 && b < 22000 {
-		return fmt.Errorf("Windows 11 is required (this is build %d)", b)
+		return fmt.Errorf("prerequisite_required: Windows build 22000 or newer is required (this is build %d)", b)
 	}
 	if free := diskFreeGB(os.Getenv("LOCALAPPDATA")); free > 0 && free < 10 {
+		if unattended {
+			return errors.New("prerequisite_required: at least 10 GB of free disk space is required for unattended setup")
+		}
 		if !ask(fmt.Sprintf("Only %d GB is free on this drive. The lab needs about 10 GB for its first setup. Continue anyway?", free)) {
 			return errors.New("setup cancelled: not enough free space")
 		}
 	}
 	if _, err := exec.LookPath("wsl.exe"); err != nil || !wslReady() {
+		if unattended {
+			return errors.New("prerequisite_required: enable WSL2 and complete any pending restart before retrying")
+		}
 		if st.Stage == "wsl_install_requested" {
 			return errors.New("WSL was installed but Windows has not restarted yet. Restart Windows, then double-click Start AI Lab again; setup will continue where it stopped")
 		}
@@ -297,21 +455,15 @@ func ensureDistro(st *state) error {
 	if err != nil {
 		return err
 	}
-	if st.Engine == "" {
-		st.Engine = chooseEngine(distros)
-		if strings.HasPrefix(st.Engine, "existing:") {
-			st.EngineDistro = strings.TrimPrefix(st.Engine, "existing:")
-		}
-		if err := saveState(st); err != nil {
-			return err
-		}
-	}
 	if st.EngineDistro != "" {
 		// Reusing the user's distro: do not rewrite its configuration or users.
 		if !contains(distros, st.EngineDistro) {
-			return fmt.Errorf("the previously selected Linux environment %q is missing. Restore it or use the lab engine recovery process", st.EngineDistro)
+			return fmt.Errorf("engine_unavailable: The previously selected Linux environment %q is missing. Restore it or use the lab engine recovery process", st.EngineDistro)
 		}
-		return verifyDockerUser(st.EngineDistro, "")
+		if err := verifyDockerUser(st.EngineDistro, ""); err != nil {
+			return fmt.Errorf("engine_unavailable: %w", err)
+		}
+		return nil
 	}
 	if !contains(distros, distro) {
 		if st.DistroCreation || len(st.Notes) != 0 || st.Stage == "ready" {
@@ -399,32 +551,39 @@ func ensureDedicatedUser(st *state, ready func() bool, configure, restart func()
 }
 
 func chooseEngine(distros []string) string {
+	return chooseEnvironment(distros, ask, dockerDesktopRunning, verifyDockerUser)
+}
+
+func chooseEnvironment(distros []string, confirm func(string) bool, desktopRunning func() bool, verify func(string, string) error) string {
+	if confirm("Create a dedicated ATL environment — recommended?\n\nATL will create its own WSL distribution and install Docker there. Existing distributions stay separate. Setup writes ATL program files, initializes fresh lab metadata and records a claim on the selected engine. Choose No to see existing environments.") {
+		return "dedicated"
+	}
 	var options []string
-	if contains(distros, "docker-desktop") && dockerDesktopRunning() {
+	if contains(distros, "docker-desktop") && desktopRunning() {
 		options = append(options, "docker-desktop")
 	}
 	for _, d := range distros {
 		if d == "docker-desktop" || d == "docker-desktop-data" {
 			continue
 		}
-		if verifyDockerUser(d, "") == nil {
+		if verify(d, "") == nil {
 			options = append(options, "existing:"+d)
 		}
 	}
 	for _, o := range options {
 		switch {
 		case o == "docker-desktop":
-			if ask("Docker Desktop is already installed. Use its engine for the lab (recommended, so your existing images are reused)? No second engine will be installed.") {
+			if confirm("Docker Desktop is already installed. Use its engine for the lab? ATL will install its program files and initialize metadata and a fresh claim only if the selected engine is unclaimed.") {
 				return o
 			}
 		default:
 			d := strings.TrimPrefix(o, "existing:")
-			if ask(fmt.Sprintf("A working Docker engine was found in your \"%s\" Linux environment. Use it, so your existing images are reused and no second engine is installed?\n\nNote: the lab would then run inside that environment and keep its keys and private workspace alongside your other tools there. Choose No to create a separate lab environment instead.", d)) {
+			if confirm(fmt.Sprintf("A working Docker engine was found in your \"%s\" Linux environment. Use it for ATL? ATL will install scoped program files and, on an unclaimed engine, initialize lab metadata and record a fresh claim. The lab will keep its private configuration inside the selected environment.", d)) {
 				return o
 			}
 		}
 	}
-	return "dedicated"
+	return ""
 }
 
 func readWindowsLaunch() (release.WindowsLaunch, error) {

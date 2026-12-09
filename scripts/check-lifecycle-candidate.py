@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise an exact native Linux lifecycle candidate with isolated v2 metadata."""
+"""Exercise an exact native Linux lifecycle candidate with isolated current-schema metadata."""
 import argparse
 from contextlib import closing
 import hashlib
@@ -252,11 +252,11 @@ def read_retained_volume(env, foreign_image, volume):
         installed.docker(env, "rm", verifier)
 
 
-def seed_legacy_app(root, env, binary, manifest, db):
-    # Recreate metadata the v2 installer already knew, alongside the actual
-    # stopped app. The v3 supervisor must corroborate both independently.
+def seed_current_app(root, env, binary, manifest, db):
+    # Fixture construction only, after guarded fresh claim admission. Record
+    # the independently observed current-schema identities of a stopped app.
     suffix = hashlib.sha256(str(root).encode()).hexdigest()[:12]
-    image = "qualification/legacy:v2-" + suffix
+    image = "qualification/current:stopped-" + suffix
     helper = binary.with_name("ailab-helper-" + manifest["target"])
     with tempfile.NamedTemporaryFile(dir=root, suffix=".tar") as archive_file:
         with tarfile.open(archive_file.name, "w") as archive:
@@ -265,9 +265,9 @@ def seed_legacy_app(root, env, binary, manifest, db):
             with helper.open("rb") as contents:
                 archive.addfile(entry, contents)
         installed.docker(env, "import", "--change", 'ENTRYPOINT ["/atl-helper"]', archive_file.name, image)
-    app, operation = "legacy-app-" + suffix, "legacy-install-" + suffix
-    volume, name = "atl_legacy_data_" + suffix, "atl_legacy_app_" + suffix
-    content = b"Application bytes from the legacy volume.\n"
+    app, operation = "current-app-" + suffix, "current-install-" + suffix
+    volume, name = "atl_current_data_" + suffix, "atl_current_app_" + suffix
+    content = b"Application bytes from the current-schema volume.\n"
     installed.docker(env, "volume", "create", "--label", "atl.managed=true", "--label", f"atl.app={app}",
                      "--label", f"atl.created={operation}", volume)
     installed.docker(env, "run", "--rm", "--pull=never", "--network=none", "--read-only",
@@ -286,15 +286,27 @@ def seed_legacy_app(root, env, binary, manifest, db):
                     installed.docker(env, "volume", "inspect", "--format", "{{.CreatedAt}}", volume) + "|" + operation}]}
     with closing(sqlite3.connect(db)) as sql, sql:
         sql.execute("""INSERT INTO app(id,name,target_json,management_kind,state,runtime_json,created_at,updated_at)
-VALUES(?,'Native legacy fixture','{}','managed','stopped',?,datetime('now'),datetime('now'))""", (app, json.dumps(recorded)))
+VALUES(?,'Stopped current-schema fixture','{}','managed','stopped',?,datetime('now'),datetime('now'))""", (app, json.dumps(recorded)))
         sql.execute("""INSERT INTO operation(id,app_id,action,state,request_sha256,request_json,created_at,updated_at)
-VALUES(?,?,'install','succeeded','legacy-fixture','{}',datetime('now'),datetime('now'))""", (operation, app))
+VALUES(?,?,'install','succeeded','current-schema-fixture','{}',datetime('now'),datetime('now'))""", (operation, app))
+        lab = installed.docker(env, "volume", "inspect", "--format", '{{index .Labels "atl.lab"}}', "atl_lab_owner")
+        assert schema(db) == 3 and lab
+        for kind, locator, observed, provenance, token in (
+            ("container", name, writer, "created", operation),
+            ("volume", volume, recorded["volumes"][0]["identity"], "created", operation),
+            ("image_ref", image, recorded["image_id"], "borrowed", ""),
+        ):
+            sql.execute("""INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,creation_token,observed_identity,
+                provenance,state,owner_scope,owner_id,source_operation_id,expected_config_digest,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,'present','app',?,?,?,datetime('now'),datetime('now'))""",
+                        (operation + "-" + kind, lab, env["ATL_TEST_ENGINE_ID"], kind, locator, token, observed,
+                         provenance, app, operation, hashlib.sha256(observed.encode()).hexdigest()))
     preflight(env, "checkpoint")
     return {"writer": writer, "name": name, "volume": volume, "identity": volume_identity(env, volume),
             "image": image, "image_id": recorded["image_id"], "content": content, "last_start": last_start}
 
 
-def verify_legacy_app(env, db, legacy, read_data=False):
+def verify_current_app(env, db, legacy, read_data=False):
     status = installed.docker(env, "container", "inspect", "--format", "{{.State.Status}}|{{.State.StartedAt}}", legacy["writer"])
     assert status == "exited|" + legacy["last_start"], status
     assert volume_identity(env, legacy["volume"]) == legacy["identity"]
@@ -302,7 +314,7 @@ def verify_legacy_app(env, db, legacy, read_data=False):
         found = sql.execute("""SELECT kind,provenance,observed_identity FROM owned_object
 WHERE locator IN (?,?,?) AND state='present' ORDER BY kind""", (legacy["name"], legacy["volume"], legacy["image"])).fetchall()
         assert [(kind, provenance) for kind, provenance, _ in found] == [
-            ("container", "legacy_verified"), ("image_ref", "borrowed"), ("volume", "legacy_verified")], found
+            ("container", "created"), ("image_ref", "borrowed"), ("volume", "created")], found
         assert found[0][2] == legacy["writer"] and found[1][2] == legacy["image_id"], found
     if read_data:
         assert read_retained_volume(env, legacy["image"], legacy["volume"]) == legacy["content"]
@@ -501,11 +513,9 @@ VALUES(?,?,?,'container',?,?,?,'created','present','app',?,'qualification-fixtur
     preflight(env, "checkpoint")
 
 
-def check_build_cycles(root, env, candidates, preview, legacy):
+def check_build_cycles(root, env, candidates, sidecar, legacy):
     claim = volume_identity(env, "atl_lab_owner")
-    snapshot = Path(preview["snapshot"]["path"])
-    sidecar = Path(preview["identity_path"])
-    snapshot_digest, sidecar_digest = digest_file(snapshot), digest_file(sidecar)
+    sidecar_digest = digest_file(sidecar)
     retained = Path(env["AILAB_HOME"]) / "data" / "folders" / "qualification-retained.txt"
     retained.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     retained.write_text("Retained owner data for Linux build changes.\n", encoding="utf-8")
@@ -561,7 +571,7 @@ def check_build_cycles(root, env, candidates, preview, legacy):
                 assert installed.docker(env, "image", "inspect", "--format", "{{.Id}}", LEGACY_ALIAS) == legacy_identity
                 assert volume_identity(env, foreign) == foreign_identity
                 assert volume_identity(env, "atl_lab_owner") == claim
-                assert digest_file(snapshot) == snapshot_digest and digest_file(sidecar) == sidecar_digest
+                assert digest_file(sidecar) == sidecar_digest
                 assert digest_file(retained) == retained_digest
                 if cycle == 10:
                     check_legacy_cache(root, env, url, headers, legacy_identity, foreign_image)
@@ -569,7 +579,7 @@ def check_build_cycles(root, env, candidates, preview, legacy):
                 assert child.wait(timeout=50) == 0, "packaged Quit failed"
                 require(command(binary, env, "running-identity"), False)
                 if legacy:
-                    verify_legacy_app(env, Path(env["AILAB_HOME"]) / "config" / "atl.db", legacy, read_data=cycle == 10)
+                    verify_current_app(env, Path(env["AILAB_HOME"]) / "config" / "atl.db", legacy, read_data=cycle == 10)
                 preflight(env, "checkpoint")
                 print(f"PASS A26 {manifest['target']} cycle {cycle}/10 helper {helper_digest}: {', '.join(sorted(image_lines))}", flush=True)
                 if marker is not None:
@@ -607,42 +617,33 @@ def main():
             assert original["source"]["commit"] == manifest["source"]["commit"]
             assert original["target"] == manifest["target"]
         db = lab / "config" / "atl.db"
-        offline = dict(env, DOCKER_HOST="unix://" + str(root / "unavailable.sock"))
+        old_env = dict(env, AILAB_HOME=str(root / "unsupported"),
+                       DOCKER_HOST="unix://" + str(root / "unavailable.sock"))
+        old_db = Path(old_env["AILAB_HOME"]) / "config" / "atl.db"
         try:
             assert claim_absent(env)
-            verify_supervisor(old, offline, db.exists)
-            assert schema(db) == 2
-            initial = hashlib.sha256(db.read_bytes()).hexdigest()
-            if new["kind"] == "candidate":
-                working_entry = {key: value for key, value in env.items() if not key.startswith("ATL_TEST_")}
-                require(command(candidate, working_entry, "supervise"), False)
-                assert hashlib.sha256(db.read_bytes()).hexdigest() == initial and claim_absent(env)
-            require(command(old, env, "lifecycle-migration", "preview"), False)
-            require(command(candidate, dict(env, AILAB_HOME=str(parent)), "lifecycle-migration", "preview"), False)
-            require(command(candidate, env, "supervise"), False)
-            assert hashlib.sha256(db.read_bytes()).hexdigest() == initial and claim_absent(env)
-            legacy = seed_legacy_app(root, env, candidate, new, db) if args.variant else None
-            preview = json.loads(require(command(candidate, env, "lifecycle-migration", "preview"), True).stdout)
-            assert preview["snapshot"]["schema"] == 2
-            require(command(candidate, env, "lifecycle-migration", "approve", "stale-challenge"), False)
-            assert schema(db) == 2 and claim_absent(env)
-            require(command(candidate, env, "lifecycle-migration", "approve", preview["challenge"]), True)
-            assert schema(db) == 2 and claim_absent(env)
+            verify_supervisor(old, old_env, old_db.exists)
+            assert schema(old_db) == 2
+            initial = digest_file(old_db)
+            require(command(candidate, dict(env, AILAB_HOME=old_env["AILAB_HOME"]), "supervise"), False)
+            assert digest_file(old_db) == initial and claim_absent(env)
+            assert not db.exists()
             verify_supervisor(candidate, env, lambda: not claim_absent(env))
-            preflight(env, "checkpoint")
             assert schema(db) == 3
-            assert schema(Path(preview["snapshot"]["path"])) == 2
-            assert Path(preview["identity_path"]).stat().st_mode & 0o777 == 0o600
+            sidecar = db.with_name("lab-identity.json")
+            assert sidecar.stat().st_mode & 0o777 == 0o600
+            assert not list(db.parent.glob("*.snapshot"))
+            preflight(env, "checkpoint")
+            claim = volume_identity(env, "atl_lab_owner")
             require(command(old, env, "supervise"), False)
             verify_supervisor(candidate, env, lambda: not claim_absent(env))
-            assert schema(db) == 3
-            print(f"PASS A31 {new['target']} {new['source']['commit']} {preview['build']['manifest_sha256']}: exact v2 snapshot and approved claim survived reopen")
-            if legacy:
-                verify_legacy_app(env, db, legacy, read_data=True)
-                preflight(env, "resume")
-                print("PASS A03 populated native v2 migration adopted an exact stopped runtime and volume and preserved its borrowed image", flush=True)
-            if args.variant:
-                check_build_cycles(root, env, candidates, preview, legacy)
+            assert schema(db) == 3 and volume_identity(env, "atl_lab_owner") == claim
+            preflight(env, "checkpoint")
+            print(f"PASS A01/A31 {new['target']} {new['source']['commit']}: fresh and current claim admitted; old state preserved")
+            app = seed_current_app(root, env, candidate, new, db) if args.variant else None
+            if app:
+                verify_current_app(env, db, app, read_data=True)
+                check_build_cycles(root, env, candidates, sidecar, app)
         finally:
             preflight(env, "checkpoint")
     finally:

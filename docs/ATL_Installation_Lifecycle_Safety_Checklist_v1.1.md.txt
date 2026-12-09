@@ -1,5 +1,20 @@
 # ATL — Installation Lifecycle Safety v1.1 · unified acceptance and review disposition
 
+## Active Windows and first-install gate
+
+[Windows Part B v1.2](ATL_Installation_Lifecycle_Safety_Windows_Spec_v1.2.md.txt)
+supersedes the earlier Windows qualification and first-install requirements
+listed in its §2.2. A01–A03 and A31 now require a fresh current-schema store and
+claim or verified current-schema continuity, plus preservation of uncertain
+state. A20 uses an actual current-schema write before readiness. A26–A27 retain
+the populated current-schema ten-change checks. Shared writer, privacy,
+ownership and cleanup safeguards continue to apply.
+
+Use W01–W17 from Part B v1.2 for delivery. Review the exact rollout artifact
+identity, three hosted route receipts and combined Windows receipt alongside
+the native amd64/arm64 checks and independent audit at the final SHA. Existing
+Server 2025 runs below describe their original v1.1 scope and date.
+
 **8 December 2026 · Companion to the two v1.1 specifications; all checks NOT RUN in this revision.** Repository `alexchwong/ai-trial-lab`, devel baseline `ffeb9213d7ce2c8227f57f157ed5e8478c06b816` verified via GitHub. Part A first, then audit/fix, Part B on resulting verified devel SHA. Both share this checklist; A+B rows must be run per applicable platform/path, not counted twice as a generic pass. No repository changes. This is the sole combined acceptance tracker, not a third implementation assignment.
 
 ## 🟩 Original eight safety fixes — all retained

@@ -1,5 +1,12 @@
 # News
 
+## Installation Lifecycle Safety v1.2 development
+
+- New Windows installs recommend a dedicated ATL environment in WSL2.
+- Fresh rollout candidates create current metadata and claim the selected engine during setup.
+- Compatible current-schema installations keep their selected environment and lab identity.
+- The hosted Windows gate records acceptance for the exact downloadable candidate ZIP.
+
 ## Installation Lifecycle Safety v1.1 development
 
 - The disposable Linux candidate binds one metadata root to a verified Docker lab claim.

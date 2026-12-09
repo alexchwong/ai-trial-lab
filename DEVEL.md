@@ -38,102 +38,49 @@ Update the owning document in the same change as the behaviour it describes.
 
 ## Installation lifecycle safety
 
-The [Part A specification](docs/ATL_Installation_Lifecycle_Safety_Shared_Spec_v1.1.md.txt),
-[Part B specification](docs/ATL_Installation_Lifecycle_Safety_Windows_Spec_v1.1.md.txt), and
+The [shared specification](docs/ATL_Installation_Lifecycle_Safety_Shared_Spec_v1.1.md.txt),
+[Windows Part B v1.2](docs/ATL_Installation_Lifecycle_Safety_Windows_Spec_v1.2.md.txt) and
 [unified checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt) govern this work.
-Intermediate packages declare `safety_test_only`. Run destructive acceptance only after the
-checklist's disposable-engine preflight, including when invoking tests and packages directly.
-Schema-3 migration, maintenance, and control tests use isolated metadata and engine-runner
-fixtures. The production build script continues to stamp `safety_test_only` pending shared
-lifecycle qualification. These packages continue to open schema 2 and refuse ordinary
-schema-3 migration. The optional `AILAB_SAFETY_CANDIDATE_TEST=1` build writes a native
-Linux dev archive under `dist/lifecycle-candidate/`. Its packaged verifier requires a
-bound disposable engine and lab root before migration or supervisor startup. The Linux
-migration command for that verified archive is
-`ailab lifecycle-migration preview`, followed by `ailab lifecycle-migration approve CHALLENGE`
-after the owner has reviewed the exact package, engine and snapshot.
+Apply v1.2's precedence for fresh and current-schema admission and Windows exact-package acceptance.
+Build the rollout archive with `AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1`.
+Its verified manifest and executable bind the package disposition. Intermediate
+`safety_test_only` packages and dev fixtures remain for isolated development checks.
 
-Build the native rollout archive with `AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1`.
-The archive records its kind in the executable and manifest. Its disposable qualification
-and later owner-approved rollout use the same archive bytes. A dev qualification variant
-can only use its bound disposable engine.
+Run destructive acceptance only after disposable-engine and lab-root preflight.
+The native qualification job uses three verified archives with distinct helper
+build IDs and ten changes against a populated current-schema lab on each native
+Linux architecture. A separate job exercises actual shared-writer exclusion.
+First setup creates the current schema and a scoped claim. Unknown, incompatible
+or orphaned metadata remains intact for inspection. Legacy migration experiments
+and snapshots are separate from ordinary setup. Restore a snapshot only in a
+disposable recovery environment that can verify the matching engine claim.
 
-The native qualification job checks three fully verified archives with distinct helper
-build IDs. It performs ten build changes against one test root and uses the owner API
-for scoped cache and whole-lab cleanup. The shared-writer job exercises actual writes to
-a named volume and a writable bind on each native architecture. Use the disposable
-preflight for both jobs and keep the exact archive and manifest identities with the evidence.
-The v2 snapshot contains metadata. Keep its owner-only identity sidecar with it. Restore
-only into a disposable recovery environment that can verify the matching engine claim.
+Windows activates complete generations under `/opt/ailab/generations` and records
+readiness after the exact supervisor's authenticated Windows loopback response.
+A new install recommends dedicated WSL. Existing selections and current-schema
+lab identities carry forward. If a possible launch was interrupted, reopen the
+same verified archive to recover or obtain a concrete refusal.
 
-On Windows, the launcher activates the complete package in WSL under
-`/opt/ailab/generations`. The launcher records readiness after the Windows
-loopback session endpoint returns the proof issued by the exact supervisor
-over its owner-only WSL control socket. The browser receives a separate
-one-use sign-in URL. On activation, an already-converted flat layout can
-recover its legacy inventory from the verified manifest, executable backup
-and retained helpers.
+`windows-host.yml` runs on every push to `devel`. The hosted Windows Server 2025
+jobs exercise the dedicated and existing WSL2/Engine routes, the unseeded shipped
+EXE on the dedicated route, and locked OpenClaw with real authenticated search.
+The rollout candidate artifact contains the exact ZIP measured by SHA-256. The
+`windows-qualification` job requires the Windows jobs and their route receipts
+for those ZIP and manifest bytes. Use the final-SHA native results and the
+independent implementation audit for delivery. Any repack or rebuild needs its
+own exact-byte acceptance. See [release procedure](docs/releases.md).
 
-The owner can review and approve an exact qualified
-Windows candidate using the same lifecycle migration CLI through the registered
-current executable.
-
-```powershell
-wsl.exe -d <distro> --exec /opt/ailab/ailab lifecycle-migration preview
-wsl.exe -d <distro> --exec /opt/ailab/ailab lifecycle-migration approve <challenge>
-```
-
-The displayed manifest, engine and snapshot must match the intended installation.
-Reopen the same verified package after approval. The metadata snapshot contains no
-managed application data. Keep old supervisors closed on the migrated engine.
-
-`windows-host.yml` runs the native launcher tests and the exact packaged WSL2
-activation check on GitHub Actions. Windows Server provides WSL2 integration
-evidence. The Windows 11 WSL2 qualification matrix still requires its own
-disposable host and the exact candidate under test.
-
-For the owner run, open the repository in Explorer and double-click
-**Qualify Windows 11.cmd**. Approve elevation and select an official English
-Windows 11 x64 Pro or Enterprise ISO. [Microsoft Windows 11 media](https://www.microsoft.com/software-download/windows11) or [Enterprise evaluation media](https://www.microsoft.com/evalcenter/evaluate-windows-11-enterprise) can be used.
-The launcher can enable Hyper-V with consent and resume at sign-in after a
-required reboot. It uses the checkout's WSL distro for Git, Python and artifact
-download. GitHub can request a browser sign-in. No cloud subscription is required.
-
-The launcher builds a temporary boot disk, generates a guest administrator
-password, and provisions checksum-verified Go and WSL tools inside the guest
-image. Each route gets a fresh VM with 8 GiB RAM, four virtual CPUs and nested
-virtualization. Docker and distro provisioning run inside those guests.
-Explorer selects the diagnostic ZIP at the end. An early Windows preflight
-failure writes a small ZIP to the desktop. Review both route receipts before
-making a separate rollout decision.
-
-The prepared-template invocation is also available in elevated WSL2:
-
-```bash
-scripts/qualify-windows11.sh /mnt/c/ATL-VM/Windows11.vhdx /mnt/c/ATL-VM/guest-credential.xml
-```
-
-The command requires Hyper-V with nested virtualization and its Default Switch.
-Supply an offline standalone Generation 2 Windows 11 VHDX for a disposable
-template, with WSL2 selected, WSL 2.4.4 or later installed, Go 1.24 available
-to the guest account, Microsoft Edge, Internet access, and no registered WSL distros for that
-account. A locally licensed template or a Windows evaluation image can be
-used without a subscription. Use a PowerShell PSCredential exported with
-Export-Clixml on the Windows host, by the Windows account invoking the script,
-for a local administrator in the guest. Keep the credential file on the host.
-The WSL session needs GitHub CLI authenticated for artifact download, Python 3,
-and Windows interop.
-
-The command fetches the exact CI packages for the checkout SHA and runs
-each route in a separate temporary Hyper-V guest. A separately verified
-pre-Part-B archive is used only as a disposable upgrade fixture. Each guest writes only to a
-new differencing disk. PowerShell Direct copies the committed fixture scripts
-and packages into the guest and collects the redacted records before destroying
-that guest. Upload the ZIP printed by the command under dist/windows-qualification/ for review. It
-contains the job and candidate identities, route results, and available launcher
-and activation diagnostics. A blocked preflight also writes a ZIP. The two-argument invocation requires the prepared guest template.
-A passing scenario run is reviewed against the unified acceptance checklist
-before declaring Windows qualification or approving rollout.
+Unattended setup uses the same launcher pipeline. In a disposable Windows
+environment, invoke the extracted executable with
+`--unattended --engine dedicated --prepare-only --result-file <absolute-new-file>`
+to prepare the runtime. After independently binding the disposable test root
+and engine, use the same package with `--unattended --result-file <absolute-new-file>`
+to continue. The result has schema `atl.windows.setup/1`. A launcher that starts
+the supervisor stays attached through Quit. Automated qualification tests the
+hosted x64 Windows/WSL2 environment. Windows 11 desktop behavior, cold WSL feature
+enablement, Docker Desktop integration and Windows ARM64 runtime remain outside
+the hosted acceptance scope. The earlier Windows 11 guest scripts are historical
+tools for the v1.1 workflow.
 
 ## Checks
 

@@ -21,20 +21,27 @@ const bootstrapSchema = 1
 var errBootstrapCorrupt = errors.New("bootstrap_state_corrupt")
 
 type state struct {
-	Schema         int        `json:"schema"`
-	InstallationID string     `json:"installation_id"`
-	Stage          string     `json:"stage"`
-	Engine         string     `json:"engine"`
-	EngineDistro   string     `json:"engine_distro"`
-	Updated        time.Time  `json:"updated"`
-	Notes          []string   `json:"notes"`
-	DistroCreation bool       `json:"distro_creation,omitempty"`
-	Readiness      *readiness `json:"readiness,omitempty"`
+	Schema         int         `json:"schema"`
+	InstallationID string      `json:"installation_id"`
+	Stage          string      `json:"stage"`
+	Engine         string      `json:"engine"`
+	EngineDistro   string      `json:"engine_distro"`
+	Updated        time.Time   `json:"updated"`
+	Notes          []string    `json:"notes"`
+	DistroCreation bool        `json:"distro_creation,omitempty"`
+	Readiness      *readiness  `json:"readiness,omitempty"`
+	SetupPending   bool        `json:"setup_pending,omitempty"`
+	SetupEngine    string      `json:"setup_engine,omitempty"`
+	SetupUser      string      `json:"setup_user,omitempty"`
+	SetupPaths     *setupPaths `json:"setup_paths,omitempty"`
 }
 
 func loadState() (state, error) {
 	s, err := readState("bootstrap.json")
 	if errors.Is(err, os.ErrNotExist) {
+		if _, prior := os.Lstat(filepath.Join(appDir, "bootstrap.previous.json")); !errors.Is(prior, os.ErrNotExist) {
+			return state{}, fmt.Errorf("%w: The current checkpoint is missing. Preserve its previous record for diagnosis.", errBootstrapCorrupt)
+		}
 		return state{}, nil
 	}
 	return s, err
@@ -55,10 +62,22 @@ func readState(name string) (state, error) {
 	}
 	if len(body) > limit || contract.DecodeJSON(body, &s) != nil || (s.Schema != 0 && s.Schema != bootstrapSchema) ||
 		(s.Schema == bootstrapSchema && !validInstallationID(s.InstallationID)) ||
-		(s.Schema == 0 && (s.InstallationID != "" || s.DistroCreation || s.Updated.IsZero())) {
+		(s.Schema == 0 && (s.InstallationID != "" || s.DistroCreation || s.Updated.IsZero() || s.SetupPending)) ||
+		!validSavedSelection(s) {
 		return state{}, fmt.Errorf("%w: Preserve %s for diagnosis.", errBootstrapCorrupt, path)
 	}
 	return s, nil
+}
+
+func validSavedSelection(s state) bool {
+	switch s.Engine {
+	case "":
+		return s.EngineDistro == "" && !s.DistroCreation && !s.SetupPending && s.Readiness == nil
+	case "dedicated", "docker-desktop":
+		return s.EngineDistro == ""
+	default:
+		return s.EngineDistro != "" && s.Engine == "existing:"+s.EngineDistro && !s.DistroCreation
+	}
 }
 
 func validInstallationID(value string) bool {

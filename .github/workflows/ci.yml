@@ -114,7 +114,7 @@ jobs:
         with:
           go-version: "1.24"
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
-      - name: Qualify native packages through approved migration and ten build changes
+      - name: Qualify native fresh and current-schema packages through ten build changes
         shell: bash
         run: |
           version=$(scripts/version.sh)

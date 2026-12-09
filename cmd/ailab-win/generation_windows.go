@@ -4,6 +4,7 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -59,6 +60,67 @@ print(json.dumps(dict(home=home, overrides=overrides, metadata_root=str(config.r
                       instance_lock=str((config/"run"/"supervisor.lock").resolve()))))
 `
 
+type setupPaths struct {
+	MetadataRoot string `json:"metadata_root"`
+	DataRoot     string `json:"data_root"`
+	InstanceLock string `json:"instance_lock"`
+}
+
+func resolveSetupPaths() (string, setupPaths, error) {
+	var paths setupPaths
+	raw, err := wslOut(labDistro, "", "/usr/bin/python3", "-c", resolveWSLPaths)
+	if err != nil {
+		return "", paths, err
+	}
+	if err := json.Unmarshal([]byte(raw), &paths); err != nil {
+		return "", paths, err
+	}
+	return raw, paths, nil
+}
+
+var dockerEngineID = regexp.MustCompile(`^[a-zA-Z0-9_:-]+$`)
+
+func bindSetupEnvironment(st *state, report *setupReport, prepare bool) error {
+	if !st.SetupPending && !prepare && st.SetupPaths == nil && report == nil {
+		return nil
+	}
+	user, err := wslOut(labDistro, "", "/usr/bin/id", "-un")
+	if err != nil || strings.TrimSpace(user) == "" {
+		return errors.New("engine_unavailable: the supervisor user could not be observed")
+	}
+	user = strings.TrimSpace(user)
+	if report != nil {
+		report.result.User = user
+	}
+	if st.SetupPending || prepare {
+		engine, err := wslOut(labDistro, "", "docker", "info", "--format", "{{.ID}}")
+		engine = strings.TrimSpace(engine)
+		if err != nil || !dockerEngineID.MatchString(engine) {
+			return errors.New("engine_unavailable: the Docker identity could not be observed as the supervisor user")
+		}
+		if st.SetupPending && st.SetupEngine != "" && (st.SetupEngine != engine || st.SetupUser != user) {
+			return errors.New("installation_selection_conflict: the prepared Docker engine or supervisor user changed")
+		}
+		if st.SetupPending {
+			st.SetupEngine, st.SetupUser = engine, user
+		}
+	}
+	if !prepare && (st.SetupPending || st.SetupPaths != nil) {
+		_, paths, err := resolveSetupPaths()
+		if err != nil {
+			return err
+		}
+		if st.SetupPaths != nil && *st.SetupPaths != paths {
+			return errors.New("installation_selection_conflict: the canonical lab root differs from saved setup")
+		}
+		st.SetupPaths = &paths
+	}
+	if st.SetupPending {
+		return saveState(st)
+	}
+	return nil
+}
+
 func activateGeneration(st *state) (generation, error) {
 	var g generation
 	exe, err := launcherExecutable()
@@ -77,9 +139,24 @@ func activateGeneration(st *state) (generation, error) {
 	if err != nil || uid <= 0 {
 		return g, fmt.Errorf("WSL requires a normal supervisor user")
 	}
-	paths, err := wslOut(labDistro, "", "/usr/bin/python3", "-c", resolveWSLPaths)
+	paths, observed, err := resolveSetupPaths()
 	if err != nil {
 		return g, err
+	}
+	if st.SetupPaths != nil && *st.SetupPaths != observed {
+		return g, errors.New("installation_selection_conflict: the lab root changed before activation")
+	}
+	if st.SetupPending {
+		var request map[string]any
+		if err := json.Unmarshal([]byte(paths), &request); err != nil {
+			return g, err
+		}
+		request["setup_engine"] = st.SetupEngine
+		encoded, err := json.Marshal(request)
+		if err != nil {
+			return g, err
+		}
+		paths = string(encoded)
 	}
 	receipt, err := json.Marshal(st.Readiness)
 	if err != nil {
@@ -124,6 +201,7 @@ func saveGenerationReady(st *state, g generation) error {
 		st.Readiness.Identity == packageIdentity() {
 		return nil
 	}
+	st.SetupPending = false
 	st.Readiness = &readiness{generation: g, Installation: st.InstallationID, Identity: packageIdentity(), Observed: time.Now().UTC()}
 	st.Stage = "ready"
 	return saveState(st)

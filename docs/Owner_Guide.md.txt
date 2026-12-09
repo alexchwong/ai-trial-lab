@@ -11,11 +11,16 @@ evidence of live behaviour.
 
 ## 1. Download and open
 
-For a qualified Windows upgrade, Quit AI Trial Lab in the old build, extract the
-complete new archive into a separate folder, and open Start AI Lab there. If
-startup pauses after activation, reopen the same verified build. The metadata
-snapshot excludes application data. Windows 11 qualification and owner rollout
-approval are still open. See DEVEL.md for testing and exact-package approval.
+For a new Windows installation, choose **Create a dedicated ATL environment**.
+ATL installs its Linux runtime and Docker in a separate WSL distribution. You can
+also explicitly choose a working environment. If WSL prerequisites require
+administrator consent or a restart, follow the launcher prompt.
+
+For a compatible existing installation, Quit AI Trial Lab, extract the new
+archive into a separate folder, and open **Start AI Lab.exe** there. ATL reuses the
+saved environment and lab identity. If activation is interrupted, reopen the same
+verified build. Incompatible or uncertain metadata is preserved for inspection.
+See `DEVEL.md` for hosted exact-package testing and its coverage limits.
 
 Extract the archive into a folder you will keep and double-click **Start AI Lab**.
 Your browser opens the lab at `lab.localhost`. Opening it again later reconnects to the same lab.

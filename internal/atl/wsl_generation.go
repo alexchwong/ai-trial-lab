@@ -37,6 +37,7 @@ type generationJournal struct {
 	Pending      *generationRecord  `json:"pending"`
 	Previous     *generationRecord  `json:"previous"`
 	Retired      []generationRecord `json:"retired"`
+	SetupEngine  string             `json:"setup_engine,omitempty"`
 	Damaged      []struct {
 		Digest   string   `json:"digest"`
 		Attempt  string   `json:"attempt"`
@@ -86,48 +87,53 @@ func openGenerationMetadata(name string) (*os.File, error) {
 
 // The caller holds the installation lock and the per-lab supervisor lock.
 func checkGenerationAdmission(build release.Identity, p config.Paths) error {
+	_, err := generationAdmission(build, p)
+	return err
+}
+
+func generationAdmission(build release.Identity, p config.Paths) (string, error) {
 	if !strings.HasPrefix(build.Target, "windows-") {
-		return nil
+		return "", nil
 	}
 	f, err := openGenerationMetadata("update.json")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer f.Close()
 	const limit = 64 << 10
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	var state generationJournal
 	if err != nil || len(data) > limit || contract.DecodeJSON(data, &state) != nil || state.Schema != 1 || state.Active == nil {
-		return errors.New("update_recovery_required: unreadable activation journal")
+		return "", errors.New("update_recovery_required: unreadable activation journal")
 	}
 	record := state.Active
 	if state.Pending != nil || record.Digest != build.ManifestDigest || (record.Phase != "launch_attempted" && record.Phase != "ready") {
-		return errors.New("generation_superseded: launch the verified current generation through the Windows launcher")
+		return "", errors.New("generation_superseded: launch the verified current generation through the Windows launcher")
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		return err
+		return "", err
 	}
 	resolved, err := filepath.EvalSymlinks(exe)
 	link, linkErr := os.Readlink(filepath.Join(wslPackageDir, "current"))
 	if err != nil || linkErr != nil || resolved != filepath.Join(wslPackageDir, "generations", record.Digest, "linux", "ailab") ||
 		link != "generations/"+record.Digest {
-		return errors.New("generation_superseded: executing file is outside the active generation")
+		return "", errors.New("generation_superseded: executing file is outside the active generation")
 	}
 	running, runErr := os.Stat("/proc/self/exe")
 	activeFile, activeErr := os.Stat(resolved)
 	if runErr != nil || activeErr != nil || !os.SameFile(running, activeFile) {
-		return errors.New("generation_superseded: the active executable changed before supervisor admission")
+		return "", errors.New("generation_superseded: the active executable changed before supervisor admission")
 	}
 
 	if len(record.Identity) != 0 {
 		info, err := os.Stat(filepath.Dir(filepath.Dir(resolved)))
 		if err != nil || len(record.Identity) != 2 {
-			return errors.New("generation_superseded: unreadable published generation identity")
+			return "", errors.New("generation_superseded: unreadable published generation identity")
 		}
 		dir := info.Sys().(*syscall.Stat_t)
 		if record.Identity[0] != uint64(dir.Dev) || record.Identity[1] != dir.Ino {
-			return errors.New("generation_superseded: published generation directory changed")
+			return "", errors.New("generation_superseded: published generation directory changed")
 		}
 	}
 
@@ -140,9 +146,12 @@ func checkGenerationAdmission(build release.Identity, p config.Paths) error {
 	instance, lockErr := filepath.EvalSymlinks(p.InstanceLockPath())
 	if cfgErr != nil || dataErr != nil || lockErr != nil || record.UID != os.Getuid() || record.MetadataRoot != metadata ||
 		record.DataRoot != dataRoot || record.InstanceLock != instance {
-		return errors.New("update_recovery_required: WSL supervisor user or lab paths have changed")
+		return "", errors.New("update_recovery_required: WSL supervisor user or lab paths have changed")
 	}
-	return nil
+	if record.Phase == "launch_attempted" {
+		return state.SetupEngine, nil
+	}
+	return "", nil
 }
 
 func canonicalGenerationPath(path string) (string, error) {

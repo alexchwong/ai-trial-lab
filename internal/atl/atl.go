@@ -102,22 +102,23 @@ type Lab struct {
 	mu    sync.RWMutex
 	probe engine.Probe
 	// healthID/healthAt cache the last successful search health check.
-	healthID        string
-	healthAt        time.Time
-	boot            bootState
-	bootGen         uint64 // incremented when a bootstrap approval is admitted
-	actStore        *activityStore
-	actInit         sync.Once
-	siStore         *signIns
-	siInit          sync.Once
-	sessions        sessionStore
-	shutdown        shutdownState
-	safetyStore     bool
-	engineAuthority engine.Engine
-	disp            *displays
-	dispInit        sync.Once
-	gws             *gateways
-	gwInit          sync.Once
+	healthID         string
+	healthAt         time.Time
+	boot             bootState
+	bootGen          uint64 // incremented when a bootstrap approval is admitted
+	actStore         *activityStore
+	actInit          sync.Once
+	siStore          *signIns
+	siInit           sync.Once
+	sessions         sessionStore
+	shutdown         shutdownState
+	safetyStore      bool
+	startupAdmission string
+	engineAuthority  engine.Engine
+	disp             *displays
+	dispInit         sync.Once
+	gws              *gateways
+	gwInit           sync.Once
 	// Research is the Web Research broker (amendment §5).
 	Research       *research.Broker
 	lock           *os.File
@@ -165,7 +166,8 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 			lockF.Close()
 		}
 	}()
-	if err := checkGenerationAdmission(build, p); err != nil {
+	setupEngine, err := generationAdmission(build, p)
+	if err != nil {
 		return nil, err
 	}
 	run := opt.Engine
@@ -177,19 +179,14 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 		openStore = store.OpenLegacy
 		if build.Disposition == "safety_rollout_candidate" {
 			openStore = func(path string) (*store.Store, error) {
-				version, err := store.MetadataSchema(path)
-				if err != nil {
-					return nil, err
-				}
-				if version == store.SchemaVersion {
-					return store.OpenExistingSafety(path)
-				}
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				if !rawEngine.Probe(ctx).Reachable {
-					return nil, errors.New("select the approved local engine before migrating ATL metadata")
+				if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+					if err := checkFreshData(p); err != nil {
+						return nil, err
+					}
 				}
-				return ownership.OpenApprovedMigration(ctx, rawEngine, path, build)
+				return ownership.OpenNormal(ctx, rawEngine, path, generationLock == nil || setupEngine != "", setupEngine)
 			}
 		}
 	}
@@ -322,6 +319,25 @@ func (l *Lab) Close() error {
 // Origin is the management origin.
 func (l *Lab) Origin() string { return fmt.Sprintf("http://%s:%d", MgmtHost, l.Port) }
 
+// checkFreshData allows the empty directories created by Ensure. Existing
+// app files and staging evidence must survive a lost metadata directory.
+func checkFreshData(p config.Paths) error {
+	for _, dir := range []string{p.Data, p.Staging, p.Models, p.Folders} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			child := filepath.Join(dir, entry.Name())
+			if dir == p.Data && entry.IsDir() && (child == p.Staging || child == p.Models || child == p.Folders) {
+				continue
+			}
+			return errors.New("metadata_unsupported: existing app data requires inspection before initialization")
+		}
+	}
+	return nil
+}
+
 // Listen binds the management server to loopback only.
 func (l *Lab) Listen() (net.Listener, error) {
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", l.Port))
@@ -362,6 +378,7 @@ func (l *Lab) Startup(ctx context.Context) []string {
 	l.mu.Unlock()
 	notes = append(notes, pr.Problems...)
 	if l.buildIdentity.Disposition == "safety_rollout_candidate" {
+		l.startupAdmission = "lab_engine_conflict"
 		if !pr.Reachable {
 			return append(notes, "lifecycle ownership could not be observed on the selected engine")
 		}
@@ -375,6 +392,7 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		}
 		if retirement, err := ownership.ObserveLabRetirement(ctx, l.engineAuthority, l.S); retirement != "" || err != nil {
 			if retirement == "retired" && err == nil {
+				l.startupAdmission = "retired_lab"
 				return append(notes, "the previous lab is retired; a new claim requires a separate approval")
 			}
 			if active, readErr := l.S.ActiveMaintenance(); readErr == nil {
@@ -395,8 +413,8 @@ func (l *Lab) Startup(ctx context.Context) []string {
 				return append(notes, "previous engine reconnect still requires exact observation")
 			}
 		}
-		if _, err := ownership.ActivateWithLegacy(ctx, l.engineAuthority, l.S, l.buildIdentity, l.observeLegacyMigration); err != nil {
-			return append(notes, "lifecycle ownership requires reconciliation before runtime effects")
+		if _, err := ownership.AdmitCurrentClaim(ctx, l.engineAuthority, l.S); err != nil {
+			return append(notes, "lifecycle ownership requires reconciliation before runtime effects: "+err.Error())
 		}
 		ledger := ownership.Ledger{Engine: l.engineAuthority, Store: l.S}
 		recovered, preserved, err := ledger.ReconcilePending(ctx)
@@ -406,6 +424,7 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		if recovered != 0 || preserved != 0 {
 			notes = append(notes, fmt.Sprintf("engine creation receipts: %d recovered, %d preserved for inspection", recovered, preserved))
 		}
+		l.startupAdmission = "established"
 	}
 	if err := l.recoverShutdown(ctx); err != nil {
 		return append(notes, "previous lifecycle shutdown still requires attention")

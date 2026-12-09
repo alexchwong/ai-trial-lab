@@ -25,8 +25,7 @@ import (
 )
 
 func TestPackagedWSLActivation(t *testing.T) {
-	raw := os.Getenv("ATL_WINDOWS_TEST_PACKAGE")
-	if raw == "" {
+	if os.Getenv("ATL_WINDOWS_ROLLOUT_CANDIDATE") == "" {
 		t.Skip("requires a disposable GitHub-hosted WSL2 job and a verified package")
 	}
 	name := os.Getenv("ATL_WINDOWS_TEST_DISTRO")
@@ -84,28 +83,8 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	defer sentinelProcess.Process.Kill()
 	sentinelDone := make(chan error, 1)
 	go func() { sentinelDone <- sentinelProcess.Wait() }()
-	executables := filepath.SplitList(raw)
-	if len(executables) != 3 {
-		t.Fatal("the fixture must supply three distinct complete packages")
-	}
 	previousResolve := launcherExecutable
 	t.Cleanup(func() { launcherExecutable = previousResolve })
-	builds := make([]release.Identity, len(executables))
-	digests := make(map[string]bool)
-	for i, exe := range executables {
-		if !filepath.IsAbs(exe) {
-			t.Fatal("expected an absolute packaged launcher path")
-		}
-		build, err := release.VerifyWindows(exe, release.Identity{
-			Version: os.Getenv("ATL_WINDOWS_TEST_VERSION"), Commit: os.Getenv("GITHUB_SHA"),
-			Target: "windows-amd64", Disposition: "safety_test_only",
-		})
-		if err != nil || digests[build.ManifestDigest] {
-			t.Fatalf("expected another complete package: %+v %v", build, err)
-		}
-		builds[i], digests[build.ManifestDigest] = build, true
-	}
-	t.Logf("Verified three package manifests on kernel %s.", strings.TrimSpace(kernel))
 	st := state{Engine: "existing:" + name, EngineDistro: name}
 	if route == "dedicated" {
 		distros, err := listDistros()
@@ -167,63 +146,23 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	}
 	engineHash := sha256.Sum256([]byte(strings.TrimSpace(engineBefore)))
 	t.Logf("Docker server %s, engine ID SHA-256 %x.", strings.TrimSpace(version), engineHash)
+	if os.Getenv("ATL_WINDOWS_TEST_EVIDENCE") != "" {
+		writeWSLTarget(t, strings.TrimSpace(engineBefore))
+	}
 
 	t.Cleanup(func() {
 		// Both environments were created for this job and are discarded by CI.
 		_, _ = runOut("wsl.exe", "--terminate", labDistro)
 	})
-	interruptions := map[int][]string{
-		1: {"staging", "generation-rename"},
-		2: {"verified", "current-link"},
-		3: {"activated"},
-		4: {"executable-copy"},
-		5: {"helper-copy"},
-		6: {"metadata-copy"},
+	st.SetupPending = true
+	if err := bindSetupEnvironment(&st, nil, false); err != nil {
+		t.Fatal(err)
 	}
-	for cycle := 0; cycle <= 10; cycle++ {
-		variant := cycle % len(builds)
-		exe := executables[variant]
-		launcherExecutable = func() (string, error) { return exe, nil }
-		packageBuild = builds[variant]
-		for _, phase := range interruptions[cycle] {
-			interruptActivation(t, &st, phase)
-			if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "resume"); err != nil {
-				t.Fatalf("activation interruption changed Docker inventory: %v", err)
-			}
-		}
-		if cycle == 0 {
-			checkLegacyLaunchWindow(t, &st, verifier)
-		}
-		runWSLCycle(t, &st, cycle, nil)
-		if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "checkpoint"); err != nil {
-			t.Fatalf("the disposable engine could not record the observed lifecycle effects: %v", err)
-		}
-		generations, err := wslOut(labDistro, "", "/usr/bin/ls", "-1", "/opt/ailab/generations")
-		if err != nil || len(strings.Fields(generations)) > 3 {
-			t.Fatalf("generation retention exceeded the transient bound: %s %v", generations, err)
-		}
-		t.Logf("Cycle %d manifest %s, installed generations %d", cycle, packageBuild.ManifestDigest, len(strings.Fields(generations)))
-	}
-	// An unchanged package is also an exclusive activation. After its ready
-	// receipt is consumed, it must complete pending retention without an update.
-	g, err := activateGeneration(&st)
-	if err != nil || g.Digest != packageBuild.ManifestDigest {
-		t.Fatalf("same-package activation after cycle ten: %+v %v", g, err)
-	}
-	generations, err := wslOut(labDistro, "", "/usr/bin/ls", "-1", "/opt/ailab/generations")
-	if err != nil || len(strings.Fields(generations)) != 2 {
-		t.Fatalf("same-package reopen did not retain exactly current and previous: %s %v", generations, err)
-	}
-	t.Log("Same-package reopen retained exactly current and previous.")
+	fixture := strings.TrimSuffix(verifier, "/atl_test_engine.py") + "/check-wsl-current-fixture.py"
+	qualifyWindowsCurrent(t, &st, fixture)
 	checkCorruptWSLBootstrap(t, &st)
-	fixture := strings.TrimSuffix(verifier, "/atl_test_engine.py") + "/check-wsl-migration-fixture.py"
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "seed", generationExecutable()); err != nil {
-		t.Fatalf("could not establish the populated schema-2 test fixture: %v", err)
-	}
-
-	qualifyWindowsMigration(t, &st, fixture)
-	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "verify", generationExecutable()); err != nil {
-		t.Fatalf("migrated volume evidence changed: %v", err)
+		t.Fatalf("could not establish the populated current-schema test fixture: %v", err)
 	}
 	checkWSLCacheCycles(t, &st, fixture)
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "session-recovery", generationExecutable()); err != nil {
@@ -365,128 +304,6 @@ if p.exists():
 
 const preGenerationSHA = "ec03c4062ce30251dc34afd93704233dc5fcd102"
 
-func checkLegacyLaunchWindow(t *testing.T, st *state, verifier string) {
-	t.Helper()
-	exe := os.Getenv("ATL_WINDOWS_LEGACY_PACKAGE")
-	identity, err := release.VerifyWindows(exe, release.Identity{Version: packageBuild.Version, Commit: preGenerationSHA,
-		Target: "windows-amd64", Disposition: "safety_test_only", Kind: "dev"})
-	if err != nil {
-		t.Fatalf("invalid pinned pre-Part-B package: %v", err)
-	}
-	source, err := wslOut(labDistro, "", "wslpath", "-a", filepath.Dir(exe))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "resume"); err != nil {
-		t.Fatal("legacy race requires the bound disposable engine")
-	}
-	const install = `
-import os, pathlib, shutil, sys
-source = pathlib.Path(sys.argv[1])
-base = pathlib.Path("/opt/ailab")
-base.mkdir()
-for src in [source / "MANIFEST.json", *sorted((source / "linux").iterdir())]:
-    target = base / src.name
-    shutil.copyfile(src, target)
-    target.chmod(0o644 if src.suffix == ".json" else 0o755)
-(base / "unrecognised").write_text("preserve me")
-`
-	if _, err := wslOut(labDistro, "root", "/usr/bin/python3", "-I", "-c", install, strings.TrimSpace(source)); err != nil {
-		t.Fatal(err)
-	}
-	interruptActivation(t, st, "legacy-backup")
-	g, err := activateGeneration(st)
-	if err != nil {
-		t.Fatalf("flat conversion did not recover after backing up the legacy inode: %v", err)
-	}
-	const inspect = `
-import hashlib, json, pathlib
-base = pathlib.Path("/opt/ailab")
-record = json.loads(pathlib.Path("/var/lib/ailab-bootstrap/update.json").read_text())["legacy"]
-assert set(record["files"]) == {"ailab", "ailab-helper-linux-amd64", "MANIFEST.json"}
-assert not record["missing"]
-for name, evidence in record["files"].items():
-    path = base / (name if name != "ailab" else "legacy-ailab-" + evidence["digest"])
-    info = path.stat()
-    assert evidence["identity"] == [info.st_dev, info.st_ino]
-    assert evidence["digest"] == hashlib.sha256(path.read_bytes()).hexdigest()
-assert (base / "unrecognised").read_text() == "preserve me"
-assert (base / "ailab").readlink().as_posix() == "current/linux/ailab"
-print(base / ("legacy-ailab-" + record["files"]["ailab"]["digest"]))
-`
-	old, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", "-c", inspect)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
-	defer cancel()
-	old = strings.TrimSpace(old)
-	child := exec.CommandContext(ctx, "wsl.exe", "-d", labDistro, "--cd", "~", "--exec", old, "supervise")
-	log, err := openLauncherLog(appDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer log.Close()
-	logFile = log
-	defer func() { logFile = nil }()
-	child.Stdout, child.Stderr = log, log
-	if err := child.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- child.Wait() }()
-	expected := identity.Version + " " + identity.Commit
-	deadline := time.Now().Add(35 * time.Second)
-	for {
-		if raw, err := wslOut(labDistro, "", old, "running-identity"); err == nil && strings.TrimSpace(raw) == expected {
-			break
-		}
-		select {
-		case err := <-done:
-			body, _ := os.ReadFile(filepath.Join(appDir, launcherLogName))
-			t.Fatalf("the old supervisor did not win its admission window: %v\n%s", err, tailDiagnostic(body))
-		case <-time.After(500 * time.Millisecond):
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the pinned old supervisor never reported its live build identity")
-		}
-	}
-	// Tests call the same post-activation launcher path while the real
-	// pre-Part-B process owns the lifetime lock.
-	if err := launchGeneration(st, g, func(string) { t.Error("the losing launcher opened a browser") }); err == nil ||
-		!strings.Contains(err.Error(), "another_build_started") {
-		t.Fatalf("launcher did not report the old build won: %v", err)
-	}
-	if st.Readiness != nil {
-		t.Fatal("the losing launcher recorded readiness")
-	}
-	if current, err := observeGeneration(st); err != nil || current != g {
-		t.Fatalf("the losing launcher changed the active generation: %v", err)
-	}
-	if raw, err := wslOut(labDistro, "", old, "running-identity"); err != nil || strings.TrimSpace(raw) != expected {
-		t.Fatal("the old supervisor was displaced")
-	}
-	url, err := wslOut(labDistro, "", old, "url")
-	if err != nil {
-		t.Fatal("the old supervisor lost its control endpoint")
-	}
-	if err := quitPackagedWSL(strings.TrimSpace(url), false); err != nil {
-		t.Fatalf("could not close the old supervisor through its UI: %v", err)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-ctx.Done():
-		t.Fatal("the old supervisor did not exit after Quit")
-	}
-	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "checkpoint"); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("Flat conversion retained exact legacy inodes. Pre-Part-B manifest %s won the launch window without being displaced.", identity.ManifestDigest)
-}
-
 func interruptActivation(t *testing.T, st *state, phase string) {
 	t.Helper()
 	original := activationScript
@@ -623,13 +440,12 @@ func bindDisposableWSLEngine(t *testing.T, engineID string) string {
 	return verifier
 }
 
-func qualifyWindowsMigration(t *testing.T, st *state, fixture string) {
+func qualifyWindowsCurrent(t *testing.T, st *state, fixture string) {
 	t.Helper()
-	exe := os.Getenv("ATL_WINDOWS_MIGRATION_CANDIDATE")
+	exe := os.Getenv("ATL_WINDOWS_ROLLOUT_CANDIDATE")
 	if !filepath.IsAbs(exe) {
-		t.Fatal("the fixture must supply the exact rollout-candidate archive")
+		t.Fatal("expected the exact normal rollout candidate")
 	}
-	previousBuild, previousExecutable := packageBuild, launcherExecutable
 	launcherExecutable = func() (string, error) { return exe, nil }
 	candidate, err := release.VerifyWindows(exe, release.Identity{
 		Version: os.Getenv("ATL_WINDOWS_TEST_VERSION"), Commit: os.Getenv("GITHUB_SHA"),
@@ -643,88 +459,37 @@ func qualifyWindowsMigration(t *testing.T, st *state, fixture string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := generationExecutable()
-	output, err := wslOut(labDistro, "", target, "lifecycle-migration", "preview")
+	if body, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "interrupt-after-write", generationExecutable()); err != nil {
+		t.Fatalf("could not interrupt the exact candidate after a current-schema write: %v", err)
+	} else {
+		t.Log(strings.TrimSpace(body))
+	}
+	packages := filepath.SplitList(os.Getenv("ATL_WINDOWS_CACHE_QUALIFICATION_PACKAGES"))
+	if len(packages) != 3 {
+		t.Fatal("expected three fixture manifests")
+	}
+	other, err := release.VerifyWindows(packages[0], release.Identity{
+		Version: candidate.Version, Commit: candidate.Commit, Target: candidate.Target,
+		Kind: "dev", Disposition: candidate.Disposition,
+	})
 	if err != nil {
-		t.Fatalf("migration preview: %v", err)
+		t.Fatal(err)
 	}
-	var preview struct {
-		Challenge    string           `json:"challenge"`
-		Build        release.Identity `json:"build"`
-		Engine       string           `json:"engine_id"`
-		MetadataRoot string           `json:"metadata_root"`
-		IdentityPath string           `json:"identity_path"`
-		Warning      string           `json:"warning"`
-		Snapshot     struct {
-			Schema int    `json:"schema"`
-			Digest string `json:"sha256"`
-			Path   string `json:"path"`
-		} `json:"snapshot"`
-	}
-	if err := json.Unmarshal([]byte(output), &preview); err != nil || preview.Challenge == "" ||
-		preview.Build.ManifestDigest != candidate.ManifestDigest || preview.Engine != os.Getenv("ATL_TEST_ENGINE_ID") ||
-		preview.MetadataRoot != g.MetadataRoot || !strings.Contains(preview.Warning, "older ATL builds") ||
-		!strings.HasPrefix(preview.Snapshot.Path, g.MetadataRoot+"/") ||
-		!strings.HasPrefix(preview.IdentityPath, g.MetadataRoot+"/") ||
-		preview.Snapshot.Schema != 2 || !hexDigest.MatchString(preview.Snapshot.Digest) {
-		t.Fatal("migration preview did not bind a schema-2 snapshot to the candidate and disposable engine")
-	}
-	if _, err := wslOut(labDistro, "", "/usr/bin/timeout", "10", target, "supervise"); err == nil ||
-		(!strings.Contains(err.Error(), "lifecycle-migration-approval.json") && !strings.Contains(err.Error(), "owner approval")) {
-		t.Fatalf("unapproved candidate did not refuse startup: %v", err)
-	}
-	packageBuild, launcherExecutable = previousBuild, previousExecutable
-	_, blocked := activateGeneration(st)
-	if blocked == nil || !strings.Contains(blocked.Error(), "reopen the current verified package") {
-		t.Fatalf("an unresolved post-launch generation permitted switching: %v", blocked)
-	}
-	packageBuild = candidate
-	launcherExecutable = func() (string, error) { return exe, nil }
-	if _, err := wslOut(labDistro, "", target, "lifecycle-migration", "approve", "invalid-CI-challenge"); err == nil {
-		t.Fatal("stale migration challenge was accepted")
-	}
-	if _, err := wslOut(labDistro, "", target, "lifecycle-migration", "approve", preview.Challenge); err != nil {
-		t.Fatal("the exact migration challenge was rejected")
-	}
-	body, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "interrupt-after-migration", target)
-	if err != nil {
-		t.Fatalf("could not interrupt the exact candidate after real migration: %v", err)
-	}
-	t.Log(strings.TrimSpace(body))
-	packageBuild, launcherExecutable = previousBuild, previousExecutable
+	packageBuild, launcherExecutable = other, func() (string, error) { return packages[0], nil }
 	if _, err := activateGeneration(st); err == nil || !strings.Contains(err.Error(), "reopen the current verified package") {
-		t.Fatalf("the interrupted migrated generation permitted switching: %v", err)
+		t.Fatalf("the interrupted current generation permitted switching: %v", err)
 	}
-	packageBuild = candidate
-	launcherExecutable = func() (string, error) { return exe, nil }
+	packageBuild, launcherExecutable = candidate, func() (string, error) { return exe, nil }
 	if current, err := activateGeneration(st); err != nil || current != g {
 		t.Fatalf("same-manifest recovery lost the original launch attempt: %+v %v", current, err)
 	}
+	runWSLCycle(t, st, 0, nil)
 	checkPackagedWindowsLauncher(t, exe)
 	*st, err = loadState()
 	if err != nil {
 		t.Fatalf("could not reload the packaged launcher's readiness checkpoint: %v", err)
 	}
-	schema, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", "-c",
-		"import sqlite3,sys; print(sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True).execute('PRAGMA user_version').fetchone()[0])",
-		g.MetadataRoot+"/atl.db")
-	if err != nil || strings.TrimSpace(schema) != "3" {
-		t.Fatalf("expected exact candidate to complete schema 3: %q %v", schema, err)
-	}
-	snapshot, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", "-c", `
-import hashlib, pathlib, sqlite3, stat, sys
-root, snapshot, sidecar = (pathlib.Path(arg).resolve(strict=True) for arg in sys.argv[1:])
-assert snapshot.is_relative_to(root) and sidecar.is_relative_to(root)
-assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
-with sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True) as connection:
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
-print(hashlib.sha256(snapshot.read_bytes()).hexdigest())
-`, g.MetadataRoot, preview.Snapshot.Path, preview.IdentityPath)
-	if err != nil || strings.TrimSpace(snapshot) != preview.Snapshot.Digest {
-		t.Fatalf("migration changed the exact v2 snapshot or lost its private identity sidecar: %v", err)
-	}
-	t.Logf("Retained v2 snapshot SHA-256 %s with its private identity sidecar.", preview.Snapshot.Digest)
-	t.Logf("Migrated schema 2 to 3 after exact disposable approval of manifest %s.", candidate.ManifestDigest)
+	t.Logf("Initial current-schema metadata and launch interruption recovered using candidate %s.", candidate.ManifestDigest)
 }
 
 func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
@@ -734,23 +499,36 @@ func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
 		t.Fatal("managed cache qualification requires three complete disposable schema-3 packages")
 	}
 	builds := make([]release.Identity, len(packages))
+	digests := map[string]bool{}
 	for i, exe := range packages {
 		build, err := release.VerifyWindows(exe, release.Identity{
 			Version: os.Getenv("ATL_WINDOWS_TEST_VERSION"), Commit: os.Getenv("GITHUB_SHA"),
 			Target: "windows-amd64", Kind: "dev", Disposition: "safety_rollout_candidate",
 		})
-		if err != nil {
-			t.Fatalf("cache qualification package failed verification: %v", err)
+		if err != nil || digests[build.ManifestDigest] {
+			t.Fatalf("cache qualification package failed distinct-manifest verification: %v", err)
 		}
 		builds[i] = build
+		digests[build.ManifestDigest] = true
 	}
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "init-cache", generationExecutable()); err != nil {
 		t.Fatalf("could not seed disposable managed cache and foreign sentinel: %v", err)
+	}
+	interruptions := map[int][]string{
+		1: {"staging", "generation-rename"},
+		3: {"verified", "current-link"},
+		4: {"activated"},
+		5: {"executable-copy"},
+		6: {"helper-copy"},
+		7: {"metadata-copy"},
 	}
 	for cycle := 1; cycle <= 10; cycle++ {
 		i := (cycle - 1) % len(packages)
 		packageBuild = builds[i]
 		launcherExecutable = func() (string, error) { return packages[i], nil }
+		for _, phase := range interruptions[cycle] {
+			interruptActivation(t, st, phase)
+		}
 		if cycle == 2 {
 			if _, err := activateGeneration(st); err != nil {
 				t.Fatal(err)
@@ -776,18 +554,27 @@ func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
 		}
 		t.Logf("Schema-3 cycle %d manifest %s, installed generations %d.", cycle, packageBuild.ManifestDigest, len(strings.Fields(items)))
 	}
+	if _, err := activateGeneration(st); err != nil {
+		t.Fatalf("same-package retention reconciliation: %v", err)
+	}
+	generations, err := wslOut(labDistro, "", "/usr/bin/ls", "-1", "/opt/ailab/generations")
+	if err != nil || len(strings.Fields(generations)) != 2 {
+		t.Fatalf("same-package reopen did not retain exactly current and previous: %s %v", generations, err)
+	}
 }
 
 func checkPackagedWindowsLauncher(t *testing.T, exe string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	command := func() *exec.Cmd {
-		cmd := exec.CommandContext(ctx, exe)
+	command := func(result string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, exe, "--unattended", "--result-file", result)
 		cmd.Env = append(os.Environ(), "LOCALAPPDATA="+filepath.Dir(appDir))
 		return cmd
 	}
-	first := command()
+	results := t.TempDir()
+	startReceipt := filepath.Join(results, "start.json")
+	first := command(startReceipt)
 	if err := first.Start(); err != nil {
 		t.Fatal("could not start the exact packaged Windows launcher")
 	}
@@ -800,6 +587,10 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string) {
 		case err := <-done:
 			t.Fatalf("packaged Windows launcher exited before Quit: %v", err)
 		default:
+		}
+		if _, err := os.Stat(startReceipt); err != nil {
+			time.Sleep(time.Second)
+			continue
 		}
 		if launch, err := readWindowsLaunch(); err == nil {
 			bootstrap, err = verifiedSignIn(launch, packageIdentity())
@@ -814,11 +605,20 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string) {
 		body, _ := os.ReadFile(filepath.Join(appDir, launcherLogName))
 		t.Fatalf("packaged Windows launcher did not reach the exact authenticated control endpoint:\n%s", tailDiagnostic(body))
 	}
+	r := readSetupReceipt(t, startReceipt)
+	if r.Status != "ready" || r.Manifest != packageBuild.ManifestDigest || r.Disposition != "started" {
+		t.Fatal("current installation did not report verified started readiness")
+	}
 	closeBrowserTab(t, strings.TrimSpace(bootstrap))
 	t.Log("Verified the exact supervisor through Windows loopback and signed in with the separate browser URL.")
-	second := command()
+	reconnectReceipt := filepath.Join(results, "reconnect.json")
+	second := command(reconnectReceipt)
 	if err := second.Run(); err != nil {
 		t.Fatalf("the second packaged launch did not complete through the launcher mutex: %v", err)
+	}
+	r = readSetupReceipt(t, reconnectReceipt)
+	if r.Status != "ready" || r.Manifest != packageBuild.ManifestDigest || r.Disposition != "reconnected" {
+		t.Fatal("current installation did not report verified reconnected readiness")
 	}
 	select {
 	case err := <-done:

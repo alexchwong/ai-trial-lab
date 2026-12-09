@@ -93,6 +93,8 @@ func (l *Lab) redeem(t string) (string, bool) {
 // windowsLaunch binds the sign-in URL and proof to this live supervisor.
 func (l *Lab) windowsLaunch() release.WindowsLaunch {
 	launch := release.WindowsLaunch{
+		Admission:   l.startupAdmission,
+		StartID:     os.Getenv("AILAB_WINDOWS_START_ID"),
 		Identity:    ControlIdentity(l.buildIdentity.ManifestDigest),
 		BrowserURL:  l.BootstrapURL(),
 		ProbeCookie: randomHex(32),
