@@ -88,7 +88,7 @@ func TestPackagedWSLActivation(t *testing.T) {
 		t.Fatalf("could not bind the selected disposable engine: %v", err)
 	}
 	t.Logf("Verified normal-user Docker access on the %s route.", route)
-	bindDisposableWSLEngine(t, strings.TrimSpace(engineBefore))
+	verifier := bindDisposableWSLEngine(t, strings.TrimSpace(engineBefore))
 
 	t.Cleanup(func() {
 		// Both environments were created for this job and are discarded by CI.
@@ -108,6 +108,9 @@ func TestPackagedWSLActivation(t *testing.T) {
 			interruptActivation(t, &st, "activated")
 		}
 		runWSLCycle(t, &st, cycle)
+		if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "checkpoint"); err != nil {
+			t.Fatalf("the disposable engine could not record the observed lifecycle effects: %v", err)
+		}
 		generations, err := wslOut(labDistro, "", "/usr/bin/ls", "-1", "/opt/ailab/generations")
 		if err != nil || len(strings.Fields(generations)) > 3 {
 			t.Fatalf("generation retention exceeded the transient bound: %s %v", generations, err)
@@ -150,7 +153,7 @@ def persist(state):
 	}
 }
 
-func bindDisposableWSLEngine(t *testing.T, engineID string) {
+func bindDisposableWSLEngine(t *testing.T, engineID string) string {
 	t.Helper()
 	root, err := wslOut(labDistro, "", "/usr/bin/mktemp", "-d")
 	if err != nil {
@@ -180,6 +183,7 @@ func bindDisposableWSLEngine(t *testing.T, engineID string) {
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "begin"); err != nil {
 		t.Fatalf("disposable-engine preflight: %v", err)
 	}
+	return verifier
 }
 
 func qualifyWindowsMigration(t *testing.T, st *state) {
