@@ -100,3 +100,31 @@ func activateGeneration(st *state) (generation, error) {
 	}
 	return g, nil
 }
+
+func observeGeneration(st *state) (generation, error) {
+	var journal struct {
+		Schema       int        `json:"schema"`
+		Installation string     `json:"installation"`
+		Active       generation `json:"active"`
+	}
+	body, err := wslOut(labDistro, "", "/usr/bin/cat", "/var/lib/ailab-bootstrap/update.json")
+	if err != nil {
+		return generation{}, err
+	}
+	if err := json.Unmarshal([]byte(body), &journal); err != nil || journal.Schema != 1 ||
+		journal.Installation != st.InstallationID || journal.Active.Digest != packageBuild.ManifestDigest ||
+		!validInstallationID(journal.Active.Attempt) {
+		return generation{}, fmt.Errorf("update_recovery_required: the running generation does not match the activation journal")
+	}
+	return journal.Active, nil
+}
+
+func saveGenerationReady(st *state, g generation) error {
+	if st.Readiness != nil && st.Readiness.generation == g && st.Readiness.Installation == st.InstallationID &&
+		st.Readiness.Identity == packageIdentity() {
+		return nil
+	}
+	st.Readiness = &readiness{generation: g, Installation: st.InstallationID, Identity: packageIdentity(), Observed: time.Now().UTC()}
+	st.Stage = "ready"
+	return saveState(st)
+}

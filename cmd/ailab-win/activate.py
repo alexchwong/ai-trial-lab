@@ -189,6 +189,44 @@ def compatibility_link():
     sync_dir(BASE)
 
 
+def directory_id(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_mode & 0o022:
+        raise ValueError(f"unverified generation directory {path}")
+    return [info.st_dev, info.st_ino]
+
+
+def repair_generation(state, pending):
+    """Journal before moving the exact damaged inode out of its active path."""
+    active = state["active"]
+    if not active or pending["digest"] != active["digest"]:
+        raise ValueError("update_recovery_required: repair does not match current generation")
+    if pending["phase"] != "verified":
+        raise ValueError("update_recovery_required: the replacement stage is incomplete")
+    stage = BASE / (".staging-" + pending["attempt"])
+    damaged = BASE / (".damaged-" + pending["attempt"])
+    dest = GENERATIONS / active["digest"]
+    if stage.exists():
+        verify_tree(stage, active["digest"])
+        if not damaged.exists():
+            if directory_id(dest) != pending["repair_identity"]:
+                raise ValueError("update_recovery_required: damaged generation changed")
+            os.rename(dest, damaged)
+            sync_dir(BASE)
+            sync_dir(GENERATIONS)
+        if directory_id(damaged) != pending["repair_identity"] or dest.exists() or dest.is_symlink():
+            raise ValueError("update_recovery_required: damaged generation custody differs")
+        os.rename(stage, dest)
+        sync_dir(GENERATIONS)
+        sync_dir(BASE)
+    if directory_id(damaged) != pending["repair_identity"]:
+        raise ValueError("update_recovery_required: damaged package copy is missing")
+    verify_tree(dest, active["digest"])
+    state["pending"] = None
+    persist(state)
+    return active
+
+
 def activate(source, digest, installation, uid, paths, receipt):
     if not DIGEST.fullmatch(digest) or not ID.fullmatch(installation) or uid == 0:
         raise ValueError("invalid activation arguments")
@@ -232,6 +270,10 @@ def activate(source, digest, installation, uid, paths, receipt):
         active = journal["active"]
         pending = journal["pending"]
         on_disk = current_digest()
+        if pending and pending.get("repair_identity") and pending["phase"] == "verified":
+            if on_disk != pending["digest"] or digest != on_disk:
+                raise ValueError("update_recovery_required: retry the exact current package repair")
+            return repair_generation(journal, pending)
         if pending:
             stage = BASE / (".staging-" + pending["attempt"])
             dest = GENERATIONS / pending["digest"]
@@ -239,7 +281,7 @@ def activate(source, digest, installation, uid, paths, receipt):
                 verify_tree(dest, pending["digest"])
                 select_generation(pending)
                 on_disk = pending["digest"]
-            if on_disk == pending["digest"]:
+            if on_disk == pending["digest"] and not pending.get("repair_identity"):
                 verify_tree(dest, pending["digest"])
                 compatibility_link()
                 if journal["previous"]:
@@ -261,37 +303,29 @@ def activate(source, digest, installation, uid, paths, receipt):
                 persist(journal)
             else:
                 raise ValueError("update_recovery_required: current link differs from the journal")
-        elif on_disk == (active and active["digest"]):
-                # Preserve an interrupted tree if it cannot be proven to be the
-                # recorded staging inode. A published tree can be verified.
-                if stage.exists():
-                    info = stage.lstat()
-                    if [info.st_dev, info.st_ino] != pending.get("stage_identity"):
-                        raise ValueError("update_recovery_required: inspect the interrupted staging directory")
-                    shutil.rmtree(stage)
-                    sync_dir(BASE)
-                if dest.exists():
-                    verify_tree(dest, pending["digest"])
-                    journal["retired"].append(pending)
-                journal["pending"] = None
-                persist(journal)
-            else:
-                raise ValueError("update_recovery_required: current link differs from the journal")
         elif on_disk != (active and active["digest"]):
             raise ValueError("update_recovery_required: current generation differs from the journal")
+        repair_identity = None
         if active:
-            verify_tree(GENERATIONS / active["digest"], active["digest"])
-            if active["phase"] == "launch_attempted" and receipt and receipt.get("observed") and (
-                receipt.get("identity", "").endswith(" " + active["digest"])
-            ) and all(
-                receipt.get(k) == active[k] for k in ("digest", "attempt", "metadata_root")
-            ) and receipt.get("installation") == installation:
-                active["phase"] = "ready"
-                persist(journal)
-            if digest == active["digest"]:
-                return active
-            if active["phase"] != "ready":
-                raise ValueError("update_recovery_required: reopen the current verified package before switching")
+            current_dir = GENERATIONS / active["digest"]
+            try:
+                verify_tree(current_dir, active["digest"])
+            except (ValueError, OSError):
+                if digest != active["digest"]:
+                    raise ValueError("update_recovery_required: repair the current manifest before switching")
+                repair_identity = directory_id(current_dir)
+            if repair_identity is None:
+                if active["phase"] == "launch_attempted" and receipt and receipt.get("observed") and (
+                    receipt.get("identity", "").endswith(" " + active["digest"])
+                ) and all(
+                    receipt.get(k) == active[k] for k in ("digest", "attempt", "metadata_root")
+                ) and receipt.get("installation") == installation:
+                    active["phase"] = "ready"
+                    persist(journal)
+                if digest == active["digest"]:
+                    return active
+                if active["phase"] != "ready":
+                    raise ValueError("update_recovery_required: reopen the current verified package before switching")
         preserved = {r["digest"] for r in (active, journal["previous"]) if r}
         for retired in list(journal["retired"]):
             if retired["digest"] in preserved or retired["digest"] == digest:
@@ -304,9 +338,11 @@ def activate(source, digest, installation, uid, paths, receipt):
             journal["retired"].remove(retired)
             persist(journal)
         dest = GENERATIONS / digest
-        if dest.exists() or dest.is_symlink():
+        if repair_identity is None and (dest.exists() or dest.is_symlink()):
             raise ValueError("update_recovery_required: target generation already exists")
         candidate = dict(digest=digest, attempt=uuid.uuid4().hex, phase="staging", uid=uid, **binding)
+        if repair_identity is not None:
+            candidate["repair_identity"] = repair_identity
         journal["pending"] = candidate
         persist(journal)
         stage = BASE / (".staging-" + candidate["attempt"])
@@ -323,6 +359,8 @@ def activate(source, digest, installation, uid, paths, receipt):
             raise ValueError("verified candidate disagrees with the existing WSL lab paths")
         candidate["phase"] = "verified"
         persist(journal)
+        if repair_identity is not None:
+            return repair_generation(journal, candidate)
         os.rename(stage, dest)
         sync_dir(GENERATIONS)
         sync_dir(BASE)

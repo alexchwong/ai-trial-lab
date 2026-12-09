@@ -170,7 +170,22 @@ func run() error {
 		if strings.TrimSpace(running) != packageIdentity() {
 			return errors.New("another_build_started: Quit the running AI Trial Lab build before activating this package")
 		}
-		reopenRunning()
+		u, err := wslOut(labDistro, "", generationExecutable(), "url")
+		if err != nil {
+			return err
+		}
+		u = strings.TrimSpace(u)
+		if err := loopbackTest(u); err != nil {
+			return err
+		}
+		g, err := observeGeneration(&st)
+		if err != nil {
+			return err
+		}
+		if err := saveGenerationReady(&st, g); err != nil {
+			return err
+		}
+		openURL(u)
 		return nil
 	}
 	g, err := activateGeneration(&st)
@@ -193,9 +208,7 @@ func run() error {
 			if err := loopbackTest(u); err != nil {
 				return err
 			}
-			st.Readiness = &readiness{generation: g, Installation: st.InstallationID, Identity: packageIdentity(), Observed: time.Now().UTC()}
-			st.Stage = "ready"
-			if err := saveState(&st); err != nil {
+			if err := saveGenerationReady(&st, g); err != nil {
 				return err
 			}
 			openURL(u)

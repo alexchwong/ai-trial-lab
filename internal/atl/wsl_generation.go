@@ -18,14 +18,15 @@ const wslStateDir = "/var/lib/ailab-bootstrap"
 const wslPackageDir = "/opt/ailab"
 
 type generationRecord struct {
-	Digest        string   `json:"digest"`
-	Attempt       string   `json:"attempt"`
-	Phase         string   `json:"phase"`
-	UID           int      `json:"uid"`
-	MetadataRoot  string   `json:"metadata_root"`
-	InstanceLock  string   `json:"instance_lock"`
-	DataRoot      string   `json:"data_root"`
-	StageIdentity []uint64 `json:"stage_identity,omitempty"`
+	Digest         string   `json:"digest"`
+	Attempt        string   `json:"attempt"`
+	Phase          string   `json:"phase"`
+	UID            int      `json:"uid"`
+	MetadataRoot   string   `json:"metadata_root"`
+	InstanceLock   string   `json:"instance_lock"`
+	DataRoot       string   `json:"data_root"`
+	StageIdentity  []uint64 `json:"stage_identity,omitempty"`
+	RepairIdentity []uint64 `json:"repair_identity,omitempty"`
 }
 
 type generationJournal struct {
@@ -96,6 +97,12 @@ func checkGenerationAdmission(build release.Identity, p config.Paths) error {
 		link != "generations/"+record.Digest {
 		return errors.New("generation_superseded: executing file is outside the active generation")
 	}
+	running, runErr := os.Stat("/proc/self/exe")
+	activeFile, activeErr := os.Stat(resolved)
+	if runErr != nil || activeErr != nil || !os.SameFile(running, activeFile) {
+		return errors.New("generation_superseded: the active executable changed before supervisor admission")
+	}
+
 	metadata, cfgErr := filepath.EvalSymlinks(p.Config)
 	dataRoot, dataErr := filepath.EvalSymlinks(p.Data)
 	if errors.Is(dataErr, os.ErrNotExist) {
