@@ -840,7 +840,7 @@ func quitPackagedWSL(raw string, migrated bool) error {
 	req.Header.Set("Origin", origin)
 	req.Header.Set("X-CSRF-Token", token.CSRF)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", "wsl-ci-quit")
+	req.Header.Set("Idempotency-Key", "wsl-ci-quit-"+rand.Text())
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
