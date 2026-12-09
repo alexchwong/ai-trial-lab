@@ -3,7 +3,10 @@ package atl
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,18 +17,23 @@ import (
 )
 
 func TestLabCleanupRetainsDataByDefaultAndRetiresMarkerLast(t *testing.T) {
-	checkLabCleanupRetirement(t, "keep")
+	checkLabCleanupRetirement(t, "keep", false)
 }
 
 func TestLabCleanupPurgesAnAttachedVolumeAndRecoversMarkerReceipt(t *testing.T) {
-	checkLabCleanupRetirement(t, "marker")
+	checkLabCleanupRetirement(t, "marker", true)
 }
 
 func TestLabCleanupObservesInterruptedRemovalAndKeepsUnattemptedData(t *testing.T) {
-	checkLabCleanupRetirement(t, "interruption")
+	t.Run("parent_deletes_data", func(t *testing.T) {
+		checkLabCleanupRetirement(t, "interruption", true)
+	})
+	t.Run("parent_keeps_data", func(t *testing.T) {
+		checkLabCleanupRetirement(t, "interruption", false)
+	})
 }
 
-func checkLabCleanupRetirement(t *testing.T, scenario string) {
+func checkLabCleanupRetirement(t *testing.T, scenario string, deleteData bool) {
 	t.Helper()
 	ctx := t.Context()
 	s, err := store.Open(filepath.Join(t.TempDir(), "config", "atl.db"))
@@ -116,7 +124,7 @@ WHEN NEW.effect='remove' AND NEW.kind='container' AND NEW.state='done'
 BEGIN SELECT RAISE(ABORT,'lost container receipt'); END`); err != nil {
 			t.Fatal(err)
 		}
-		m, _, err := l.previewLabCleanup(ctx, true)
+		m, _, err := l.previewLabCleanup(ctx, deleteData)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,20 +142,39 @@ BEGIN SELECT RAISE(ABORT,'lost container receipt'); END`); err != nil {
 			t.Fatal(err)
 		}
 		m, err = s.Maintenance(m.ID)
-		if err != nil || m.State != store.MaintenanceAttention || !strings.Contains(m.Result, "not_attempted") || fake.Volumes[data] == nil {
+		if err != nil || m.State != store.MaintenanceAttention || deleteData && !strings.Contains(m.Result, "not_attempted") || fake.Volumes[data] == nil {
 			t.Fatalf("observation failed or consumed remaining data: %+v %v", m, err)
 		}
-		remaining, err := l.observeLabCleanupRetry(ctx, m.ID)
-		if err != nil || len(remaining.Targets) != 1 || remaining.Targets[0].Object.Locator != data {
-			t.Fatalf("retry expanded the remaining inventory: %+v %v", remaining, err)
+		l.shutdown.maintenance = m.ID
+		previewRetry := func(path, consent string) *httptest.ResponseRecorder {
+			t.Helper()
+			body := `{"action":"remove_lab","parent":"` + m.ID + `"` + consent + `}`
+			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			if path != maintenancePreviewPath {
+				request.SetPathValue("action", "remove_lab")
+			}
+			response := httptest.NewRecorder()
+			l.previewMaintenance(response, request)
+			return response
 		}
-		body, err := json.Marshal(remaining)
-		if err != nil {
-			t.Fatal(err)
+		conflicting := previewRetry(maintenancePreviewPath, `,"delete_managed_data":`+strconv.FormatBool(!deleteData))
+		if conflicting.Code != http.StatusConflict || !strings.Contains(conflicting.Body.String(), "conflicts with the parent cleanup plan") {
+			t.Fatalf("conflicting retry consent returned %d: %s", conflicting.Code, conflicting.Body)
 		}
-		retry, err := s.CreateMaintenancePreview("remove_lab", m.ID, 0, body)
-		if err != nil {
-			t.Fatal(err)
+		matching := previewRetry(maintenancePreviewPath, `,"delete_managed_data":`+strconv.FormatBool(deleteData))
+		legacy := previewRetry(maintenancePath+"/remove_lab/preview", "")
+		var retry struct {
+			ID, Digest string
+			Preview    store.LabCleanupPreview
+		}
+		if matching.Code != http.StatusOK || json.Unmarshal(matching.Body.Bytes(), &retry) != nil ||
+			retry.Preview.DeleteData != deleteData || retry.Preview.RetryOf != m.ID ||
+			len(retry.Preview.Targets) != 1 || retry.Preview.Targets[0].Object.Locator != data {
+			t.Fatalf("matching retry did not preserve the parent plan: %d %s", matching.Code, matching.Body)
+		}
+		var legacyRetry struct{ Digest string }
+		if legacy.Code != http.StatusOK || json.Unmarshal(legacy.Body.Bytes(), &legacyRetry) != nil || legacyRetry.Digest != retry.Digest {
+			t.Fatalf("legacy retry did not retain the parent consent: %d %s", legacy.Code, legacy.Body)
 		}
 		admitted, err = s.ConfirmMaintenance(retry.ID, retry.Digest, "confirmed-remaining", 0)
 		if err != nil || !admitted.Acquired {
@@ -157,8 +184,14 @@ BEGIN SELECT RAISE(ABORT,'lost container receipt'); END`); err != nil {
 		if err != nil || active.ID != retry.ID || active.ParentID != m.ID || fake.Volumes[data] == nil {
 			t.Fatalf("continuation lost parent gate evidence or touched data before execution: %+v %v", active, err)
 		}
-		if result, err := l.runLabCleanup(ctx, admitted); err != nil || !result.Retired {
-			t.Fatalf("new confirmation failed to remove the remaining data: %+v %v", result, err)
+		if result, err := l.runLabCleanup(ctx, admitted); err != nil || result.State != store.MaintenanceSucceeded || result.Retired != deleteData {
+			t.Fatalf("retried cleanup did not finish as approved: %+v %v", result, err)
+		}
+		if (fake.Volumes[data] == nil) != deleteData {
+			t.Fatal("retried cleanup did not honor the approved data disposition")
+		}
+		if !deleteData {
+			return
 		}
 	case "marker":
 		if err := s.DB.Script(`CREATE TRIGGER fail_final_retirement BEFORE UPDATE ON maintenance

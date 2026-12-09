@@ -39,11 +39,14 @@ func (l *Lab) previewLabCleanup(ctx context.Context, deleteData bool) (store.Mai
 	return m, preview, err
 }
 
-func (l *Lab) observeLabCleanupRetry(ctx context.Context, parent string) (store.LabCleanupPreview, error) {
+func (l *Lab) observeLabCleanupRetry(ctx context.Context, parent string, requestedDeleteData *bool) (store.LabCleanupPreview, error) {
 	m, err := l.S.Maintenance(parent)
 	var prior store.LabCleanupPreview
 	if err != nil || m.Action != "remove_lab" || json.Unmarshal(m.Preview, &prior) != nil {
 		return store.LabCleanupPreview{}, store.ErrMaintenancePreview
+	}
+	if requestedDeleteData != nil && *requestedDeleteData != prior.DeleteData {
+		return store.LabCleanupPreview{}, errors.New("Requested managed-data deletion conflicts with the parent cleanup plan.")
 	}
 	current, err := l.observeLabCleanup(ctx, prior.DeleteData)
 	if err != nil || current.Lab != prior.Lab || current.Engine != prior.Engine {
@@ -146,7 +149,7 @@ func (l *Lab) runLabCleanup(ctx context.Context, admission store.MaintenanceAdmi
 	if signed.RetryOf == "" {
 		current, err = l.observeLabCleanup(ctx, signed.DeleteData)
 	} else {
-		current, err = l.observeLabCleanupRetry(ctx, signed.RetryOf)
+		current, err = l.observeLabCleanupRetry(ctx, signed.RetryOf, &signed.DeleteData)
 	}
 	body, encodeErr := json.Marshal(current)
 	if err != nil || encodeErr != nil || string(body) != string(admission.Preview) {

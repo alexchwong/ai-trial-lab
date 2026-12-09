@@ -171,7 +171,10 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 		fail(w, &apiError{Code: "malformed", Reason: "Supply an explicit, consistent delete_managed_data value.", HTTP: http.StatusBadRequest})
 		return
 	}
-	deleteData := request.DeleteManagedData != nil && *request.DeleteManagedData || request.DeleteData != nil && *request.DeleteData
+	deleteData := request.DeleteManagedData
+	if deleteData == nil {
+		deleteData = request.DeleteData
+	}
 	if action == "cleanup_unused" && len(request.LegacyRefs) > 0 {
 		action = ownership.LegacyCacheAction
 	}
@@ -204,7 +207,7 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 	case "remove_lab":
 		if continuation {
 			var p store.LabCleanupPreview
-			p, err = l.observeLabCleanupRetry(ctx, request.Parent)
+			p, err = l.observeLabCleanupRetry(ctx, request.Parent, deleteData)
 			if err == nil {
 				var body []byte
 				body, err = json.Marshal(p)
@@ -213,7 +216,7 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else {
-			m, _, err = l.previewLabCleanup(ctx, deleteData)
+			m, _, err = l.previewLabCleanup(ctx, deleteData != nil && *deleteData)
 		}
 	case ownership.RetirementRetryAction:
 		m, err = ownership.PreviewRetirementRetry(ctx, l.claimEngine(), l.S, request.Parent)
