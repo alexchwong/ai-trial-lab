@@ -321,3 +321,52 @@ func TestPrivateDisplayReconcilesRecordedWriterBeforeReplacingIt(t *testing.T) {
 		t.Fatalf("old writer or ticket survived reconciliation: %+v %v", second, err)
 	}
 }
+
+func TestShutdownObservesPendingDisplayWithoutReplayingStopIntent(t *testing.T) {
+	for _, recordedStop := range []bool{false, true} {
+		name := "signal_unattempted_writer"
+		if recordedStop {
+			name = "preserve_uncertain_stop"
+		}
+		t.Run(name, func(t *testing.T) {
+			c := newClient(t)
+			app, fe := privateWebApp(t, c)
+			browser := testBrowserRef(t, c.l)
+			fe.Images[browser] = "sha256:browser"
+			if err := c.l.S.SetSetting("display.image", browser, -1); err != nil {
+				t.Fatal(err)
+			}
+			c.l.Ops.BrowserImage = browser
+			fe.Exec = func(_ *testutil.FakeContainer, _ []string, _ []byte) (string, int) { return "", 0 }
+			var opened struct {
+				Instance string `json:"instance"`
+			}
+			if code := c.do("POST", "/api/v1/apps/"+app+"/launch", struct{}{}, nil, &opened); code != 200 {
+				t.Fatalf("open display: %d", code)
+			}
+			c.l.dmu().Lock()
+			d := c.l.disp.byID[opened.Instance]
+			delete(c.l.disp.byID, opened.Instance)
+			c.l.disp.pending[app] = d
+			c.l.dmu().Unlock()
+			if recordedStop {
+				writer, rev, err := c.l.readDisplayWriter(app)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writer.Stopping = true
+				if err := c.l.saveDisplayWriter(app, rev, writer); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pending := c.l.closeTemporarySessions(t.Context())
+			if recordedStop {
+				if len(pending) != 1 || fe.CallsWith("kill", "--signal", "SIGTERM", d.Container) != 0 {
+					t.Fatalf("shutdown replayed the durable stop intent: %+v", pending)
+				}
+			} else if len(pending) != 0 || fe.CallsWith("kill", "--signal", "SIGTERM", d.Container) != 1 {
+				t.Fatalf("shutdown did not stop the verified writer with no prior intent: %+v", pending)
+			}
+		})
+	}
+}

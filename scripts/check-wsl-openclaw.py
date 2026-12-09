@@ -71,14 +71,21 @@ def check_setup_inventory(env, lock, before):
     expected = {}
     for image in (lock["image"], lock["infrastructure"]["searxng"]):
         repository = image["repository"]
-        ref = repository + "@" + image["digests"][env["ATL_EXPECT_PLATFORM"]]
+        digest = image["digests"][env["ATL_EXPECT_PLATFORM"]]
+        ref = repository + "@" + digest
         image_id = docker(env, "image", "inspect", "--format", "{{.Id}}", ref)
-        expected[image_id] = repository.removeprefix("docker.io/")
+        expected[image_id] = (repository.removeprefix("docker.io/"), digest)
     assert {line.split()[0] for line in changes} == expected.keys(), "unexpected image IDs after locked setup"
+    observed = set()
     for row in changes:
-        image_id, tagged, _ = row.split()
-        repository = tagged.rsplit(":", 1)[0].removeprefix("docker.io/")
-        assert repository in (expected[image_id], "<none>"), "unexpected alias appeared on a locked image"
+        image_id, tagged, digest = row.split()
+        repository, tag = tagged.rsplit(":", 1)
+        reference = (repository.removeprefix("docker.io/"), digest)
+        if reference == ("<none>", "<none>") and tag == "<none>":
+            continue  # Docker can also list a nameless row for an inspected image ID.
+        assert tag == "<none>" and reference == expected[image_id], "unexpected alias appeared on a locked image"
+        observed.add(image_id)
+    assert observed == expected.keys(), "locked digest reference missing from the observed inventory"
     return after
 
 

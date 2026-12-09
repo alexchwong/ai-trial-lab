@@ -113,8 +113,17 @@ def check_session_recovery():
         assert code == 403 and json.loads(body)["code"] == "display_refused", f"display refusal returned {code}"
 
     def stop(child, signum):
+        start = time.monotonic()
         child.send_signal(signum)
         assert child.wait(timeout=60) == 0, "packaged WSL supervisor failed to drain SIGTERM"
+        display_name = "atl_" + app + "_display"
+        remaining = docker(env, "ps", "-q", "--filter", "name=" + display_name)
+        if remaining:
+            with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as connection:
+                item = connection.execute("SELECT value FROM settings WHERE key=?", ("display.writer:" + app,)).fetchone()
+            stopping = bool(item and item[0] and json.loads(item[0]).get("stopping"))
+            raise AssertionError(f"display survived SIGTERM after {time.monotonic() - start:.1f}s; "
+                                 f"durable stop intent={stopping}; exact display state={docker(env, 'inspect', '--format', '{{.State.Status}}', remaining)}")
 
     with (root / "session-recovery.log").open("wb") as log:
         child = subprocess.Popen([program, "supervise"], env=env, stdout=log, stderr=log)
@@ -131,7 +140,6 @@ def check_session_recovery():
             assert docker(env, "inspect", "--format", status, ordinary) == running
             assert docker(env, "inspect", "--format", status, writer) == starting
             assert docker(env, "inspect", "--format", status, legacy["writer"]) == stopped
-            assert not docker(env, "ps", "-q", "--filter", "name=atl_" + app + "_display"), "display survived SIGTERM"
             preflight(env, "checkpoint")
             child = subprocess.Popen([program, "supervise"], env=env, stdout=log, stderr=log)
             url = installed.wait_for_supervisor(program, env, child)

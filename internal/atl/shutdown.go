@@ -194,7 +194,9 @@ func (l *Lab) drainWork() {
 }
 
 func (l *Lab) drainSessions() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The signal gets its normal observation window plus a bounded final
+	// readback. A parent deadline equal to the grace window cuts that short.
+	ctx, cancel := context.WithTimeout(context.Background(), engine.StopObservationWindow+5*time.Second)
 	defer cancel()
 	l.sessions.mu.Lock()
 	for id := range l.sessions.sessions {

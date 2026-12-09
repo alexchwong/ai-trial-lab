@@ -99,7 +99,9 @@ func (l *Lab) closeTemporarySessions(ctx context.Context) []temporarySession {
 	l.dmu().Unlock()
 	_ = l.closeDisplays(ctx, func(*display) bool { return true })
 	for _, d := range pending {
-		_ = l.cleanupDisplay(ctx, d, false)
+		// A writer with no durable stop intent can still be stopped. An
+		// existing intent is observed without replay by cleanupDisplay.
+		_ = l.cleanupDisplay(ctx, d, d.claim != "")
 	}
 	_ = l.closeGateways(ctx)
 	return l.temporarySessions()

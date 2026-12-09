@@ -8,7 +8,7 @@ Version 0.1.0 is a clean redo of the 1.x lab. It keeps its state in a new locati
 
 Use the complete rollout candidate archive for current-schema setup. Development
 packages marked `safety_test_only` in `MANIFEST.json` are for isolated checks.
-Windows verifies the whole archive before activating a generation. For a compatible
+Windows verifies the whole extracted package before activating a generation. For a compatible
 development installation, Quit AI Trial Lab, extract the new archive into a
 separate folder and open **Start AI Lab.exe** there. If startup pauses after
 activation, reopen that same verified archive. Incompatible or uncertain lab

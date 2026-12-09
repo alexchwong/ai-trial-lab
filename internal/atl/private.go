@@ -712,6 +712,9 @@ func (l *Lab) cleanupDisplay(ctx context.Context, d *display, signal bool) error
 			return errors.New("recorded display boundary or profile differs")
 		}
 		if signal && !writer.Stopping {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if writer.Claim != "" {
 				writer.Stopping = true
 				if err := l.saveDisplayWriter(d.AppID, rev, writer); err != nil {
@@ -750,11 +753,17 @@ func (l *Lab) sweepDisplays(ctx context.Context) {
 	}
 	l.dmu().Unlock()
 	for _, d := range ds {
+		if ctx.Err() != nil {
+			return
+		}
 		if !l.sessionValid(d.Session) {
 			l.closeSessionDisplays(d.Session)
 			continue
 		}
 		if !l.displayRunning(ctx, d) {
+			if ctx.Err() != nil {
+				return
+			}
 			_ = l.closeDisplays(ctx, func(other *display) bool { return other == d })
 			continue
 		}
