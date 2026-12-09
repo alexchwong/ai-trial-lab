@@ -36,7 +36,12 @@ type generationJournal struct {
 	Pending      *generationRecord  `json:"pending"`
 	Previous     *generationRecord  `json:"previous"`
 	Retired      []generationRecord `json:"retired"`
-	Pruning      *struct {
+	Damaged      []struct {
+		Digest   string   `json:"digest"`
+		Attempt  string   `json:"attempt"`
+		Identity []uint64 `json:"identity"`
+	} `json:"damaged,omitempty"`
+	Pruning *struct {
 		Record   generationRecord `json:"record"`
 		Identity []uint64         `json:"identity"`
 	} `json:"pruning,omitempty"`

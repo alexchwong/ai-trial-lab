@@ -38,7 +38,8 @@ Update the owning document in the same change as the behaviour it describes.
 
 ## Installation lifecycle safety
 
-The [Part A specification](docs/ATL_Installation_Lifecycle_Safety_Shared_Spec_v1.1.md.txt) and
+The [Part A specification](docs/ATL_Installation_Lifecycle_Safety_Shared_Spec_v1.1.md.txt),
+[Part B specification](docs/ATL_Installation_Lifecycle_Safety_Windows_Spec_v1.1.md.txt), and
 [unified checklist](docs/ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt) govern this work.
 Intermediate packages declare `safety_test_only`. Run destructive acceptance only after the
 checklist's disposable-engine preflight, including when invoking tests and packages directly.
@@ -83,6 +84,35 @@ managed application data. Keep old supervisors closed on the migrated engine.
 activation check on GitHub Actions. Windows Server provides WSL2 integration
 evidence. The Windows 11 WSL2 qualification matrix still requires its own
 disposable host and the exact candidate under test.
+
+From an elevated WSL2 terminal on Windows 11 x64, use the pushed candidate's
+checkout and run:
+
+```bash
+scripts/qualify-windows11.sh /mnt/c/ATL-VM/Windows11.vhdx /mnt/c/ATL-VM/guest-credential.xml
+```
+
+The command requires Hyper-V with nested virtualization and its Default Switch.
+Supply an offline standalone Generation 2 Windows 11 VHDX for a disposable
+template, with WSL2 selected, WSL 2.4.4 or later installed, Go 1.24 available
+to the guest account, Internet access, and no registered WSL distros for that
+account. A locally licensed template or a Windows evaluation image can be
+used without a subscription. Use a PowerShell PSCredential exported with
+Export-Clixml on the Windows host, by the Windows account invoking the script,
+for a local administrator in the guest. Keep the credential file on the host.
+The WSL session needs GitHub CLI authenticated for artifact download, Python 3,
+and Windows interop.
+
+The command fetches the exact CI packages for the checkout SHA and runs
+each route in a separate temporary Hyper-V guest. Each guest writes only to a
+new differencing disk. PowerShell Direct copies the committed fixture scripts
+and packages into the guest and collects the redacted records before destroying
+that guest. Upload the ZIP printed by the command from dist/ for review. It
+contains the job and candidate identities, route results, and available launcher
+and activation diagnostics. A blocked preflight also writes a ZIP. The command
+requires the prepared guest template even when the laptop already runs WSL2.
+A passing scenario run is reviewed against the unified acceptance checklist
+before declaring Windows qualification or approving rollout.
 
 ## Checks
 

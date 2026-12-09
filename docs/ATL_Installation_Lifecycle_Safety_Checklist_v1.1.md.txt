@@ -385,3 +385,23 @@ missing approval, and uses the exact snapshot and candidate in the approval
 path. The interrupted activation cases are implemented in the fixture.
 Their results must be checked on the candidate run before closing A19, A20,
 A27 or A31.
+
+### Windows qualification after the `5b68c2a` audit
+
+The hosted Windows Server run
+[48214944769](https://github.com/alexchwong/ai-trial-lab/actions/runs/48214944769)
+passed both routes with exact migration manifest
+`50c4bb36058379ed72e2dd752071a6849f062c4e207bd5ad9fcbc75d6d5dd67f`.
+The earlier Windows 11 Arm host probe failed to boot a WSL VM with
+`HCS_E_HYPERV_NOT_INSTALLED`. Server runs remain prequalification.
+
+The follow-up suite tests reapplying a stale bootstrap checkpoint, pruning on
+same-manifest reopen, keeping the exact repaired directory in the journal,
+owned root-only Docker recovery, corrupt checkpoint consent, refusal to adopt
+an unowned `ailab` distro, real migration followed by supervisor interruption,
+and ten schema-3 changes with scoped cache cleanup and populated data. It
+records launcher reopen and authenticated Quit using the packaged Windows
+executable. The [development guide](../DEVEL.md#installation-lifecycle-safety)
+describes the disposable Hyper-V guest command and diagnostic ZIP. Actual
+Windows 11 WSL2 results and explicit rollout approval remain open. Record the
+exact candidate and per-row outcomes before marking any route qualified.

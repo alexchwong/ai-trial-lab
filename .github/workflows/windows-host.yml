@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/windows-host.yml'
       - 'scripts/check-wsl2-host.ps1'
+      - 'scripts/*wsl*qualification*'
       - 'scripts/check-wsl-migration-fixture.py'
       - 'cmd/ailab-win/**'
       - 'internal/release/**'
@@ -53,8 +54,10 @@ jobs:
           set -euo pipefail
           for variant in 1 2 3; do
             AILAB_KIND=dev AILAB_TEST_HELPER_VARIANT="$variant" scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+            AILAB_KIND=dev AILAB_SAFETY_CANDIDATE_TEST=1 AILAB_TEST_HELPER_VARIANT="$variant" scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
           done
           python3 scripts/check_artifact.py dist/wsl-activation-variant-*/AI-Trial-Lab-*-windows-amd64-*.zip
+          python3 scripts/check_artifact.py --lifecycle-candidate-test dist/lifecycle-candidate/variant-*/AI-Trial-Lab-*-windows-amd64-*.zip
       - name: Build the exact Windows migration candidate
         run: |
           AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
@@ -69,6 +72,11 @@ jobs:
           name: windows-activation-package
           path: dist/wsl-activation-variant-*/AI-Trial-Lab-*-windows-amd64-*.zip
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cache-qualification-packages
+          path: dist/lifecycle-candidate/variant-*/AI-Trial-Lab-*-windows-amd64-*.zip
+          if-no-files-found: error
   wsl2-activation:
     needs: package-build
     strategy:
@@ -78,7 +86,7 @@ jobs:
     env:
       ATL_WINDOWS_TEST_ROUTE: ${{ matrix.route }}
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -92,40 +100,19 @@ jobs:
         with:
           name: windows-migration-candidate
           path: ci-artifacts/candidate
-      - name: Boot the disposable WSL2 distro
-        run: ./scripts/check-wsl2-host.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-cache-qualification-packages
+          path: ci-artifacts/cache
       - name: Exercise the packaged activation and live supervisor lock
-        run: |
-          $distro = "ATL-CI-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          if ($env:ATL_WINDOWS_TEST_ROUTE -eq 'existing') {
-            wsl.exe -d $distro -u root --exec /usr/bin/apt-get update -qq
-            if ($LASTEXITCODE -ne 0) { throw 'Could not update the disposable Ubuntu package index.' }
-            wsl.exe -d $distro -u root --exec /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y -qq docker.io docker-compose-v2
-            if ($LASTEXITCODE -ne 0) { throw 'Could not provision Docker in the disposable existing distro.' }
-            wsl.exe -d $distro -u root --exec /usr/sbin/useradd --create-home --shell /bin/bash --groups docker atl-ci
-            if ($LASTEXITCODE -ne 0) { throw 'Could not create the fixture supervisor user.' }
-            wsl.exe --manage $distro --set-default-user atl-ci
-            if ($LASTEXITCODE -ne 0) { throw 'Could not select the fixture supervisor user.' }
-            wsl.exe --terminate $distro
-            if ($LASTEXITCODE -ne 0) { throw 'Could not restart the disposable distro.' }
-            wsl.exe -d $distro -u root --exec /usr/bin/systemctl enable --now docker
-            if ($LASTEXITCODE -ne 0) { throw 'Could not start the disposable existing engine.' }
-          }
-          $packages = for ($variant = 1; $variant -le 3; $variant++) {
-            $archive = Get-ChildItem "ci-artifacts/wsl-activation-variant-$variant" -Filter '*.zip'
-            if (@($archive).Count -ne 1) { throw "Variant $variant did not contain one exact archive." }
-            Expand-Archive $archive.FullName -DestinationPath "ci-artifacts/extracted/$variant"
-            $exe = Get-ChildItem "ci-artifacts/extracted/$variant" -Recurse -Filter 'Start AI Lab.exe'
-            if (@($exe).Count -ne 1) { throw "Variant $variant did not contain one launcher." }
-            $exe.FullName
-          }
-          $candidate = Get-ChildItem ci-artifacts/candidate -Filter '*.zip'
-          if (@($candidate).Count -ne 1) { throw 'There must be one exact migration candidate.' }
-          Expand-Archive $candidate.FullName -DestinationPath ci-artifacts/extracted/candidate
-          $candidateExe = Get-ChildItem ci-artifacts/extracted/candidate -Recurse -Filter 'Start AI Lab.exe'
-          if (@($candidateExe).Count -ne 1) { throw 'Migration candidate launcher is missing.' }
-          $env:ATL_WINDOWS_MIGRATION_CANDIDATE = $candidateExe.FullName
-          $env:ATL_WINDOWS_TEST_PACKAGE = $packages -join ';'
-          $env:ATL_WINDOWS_TEST_DISTRO = $distro
-          $env:ATL_WINDOWS_TEST_VERSION = (Get-Content VERSION -Raw).Trim()
-          go test -count=1 -v ./cmd/ailab-win -run '^TestPackagedWSLActivation$'
+        shell: powershell
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route $env:ATL_WINDOWS_TEST_ROUTE -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wsl2-diagnostics-${{ matrix.route }}
+          path: |
+            evidence/*.txt
+            evidence/*.json
+            evidence/launcher.log*
+            !evidence/*.raw

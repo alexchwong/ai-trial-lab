@@ -305,26 +305,24 @@ func ensureDistro(st *state) error {
 	if _, err := wslScript("check-installation", st.InstallationID); err != nil {
 		return fmt.Errorf("distro_ownership_unverified: The WSL installation marker could not be verified: %w", err)
 	}
-	steps := []string{"user"}
-	if st.Engine == "dedicated" || st.Engine == "" {
-		steps = append(steps, "engine")
+	if err := ensureDedicatedUser(st, dedicatedUserReady, func() error {
+		logf("bootstrap stage user")
+		_, err := wslScript("user", st.InstallationID)
+		return err
+	}, func() error {
+		_, err := runOut("wsl.exe", "--terminate", distro) // Apply wsl.conf.
+		return err
+	}); err != nil {
+		return err
 	}
-	for _, s := range steps {
-		if s == "user" && (st.Stage == "done:"+s || hasNote(st, "done:"+s)) {
-			continue
+	if st.Engine == "dedicated" || st.Engine == "" {
+		logf("bootstrap stage engine")
+		if _, err := wslScript("engine", st.InstallationID); err != nil {
+			return fmt.Errorf("setup step %q failed: %w", "engine", err)
 		}
-		logf("bootstrap stage %s", s)
-		if _, err := wslScript(s, st.InstallationID); err != nil {
-			return fmt.Errorf("setup step %q failed: %w", s, err)
-		}
-		if !hasNote(st, "done:"+s) {
-			st.Notes = append(st.Notes, "done:"+s)
+		if !hasNote(st, "done:engine") {
+			st.Notes = append(st.Notes, "done:engine")
 			if err := saveState(st); err != nil {
-				return err
-			}
-		}
-		if s == "user" {
-			if _, err := runOut("wsl.exe", "--terminate", distro); err != nil { // Apply wsl.conf.
 				return err
 			}
 		}
@@ -335,12 +333,39 @@ func ensureDistro(st *state) error {
 		}
 	}
 	if st.Engine == "dedicated" {
-		if user, err := wslOut(distro, "", "id", "-un"); err != nil || strings.TrimSpace(user) != "ailab" {
-			return errors.New("The dedicated WSL environment did not start as the recorded supervisor user.")
-		}
 		return verifyDockerUser(distro, "")
 	}
 	return nil
+}
+
+func dedicatedUserReady() bool {
+	user, err := wslOut(distro, "", "/usr/bin/id", "-un")
+	if err != nil || strings.TrimSpace(user) != "ailab" {
+		return false
+	}
+	init, err := wslOut(distro, "", "/usr/bin/cat", "/proc/1/comm")
+	return err == nil && strings.TrimSpace(init) == "systemd"
+}
+
+// The caller has already verified both dedicated-distro ownership records.
+func ensureDedicatedUser(st *state, ready func() bool, configure, restart func() error) error {
+	const checkpoint = "done:user"
+	if (st.Stage == checkpoint || hasNote(st, checkpoint)) && ready() {
+		return nil
+	}
+	if err := configure(); err != nil {
+		return fmt.Errorf("setup step user failed: %w", err)
+	}
+	if err := restart(); err != nil {
+		return err
+	}
+	if !ready() {
+		return errors.New("The dedicated WSL environment did not start as the recorded supervisor user with systemd.")
+	}
+	if !hasNote(st, checkpoint) {
+		st.Notes = append(st.Notes, checkpoint)
+	}
+	return saveState(st)
 }
 
 func chooseEngine(distros []string) string {

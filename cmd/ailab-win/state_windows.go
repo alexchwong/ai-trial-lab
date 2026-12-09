@@ -129,6 +129,10 @@ func replaceState(source, destination string) error {
 }
 
 func recoverBootstrap() (state, error) {
+	return recoverBootstrapCheckpoint(ask)
+}
+
+func recoverBootstrapCheckpoint(confirm func(string) bool) (state, error) {
 	s, err := readState("bootstrap.previous.json")
 	if err != nil || s.Schema != bootstrapSchema || !validInstallationID(s.InstallationID) {
 		return state{}, errors.New("bootstrap_state_corrupt: A verified previous checkpoint is unavailable.")
@@ -150,7 +154,7 @@ func recoverBootstrap() (state, error) {
 			return state{}, fmt.Errorf("bootstrap_state_corrupt: Could not verify the previous dedicated checkpoint: %w", err)
 		}
 	}
-	if !ask("AI Trial Lab found a damaged Windows setup checkpoint. Restore the previous verified checkpoint for the same WSL installation? The damaged record will be preserved.") {
+	if !confirm("AI Trial Lab found a damaged Windows setup checkpoint. Restore the previous verified checkpoint for the same WSL installation? The damaged record will be preserved.") {
 		return state{}, errors.New("bootstrap_state_corrupt: Checkpoint recovery declined.")
 	}
 	original, err := os.Open(filepath.Join(appDir, "bootstrap.json"))

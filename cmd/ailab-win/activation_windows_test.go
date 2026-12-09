@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,12 +29,30 @@ func TestPackagedWSLActivation(t *testing.T) {
 		t.Skip("requires a disposable GitHub-hosted WSL2 job and a verified package")
 	}
 	name := os.Getenv("ATL_WINDOWS_TEST_DISTRO")
-	if os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || os.Getenv("RUNNER_OS") != "Windows" ||
-		!regexp.MustCompile(`^ATL-CI-[0-9]+-[0-9]+$`).MatchString(name) {
+	route := os.Getenv("ATL_WINDOWS_TEST_ROUTE")
+	existingAILab := route == "existing" && name == distro
+	hosted := os.Getenv("RUNNER_ENVIRONMENT") == "github-hosted" && os.Getenv("RUNNER_OS") == "Windows" &&
+		(existingAILab || regexp.MustCompile(`^ATL-CI-[0-9]+-[0-9]+$`).MatchString(name))
+	guest := os.Getenv("ATL_WINDOWS_TEST_GUEST_ID")
+	if !hosted && (!regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(guest) || (!existingAILab && name != "ATL-VM-"+guest)) {
 		t.Fatal("invalid disposable WSL binding")
 	}
+	if !hosted {
+		// Recheck the host here for direct go test invocations as well.
+		err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+			`$s=Get-CimInstance Win32_ComputerSystem; $o=Get-CimInstance Win32_OperatingSystem;
+if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machine' -or
+    $o.ProductType -ne 1 -or [int]$o.BuildNumber -lt 22000) { exit 1 }`).Run()
+		if err != nil {
+			t.Fatal("the WSL fixture requires a Windows 11 Hyper-V guest or a disposable hosted CI runner")
+		}
+	}
 	labDistro = name
-	appDir = t.TempDir()
+	appDir = filepath.Join(t.TempDir(), "AILab")
+	if err := os.Mkdir(appDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer saveWSLEvidence(t)
 	kernel, err := wslOut(name, "root", "uname", "-r")
 	if err != nil || !strings.Contains(strings.ToLower(kernel), "wsl2") {
 		t.Fatalf("expected real WSL2: %q %v", kernel, err)
@@ -64,7 +83,6 @@ func TestPackagedWSLActivation(t *testing.T) {
 	}
 	t.Logf("Verified three package manifests on kernel %s.", strings.TrimSpace(kernel))
 	st := state{Engine: "existing:" + name, EngineDistro: name}
-	route := os.Getenv("ATL_WINDOWS_TEST_ROUTE")
 	if route == "dedicated" {
 		distros, err := listDistros()
 		if err != nil || contains(distros, distro) {
@@ -73,12 +91,39 @@ func TestPackagedWSLActivation(t *testing.T) {
 		st.Engine, st.EngineDistro, labDistro = "dedicated", "", distro
 	} else if route != "existing" {
 		t.Fatal("the disposable runner must select a dedicated or existing Docker route")
+	} else if existingAILab {
+		unowned := state{Engine: "dedicated"}
+		if err := ensureDistro(&unowned); err == nil || !strings.Contains(err.Error(), "distro_ownership_unverified") {
+			t.Fatalf("the unowned ailab distro was accepted as dedicated: %v", err)
+		}
+		if _, err := wslOut(name, "root", "/usr/bin/test", "!", "-e", "/var/lib/ailab-bootstrap"); err != nil {
+			t.Fatal("the unowned ailab distro was modified during the refusal")
+		}
+		t.Log("Unowned ailab was refused as dedicated before selecting its existing Docker route.")
 	}
 	if err := saveState(&st); err != nil {
 		t.Fatal(err)
 	}
 	if err := ensureDistro(&st); err != nil {
 		t.Fatal(err)
+	}
+	if route == "dedicated" {
+		if _, err := wslOut(labDistro, "root", "/usr/bin/gpasswd", "-d", "ailab", "docker"); err != nil {
+			t.Fatalf("could not construct disposable root-only Docker access: %v", err)
+		}
+		if _, err := runOut("wsl.exe", "--terminate", labDistro); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyDockerUser(labDistro, "root"); err != nil {
+			t.Fatalf("the dedicated fixture lost root Docker access: %v", err)
+		}
+		if err := verifyDockerUser(labDistro, ""); err == nil {
+			t.Fatal("the root-only Docker fixture still has normal-user access")
+		}
+		if err := ensureDistro(&st); err != nil {
+			t.Fatalf("the verified owned distro did not repair actual-user Docker access: %v", err)
+		}
+		t.Log("Verified owned dedicated bootstrap repaired root-only Docker access.")
 	}
 	if _, err := wslOut(labDistro, "", "docker", "compose", "version", "--short"); err != nil {
 		t.Fatalf("the actual supervisor user lacks Docker Compose access: %v", err)
@@ -89,6 +134,12 @@ func TestPackagedWSLActivation(t *testing.T) {
 	}
 	t.Logf("Verified normal-user Docker access on the %s route.", route)
 	verifier := bindDisposableWSLEngine(t, strings.TrimSpace(engineBefore))
+	version, err := wslOut(labDistro, "", "docker", "version", "--format", "{{.Server.Version}}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	engineHash := sha256.Sum256([]byte(strings.TrimSpace(engineBefore)))
+	t.Logf("Docker server %s, engine ID SHA-256 %x.", strings.TrimSpace(version), engineHash)
 
 	t.Cleanup(func() {
 		// Both environments were created for this job and are discarded by CI.
@@ -107,7 +158,7 @@ func TestPackagedWSLActivation(t *testing.T) {
 		case 3:
 			interruptActivation(t, &st, "activated")
 		}
-		runWSLCycle(t, &st, cycle)
+		runWSLCycle(t, &st, cycle, nil)
 		if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "checkpoint"); err != nil {
 			t.Fatalf("the disposable engine could not record the observed lifecycle effects: %v", err)
 		}
@@ -117,21 +168,111 @@ func TestPackagedWSLActivation(t *testing.T) {
 		}
 		t.Logf("Cycle %d manifest %s, installed generations %d", cycle, packageBuild.ManifestDigest, len(strings.Fields(generations)))
 	}
+	// An unchanged package is also an exclusive activation. After its ready
+	// receipt is consumed, it must complete pending retention without an update.
+	g, err := activateGeneration(&st)
+	if err != nil || g.Digest != packageBuild.ManifestDigest {
+		t.Fatalf("same-package activation after cycle ten: %+v %v", g, err)
+	}
+	generations, err := wslOut(labDistro, "", "/usr/bin/ls", "-1", "/opt/ailab/generations")
+	if err != nil || len(strings.Fields(generations)) != 2 {
+		t.Fatalf("same-package reopen did not retain exactly current and previous: %s %v", generations, err)
+	}
+	t.Log("Same-package reopen retained exactly current and previous.")
+	checkCorruptWSLBootstrap(t, &st)
 	fixture := strings.TrimSuffix(verifier, "/atl_test_engine.py") + "/check-wsl-migration-fixture.py"
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "seed", generationExecutable()); err != nil {
 		t.Fatalf("could not establish the populated schema-2 test fixture: %v", err)
 	}
 
-	qualifyWindowsMigration(t, &st)
+	qualifyWindowsMigration(t, &st, fixture)
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "verify", generationExecutable()); err != nil {
 		t.Fatalf("migrated volume evidence changed: %v", err)
 	}
+	checkWSLCacheCycles(t, &st, fixture)
 	engineAfter, err := wslOut(labDistro, "", "docker", "info", "--format", "{{.ID}}")
 	if err != nil || strings.TrimSpace(engineAfter) != strings.TrimSpace(engineBefore) {
 		t.Fatalf("selected Docker engine changed during the lifecycle test: %v", err)
 	}
 	if _, err := wslOut(name, "root", "uname", "-r"); err != nil {
 		t.Fatalf("host preflight distro is unavailable after lifecycle test: %v", err)
+	}
+}
+
+func checkCorruptWSLBootstrap(t *testing.T, st *state) {
+	t.Helper()
+	// Ensure the previous checkpoint records the last verified exact
+	// readiness receipt before simulating a torn current record.
+	if err := saveState(st); err != nil {
+		t.Fatal(err)
+	}
+	const damaged = "{"
+	path := filepath.Join(appDir, "bootstrap.json")
+	if err := os.WriteFile(path, []byte(damaged), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadState(); !errors.Is(err, errBootstrapCorrupt) {
+		t.Fatal("launcher did not diagnose a damaged bootstrap state")
+	}
+	if _, err := recoverBootstrapCheckpoint(func(string) bool { return false }); !errors.Is(err, errBootstrapCorrupt) {
+		t.Fatal("launcher did not respect declined checkpoint recovery")
+	}
+	if body, _ := os.ReadFile(path); string(body) != damaged {
+		t.Fatal("declined recovery changed the damaged checkpoint")
+	}
+	recovered, err := recoverBootstrapCheckpoint(func(string) bool { return true })
+	if err != nil || recovered.InstallationID != st.InstallationID || recovered.Engine != st.Engine ||
+		recovered.Readiness == nil || *recovered.Readiness != *st.Readiness {
+		t.Fatalf("failed to restore the checked bootstrap state: %v", err)
+	}
+	files, err := filepath.Glob(filepath.Join(appDir, ".bootstrap-corrupt-*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatal("checkpoint recovery did not retain the damaged record")
+	}
+	if body, _ := os.ReadFile(files[0]); string(body) != damaged {
+		t.Fatal("preserved bootstrap corruption evidence differs")
+	}
+	*st = recovered
+	t.Log("Corrupt bootstrap checkpoint refused by default and restored only after confirming matching installation evidence.")
+}
+
+func saveWSLEvidence(t *testing.T) {
+	output := os.Getenv("ATL_WINDOWS_TEST_EVIDENCE")
+	if output == "" {
+		return
+	}
+	for _, name := range []string{launcherLogName, launcherLogName + ".1", launcherLogName + ".2"} {
+		body, err := os.ReadFile(filepath.Join(appDir, name))
+		if err == nil {
+			if err := os.WriteFile(filepath.Join(output, name+".raw"), body, 0600); err != nil {
+				t.Error("could not save bounded launcher diagnostics")
+			}
+		}
+	}
+	// Export the transaction state, excluding local paths, user IDs and raw receipts.
+	raw, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", "-c", `
+import json, pathlib
+p = pathlib.Path("/var/lib/ailab-bootstrap/update.json")
+if p.exists():
+    data = json.loads(p.read_text())
+    def fields(record):
+        return {key: record[key] for key in ("digest", "attempt", "phase") if key in record} if record else None
+    print(json.dumps({**{key: fields(data.get(key)) for key in ("active", "pending", "previous")},
+                      **{key: [fields(r) for r in data.get(key, [])] for key in ("retired", "damaged")}}))
+`)
+	if err == nil && json.Valid([]byte(raw)) {
+		if err := os.WriteFile(filepath.Join(output, "activation.json"), []byte(raw), 0600); err != nil {
+			t.Error("could not save activation diagnostics")
+		}
+	}
+	if checkpoint, err := loadState(); err == nil {
+		summary, err := json.Marshal(map[string]any{
+			"schema": checkpoint.Schema, "stage": checkpoint.Stage, "notes": checkpoint.Notes,
+			"owned": checkpoint.DistroCreation, "readiness_recorded": checkpoint.Readiness != nil,
+		})
+		if err != nil || os.WriteFile(filepath.Join(output, "bootstrap-summary.json"), summary, 0600) != nil {
+			t.Error("could not save bootstrap diagnostics")
+		}
 	}
 }
 
@@ -188,13 +329,24 @@ func bindDisposableWSLEngine(t *testing.T, engineID string) string {
 		bridged = append(bridged, key+"/u")
 	}
 	t.Setenv("WSLENV", strings.Join(bridged, ":"))
+	for _, negative := range [][]string{
+		{"-u", "ATL_TEST_ENGINE"},
+		{"ATL_TEST_ENGINE_ID=wrong-test-engine"},
+		{"AILAB_HOME=" + root + "/../incorrect-lab-root"},
+	} {
+		args := append([]string{"/usr/bin/env"}, negative...)
+		args = append(args, "/usr/bin/python3", "-I", verifier, "begin")
+		if _, err := wslOut(labDistro, "", args...); err == nil {
+			t.Fatal("unsafe disposable engine binding was accepted")
+		}
+	}
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "begin"); err != nil {
 		t.Fatalf("disposable-engine preflight: %v", err)
 	}
 	return verifier
 }
 
-func qualifyWindowsMigration(t *testing.T, st *state) {
+func qualifyWindowsMigration(t *testing.T, st *state, fixture string) {
 	t.Helper()
 	exe := os.Getenv("ATL_WINDOWS_MIGRATION_CANDIDATE")
 	if !filepath.IsAbs(exe) {
@@ -250,17 +402,138 @@ func qualifyWindowsMigration(t *testing.T, st *state) {
 	if _, err := wslOut(labDistro, "", target, "lifecycle-migration", "approve", preview.Challenge); err != nil {
 		t.Fatal("the exact migration challenge was rejected")
 	}
-	runWSLCycle(t, st, 11)
+	body, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "interrupt-after-migration", target)
+	if err != nil {
+		t.Fatalf("could not interrupt the exact candidate after real migration: %v", err)
+	}
+	t.Log(strings.TrimSpace(body))
+	packageBuild, launcherExecutable = previousBuild, previousExecutable
+	if _, err := activateGeneration(st); err == nil || !strings.Contains(err.Error(), "reopen the current verified package") {
+		t.Fatalf("the interrupted migrated generation permitted switching: %v", err)
+	}
+	packageBuild = candidate
+	launcherExecutable = func() (string, error) { return exe, nil }
+	if current, err := activateGeneration(st); err != nil || current != g {
+		t.Fatalf("same-manifest recovery lost the original launch attempt: %+v %v", current, err)
+	}
+	runWSLCycle(t, st, 11, nil)
 	schema, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", "-c",
 		"import sqlite3,sys; print(sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True).execute('PRAGMA user_version').fetchone()[0])",
 		g.MetadataRoot+"/atl.db")
 	if err != nil || strings.TrimSpace(schema) != "3" {
 		t.Fatalf("expected exact candidate to complete schema 3: %q %v", schema, err)
 	}
+	checkPackagedWindowsLauncher(t, exe)
 	t.Logf("Migrated schema 2 to 3 after exact disposable approval of manifest %s.", candidate.ManifestDigest)
 }
 
-func runWSLCycle(t *testing.T, st *state, cycle int) {
+func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
+	t.Helper()
+	packages := filepath.SplitList(os.Getenv("ATL_WINDOWS_CACHE_QUALIFICATION_PACKAGES"))
+	if len(packages) != 3 {
+		t.Fatal("managed cache qualification requires three complete disposable schema-3 packages")
+	}
+	builds := make([]release.Identity, len(packages))
+	for i, exe := range packages {
+		build, err := release.VerifyWindows(exe, release.Identity{
+			Version: os.Getenv("ATL_WINDOWS_TEST_VERSION"), Commit: os.Getenv("GITHUB_SHA"),
+			Target: "windows-amd64", Kind: "dev", Disposition: "safety_rollout_candidate",
+		})
+		if err != nil {
+			t.Fatalf("cache qualification package failed verification: %v", err)
+		}
+		builds[i] = build
+	}
+	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "init-cache", generationExecutable()); err != nil {
+		t.Fatalf("could not seed disposable managed cache and foreign sentinel: %v", err)
+	}
+	for cycle := 1; cycle <= 10; cycle++ {
+		i := (cycle - 1) % len(packages)
+		packageBuild = builds[i]
+		launcherExecutable = func() (string, error) { return packages[i], nil }
+		runWSLCycle(t, st, cycle, func() {
+			body, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture,
+				"cycle-cache", generationExecutable(), fmt.Sprint(cycle))
+			if err != nil {
+				t.Fatalf("managed cache qualification cycle %d: %v", cycle, err)
+			}
+			t.Log(strings.TrimSpace(body))
+		})
+		items, err := wslOut(labDistro, "", "/usr/bin/ls", "-1", "/opt/ailab/generations")
+		if err != nil || len(strings.Fields(items)) > 3 {
+			t.Fatalf("schema-3 cycle %d exceeded the generation bound: %v", cycle, err)
+		}
+		t.Logf("Schema-3 cycle %d manifest %s, installed generations %d.", cycle, packageBuild.ManifestDigest, len(strings.Fields(items)))
+	}
+}
+
+func checkPackagedWindowsLauncher(t *testing.T, exe string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	command := func() *exec.Cmd {
+		cmd := exec.CommandContext(ctx, exe)
+		cmd.Env = append(os.Environ(), "LOCALAPPDATA="+filepath.Dir(appDir))
+		return cmd
+	}
+	first := command()
+	if err := first.Start(); err != nil {
+		t.Fatal("could not start the exact packaged Windows launcher")
+	}
+	done := make(chan error, 1)
+	go func() { done <- first.Wait() }()
+	deadline := time.Now().Add(60 * time.Second)
+	var bootstrap string
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			t.Fatalf("packaged Windows launcher exited before Quit: %v", err)
+		default:
+		}
+		if raw, err := wslOut(labDistro, "", generationExecutable(), "url"); err == nil {
+			bootstrap = strings.TrimSpace(raw)
+			if err := loopbackTest(bootstrap); err == nil {
+				break
+			}
+		}
+		bootstrap = ""
+		time.Sleep(time.Second)
+	}
+	if bootstrap == "" {
+		t.Fatal("packaged Windows launcher did not reach the exact authenticated control endpoint")
+	}
+	second := command()
+	if err := second.Run(); err != nil {
+		t.Fatalf("the second packaged launch did not complete through the launcher mutex: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the second launch displaced the original Windows launcher: %v", err)
+	default:
+	}
+	bootstrap, err := wslOut(labDistro, "", generationExecutable(), "url")
+	if err != nil {
+		t.Fatal("the original generation is unavailable after the second launch")
+	}
+	if err := quitPackagedWSL(strings.TrimSpace(bootstrap), true); err != nil {
+		t.Fatalf("authenticated Quit of the packaged Windows launcher: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("packaged Windows launcher did not exit cleanly: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("packaged Windows launcher remained after Quit")
+	}
+	checkpoint, err := loadState()
+	if err != nil || checkpoint.Readiness == nil || checkpoint.Readiness.Digest != packageBuild.ManifestDigest {
+		t.Fatal("the packaged Windows launcher did not retain the exact readiness checkpoint")
+	}
+	t.Log("Exact packaged Windows launcher started, reopened through its mutex, and exited after authenticated Quit.")
+}
+
+func runWSLCycle(t *testing.T, st *state, cycle int, during func()) {
 	t.Helper()
 
 	g, err := activateGeneration(st)
@@ -305,6 +578,9 @@ func runWSLCycle(t *testing.T, st *state, cycle int) {
 	if _, err := activateGeneration(st); err == nil || !strings.Contains(err.Error(), "update_blocked_running") {
 		t.Fatalf("live supervisor did not block activation: %v", err)
 	}
+	if during != nil {
+		during()
+	}
 	bootstrap, err := wslOut(labDistro, "", generationExecutable(), "url")
 	if err != nil {
 		t.Fatal(err)
@@ -344,6 +620,21 @@ func runWSLCycle(t *testing.T, st *state, cycle int) {
 		if _, err := wslOut(labDistro, "", generationExecutable(), "preflight"); err != nil {
 			t.Fatalf("repaired generation failed complete verification: %v", err)
 		}
+		raw, err := wslOut(labDistro, "root", "/usr/bin/python3", "-I", "-c", `
+import json, pathlib
+j = json.loads(pathlib.Path("/var/lib/ailab-bootstrap/update.json").read_text())
+assert j["pending"] is None and len(j["damaged"]) == 1
+record, = j["damaged"]
+path = pathlib.Path("/opt/ailab/.damaged-" + record["attempt"])
+info = path.lstat()
+assert record["identity"] == [info.st_dev, info.st_ino]
+assert (path / "Owner_Guide.md.txt").stat().st_size == 0
+print(record["digest"])
+`)
+		if err != nil || strings.TrimSpace(raw) != g.Digest {
+			t.Fatalf("repair lost the damaged recovery set: %q %v", raw, err)
+		}
+		t.Log("Exact-manifest repair retained the damaged directory and its on-disk identity.")
 	}
 }
 

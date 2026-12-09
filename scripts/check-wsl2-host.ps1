@@ -1,3 +1,5 @@
+param([string]$DistroName)
+
 # GitHub discards this hosted VM at job exit, including the test distro.
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
@@ -12,6 +14,7 @@ foreach ($feature in 'VirtualMachinePlatform','Microsoft-Windows-Subsystem-Linux
 # Use a fresh named distro, then invoke Linux itself. Installed components and
 # the default WSL version cannot establish that this VM supports nested guests.
 $distro = "ATL-CI-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+if ($DistroName -eq 'ailab' -and $env:ATL_WINDOWS_TEST_ROUTE -eq 'existing') { $distro = $DistroName }
 $env:WSL_UTF8 = '1'
 wsl.exe --version
 if ($LASTEXITCODE -ne 0) {

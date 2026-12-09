@@ -222,6 +222,10 @@ def repair_generation(state, pending):
     if directory_id(damaged) != pending["repair_identity"]:
         raise ValueError("update_recovery_required: damaged package copy is missing")
     verify_tree(dest, active["digest"])
+    state.setdefault("damaged", []).append({
+        "digest": pending["digest"], "attempt": pending["attempt"],
+        "identity": pending["repair_identity"],
+    })
     state["pending"] = None
     persist(state)
     return active
@@ -253,6 +257,23 @@ def finish_prune(journal):
     journal["retired"].remove(record)
     journal.pop("pruning")
     persist(journal)
+
+
+def prune_retired(journal, retain):
+    finish_prune(journal)
+    preserved = {r["digest"] for r in (journal["active"], journal["previous"]) if r}
+    for retired in list(journal["retired"]):
+        if retired["digest"] in preserved or retired["digest"] == retain:
+            continue
+        path = GENERATIONS / retired["digest"]
+        if path.exists() or path.is_symlink():
+            verify_tree(path, retired["digest"])
+            journal["pruning"] = {"record": retired, "identity": directory_id(path)}
+            persist(journal)
+            finish_prune(journal)
+        else:
+            journal["retired"].remove(retired)
+            persist(journal)
 
 
 def activate(source, digest, installation, uid, paths, receipt):
@@ -357,24 +378,12 @@ def activate(source, digest, installation, uid, paths, receipt):
                     active["phase"] = "ready"
                     persist(journal)
                 if digest == active["digest"]:
-                    finish_prune(journal)
+                    if active["phase"] == "ready":
+                        prune_retired(journal, digest)
                     return active
                 if active["phase"] != "ready":
                     raise ValueError("update_recovery_required: reopen the current verified package before switching")
-        finish_prune(journal)
-        preserved = {r["digest"] for r in (active, journal["previous"]) if r}
-        for retired in list(journal["retired"]):
-            if retired["digest"] in preserved or retired["digest"] == digest:
-                continue
-            path = GENERATIONS / retired["digest"]
-            if path.exists() or path.is_symlink():
-                verify_tree(path, retired["digest"])
-                journal["pruning"] = {"record": retired, "identity": directory_id(path)}
-                persist(journal)
-                finish_prune(journal)
-            else:
-                journal["retired"].remove(retired)
-                persist(journal)
+        prune_retired(journal, digest)
         dest = GENERATIONS / digest
         reusable = any(r and r["digest"] == digest for r in [journal["previous"], *journal["retired"]])
         if repair_identity is None and (dest.exists() or dest.is_symlink()):

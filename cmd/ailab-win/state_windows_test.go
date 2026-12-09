@@ -1,10 +1,54 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestBootstrapCheckpointReplaysUnappliedUserConfiguration(t *testing.T) {
+	oldDir := appDir
+	appDir = t.TempDir()
+	t.Cleanup(func() { appDir = oldDir })
+
+	for _, legacy := range []bool{false, true} {
+		st := state{Engine: "dedicated"}
+		if legacy {
+			st.Notes = []string{"done:user"} // Older launcher wrote this before restarting.
+		}
+		if err := saveState(&st); err != nil {
+			t.Fatal(err)
+		}
+		configured, applied := false, false
+		configure := func() error { configured = true; return nil }
+		restartError := errors.New("interrupted before distro restart")
+		err := ensureDedicatedUser(&st, func() bool { return applied }, configure, func() error { return restartError })
+		if !errors.Is(err, restartError) || !configured {
+			t.Fatalf("attempt did not reach the restart: %v", err)
+		}
+		st, err = loadState()
+		if err != nil || hasNote(&st, "done:user") != legacy {
+			t.Fatalf("interrupted restart advanced the checkpoint: %+v %v", st, err)
+		}
+		configured = false
+		err = ensureDedicatedUser(&st, func() bool { return applied }, configure, func() error {
+			applied = true
+			return nil
+		})
+		if err != nil || !configured || !applied {
+			t.Fatalf("retry did not reapply the configuration: %v", err)
+		}
+		st, err = loadState()
+		if err != nil || !hasNote(&st, "done:user") {
+			t.Fatalf("verified restart was not recorded: %+v %v", st, err)
+		}
+		unexpected := func() error { return errors.New("reconfigured a working distro") }
+		if err := ensureDedicatedUser(&st, func() bool { return applied }, unexpected, unexpected); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestBootstrapCheckpoint(t *testing.T) {
 	oldDir := appDir
