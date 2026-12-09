@@ -45,7 +45,16 @@ def check_session_recovery():
     legacy = json.loads(receipt.read_text())
     stopped = docker(env, "inspect", "--format", status, legacy["writer"])
     assert "|exited|" in stopped
-    docker(env, "network", "create", "--internal", "--label", "atl.app=" + app, network)
+    lab = docker(env, "volume", "inspect", "--format", '{{index .Labels "atl.lab"}}', "atl_lab_owner")
+    assert lab
+    token = "wsl-qualification-display-network"
+    network_id = docker(env, "network", "create", "--internal", "--label", "atl.app=" + app,
+                        "--label", "atl.managed=true", "--label", "atl.lab=" + lab,
+                        "--label", "atl.created=" + token, network)
+    observed = json.loads(docker(env, "network", "inspect", "--format", "{{json .}}", network_id))
+    assert (observed["Id"], observed["Name"], observed["Driver"], observed["Scope"], observed["Internal"]) == (
+        network_id, network, "bridge", "local", True)
+    assert observed["Labels"]["atl.created"] == token and observed["Labels"]["atl.lab"] == lab
     writer = docker(env, "run", "-d", "--pull=never", "--init", "--read-only", "--cap-drop=ALL",
                     "--security-opt", "no-new-privileges:true", "--network", network, "--network-alias", app + "-web",
                     "--label", "atl.managed=true", "--label", "atl.role=app", "--label", "atl.app=" + app,
@@ -70,6 +79,13 @@ def check_session_recovery():
     ordinary_runtime = dict(runtime, container_id=ordinary, container_name="atl_wsl-ordinary_web",
                             network="none", ports=[], private=False)
     with sqlite3.connect(db) as sql:
+        # The packaged schema-3 display may attach only to a recorded network.
+        # Record this disposable app's exact observed boundary before launch.
+        config_digest = hashlib.sha256(b'{"driver":"bridge","internal":true}').hexdigest()
+        sql.execute("""INSERT INTO owned_object(id,lab_id,engine_id,kind,locator,creation_token,observed_identity,
+                      provenance,state,owner_scope,owner_id,expected_config_digest,created_at,updated_at)
+                      VALUES(?,?,?,'network',?,?,?,'created','present','app',?,?,datetime('now'),datetime('now'))""",
+                    (token, lab, env["ATL_TEST_ENGINE_ID"], network, token, network_id, app, config_digest))
         sql.execute("""INSERT INTO app(id,name,target_json,management_kind,interface_kind,state,private,manifest_json,
                         runtime_json,created_at,updated_at)
                        VALUES(?,'Disposable display','{}','managed','web','ready',1,?,?,datetime('now'),datetime('now'))""",
@@ -120,6 +136,7 @@ def check_session_recovery():
             new_headers = installed.owner_session(url)
             assert headers["Cookie"] != new_headers["Cookie"], "reopen reused owner authentication"
             refused(url, new_headers, fresh)
+            assert display(url, new_headers) != fresh, "the reopened lab did not mint a new display ticket"
             assert docker(env, "inspect", "--format", status, ordinary) == running
             assert docker(env, "inspect", "--format", status, writer) == starting
             assert docker(env, "inspect", "--format", status, legacy["writer"]) == stopped
