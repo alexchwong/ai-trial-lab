@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,6 +88,8 @@ func TestPackagedWSLActivation(t *testing.T) {
 		t.Fatalf("could not bind the selected disposable engine: %v", err)
 	}
 	t.Logf("Verified normal-user Docker access on the %s route.", route)
+	bindDisposableWSLEngine(t, strings.TrimSpace(engineBefore))
+
 	t.Cleanup(func() {
 		// Both environments were created for this job and are discarded by CI.
 		_, _ = runOut("wsl.exe", "--terminate", labDistro)
@@ -102,6 +106,7 @@ func TestPackagedWSLActivation(t *testing.T) {
 		}
 		t.Logf("Cycle %d manifest %s, installed generations %d", cycle, packageBuild.ManifestDigest, len(strings.Fields(generations)))
 	}
+	qualifyWindowsMigration(t, &st)
 	engineAfter, err := wslOut(labDistro, "", "docker", "info", "--format", "{{.ID}}")
 	if err != nil || strings.TrimSpace(engineAfter) != strings.TrimSpace(engineBefore) {
 		t.Fatalf("selected Docker engine changed during the lifecycle test: %v", err)
@@ -109,6 +114,96 @@ func TestPackagedWSLActivation(t *testing.T) {
 	if _, err := wslOut(name, "root", "uname", "-r"); err != nil {
 		t.Fatalf("host preflight distro is unavailable after lifecycle test: %v", err)
 	}
+}
+
+func bindDisposableWSLEngine(t *testing.T, engineID string) {
+	t.Helper()
+	root, err := wslOut(labDistro, "", "/usr/bin/mktemp", "-d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root = strings.TrimSpace(root)
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		t.Fatal(err)
+	}
+	clientRoot, err := wslOut(labDistro, "", "wslpath", "-a", os.Getenv("GITHUB_WORKSPACE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := strings.TrimSpace(clientRoot) + "/scripts/atl_test_engine.py"
+	entries := map[string]string{
+		"ATL_TEST_ENGINE": "disposable", "ATL_TEST_ENGINE_ID": engineID,
+		"ATL_TEST_RUN_ID": hex.EncodeToString(random[:]), "ATL_TEST_ROOT": root,
+		"AILAB_HOME": root + "/lab", "DOCKER_HOST": "unix:///var/run/docker.sock",
+	}
+	bridged := strings.Split(os.Getenv("WSLENV"), ":")
+	for key, value := range entries {
+		t.Setenv(key, value)
+		bridged = append(bridged, key+"/u")
+	}
+	t.Setenv("WSLENV", strings.Join(bridged, ":"))
+	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "begin"); err != nil {
+		t.Fatalf("disposable-engine preflight: %v", err)
+	}
+}
+
+func qualifyWindowsMigration(t *testing.T, st *state) {
+	t.Helper()
+	exe := os.Getenv("ATL_WINDOWS_MIGRATION_CANDIDATE")
+	if !filepath.IsAbs(exe) {
+		t.Fatal("the fixture must supply the exact rollout-candidate archive")
+	}
+	launcherExecutable = func() (string, error) { return exe, nil }
+	candidate, err := release.VerifyWindows(exe, release.Identity{
+		Version: os.Getenv("ATL_WINDOWS_TEST_VERSION"), Commit: os.Getenv("GITHUB_SHA"),
+		Target: "windows-amd64", Kind: "candidate", Disposition: "safety_rollout_candidate",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	packageBuild = candidate
+	g, err := activateGeneration(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := generationExecutable()
+	output, err := wslOut(labDistro, "", target, "lifecycle-migration", "preview")
+	if err != nil {
+		t.Fatalf("migration preview: %v", err)
+	}
+	var preview struct {
+		Challenge string           `json:"challenge"`
+		Build     release.Identity `json:"build"`
+		Engine    string           `json:"engine_id"`
+		Snapshot  struct {
+			Schema int    `json:"schema"`
+			Digest string `json:"sha256"`
+		} `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(output), &preview); err != nil || preview.Challenge == "" ||
+		preview.Build.ManifestDigest != candidate.ManifestDigest || preview.Engine != os.Getenv("ATL_TEST_ENGINE_ID") ||
+		preview.Snapshot.Schema != 2 || !hexDigest.MatchString(preview.Snapshot.Digest) {
+		t.Fatal("migration preview did not bind a schema-2 snapshot to the candidate and disposable engine")
+	}
+	if _, err := wslOut(labDistro, "", "/usr/bin/timeout", "10", target, "supervise"); err == nil ||
+		(!strings.Contains(err.Error(), "lifecycle-migration-approval.json") && !strings.Contains(err.Error(), "owner approval")) {
+		t.Fatalf("unapproved candidate did not refuse startup: %v", err)
+	}
+	if _, err := wslOut(labDistro, "", target, "lifecycle-migration", "approve", "invalid-CI-challenge"); err == nil {
+		t.Fatal("stale migration challenge was accepted")
+	}
+	if _, err := wslOut(labDistro, "", target, "lifecycle-migration", "approve", preview.Challenge); err != nil {
+		t.Fatal("the exact migration challenge was rejected")
+	}
+	runWSLCycle(t, st, 11)
+	schema, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", "-c",
+		"import sqlite3,sys; print(sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True).execute('PRAGMA user_version').fetchone()[0])",
+		g.MetadataRoot+"/atl.db")
+	if err != nil || strings.TrimSpace(schema) != "3" {
+		t.Fatalf("expected exact candidate to complete schema 3: %q %v", schema, err)
+	}
+	t.Logf("Migrated schema 2 to 3 after exact disposable approval of manifest %s.", candidate.ManifestDigest)
 }
 
 func runWSLCycle(t *testing.T, st *state, cycle int) {
@@ -160,7 +255,7 @@ func runWSLCycle(t *testing.T, st *state, cycle int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := quitPackagedWSL(strings.TrimSpace(bootstrap)); err != nil {
+	if err := quitPackagedWSL(strings.TrimSpace(bootstrap), packageBuild.Disposition == "safety_rollout_candidate"); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -194,7 +289,7 @@ func runWSLCycle(t *testing.T, st *state, cycle int) {
 	}
 }
 
-func quitPackagedWSL(raw string) error {
+func quitPackagedWSL(raw string, migrated bool) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() != "lab.localhost" {
 		return errors.New("invalid WSL bootstrap URL")
@@ -233,7 +328,11 @@ func quitPackagedWSL(raw string) error {
 	if session.StatusCode != http.StatusOK || decodeErr != nil || token.CSRF == "" {
 		return fmt.Errorf("session read returned HTTP %d", session.StatusCode)
 	}
-	req, err := http.NewRequest(http.MethodPost, origin+"/api/v1/quit", strings.NewReader(`{"mode":"leave_running"}`))
+	quitBody := `{"mode":"leave_running"}`
+	if migrated {
+		quitBody = `{"mode":"stop_all"}`
+	}
+	req, err := http.NewRequest(http.MethodPost, origin+"/api/v1/quit", strings.NewReader(quitBody))
 	if err != nil {
 		return err
 	}
@@ -241,6 +340,7 @@ func quitPackagedWSL(raw string) error {
 	req.Header.Set("Origin", origin)
 	req.Header.Set("X-CSRF-Token", token.CSRF)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "wsl-ci-quit")
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

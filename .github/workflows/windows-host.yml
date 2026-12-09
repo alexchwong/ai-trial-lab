@@ -54,6 +54,15 @@ jobs:
             AILAB_KIND=dev AILAB_TEST_HELPER_VARIANT="$variant" scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
           done
           python3 scripts/check_artifact.py dist/wsl-activation-variant-*/AI-Trial-Lab-*-windows-amd64-*.zip
+      - name: Build the exact Windows migration candidate
+        run: |
+          AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+          python3 scripts/check_artifact.py --lifecycle-rollout-candidate dist/lifecycle-candidate/rollout/AI-Trial-Lab-*-windows-amd64-*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-migration-candidate
+          path: dist/lifecycle-candidate/rollout/AI-Trial-Lab-*-windows-amd64-*.zip
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: windows-activation-package
@@ -78,6 +87,10 @@ jobs:
         with:
           name: windows-activation-package
           path: ci-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-migration-candidate
+          path: ci-artifacts/candidate
       - name: Boot the disposable WSL2 distro
         run: ./scripts/check-wsl2-host.ps1
       - name: Exercise the packaged activation and live supervisor lock
@@ -105,6 +118,12 @@ jobs:
             if (@($exe).Count -ne 1) { throw "Variant $variant did not contain one launcher." }
             $exe.FullName
           }
+          $candidate = Get-ChildItem ci-artifacts/candidate -Filter '*.zip'
+          if (@($candidate).Count -ne 1) { throw 'There must be one exact migration candidate.' }
+          Expand-Archive $candidate.FullName -DestinationPath ci-artifacts/extracted/candidate
+          $candidateExe = Get-ChildItem ci-artifacts/extracted/candidate -Recurse -Filter 'Start AI Lab.exe'
+          if (@($candidateExe).Count -ne 1) { throw 'Migration candidate launcher is missing.' }
+          $env:ATL_WINDOWS_MIGRATION_CANDIDATE = $candidateExe.FullName
           $env:ATL_WINDOWS_TEST_PACKAGE = $packages -join ';'
           $env:ATL_WINDOWS_TEST_DISTRO = $distro
           $env:ATL_WINDOWS_TEST_VERSION = (Get-Content VERSION -Raw).Trim()

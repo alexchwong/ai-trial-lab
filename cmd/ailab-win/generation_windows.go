@@ -69,7 +69,7 @@ func activateGeneration(st *state) (generation, error) {
 	if err != nil {
 		return g, err
 	}
-	rawUID, err := wslOut(labDistro, "", "id", "-u")
+	rawUID, err := wslOut(labDistro, "", "/usr/bin/id", "-u")
 	if err != nil {
 		return g, err
 	}
@@ -86,7 +86,7 @@ func activateGeneration(st *state) (generation, error) {
 		return g, err
 	}
 	cmd := exec.Command("wsl.exe", "-d", labDistro, "-u", "root", "--cd", "~", "--exec",
-		"/usr/bin/python3", "-", strings.TrimSpace(source), packageBuild.ManifestDigest, st.InstallationID,
+		"/usr/bin/python3", "-I", "-", strings.TrimSpace(source), packageBuild.ManifestDigest, st.InstallationID,
 		strconv.Itoa(uid), strings.TrimSpace(paths), string(receipt))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	cmd.Stdin = bytes.NewReader(activationScript)
