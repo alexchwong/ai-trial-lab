@@ -98,10 +98,29 @@ func checkGenerationAdmission(build release.Identity, p config.Paths) error {
 	}
 	metadata, cfgErr := filepath.EvalSymlinks(p.Config)
 	dataRoot, dataErr := filepath.EvalSymlinks(p.Data)
+	if errors.Is(dataErr, os.ErrNotExist) {
+		// Migration preview can itself precede creation of the data root.
+		dataRoot, dataErr = canonicalGenerationPath(p.Data)
+	}
 	instance, lockErr := filepath.EvalSymlinks(p.InstanceLockPath())
 	if cfgErr != nil || dataErr != nil || lockErr != nil || record.UID != os.Getuid() || record.MetadataRoot != metadata ||
 		record.DataRoot != dataRoot || record.InstanceLock != instance {
 		return errors.New("update_recovery_required: WSL supervisor user or lab paths have changed")
 	}
 	return nil
+}
+
+func canonicalGenerationPath(path string) (string, error) {
+	value, err := filepath.EvalSymlinks(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		return value, err
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("unresolved WSL path")
+	}
+	parent, err := canonicalGenerationPath(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(path)), nil
 }

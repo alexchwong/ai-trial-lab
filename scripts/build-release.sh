@@ -30,8 +30,8 @@ SAFETY_DISPOSITION=safety_test_only
 HELPER_LDFLAGS="-s -w"
 if [ "${AILAB_SAFETY_CANDIDATE_TEST:-0}" = 1 ] || [ "${AILAB_SAFETY_ROLLOUT_CANDIDATE:-0}" = 1 ]; then
   host="$(go env GOHOSTOS)-$(go env GOHOSTARCH)"
-  if [ "${#TARGETS[@]}" != 1 ] || [[ "$host" != linux-* ]] || [ "${TARGETS[0]}" != "$host" ]; then
-    echo 'Lifecycle qualification requires one native Linux target.' >&2
+  if [ "${#TARGETS[@]}" != 1 ] || [[ "$host" != linux-* ]] || { [ "${TARGETS[0]}" != "$host" ] && [ "${TARGETS[0]}" != "windows-${host#linux-}" ]; }; then
+    echo 'Lifecycle candidate builds require a Linux builder and one architecture-matched Linux or Windows target.' >&2
     exit 2
   fi
   SAFETY_DISPOSITION=safety_rollout_candidate
@@ -140,13 +140,16 @@ for t in "${TARGETS[@]}"; do
     supervisor_linux "$arch" "$out/linux/ailab" "$t" || { rm -rf "$out"; continue; }
     helper "$arch" "$out/linux/ailab-helper-linux-$arch"
     CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath \
-      -ldflags "-s -w -H windowsgui -X main.Version=$VERSION -X main.SourceSHA=$SHA -X main.SafetyDisposition=$SAFETY_DISPOSITION" -o "$out/Start AI Lab.exe" "$ROOT/cmd/ailab-win"
+      -ldflags "-s -w -H windowsgui -X main.Version=$VERSION -X main.SourceSHA=$SHA -X main.SafetyDisposition=$SAFETY_DISPOSITION -X main.BuildKind=$KIND" -o "$out/Start AI Lab.exe" "$ROOT/cmd/ailab-win"
     if [ -n "${WINDOWS_SIGN_CMD:-}" ]; then
       $WINDOWS_SIGN_CMD "$out/Start AI Lab.exe" && echo "$t: Start AI Lab.exe signed" >> "$SIGNLOG"
     else
       echo "$t: UNSIGNED Start AI Lab.exe (SmartScreen will warn). Set WINDOWS_SIGN_CMD." >> "$SIGNLOG"
     fi
     owner_guide "$out"
+    if [ "$SAFETY_DISPOSITION" = safety_rollout_candidate ]; then
+      cp "$ROOT/scripts/atl_test_engine.py" "$out/atl_test_engine.py"
+    fi
     ;;
   darwin)
     [ "$(uname)" = Darwin ] || { echo "skip $t: build macOS releases on macOS" >&2; rm -rf "$out"; continue; }

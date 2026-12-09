@@ -47,7 +47,7 @@ type migrationApproval struct {
 // PreviewMigration prepares non-destructive evidence. Its caller has verified
 // the extracted build and holds the metadata root's lifetime lock.
 func PreviewMigration(ctx context.Context, e engine.Engine, path string, build release.Identity) (MigrationPreview, error) {
-	if build.Disposition != "safety_rollout_candidate" || !strings.HasPrefix(build.Target, "linux-") ||
+	if build.Disposition != "safety_rollout_candidate" || (!strings.HasPrefix(build.Target, "linux-") && !strings.HasPrefix(build.Target, "windows-")) ||
 		!migrationDigestPattern.MatchString(build.ManifestDigest) {
 		return MigrationPreview{}, ErrMigrationApproval
 	}

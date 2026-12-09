@@ -65,6 +65,25 @@ preflight for both jobs and keep the exact archive and manifest identities with 
 The v2 snapshot contains metadata. Keep its owner-only identity sidecar with it. Restore
 only into a disposable recovery environment that can verify the matching engine claim.
 
+On Windows, the launcher activates the complete package in WSL under
+`/opt/ailab/generations`. The owner can review and approve an exact qualified
+Windows candidate using the same lifecycle migration CLI through the registered
+current executable.
+
+```powershell
+wsl.exe -d <distro> --exec /opt/ailab/ailab lifecycle-migration preview
+wsl.exe -d <distro> --exec /opt/ailab/ailab lifecycle-migration approve <challenge>
+```
+
+The displayed manifest, engine and snapshot must match the intended installation.
+Reopen the same verified package after approval. The metadata snapshot contains no
+managed application data. Keep old supervisors closed on the migrated engine.
+
+`windows-host.yml` runs the native launcher tests and the exact packaged WSL2
+activation check on GitHub Actions. Windows Server provides WSL2 integration
+evidence. The Windows 11 WSL2 qualification matrix still requires its own
+disposable host and the exact candidate under test.
+
 ## Checks
 
 Go 1.24, Python 3, gcc and the system SQLite development library (`libsqlite3-dev` on Debian/Ubuntu).

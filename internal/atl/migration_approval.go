@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/config"
@@ -34,6 +35,13 @@ func MigrationApproval(ctx context.Context, challenge string) (ownership.Migrati
 	if err := checkQualificationPackage(build); err != nil {
 		return ownership.MigrationPreview{}, err
 	}
+	generationLock, err := acquireGenerationLock(build)
+	if err != nil {
+		return ownership.MigrationPreview{}, err
+	}
+	if generationLock != nil {
+		defer generationLock.Close()
+	}
 	p, err := config.Resolve()
 	if err != nil {
 		return ownership.MigrationPreview{}, err
@@ -48,6 +56,9 @@ func MigrationApproval(ctx context.Context, challenge string) (ownership.Migrati
 		return ownership.MigrationPreview{}, err
 	}
 	defer lock.Close()
+	if err := checkGenerationAdmission(build, p); err != nil {
+		return ownership.MigrationPreview{}, err
+	}
 	e := engine.Engine{R: engine.CLI{}}
 	if !e.Probe(ctx).Reachable {
 		return ownership.MigrationPreview{}, errors.New("the requested local engine must be reachable to prepare lifecycle migration")
@@ -83,7 +94,11 @@ func checkQualificationPackage(build release.Identity) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(filepath.Dir(exe), "atl_test_engine.py")
+	dir := filepath.Dir(exe)
+	if strings.HasPrefix(build.Target, "windows-") {
+		dir = filepath.Dir(dir)
+	}
+	path := filepath.Join(dir, "atl_test_engine.py")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if err := exec.CommandContext(ctx, "python3", "-I", path, "resume").Run(); err != nil {

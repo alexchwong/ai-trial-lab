@@ -11,15 +11,14 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/release"
 )
 
-// LocalBuildIdentity verifies the native Linux extraction before startup or
-// reconnect. The flat Windows installation keeps its existing admission
-// behavior until its generation activation work is enabled.
+// LocalBuildIdentity verifies the extracted Linux package or complete Windows
+// generation before supervisor startup or reconnect.
 func LocalBuildIdentity() (release.Identity, error) {
 	identity := release.Identity{Version: Version, Commit: SourceSHA, Target: PackageTarget, Disposition: SafetyDisposition}
 	if SafetyDisposition == "safety_rollout_candidate" {
 		identity.Kind = SafetyCandidateKind
 		if identity.Kind != "dev" && identity.Kind != "candidate" {
-			return release.Identity{}, errors.New("invalid native lifecycle candidate kind")
+			return release.Identity{}, errors.New("invalid lifecycle candidate kind")
 		}
 	}
 	if SafetyDisposition == "" {
@@ -76,7 +75,7 @@ func LocalBuildIdentity() (release.Identity, error) {
 }
 
 // ControlIdentity retains the two-field source and flat-package protocol.
-// Native Linux packages bind the control handshake to their manifest digest.
+// Verified Linux and Windows packages bind the control handshake to their manifest digest.
 func ControlIdentity(manifestDigest string) string {
 	identity := Version + " " + SourceSHA
 	if manifestDigest != "" {

@@ -36,6 +36,7 @@ var (
 	Version           = "1.0.0-dev"
 	SourceSHA         = "unknown"
 	SafetyDisposition = "safety_test_only"
+	BuildKind         = "dev"
 )
 
 const distro = "ailab"
@@ -86,7 +87,7 @@ func main() {
 	exe, err := os.Executable()
 	if err == nil {
 		packageBuild, err = release.VerifyWindows(exe, release.Identity{Version: Version, Commit: SourceSHA,
-			Target: "windows-" + runtime.GOARCH, Disposition: SafetyDisposition})
+			Target: "windows-" + runtime.GOARCH, Disposition: SafetyDisposition, Kind: BuildKind})
 	}
 	if err != nil {
 		msg("package_integrity_failed: "+err.Error()+" Extract the complete ATL package into a new folder.", mbIconError)
