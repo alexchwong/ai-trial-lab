@@ -212,6 +212,18 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		t.Fatalf("migrated volume evidence changed: %v", err)
 	}
 	checkWSLCacheCycles(t, &st, fixture)
+	// Query the Windows list without making a command inside either distro.
+	// WSL controls idle lifetime independently of a successful ATL Quit.
+	time.Sleep(10 * time.Second)
+	active, err := runOut("wsl.exe", "--list", "--running", "--quiet")
+	if err != nil {
+		t.Fatalf("could not observe WSL idle lifetime after Quit: %v", err)
+	}
+	runningNames := strings.Fields(active)
+	if !contains(runningNames, sentinel) {
+		t.Fatal("the unrelated WSL sentinel distro stopped after ATL Quit")
+	}
+	t.Logf("Ten seconds after ATL Quit, lab distro running=%t, unrelated distro running=true.", contains(runningNames, labDistro))
 	engineAfter, err := wslOut(labDistro, "", "docker", "info", "--format", "{{.ID}}")
 	if err != nil || strings.TrimSpace(engineAfter) != strings.TrimSpace(engineBefore) {
 		t.Fatalf("selected Docker engine changed during the lifecycle test: %v", err)

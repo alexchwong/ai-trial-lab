@@ -152,7 +152,8 @@ def verify_cache(url, headers, attempt, interrupted):
     raise RuntimeError("cache cleanup did not finish")
 
 
-def check_legacy_cache(root, env, url, headers, legacy_identity, foreign_alias, extra_references=()):
+def check_legacy_cache(root, env, url, headers, legacy_identity, foreign_alias, extra_references=(),
+                       allow_protected=False):
     unique = "atl/helper:unique-qualification"
     installed.docker(env, "image", "tag", LEGACY_ALIAS, foreign_alias)
     marker = root / "legacy-cache-fixture.txt"
@@ -170,26 +171,55 @@ def check_legacy_cache(root, env, url, headers, legacy_identity, foreign_alias, 
         alias, = [image for image in images if image["reference"] == LEGACY_ALIAS]
         assert alias["disposition"] == "preserved" and foreign_alias in alias["aliases"], alias
         owner_request(url, headers, "POST", path + "/preview", 409, selection)
+        assert installed.docker(env, "container", "inspect", "--format", "{{.Id}}", stopped) == stopped
     finally:
         installed.docker(env, "container", "rm", stopped)
-    plan = owner_request(url, headers, "POST", path + "/preview", 200, selection)
-    selected = {image["reference"]: image for image in plan["preview"]["Images"]}
-    assert set(selected) == expected and selected[unique]["possible_loss"]
-    checked = {"id": plan["id"], "digest": plan["digest"]}
-    owner_request(url, headers, "POST", path + "/confirm", 409, checked, "legacy-no-loss-consent")
-    checked["acknowledged_loss"] = sorted(ref for ref, image in selected.items() if image["possible_loss"])
-    owner_request(url, headers, "POST", path + "/confirm", 202, checked, "legacy-confirmed")
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        status = owner_request(url, headers, "GET", MAINTENANCE + "/status/" + plan["id"], 200)
-        if status["state"] != "running":
-            assert status["state"] == "succeeded", status
-            assert {item["Locator"] for item in status["result"] if item["Outcome"] == "absent"} == expected
-            assert installed.docker(env, "image", "inspect", "--format", "{{.Id}}", foreign_alias) == legacy_identity
-            print("PASS A26 opted-in legacy removal preserved the foreign alias and the stopped consumer, and required consent for the unique image", flush=True)
-            return
-        time.sleep(0.2)
-    raise RuntimeError("legacy cache cleanup did not finish")
+
+    observations = {image["reference"]: image for image in
+                    owner_request(url, headers, "GET", MAINTENANCE + "/legacy-cache", 200)}
+    assert expected <= observations.keys(), observations
+    protected = {ref: observations[ref] for ref in expected if observations[ref]["disposition"] == "preserved"}
+    if protected:
+        # Engines can report immutable digest aliases even for locally
+        # imported images. Removing their tag may also remove that alias.
+        assert allow_protected, protected
+        for ref, image in protected.items():
+            assert image["reason"] in {
+                "Docker could remove another reference together with this reference.",
+                "The ownership or recovery ledger protects this image.",
+            }, image
+            owner_request(url, headers, "POST", path + "/preview", 409, {"legacy_image_references": [ref]})
+            print(f"PASS A26 legacy reference preserved {ref} {image['identity']}: {image['reason']}", flush=True)
+    eligible = expected - protected.keys()
+    if eligible:
+        plan = owner_request(url, headers, "POST", path + "/preview", 200, {"legacy_image_references": sorted(eligible)})
+        selected = {image["reference"]: image for image in plan["preview"]["Images"]}
+        assert set(selected) == eligible
+        if unique in eligible:
+            assert selected[unique]["possible_loss"] and selected[unique]["redownload"] == "unavailable"
+        checked = {"id": plan["id"], "digest": plan["digest"]}
+        loss = sorted(ref for ref, image in selected.items() if image["possible_loss"])
+        if loss:
+            owner_request(url, headers, "POST", path + "/confirm", 409, checked, "legacy-no-loss-consent")
+        checked["acknowledged_loss"] = loss
+        owner_request(url, headers, "POST", path + "/confirm", 202, checked, "legacy-confirmed")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            status = owner_request(url, headers, "GET", MAINTENANCE + "/status/" + plan["id"], 200)
+            if status["state"] != "running":
+                assert status["state"] == "succeeded", status
+                assert {item["Locator"] for item in status["result"] if item["Outcome"] == "absent"} == eligible
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("legacy cache cleanup did not finish")
+        print(f"PASS A26 removed {len(eligible)} exact legacy refs with explicit consent for {len(loss)} unique images", flush=True)
+    retained = {image["reference"]: image for image in
+                owner_request(url, headers, "GET", MAINTENANCE + "/legacy-cache", 200)}
+    assert all(retained.get(ref) == observed for ref, observed in protected.items()), retained
+    assert installed.docker(env, "image", "inspect", "--format", "{{.Id}}", foreign_alias) == legacy_identity
+    print("PASS A26 preserved the foreign alias and refused a stopped consumer", flush=True)
+    return set(protected)
 
 
 def approval(url, headers, action, body, key):

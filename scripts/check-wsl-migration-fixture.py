@@ -133,10 +133,11 @@ elif action == "cycle-cache":
     assert docker(os.environ, "image", "inspect", "--format", "{{.Id}}", native["LEGACY_ALIAS"]) == saved["legacy"]
     native["verify_legacy_app"](os.environ, db, legacy, read_data=True)
     if cycle == 10:
-        native["check_legacy_cache"](root, os.environ, url, headers, saved["legacy"],
-                                     "qualification/foreign:keep-wsl", sorted(starting_cache))
+        protected = native["check_legacy_cache"](root, os.environ, url, headers, saved["legacy"],
+                                                  "qualification/foreign:keep-wsl", sorted(starting_cache),
+                                                  allow_protected=True)
         images = cache_images()
-        assert set(images) == {current}, images
+        assert set(images) == {current} | protected, images
     saved["previous"] = current
     cache.write_text(json.dumps(saved))
     preflight(os.environ, "checkpoint")
