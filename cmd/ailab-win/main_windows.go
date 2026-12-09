@@ -392,12 +392,12 @@ func loopbackTest(raw string) error {
 // ---- helpers ----
 
 func wslScript(stage, arg string) (string, error) {
-	args := []string{"-d", labDistro, "-u", "root", "--", "bash", "-s", "--", stage}
+	args := []string{"-d", labDistro, "-u", "root", "--cd", "~", "--exec", "/bin/bash", "-s", "--", stage}
 	if arg != "" {
 		args = append(args, arg)
 	}
 	cmd := exec.Command("wsl.exe", args...)
-	cmd.Stdin = bytes.NewReader(bootstrapScript)
+	cmd.Stdin = bytes.NewReader(bytes.ReplaceAll(bootstrapScript, []byte("\r\n"), []byte("\n")))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
