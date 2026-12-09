@@ -102,6 +102,8 @@ func (l *Lab) windowsLaunch() release.WindowsLaunch {
 			if ownership.VerifiedRetired(l.S) {
 				admission = "retired_lab"
 			}
+		} else if admission != "startup_incomplete" {
+			admission = "established"
 		}
 	}
 	launch := release.WindowsLaunch{

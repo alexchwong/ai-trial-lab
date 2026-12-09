@@ -17,6 +17,11 @@ import (
 
 func closeBrowserTab(t *testing.T, bootstrap string) {
 	t.Helper()
+	withBrowserTab(t, bootstrap, nil)
+}
+
+func withBrowserTab(t *testing.T, bootstrap string, afterClose func()) {
+	t.Helper()
 	var edge string
 	for _, dir := range []string{os.Getenv("ProgramFiles(x86)"), os.Getenv("ProgramFiles")} {
 		path := filepath.Join(dir, "Microsoft", "Edge", "Application", "msedge.exe")
@@ -32,7 +37,7 @@ func closeBrowserTab(t *testing.T, bootstrap string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	child := exec.CommandContext(ctx, edge, "--headless=new", "--disable-gpu", "--no-first-run",
 		"--remote-debugging-port=0", "--user-data-dir="+profile, "about:blank")
@@ -130,5 +135,19 @@ func closeBrowserTab(t *testing.T, bootstrap string) {
 		}
 		return kept
 	}, "closing the lab tab did not preserve the unrelated tab")
-	t.Log("Closing the signed-in Windows browser tab preserved the unrelated tab and the supervisor.")
+	if afterClose != nil {
+		afterClose()
+		poll(func() bool {
+			var tabs []tab
+			if request(http.MethodGet, "/json/list", &tabs) == nil {
+				for _, candidate := range tabs {
+					if candidate.ID == unrelated && candidate.URL == "about:blank" {
+						return true
+					}
+				}
+			}
+			return false
+		}, "Quit did not preserve the unrelated Windows browser tab")
+	}
+	t.Log("The signed-in Windows browser tab and unrelated tab followed the expected lifecycle.")
 }

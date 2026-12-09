@@ -37,6 +37,10 @@ class QualificationReceiptTest(unittest.TestCase):
     def test_complete(self):
         validate(self.routes, self.build, self.acceptance, self.jobs)
 
+    def test_reuse_exact_build_and_prior_same_run_receipts_on_retry(self):
+        self.routes["existing"]["acceptance"]["run_attempt"] = "1"
+        validate(self.routes, self.build, self.acceptance, self.jobs)
+
     def test_missing_and_unsuccessful_jobs(self):
         for status in ("failure", "cancelled", "skipped", None):
             with self.subTest(status=status):
@@ -61,7 +65,7 @@ class QualificationReceiptTest(unittest.TestCase):
             with self.subTest(change=change):
                 routes = copy.deepcopy(self.routes)
                 if change == "stale":
-                    routes["fresh"]["acceptance"]["run_attempt"] = "1"
+                    routes["fresh"]["acceptance"]["run_id"] = "123"
                 elif change == "missing":
                     routes["fresh"]["checks"].pop()
                 elif change == "failed":

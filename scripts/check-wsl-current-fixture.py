@@ -163,6 +163,9 @@ elif action == "verify":
 elif action == "refuse-unsupported":
     assert not db.exists(), "refusal controls must run before claiming the disposable lab"
     before = describe_engine(os.environ)
+    other = root / "unselected-lab"
+    result = native["command"](program, dict(os.environ, AILAB_HOME=str(other)), "supervise")
+    assert result.returncode != 0 and not other.exists()
     for kind in ("empty", "corrupt", 0, 2, 4):
         if isinstance(kind, int):
             with sqlite3.connect(db) as trial:

@@ -119,6 +119,19 @@ class GenerationRecovery(unittest.TestCase):
         self.assertEqual(durable["damaged"][0]["identity"], self.active["identity"])
         self.assertTrue(older.is_dir())
 
+    def test_first_setup_authority_is_consumed_and_stale_checkpoint_cannot_restore_it(self):
+        self.receipt["setup_engine"] = "prepared-engine"
+        module["persist"](self.receipt)
+        paths = dict(self.paths, setup_engine="prepared-engine")
+        ready = dict(digest=self.current, attempt=self.active["attempt"], metadata_root=self.paths["metadata_root"],
+                     installation=self.installation, observed="2026-12-09T00:00:00Z", identity="version source " + self.current)
+        result = activate(self.source, self.current, self.installation, self.uid, paths, ready)
+        self.assertEqual(result["phase"], "ready")
+        self.assertNotIn("setup_engine", json.loads(self.journal.read_bytes()))
+        restored = activate(self.source, self.current, self.installation, self.uid, paths, None)
+        self.assertEqual(restored["attempt"], result["attempt"])
+        self.assertNotIn("setup_engine", json.loads(self.journal.read_bytes()))
+
     def test_repair_refuses_substituted_directory(self):
         target = self.generations / self.current
         target.rename(self.base / "original")

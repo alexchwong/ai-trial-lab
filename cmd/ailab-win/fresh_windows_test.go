@@ -132,12 +132,12 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 		}
 		return done
 	}
-	observe := func() string {
+	observe := func(afterClose func()) string {
 		launch, bootstrap, err := observedLaunch()
 		if err != nil || launch.Admission != "established" {
 			t.Fatal("exact authenticated Windows control endpoint is unavailable")
 		}
-		closeBrowserTab(t, bootstrap)
+		withBrowserTab(t, bootstrap, afterClose)
 		return bootstrap
 	}
 	quit := func(done <-chan error) {
@@ -167,7 +167,7 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 		t.Log(body)
 	}
 	done := run(filepath.Join(profile, "activated.json"))
-	first := observe()
+	first := observe(nil)
 	verifyFreshInventory(t, verifier, strings.TrimSpace(id))
 	passWSLCheck(t, "W04")
 	passWSLCheck(t, "W05")
@@ -176,11 +176,10 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	quit(done)
 	smoke("after-quit")
 	done = run(filepath.Join(profile, "reopened.json"))
-	if observe() == first {
+	smoke("reopened")
+	if observe(func() { quit(done) }) == first {
 		t.Fatal("reopen reused a consumed Windows sign-in URL")
 	}
-	smoke("reopened")
-	quit(done)
 	smoke("after-quit")
 	select {
 	case err := <-unrelatedDone:

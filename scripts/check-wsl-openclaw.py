@@ -68,19 +68,13 @@ def check_setup_inventory(env, lock, before):
     assert set(before["images"]) <= set(after["images"])
     changes = set(after["images"]) - set(before["images"])
     assert {ref.split()[1].rsplit(":", 1)[0] for ref in changes} == repositories
-    return ids, after
-
-
-def check_quit_inventory(env, before, ids):
-    after = inventory(env)
-    removable = {ids[name] for name in (installed["SEARCH_LINK"], "atl_search_egress", "atl_installer_egress") if name in ids}
-    assert set(after["containers"]) == set(before["containers"]) - removable
-    assert before["volumes"] == after["volumes"] and before["images"] == after["images"]
-    previous_networks = {n["Name"]: n for n in before["networks"]}
-    next_networks = {n["Name"]: n for n in after["networks"]}
-    assert next_networks.items() <= previous_networks.items()
-    assert previous_networks.keys() - next_networks.keys() <= {"atl_app_search", "atl_app_installer", "atl_egress"}
     return after
+
+
+def check_quit_inventory(env, before):
+    # Current-schema Quit observes signals to the recorded workloads. The
+    # containers, networks and volumes stay available for explicit reuse.
+    assert inventory(env) == before, "Quit changed the recorded OpenClaw or unrelated inventory"
 
 
 def main():
@@ -103,9 +97,9 @@ def main():
         docker(env, "exec", container, *lock["cli_argv"], "config", "set", config_key, reaction, timeout=60)
         observed = docker(env, "exec", container, *lock["cli_argv"], "config", "get", config_key, "--json", timeout=60)
         assert json.loads(observed) == reaction
-        ids, observed = check_setup_inventory(env, lock, before)
+        observed = check_setup_inventory(env, lock, before)
         with snapshot.open("x") as receipt:
-            json.dump({"identity": identity(env, lock["state_target"]), "ids": ids, "inventory": observed}, receipt)
+            json.dump({"identity": identity(env, lock["state_target"]), "inventory": observed}, receipt)
         preflight(env, "checkpoint")
         print("Verified locked OpenClaw and live search, then saved an OpenClaw setting through its CLI.", flush=True)
     elif action in ("after-quit", "reopened"):
@@ -118,7 +112,7 @@ def main():
             record = json.loads(body)["record"]
             assert code == 200 and record["digest"] == lock["image"]["digests"][env["ATL_EXPECT_PLATFORM"]]
         if action == "after-quit":
-            check_quit_inventory(env, saved["inventory"], saved["ids"])
+            check_quit_inventory(env, saved["inventory"])
             preflight(env, "checkpoint")
         print(f"Verified stopped OpenClaw and retained application and lab identities ({action}).", flush=True)
     else:

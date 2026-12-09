@@ -16,11 +16,12 @@ import (
 )
 
 type testDaemon struct {
-	mu      sync.Mutex
-	id      string
-	marker  map[string]any
-	creates int
-	race    chan struct{}
+	mu       sync.Mutex
+	id       string
+	endpoint string
+	marker   map[string]any
+	creates  int
+	race     chan struct{}
 }
 
 func (d *testDaemon) Run(ctx context.Context, _ []byte, args ...string) ([]byte, []byte, error) {
@@ -56,6 +57,14 @@ func (d *testDaemon) Run(ctx context.Context, _ []byte, args ...string) ([]byte,
 	switch args[0] {
 	case "info":
 		return []byte(d.id), nil, nil
+	case "version":
+		return []byte(`{"Server":{"Version":"28.0.0","Os":"linux","Arch":"amd64"}}`), nil, nil
+	case "context":
+		endpoint := d.endpoint
+		if endpoint == "" {
+			endpoint = "unix:///var/run/docker.sock"
+		}
+		return []byte("default|" + endpoint), nil, nil
 	case "ps", "network", "image":
 		return nil, nil, nil
 	case "volume":

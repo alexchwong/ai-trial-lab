@@ -415,7 +415,11 @@ def activate(source, digest, installation, uid, paths, receipt):
         if journal["schema"] != 1 or journal["installation"] != installation:
             raise ValueError("update_recovery_required: installation ownership differs")
         if paths.get("setup_engine") and paths["setup_engine"] != journal.get("setup_engine"):
-            raise ValueError("update_recovery_required: setup engine differs from the recorded installation")
+            # A restored previous Windows checkpoint can still say setup is
+            # pending. Exact Linux readiness has already consumed that authority.
+            active = journal["active"]
+            if journal.get("setup_engine") or not active or active["phase"] != "ready":
+                raise ValueError("update_recovery_required: setup engine differs from the recorded installation")
         for record in [journal["active"], journal["pending"], journal["previous"], *journal["retired"]]:
             if record is not None and (not DIGEST.fullmatch(record["digest"]) or not ID.fullmatch(record["attempt"]) or
                                        record["uid"] != uid or any(record[key] != value for key, value in binding.items())):

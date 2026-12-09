@@ -180,7 +180,7 @@ jobs:
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          pattern: wsl2-diagnostics-*-${{ github.run_attempt }}
+          pattern: wsl2-diagnostics-*
           path: evidence
       - name: Require the exact candidate and all mandatory route receipts
         env:

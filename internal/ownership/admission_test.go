@@ -131,3 +131,24 @@ func TestNormalAdmissionRefusesUnprovenAndInterruptedState(t *testing.T) {
 		t.Fatal("the interrupted stage was not preserved")
 	}
 }
+
+func TestNormalAdmissionRefusesRemoteDockerBeforePublishing(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "metadata")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "atl.db")
+	d := &testDaemon{id: "remote", endpoint: "ssh://docker.example"}
+	e := engine.Engine{R: d}
+	if _, err := OpenNormal(t.Context(), e, path, true, d.id); err == nil {
+		t.Fatal("accepted an empty remote Docker context")
+	}
+	d.endpoint = "unix:///var/run/docker.sock"
+	t.Setenv("DOCKER_HOST", "tcp://docker.example:2375")
+	if _, err := OpenNormal(t.Context(), e, path, true, d.id); err == nil {
+		t.Fatal("accepted a remote explicit Docker endpoint")
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 || d.creates != 0 {
+		t.Fatal("remote refusal created initialization or ownership state")
+	}
+}

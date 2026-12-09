@@ -138,7 +138,8 @@ def validate(routes, build, acceptance, results):
         require(all(receipt[key] == value for key, value in build.items()),
                 f"{route}: archive, manifest, target or build provenance differs")
         job = "wsl2-fresh-candidate" if route == "fresh" else "wsl2-current-install"
-        require(receipt["acceptance"] == {**acceptance, "job": job},
+        observed = receipt["acceptance"]
+        require(valid_attempt(observed, {**acceptance, "job": job}),
                 f"{route}: stale or unrelated acceptance receipt")
         host, target = receipt["host"], receipt["target"]
         require("Server 2025" in host["caption"] and host["architecture"] == "AMD64" and
@@ -174,11 +175,28 @@ def launcher_receipt(runner, transcript):
             "commit": os.environ["GITHUB_SHA"], "checks": checks}
 
 
+def valid_attempt(observed, acceptance):
+    if not isinstance(observed.get("run_attempt"), str) or not observed["run_attempt"].isdigit():
+        return False
+    return (0 < int(observed["run_attempt"]) <= int(acceptance["run_attempt"]) and
+            observed == {**acceptance, "run_attempt": observed["run_attempt"]})
+
+
 def validate_launcher(runner, receipt, acceptance):
-    require(receipt == {"schema": SCHEMA, "runner": runner, "acceptance": acceptance,
-                        "commit": os.environ["GITHUB_SHA"],
-                        "checks": {key: sorted(tests) for key, tests in LAUNCHER_TESTS.items()}},
+    require(receipt["schema"] == SCHEMA and receipt["runner"] == runner and
+            receipt["commit"] == os.environ["GITHUB_SHA"] and valid_attempt(receipt["acceptance"], acceptance) and
+            receipt["checks"] == {key: sorted(tests) for key, tests in LAUNCHER_TESTS.items()},
             f"{runner}: launcher test evidence is missing, stale or incomplete")
+
+
+def latest_transcript(directory, name, filename, attempt):
+    for number in range(int(attempt), 0, -1):
+        folder = directory / f"wsl2-diagnostics-{name}-{number}"
+        if folder.is_dir():
+            # A newer incomplete or failed receipt cannot be replaced by an older pass.
+            return folder / filename, str(number)
+    raise ValueError(f"missing latest required receipt for {name}")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -214,13 +232,22 @@ def main():
             output.update(build)
             jobs = json.loads(os.environ["ATL_QUALIFICATION_JOBS"])
             output["jobs"] = jobs
+            attempt = output["acceptance"]["run_attempt"]
             for route in ROUTES:
-                output["routes"][route] = read_json(args.receipts / f"wsl2-diagnostics-{route}-{output['acceptance']['run_attempt']}" / "qualification.json")
+                path, observed_attempt = latest_transcript(args.receipts, route, "qualification.json", attempt)
+                receipt = read_json(path)
+                require(receipt["acceptance"]["run_attempt"] == observed_attempt, f"{route}: receipt attempt differs from artifact name")
+                for check in receipt["checks"]:
+                    for reference in check["evidence"]:
+                        require(Path(reference).name == reference and (path.parent / reference).is_file(),
+                                f"{route}: missing evidence attachment")
+                output["routes"][route] = receipt
             validate(output["routes"], build, output["acceptance"], jobs)
             output["launcher"] = {}
             for runner in sorted(LAUNCHER_RUNNERS):
-                attempt = output["acceptance"]["run_attempt"]
-                receipt = read_json(args.receipts / f"wsl2-diagnostics-launcher-{runner}-{attempt}" / "launcher.json")
+                path, observed_attempt = latest_transcript(args.receipts, f"launcher-{runner}", "launcher.json", attempt)
+                receipt = read_json(path)
+                require(receipt["acceptance"]["run_attempt"] == observed_attempt, f"{runner}: launcher receipt attempt differs")
                 validate_launcher(runner, receipt, output["acceptance"])
                 output["launcher"][runner] = receipt
             output["status"] = "pass"

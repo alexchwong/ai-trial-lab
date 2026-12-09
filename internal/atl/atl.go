@@ -378,8 +378,8 @@ func (l *Lab) Startup(ctx context.Context) []string {
 	notes = append(notes, pr.Problems...)
 	if l.buildIdentity.Disposition == "safety_rollout_candidate" {
 		l.startupAdmission = "lab_engine_conflict"
-		if !pr.Reachable {
-			return append(notes, "lifecycle ownership could not be observed on the selected engine")
+		if !pr.Reachable || !pr.Local || pr.OS != "linux" {
+			return append(notes, "lifecycle ownership requires a reachable local Linux engine")
 		}
 		if active, err := l.S.ActiveMaintenance(); err == nil && active.Action == "start_new_lab" {
 			if err := ownership.ObserveInterruptedFreshLab(ctx, l.engineAuthority, l.S, active); err != nil {
@@ -415,6 +415,7 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		if _, err := ownership.AdmitCurrentClaim(ctx, l.engineAuthority, l.S); err != nil {
 			return append(notes, "lifecycle ownership requires reconciliation before runtime effects: "+err.Error())
 		}
+		l.startupAdmission = "startup_incomplete"
 		ledger := ownership.Ledger{Engine: l.engineAuthority, Store: l.S}
 		recovered, preserved, err := ledger.ReconcilePending(ctx)
 		if err != nil {
