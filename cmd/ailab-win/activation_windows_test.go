@@ -99,6 +99,14 @@ func TestPackagedWSLActivation(t *testing.T) {
 		exe := executables[variant]
 		launcherExecutable = func() (string, error) { return exe, nil }
 		packageBuild = builds[variant]
+		switch cycle {
+		case 1:
+			interruptActivation(t, &st, "staging")
+		case 2:
+			interruptActivation(t, &st, "verified")
+		case 3:
+			interruptActivation(t, &st, "activated")
+		}
 		runWSLCycle(t, &st, cycle)
 		generations, err := wslOut(labDistro, "", "/usr/bin/ls", "-1", "/opt/ailab/generations")
 		if err != nil || len(strings.Fields(generations)) > 3 {
@@ -113,6 +121,32 @@ func TestPackagedWSLActivation(t *testing.T) {
 	}
 	if _, err := wslOut(name, "root", "uname", "-r"); err != nil {
 		t.Fatalf("host preflight distro is unavailable after lifecycle test: %v", err)
+	}
+}
+
+func interruptActivation(t *testing.T, st *state, phase string) {
+	t.Helper()
+	original := activationScript
+	defer func() { activationScript = original }()
+	const entry = "if __name__ == \"__main__\":"
+	hook := fmt.Sprintf(`
+_persist = persist
+def persist(state):
+    _persist(state)
+    pending = state.get("pending")
+    if pending and pending["phase"] == %q and (pending["phase"] != "staging" or pending.get("stage_identity")):
+        print("CI activation interruption after", pending["phase"], flush=True)
+        os._exit(71)
+`, phase)
+	activationScript = []byte(strings.Replace(string(original), entry, hook+"\n"+entry, 1))
+	if _, err := activateGeneration(st); err == nil || !strings.Contains(err.Error(), "CI activation interruption after "+phase) {
+		t.Fatalf("expected durable %s interruption: %v", phase, err)
+	}
+	if phase == "activated" {
+		if _, err := wslOut(labDistro, "", "/usr/bin/timeout", "10", generationExecutable(), "supervise"); err == nil ||
+			!strings.Contains(err.Error(), "generation_superseded") {
+			t.Fatalf("candidate became runnable before its launch admission was journalled: %v", err)
+		}
 	}
 }
 
@@ -154,6 +188,7 @@ func qualifyWindowsMigration(t *testing.T, st *state) {
 	if !filepath.IsAbs(exe) {
 		t.Fatal("the fixture must supply the exact rollout-candidate archive")
 	}
+	previousBuild, previousExecutable := packageBuild, launcherExecutable
 	launcherExecutable = func() (string, error) { return exe, nil }
 	candidate, err := release.VerifyWindows(exe, release.Identity{
 		Version: os.Getenv("ATL_WINDOWS_TEST_VERSION"), Commit: os.Getenv("GITHUB_SHA"),
@@ -190,6 +225,13 @@ func qualifyWindowsMigration(t *testing.T, st *state) {
 		(!strings.Contains(err.Error(), "lifecycle-migration-approval.json") && !strings.Contains(err.Error(), "owner approval")) {
 		t.Fatalf("unapproved candidate did not refuse startup: %v", err)
 	}
+	packageBuild, launcherExecutable = previousBuild, previousExecutable
+	_, blocked := activateGeneration(st)
+	if blocked == nil || !strings.Contains(blocked.Error(), "reopen the current verified package") {
+		t.Fatalf("an unresolved post-launch generation permitted switching: %v", blocked)
+	}
+	packageBuild = candidate
+	launcherExecutable = func() (string, error) { return exe, nil }
 	if _, err := wslOut(labDistro, "", target, "lifecycle-migration", "approve", "invalid-CI-challenge"); err == nil {
 		t.Fatal("stale migration challenge was accepted")
 	}

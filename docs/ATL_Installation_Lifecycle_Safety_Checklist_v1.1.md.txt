@@ -362,3 +362,26 @@ activation test on Windows Server exercises the exact extracted manifest,
 the current generation admission and the live supervisor lock. This is
 prequalification evidence. Native Windows 11 WSL2, the two Docker routes,
 ten-cycle recovery and Windows schema migration remain separate open gates.
+
+### Windows Server WSL2 prequalification
+
+At `e59bba964e56a0134e50d76fca4e6600fe7fb51a`, GitHub Actions run
+[48212292006](https://github.com/alexchwong/ai-trial-lab/actions/runs/48212292006)
+passed the dedicated and existing working Docker routes on Windows Server
+2025 x64 with the `6.18.58.1-microsoft-standard-WSL2` kernel. Each route
+kept one stable lab root and the same engine, exercised authenticated Quit
+and exact-manifest repair, and passed ten package changes. The generation
+count reached three and remained bounded. The manifest SHA-256 values
+were `dceef684e262d8670d29c2b7cc0c66ce8ad4711e8de104371c4c5738dfbedea4`,
+`33780878bc5370905b9cfdf4106ef5f65a3f7a376a5a36663fac5943d1784746` and
+`209182ab4fef53feb26478b3b741f00cf989844fd7c252bf8e3706695a619b5e`.
+These packages declare `safety_test_only`. This evidence covers package
+activation and retention. It leaves managed cache/data interruption and
+final Windows 11 WSL2 qualification open.
+
+The automated suite also builds a distinct Windows migration candidate.
+It binds a disposable engine before the lifecycle test, checks stale and
+missing approval, and uses the exact snapshot and candidate in the approval
+path. The interrupted activation cases are implemented in the fixture.
+Their results must be checked on the candidate run before closing A19, A20,
+A27 or A31.
