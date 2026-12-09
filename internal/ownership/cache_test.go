@@ -195,6 +195,19 @@ func TestCacheInspectionFailureBeforeDeleteCanReleaseGate(t *testing.T) {
 	if err := s.UpdateObjectReference(object.ID, object.Revision+1, reference, false); err != nil {
 		t.Fatal(err)
 	}
+	ineligible, err := s.BeginObjectAcquisition(setup.ID, 1, store.OwnedObject{
+		LabID: claim.LabID, EngineID: claim.EngineID, Kind: "image_ref", Locator: "zzfixture:mutable",
+		Provenance: "created", Scope: "setup", OwnerID: setup.ID, ConfigDigest: "fixture",
+	}, reference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ObserveObjectAcquisition(setup.ID, 1, id, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateObjectReference(ineligible.ID, ineligible.Revision+1, reference, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.FinishMaintenance(setup.ID, store.MaintenanceSucceeded, []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}

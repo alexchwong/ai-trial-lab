@@ -153,16 +153,20 @@ func ObserveInterruptedCache(ctx context.Context, e engine.Engine, s *store.Stor
 	state := store.MaintenanceSucceeded
 	results := make([]CacheResult, 0, len(targets))
 	for seq, target := range targets {
-		if target.LabID != claim.LabID || target.EngineID != claim.EngineID || !CacheImageEligible(target) {
+		if target.LabID != claim.LabID {
 			return store.ErrOwnershipChanged
 		}
 		r, err := s.DB.QueryRow(`SELECT state,detail,owned_object_id,name,identity FROM lifecycle_effect WHERE maintenance_id=? AND seq=? AND effect='remove'`, attempt.ID, seq)
 		if errors.Is(err, sqlite.ErrNoRows) {
+			if target.EngineID != claim.EngineID || !CacheImageEligible(target) {
+				results = append(results, CacheResult{target.ID, "preserved", "outside the eligible cache inventory"})
+				continue
+			}
 			results = append(results, CacheResult{target.ID, "not_attempted", "a fresh review is required"})
 			state = store.MaintenanceAttention
 			continue
 		}
-		if err != nil || r.Str("owned_object_id") != target.ID || r.Str("identity") != target.Identity || r.Str("name") != target.Locator {
+		if err != nil || target.EngineID != claim.EngineID || !CacheImageEligible(target) || r.Str("owned_object_id") != target.ID || r.Str("identity") != target.Identity || r.Str("name") != target.Locator {
 			return store.ErrOwnershipChanged
 		}
 		switch r.Str("state") {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -267,6 +268,12 @@ func checkSchemaThreeForceStop(t *testing.T, lab *Lab, fake *testutil.FakeEngine
 		prepared.Preview.Warning != shutdownForceWarning || len(prepared.Preview.Targets) != 1 {
 		t.Fatalf("force preview omitted the selected target or warning: %d %+v", code, prepared)
 	}
+	selectionBody := map[string]any{"action": "force_stop", "stop_attempt_id": attempt.ID, "item_ids": []string{id}}
+	digest := prepared.Digest
+	if code := owner.do("POST", maintenancePreviewPath, selectionBody, nil, &prepared); code != 200 ||
+		prepared.Digest != digest || len(prepared.Preview.Targets) != 1 {
+		t.Fatalf("documented Force preview did not bind the same selection: %d %+v", code, prepared)
+	}
 	confirm := path + "/force/" + prepared.ID
 	header := map[string]string{"Idempotency-Key": "force"}
 	if code := other.do("POST", confirm, map[string]string{"digest": "wrong"}, header, nil); code != 409 {
@@ -301,7 +308,8 @@ func checkSchemaThreeForceStop(t *testing.T, lab *Lab, fake *testutil.FakeEngine
 
 func TestDocumentedMaintenancePreviewAndExplicitStopAll(t *testing.T) {
 	t.Setenv("AILAB_HOME", t.TempDir())
-	lab, err := newLab(Options{Engine: testutil.NewFakeEngine(), NoHelperImage: true, Port: 4321}, store.Open)
+	fake := testutil.NewFakeEngine()
+	lab, err := newLab(Options{Engine: fake, NoHelperImage: true, Port: 4321}, store.Open)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,6 +322,26 @@ func TestDocumentedMaintenancePreviewAndExplicitStopAll(t *testing.T) {
 	if code := owner.do("POST", "/api/v1/maintenance/preview", map[string]string{"action": "cleanup_unused"}, nil, &result); code != 200 || result["digest"] == nil {
 		t.Fatalf("documented preview request failed: %d %v", code, result)
 	}
+	const legacyRef = "atl/helper:legacy-fixture"
+	fake.Images[legacyRef] = "sha256:" + strings.Repeat("a", 64)
+	legacy := map[string]any{"action": "cleanup_unused", "legacy_image_references": []string{legacyRef}}
+	if code := owner.do("POST", maintenancePreviewPath, legacy, nil, &result); code != 200 ||
+		result["action"] != ownership.LegacyCacheAction || !strings.Contains(fmt.Sprint(result["preview"]), legacyRef) {
+		t.Fatalf("documented cleanup did not preview the legacy selection: %d %v", code, result)
+	}
+	approval := map[string]any{"id": result["id"], "digest": result["digest"]}
+	if code := owner.do("POST", maintenancePath+"/cleanup_unused/confirm", approval, map[string]string{"Idempotency-Key": "legacy"}, &result); code != 409 || !strings.Contains(fmt.Sprint(result), "acknowledgement_required") || fake.CallsWith("image", "rm") != 0 {
+		t.Fatalf("legacy preview bypassed loss acknowledgement: %d", code)
+	}
+	for _, invalid := range []map[string]any{
+		{"action": "remove_lab"},
+		{"action": "remove_lab", "delete_managed_data": false, "delete_data": true},
+	} {
+		if code := owner.do("POST", maintenancePreviewPath, invalid, nil, nil); code != 400 {
+			t.Fatalf("invalid deletion consent returned %d", code)
+		}
+	}
+	result = nil
 	if code := owner.do("POST", "/api/v1/quit", map[string]string{"mode": "stop_all"}, map[string]string{"Idempotency-Key": "explicit-stop-all"}, &result); code != 202 || result["id"] == nil {
 		t.Fatalf("explicit stop_all request failed: %d %v", code, result)
 	}

@@ -116,6 +116,12 @@ WHEN NEW.kind='container' AND NEW.state='present' BEGIN SELECT RAISE(ABORT, 'sto
 		t.Fatalf("candidate with different command was adopted: %d %d %v", recovered, preserved, err)
 	}
 	container.Cmd = spec.Argv
+	entrypoint := container.Entrypoint
+	container.Entrypoint = []string{"/fixture/replacement"}
+	if recovered, preserved, err := ledger.ReconcilePending(ctx); err != nil || recovered != 0 || preserved != 1 {
+		t.Fatalf("candidate with different entrypoint was adopted: %d %d %v", recovered, preserved, err)
+	}
+	container.Entrypoint = entrypoint
 	creates := fake.CallsWith("create")
 	if recovered, preserved, err := ledger.ReconcilePending(ctx); err != nil || recovered != 1 || preserved != 0 {
 		t.Fatalf("matching candidate was not adopted: recovered %d, preserved %d, error %v", recovered, preserved, err)

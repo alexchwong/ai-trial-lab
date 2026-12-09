@@ -28,7 +28,10 @@ func (l *Lab) previewShutdownForce(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	id := r.PathValue("id")
+	l.writeForcePreview(w, r, r.PathValue("id"), request.Targets)
+}
+
+func (l *Lab) writeForcePreview(w http.ResponseWriter, r *http.Request, id string, targets []string) {
 	s := &l.shutdown
 	s.mu.Lock()
 	if s.closing || s.stopping || s.maintenance != id {
@@ -39,7 +42,7 @@ func (l *Lab) previewShutdownForce(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	preview, err := l.observeForceTargets(ctx, id, request.Targets)
+	preview, err := l.observeForceTargets(ctx, id, targets)
 	if err != nil {
 		fail(w, shutdownAPIError(err))
 		return

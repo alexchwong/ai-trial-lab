@@ -809,6 +809,7 @@ type Container struct {
 	Mounts         []Mount           `json:"mounts"`
 	Devices        []string          `json:"devices"`
 	Ports          []string          `json:"ports"` // hostIP:hostPort->containerPort
+	Entrypoint     []string          `json:"-"`
 	Command        []string          `json:"-"`
 	Args           []string          `json:"args"`      // command arguments after the entrypoint
 	EnvNames       []string          `json:"env_names"` // names only; values are never returned
@@ -840,6 +841,7 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 		Image  string   `json:"Image"`
 		Args   []string `json:"Args"`
 		Config struct {
+			Entrypoint []string          `json:"Entrypoint"`
 			Cmd        []string          `json:"Cmd"`
 			Image      string            `json:"Image"`
 			StopSignal string            `json:"StopSignal"`
@@ -905,6 +907,7 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 		}
 		c.Args = r.Args
 		c.Command = r.Config.Cmd
+		c.Entrypoint = r.Config.Entrypoint
 		for _, kv := range r.Config.Env {
 			name, _, _ := strings.Cut(kv, "=")
 			c.EnvNames = append(c.EnvNames, name)

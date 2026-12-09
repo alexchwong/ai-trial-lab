@@ -40,6 +40,7 @@ type FakeContainer struct {
 	Mounts          []map[string]any
 	Devices         []string
 	Ports           []string
+	Entrypoint      []string
 	Cmd             []string // argv after the image
 	Env             []string // NAME=value from --env-file
 }
@@ -176,6 +177,15 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		return nil, nil, nil
 	case "image":
 		if args[1] == "ls" {
+			if args[len(args)-1] == "atl/helper" {
+				var refs []string
+				for ref := range f.Images {
+					if strings.HasPrefix(ref, "atl/helper:") {
+						refs = append(refs, ref)
+					}
+				}
+				return []byte(strings.Join(refs, "\n")), nil, nil
+			}
 			var repos []string
 			for ref := range f.Images {
 				repo, _, _ := strings.Cut(ref, "@")
@@ -200,11 +210,26 @@ func (f *FakeEngine) Run(_ context.Context, stdin []byte, args ...string) ([]byt
 		if strings.Contains(strings.Join(args, " "), ".Config.Cmd") {
 			for _, id := range f.Images {
 				if id == ref {
-					return []byte("null"), nil, nil
+					return []byte(`{"Cmd":null,"Entrypoint":["/fixture/entrypoint"]}`), nil, nil
 				}
 			}
 		}
 		if id, ok := f.Images[ref]; ok {
+			if strings.Contains(strings.Join(args, " "), ".RepoTags") {
+				var tags, digests []string
+				for alias, aliasID := range f.Images {
+					if aliasID == id {
+						if strings.Contains(alias, "@") {
+							digests = append(digests, alias)
+						} else {
+							tags = append(tags, alias)
+						}
+					}
+				}
+				tagJSON, _ := json.Marshal(tags)
+				digestJSON, _ := json.Marshal(digests)
+				return []byte(string(tagJSON) + "|" + string(digestJSON) + "|" + id), nil, nil
+			}
 			if strings.Contains(strings.Join(args, " "), ".Config.Volumes") {
 				out, err := json.Marshal(f.ImageVolumes[ref])
 				return out, nil, err
@@ -604,6 +629,7 @@ func (f *FakeEngine) parseCreate(args []string) (*FakeContainer, string, []strin
 		return nil, "", nil, errors.New("no image")
 	}
 	c.Image = args[i]
+	c.Entrypoint = []string{"/fixture/entrypoint"}
 	c.Cmd = append([]string{}, args[i+1:]...)
 	return c, args[i], args[i+1:], nil
 }
@@ -634,7 +660,7 @@ func (f *FakeEngine) inspect(c *FakeContainer) map[string]any {
 		imageID = "sha256:local"
 	}
 	return map[string]any{"Id": c.ID, "Name": "/" + c.Name, "Image": imageID, "Args": c.Cmd,
-		"Config": map[string]any{"Image": c.Image, "Labels": c.Labels, "Env": c.Env, "Cmd": c.Cmd},
+		"Config": map[string]any{"Image": c.Image, "Labels": c.Labels, "Env": c.Env, "Cmd": c.Cmd, "Entrypoint": c.Entrypoint},
 		"State":  map[string]any{"Status": status, "Running": c.Running, "ExitCode": c.ExitCode},
 		"HostConfig": map[string]any{"Privileged": c.Privileged, "CapAdd": c.CapAdd, "CapDrop": []string{"ALL"},
 			"SecurityOpt": []string{"no-new-privileges:true"}, "ReadonlyRootfs": c.ReadOnly, "NetworkMode": c.Networks[0],

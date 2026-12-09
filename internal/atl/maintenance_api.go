@@ -141,10 +141,12 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 	action := r.PathValue("action")
 	var request struct {
 		Action            string   `json:"action,omitempty"`
-		DeleteData        bool     `json:"delete_data,omitempty"`
-		DeleteManagedData bool     `json:"delete_managed_data,omitempty"`
+		DeleteData        *bool    `json:"delete_data,omitempty"`
+		DeleteManagedData *bool    `json:"delete_managed_data,omitempty"`
 		LegacyRefs        []string `json:"legacy_image_references,omitempty"`
 		Parent            string   `json:"parent,omitempty"`
+		StopAttemptID     string   `json:"stop_attempt_id,omitempty"`
+		ItemIDs           []string `json:"item_ids,omitempty"`
 	}
 	if err := decode(r, &request); err != nil {
 		fail(w, err)
@@ -156,11 +158,23 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 		fail(w, shutdownAPIError(store.ErrMaintenancePreview))
 		return
 	}
+	if r.URL.Path == maintenancePreviewPath && action == "force_stop" {
+		l.writeForcePreview(w, r, request.StopAttemptID, request.ItemIDs)
+		return
+	}
 	if !knownLabMaintenance(action) {
 		http.NotFound(w, r)
 		return
 	}
-	request.DeleteData = request.DeleteData || request.DeleteManagedData
+	if request.DeleteData != nil && request.DeleteManagedData != nil && *request.DeleteData != *request.DeleteManagedData ||
+		r.URL.Path == maintenancePreviewPath && action == "remove_lab" && request.DeleteManagedData == nil {
+		fail(w, &apiError{Code: "malformed", Reason: "Supply an explicit, consistent delete_managed_data value.", HTTP: http.StatusBadRequest})
+		return
+	}
+	deleteData := request.DeleteManagedData != nil && *request.DeleteManagedData || request.DeleteData != nil && *request.DeleteData
+	if action == "cleanup_unused" && len(request.LegacyRefs) > 0 {
+		action = ownership.LegacyCacheAction
+	}
 	s := &l.shutdown
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -199,7 +213,7 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else {
-			m, _, err = l.previewLabCleanup(ctx, request.DeleteData)
+			m, _, err = l.previewLabCleanup(ctx, deleteData)
 		}
 	case ownership.RetirementRetryAction:
 		m, err = ownership.PreviewRetirementRetry(ctx, l.claimEngine(), l.S, request.Parent)
@@ -212,7 +226,7 @@ func (l *Lab) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 		fail(w, &apiError{Code: "maintenance_unverified", Reason: err.Error(), HTTP: http.StatusConflict})
 		return
 	}
-	writeJSON(w, map[string]any{"id": m.ID, "digest": m.Digest, "expires_at": m.ExpiresAt, "preview": json.RawMessage(m.Preview)})
+	writeJSON(w, map[string]any{"id": m.ID, "action": m.Action, "digest": m.Digest, "expires_at": m.ExpiresAt, "preview": json.RawMessage(m.Preview)})
 }
 
 func (l *Lab) confirmMaintenance(w http.ResponseWriter, r *http.Request) {
@@ -237,10 +251,11 @@ func (l *Lab) confirmMaintenance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m, err := l.S.Maintenance(request.ID)
-	if err != nil || m.Action != action || m.Digest != request.Digest {
+	if err != nil || (m.Action != action && !(action == "cleanup_unused" && m.Action == ownership.LegacyCacheAction)) || m.Digest != request.Digest {
 		fail(w, shutdownAPIError(store.ErrMaintenancePreview))
 		return
 	}
+	action = m.Action
 	if action == ownership.LegacyCacheAction {
 		if err := ownership.CheckLegacyCacheAcknowledgements(m, request.AcknowledgedLoss); err != nil {
 			fail(w, &apiError{Code: "acknowledgement_required", Reason: "Confirm possible permanent loss for each selected image with no remaining alias.", HTTP: http.StatusConflict})
