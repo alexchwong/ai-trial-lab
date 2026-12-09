@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/catalogue"
+	"github.com/alexchwong/ai-trial-lab/internal/ownership"
 	"github.com/alexchwong/ai-trial-lab/internal/release"
 	"github.com/alexchwong/ai-trial-lab/web"
 )
@@ -92,8 +93,19 @@ func (l *Lab) redeem(t string) (string, bool) {
 
 // windowsLaunch binds the sign-in URL and proof to this live supervisor.
 func (l *Lab) windowsLaunch() release.WindowsLaunch {
+	admission := l.startupAdmission
+	if l.buildIdentity.Disposition == "safety_rollout_candidate" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := ownership.VerifyEstablished(ctx, l.claimEngine(), l.S); err != nil {
+			admission = "lab_engine_conflict"
+			if ownership.VerifiedRetired(l.S) {
+				admission = "retired_lab"
+			}
+		}
+	}
 	launch := release.WindowsLaunch{
-		Admission:   l.startupAdmission,
+		Admission:   admission,
 		StartID:     os.Getenv("AILAB_WINDOWS_START_ID"),
 		Identity:    ControlIdentity(l.buildIdentity.ManifestDigest),
 		BrowserURL:  l.BootstrapURL(),

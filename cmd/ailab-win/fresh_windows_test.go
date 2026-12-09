@@ -169,7 +169,10 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	done := run(filepath.Join(profile, "activated.json"))
 	first := observe()
 	verifyFreshInventory(t, verifier, strings.TrimSpace(id))
+	passWSLCheck(t, "W04")
+	passWSLCheck(t, "W05")
 	smoke("smoke")
+	passWSLCheck(t, "W09")
 	quit(done)
 	smoke("after-quit")
 	done = run(filepath.Join(profile, "reopened.json"))
@@ -185,6 +188,12 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	default:
 	}
 	writeWSLTarget(t, strings.TrimSpace(id))
+	passWSLCheck(t, "W10")
+}
+
+func passWSLCheck(t *testing.T, id string) {
+	t.Helper()
+	t.Log("ATL_WINDOWS_CHECK " + id)
 }
 
 func readSetupReceipt(t *testing.T, path string) setupResult {
@@ -220,7 +229,7 @@ assert {n["Name"] for n in i["networks"]} == {"bridge", "host", "none"}
 assert len(i["images"]) == 1 and all("atl/helper:" in image for image in i["images"])
 preflight(os.environ, "checkpoint")
 `
-	if _, err := wslOut(distro, "", "/usr/bin/python3", "-c",
+	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-c",
 		"import sys; sys.path.insert(0, sys.argv[1]);\n"+check, strings.TrimSuffix(verifier, "/atl_test_engine.py")); err != nil {
 		t.Fatalf("new lab inventory did not match the approved setup effects (engine %x): %v", sha256.Sum256([]byte(engineID)), err)
 	}

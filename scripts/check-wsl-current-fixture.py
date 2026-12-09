@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -14,7 +15,7 @@ import time
 scripts = Path(__file__).resolve().parent
 sys.path.insert(0, str(scripts))
 native = runpy.run_path(str(scripts / "check-lifecycle-candidate.py"))
-from atl_test_engine import preflight
+from atl_test_engine import describe_engine, preflight
 
 action, binary, *args = sys.argv[1:]
 root = preflight(os.environ, "checkpoint" if action in ("verify", "cycle-cache") else "resume")
@@ -159,30 +160,77 @@ elif action == "verify":
     evidence["content"] = evidence["content"].encode()
     native["verify_current_app"](os.environ, db, evidence, read_data=True)
     preflight(os.environ, "checkpoint")
+elif action == "refuse-unsupported":
+    assert not db.exists(), "refusal controls must run before claiming the disposable lab"
+    before = describe_engine(os.environ)
+    for kind in ("empty", "corrupt", 0, 2, 4):
+        if isinstance(kind, int):
+            with sqlite3.connect(db) as trial:
+                trial.execute("CREATE TABLE sentinel (observed TEXT)")
+                trial.execute(f"PRAGMA user_version={kind:d}")
+        else:
+            db.write_bytes(b"" if kind == "empty" else b"Unrecognized metadata")
+        original = db.read_bytes()
+        result = native["command"](program, os.environ, "supervise")
+        assert result.returncode != 0 and b"metadata_unsupported:" in result.stderr
+        assert db.read_bytes() == original and describe_engine(os.environ) == before
+        db.unlink()  # remove only the synthetic negative fixture just checked
+    preflight(os.environ, "resume")
+    print("Preserved empty, corrupt, schema-zero, older and newer metadata without engine mutations.")
+elif action == "refuse-missing":
+    before = describe_engine(os.environ)
+    preserved = db.with_name("atl.db.disposable-verification")
+    assert not preserved.exists() and db.is_file()
+    db.rename(preserved)
+    try:
+        result = native["command"](program, os.environ, "supervise")
+        assert result.returncode != 0 and b"metadata_unsupported:" in result.stderr
+        assert not db.exists() and describe_engine(os.environ) == before
+    finally:
+        if not db.exists():
+            preserved.rename(db)
+    preflight(os.environ, "resume")
+    print("Preserved an existing claim with missing database and refused to create another lab.")
 elif action == "interrupt-after-write":
-    # Start only this admitted, exact launch and stop its process after the
-    # real schema commit, before the Windows host records startup readiness.
+    # Interrupt the real process after a current-schema write and after the
+    # selected daemon created the claim, but before the effect returned.
+    wrapper = root / "claim-interruption-bin"
+    wrapper.mkdir(mode=0o700)
+    docker_path = shutil.which("docker")
+    assert docker_path
+    (wrapper / "docker").write_text("""#!/bin/sh
+if [ "$1" = volume ] && [ "$2" = create ]; then
+    for last do :; done
+    if [ "$last" = atl_lab_owner ]; then
+        "$ATL_FIXTURE_DOCKER" "$@" || exit "$?"
+        touch "$ATL_FIXTURE_BOUNDARY"
+        exec sleep 30
+    fi
+fi
+exec "$ATL_FIXTURE_DOCKER" "$@"
+""")
+    (wrapper / "docker").chmod(0o700)
+    reached = root / "claim-made"
+    env = dict(os.environ, PATH=str(wrapper) + os.pathsep + os.environ["PATH"],
+               ATL_FIXTURE_DOCKER=docker_path, ATL_FIXTURE_BOUNDARY=str(reached))
+    before = describe_engine(os.environ)["inventory"]
     with (root / "interrupted-write.log").open("wb") as log:
-        supervisor = subprocess.Popen([program, "supervise"], env=os.environ, stdout=log, stderr=log)
+        supervisor = subprocess.Popen([program, "supervise"], env=env, stdout=log, stderr=log)
         try:
-            deadline = time.monotonic() + 30
-            def wrote_database():
-                if not db.exists() or native["schema"](db) != 3:
-                    return False
-                with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as db_read:
-                    return db_read.execute("SELECT 1 FROM settings WHERE key='port'").fetchone() is not None
-
-            while not wrote_database():
-                if supervisor.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("the exact interrupted supervisor never wrote current-schema metadata")
-                time.sleep(0.1)
-            assert supervisor.poll() is None
+            native["await_file"](reached, supervisor)
+            with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as sql:
+                assert sql.execute("PRAGMA user_version").fetchone()[0] == 3
+                binding = json.loads(sql.execute("SELECT value FROM settings WHERE key='lifecycle.lab_binding'").fetchone()[0])
+                assert binding["state"] == "claim_intent"
         finally:
             if supervisor.poll() is None:
                 supervisor.kill()
             supervisor.wait(timeout=15)
+    after = describe_engine(os.environ)["inventory"]
+    assert [x[0] for x in after["volumes"]] == ["atl_lab_owner"]
+    assert all(after[key] == before[key] for key in ("containers", "networks", "images"))
     preflight(os.environ, "checkpoint")
-    print("PASS A20 killed the exact supervisor after a current-schema write, before a Windows readiness receipt")
+    print("Interrupted the exact supervisor after a current-schema write and actual claim creation before receipt.")
 elif action == "init-cache":
     previous, _ = native["helper_ref"](manifest)
     legacy_alias = native["LEGACY_ALIAS"]

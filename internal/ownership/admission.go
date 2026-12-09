@@ -3,6 +3,7 @@ package ownership
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/sqlite"
 	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
@@ -31,6 +33,9 @@ func OpenNormal(ctx context.Context, e engine.Engine, path string, allowFresh bo
 	if err == nil {
 		if !info.Mode().IsRegular() {
 			return nil, errors.New("metadata_unsupported: preserve the existing non-regular database path")
+		}
+		if err := inspectCurrentMetadata(path); err != nil {
+			return nil, fmt.Errorf("metadata_unsupported: preserve the existing database: %w", err)
 		}
 		s, err := store.OpenExistingSafety(path)
 		if err != nil {
@@ -87,13 +92,21 @@ func AdmitCurrentClaim(ctx context.Context, e engine.Engine, s *store.Store) (Cl
 	if rev != 0 {
 		return AcquireFresh(ctx, e, s)
 	}
-	root, err := canonicalRoot(s.DB.Path())
+	intent, err := readInitialization(s)
 	if err != nil {
 		return Claim{}, err
 	}
+	return acquireFresh(ctx, e, s, intent.Engine)
+}
+
+func readInitialization(s *store.Store) (initialization, error) {
+	root, err := canonicalRoot(s.DB.Path())
+	if err != nil {
+		return initialization{}, err
+	}
 	f, err := openPrivateFile(filepath.Join(root, initializationFile))
 	if err != nil {
-		return Claim{}, errors.New("metadata_unsupported: current database lacks established ownership or first-initialization evidence")
+		return initialization{}, errors.New("metadata_unsupported: current database lacks established ownership or first-initialization evidence")
 	}
 	defer f.Close()
 	const limit = 8192
@@ -101,11 +114,78 @@ func AdmitCurrentClaim(ctx context.Context, e engine.Engine, s *store.Store) (Cl
 	var intent initialization
 	if err != nil || len(body) > limit || contract.DecodeJSON(body, &intent) != nil ||
 		intent.Root != root || !secretToken.MatchString(intent.Attempt) || intent.Engine == "" {
-		return Claim{}, errors.New("metadata_unsupported: unverified first initialization")
+		return initialization{}, errors.New("metadata_unsupported: unverified first initialization")
 	}
 	attempt, _, err := s.GetSetting(initializationKey)
 	if err != nil || attempt != intent.Attempt {
-		return Claim{}, errors.New("metadata_unsupported: database differs from the first-initialization receipt")
+		return initialization{}, errors.New("metadata_unsupported: database differs from the first-initialization receipt")
 	}
-	return acquireFresh(ctx, e, s, intent.Engine)
+	return intent, nil
+}
+
+// Reject orphaned local identity before a writable SQLite handle or ordinary
+// recovery workers can touch its evidence. A matched local envelope alone
+// confers no engine authority; Startup verifies or observes the live claim.
+func inspectCurrentMetadata(path string) error {
+	db, err := sqlite.OpenReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	version, err := db.QueryRow("PRAGMA user_version")
+	if err != nil || version.Int("user_version") != store.SchemaVersion {
+		return errors.New("the database does not use the current schema")
+	}
+	s := &store.Store{DB: db}
+	raw, rev, err := s.GetSetting(bindingKey)
+	if err != nil {
+		return err
+	}
+	if rev == 0 {
+		_, err := readInitialization(s)
+		return err
+	}
+	root, err := canonicalRoot(path)
+	if err != nil {
+		return err
+	}
+	sidecar, err := readIdentity(root, path, "")
+	if err != nil {
+		return err
+	}
+	var saved binding
+	if err := contract.DecodeJSON([]byte(raw), &saved); err != nil {
+		return err
+	}
+	d := identityDigest(sidecar)
+	switch saved.State {
+	case "established", "claim_intent", "retired", "retired_marker_pending":
+		if d == saved.IdentityDigest {
+			return nil
+		}
+	case "fresh_lab_intent", "rebind_intent":
+		if d == saved.IdentityDigest || d == saved.PendingIdentityDigest {
+			return nil
+		}
+	}
+	return errors.New("local ownership binding and lab identity differ")
+}
+
+func VerifiedRetired(s *store.Store) bool {
+	root, err := canonicalRoot(s.DB.Path())
+	if err != nil {
+		return false
+	}
+	identity, err := readIdentity(root, s.DB.Path(), "")
+	if err != nil {
+		return false
+	}
+	raw, _, err := s.GetSetting(bindingKey)
+	var saved binding
+	if err != nil || json.Unmarshal([]byte(raw), &saved) != nil || saved.State != "retired" ||
+		saved.IdentityDigest != identityDigest(identity) {
+		return false
+	}
+	retirement, err := s.Maintenance(saved.MaintenanceID)
+	return err == nil && retirement.Action == "remove_lab" && retirement.State == store.MaintenanceSucceeded
 }

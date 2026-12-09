@@ -93,7 +93,7 @@ func lifecycleMigration(args []string) error {
 	if len(args) == 2 && args[0] == "approve" && strings.TrimSpace(args[1]) != "" {
 		_, err := atl.MigrationApproval(ctx, args[1])
 		if err == nil {
-			fmt.Println("Lifecycle migration approval recorded. Start AI Trial Lab with this same package to apply it.")
+			fmt.Println("Experimental migration approval recorded. Normal installation uses current-schema admission.")
 		}
 		return err
 	}

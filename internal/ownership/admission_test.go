@@ -15,7 +15,11 @@ import (
 func TestNormalAdmissionPublishesCurrentSchemaAndObservesOneClaim(t *testing.T) {
 	d := &testDaemon{id: "prepared-engine"}
 	e := engine.Engine{R: d}
-	path := filepath.Join(t.TempDir(), "atl.db")
+	root := filepath.Join(t.TempDir(), "metadata")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "atl.db")
 	s, err := OpenNormal(t.Context(), e, path, true, d.id)
 	if err != nil {
 		t.Fatal(err)

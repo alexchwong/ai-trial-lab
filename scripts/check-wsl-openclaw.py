@@ -49,6 +49,40 @@ def identity(env, target):
     }
 
 
+def check_setup_inventory(env, lock, before):
+    after = inventory(env)
+    allowed = {container, installed["SEARXNG"], installed["SEARCH_LINK"], "atl_search_egress",
+               "atl_installer_egress"}
+    required = allowed - {"atl_installer_egress"}
+    names = set(docker(env, "ps", "-a", "--format", "{{.Names}}").splitlines())
+    assert required <= names <= allowed, "unexpected Docker container change during OpenClaw setup"
+    ids = {name: docker(env, "inspect", "--format", "{{.Id}}", name) for name in names}
+    assert set(after["containers"]) == set(ids.values())
+    assert dict(before["volumes"]).items() <= dict(after["volumes"]).items()
+    assert set(dict(after["volumes"])) - set(dict(before["volumes"])) == {volume}
+    previous_networks = {n["Name"]: n for n in before["networks"]}
+    next_networks = {n["Name"]: n for n in after["networks"]}
+    assert previous_networks.items() <= next_networks.items()
+    assert next_networks.keys() - previous_networks.keys() == {"atl_app_search", "atl_app_installer", "atl_egress"}
+    repositories = {lock["image"]["repository"], lock["infrastructure"]["searxng"]["repository"]}
+    assert set(before["images"]) <= set(after["images"])
+    changes = set(after["images"]) - set(before["images"])
+    assert {ref.split()[1].rsplit(":", 1)[0] for ref in changes} == repositories
+    return ids, after
+
+
+def check_quit_inventory(env, before, ids):
+    after = inventory(env)
+    removable = {ids[name] for name in (installed["SEARCH_LINK"], "atl_search_egress", "atl_installer_egress") if name in ids}
+    assert set(after["containers"]) == set(before["containers"]) - removable
+    assert before["volumes"] == after["volumes"] and before["images"] == after["images"]
+    previous_networks = {n["Name"]: n for n in before["networks"]}
+    next_networks = {n["Name"]: n for n in after["networks"]}
+    assert next_networks.items() <= previous_networks.items()
+    assert previous_networks.keys() - next_networks.keys() <= {"atl_app_search", "atl_app_installer", "atl_egress"}
+    return after
+
+
 def main():
     action, binary, commit, digest = sys.argv[1:]
     env = {**os.environ, "ATL_EXPECT_SHA": commit, "ATL_EXPECT_PLATFORM": "linux/amd64"}
@@ -64,18 +98,19 @@ def main():
         assert not docker(env, "image", "ls", "-q", lock["image"]["repository"]), "pre-cached OpenClaw image"
         url = subprocess.check_output([binary, "url"], env=env, timeout=20, text=True).strip()
         headers = installed["owner_session"](url)
+        before = inventory(env)
         installed["openclaw_bootstrap"](url, headers, env, lock, initial_only=True)
         docker(env, "exec", container, *lock["cli_argv"], "config", "set", config_key, reaction, timeout=60)
         observed = docker(env, "exec", container, *lock["cli_argv"], "config", "get", config_key, "--json", timeout=60)
         assert json.loads(observed) == reaction
-        new_inventory = inventory(env)
-        assert any(name == volume for name, _ in new_inventory["volumes"])
+        ids, observed = check_setup_inventory(env, lock, before)
         with snapshot.open("x") as receipt:
-            json.dump(identity(env, lock["state_target"]), receipt)
+            json.dump({"identity": identity(env, lock["state_target"]), "ids": ids, "inventory": observed}, receipt)
         preflight(env, "checkpoint")
         print("Verified locked OpenClaw and live search, then saved an OpenClaw setting through its CLI.", flush=True)
     elif action in ("after-quit", "reopened"):
-        assert identity(env, lock["state_target"]) == json.loads(snapshot.read_text()), "lab or persisted OpenClaw state differs"
+        saved = json.loads(snapshot.read_text())
+        assert identity(env, lock["state_target"]) == saved["identity"], "lab or persisted OpenClaw state differs"
         assert not docker(env, "ps", "-q", "--filter", "label=atl.managed=true"), "an ATL component remained running"
         if action == "reopened":
             url = subprocess.check_output([binary, "url"], env=env, timeout=20, text=True).strip()
@@ -83,6 +118,7 @@ def main():
             record = json.loads(body)["record"]
             assert code == 200 and record["digest"] == lock["image"]["digests"][env["ATL_EXPECT_PLATFORM"]]
         if action == "after-quit":
+            check_quit_inventory(env, saved["inventory"], saved["ids"])
             preflight(env, "checkpoint")
         print(f"Verified stopped OpenClaw and retained application and lab identities ({action}).", flush=True)
     else:

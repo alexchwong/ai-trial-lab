@@ -114,6 +114,7 @@ type Lab struct {
 	shutdown         shutdownState
 	safetyStore      bool
 	startupAdmission string
+	startupDevices   []resources.Device
 	engineAuthority  engine.Engine
 	disp             *displays
 	dispInit         sync.Once
@@ -154,7 +155,12 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	if err != nil {
 		return nil, err
 	}
-	if err := p.Ensure(); err != nil {
+	if generationLock == nil {
+		if err := p.Ensure(); err != nil {
+			return nil, err
+		}
+	} else if err := checkGenerationAdmission(build, p); err != nil {
+		// Refuse changed WSL paths before creating directories or lock files.
 		return nil, err
 	}
 	lockF, err := acquireInstanceLock(p.InstanceLockPath())
@@ -169,6 +175,11 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	setupEngine, err := generationAdmission(build, p)
 	if err != nil {
 		return nil, err
+	}
+	if generationLock != nil {
+		if err := p.Ensure(); err != nil {
+			return nil, err
+		}
 	}
 	run := opt.Engine
 	if run == nil {
@@ -224,7 +235,9 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	if devs == nil {
 		devs = resources.DetectGPUDevices()
 	}
-	if err := l.Reg.EnsureBuiltins(devs); err != nil {
+	if build.Disposition == "safety_rollout_candidate" {
+		l.startupDevices = devs
+	} else if err := l.Reg.EnsureBuiltins(devs); err != nil {
 		return nil, err
 	}
 	l.Routes = &routes.Manager{S: s, HTTP: opt.HTTP, OpenRouterBase: opt.OpenRouterBase}
@@ -348,7 +361,9 @@ func (l *Lab) Listen() (net.Listener, error) {
 		return nil, err
 	}
 	l.Port = ln.Addr().(*net.TCPAddr).Port
-	_ = l.S.SetSetting("port", fmt.Sprint(l.Port), -1)
+	if l.buildIdentity.Disposition != "safety_rollout_candidate" {
+		_ = l.S.SetSetting("port", fmt.Sprint(l.Port), -1)
+	}
 	return ln, nil
 }
 
@@ -356,22 +371,6 @@ func (l *Lab) Listen() (net.Listener, error) {
 // interrupted operations against labelled engine objects.
 func (l *Lab) Startup(ctx context.Context) []string {
 	var notes []string
-	if l.safetyStore {
-		transfers, err := l.Transfers.ReconcileInterrupted()
-		if err != nil {
-			return append(notes, "interrupted transfer receipts could not be reconciled")
-		}
-		if transfers != 0 {
-			notes = append(notes, fmt.Sprintf("%d interrupted transfers require inspection", transfers))
-		}
-		removed, preserved, err := l.S.RecoverLocalTemporaries()
-		if err != nil {
-			return append(notes, "local temporary-file receipts could not be read")
-		}
-		if removed != 0 || preserved != 0 {
-			notes = append(notes, fmt.Sprintf("temporary files: %d reconciled, %d preserved for inspection", removed, preserved))
-		}
-	}
 	pr := l.Eng.Probe(ctx)
 	l.mu.Lock()
 	l.probe = pr
@@ -424,7 +423,29 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		if recovered != 0 || preserved != 0 {
 			notes = append(notes, fmt.Sprintf("engine creation receipts: %d recovered, %d preserved for inspection", recovered, preserved))
 		}
+		if err := l.Reg.EnsureBuiltins(l.startupDevices); err != nil {
+			return append(notes, "could not register built-in resources")
+		}
+		if err := l.S.SetSetting("port", fmt.Sprint(l.Port), -1); err != nil {
+			return append(notes, "could not record the management port")
+		}
 		l.startupAdmission = "established"
+	}
+	if l.safetyStore {
+		transfers, err := l.Transfers.ReconcileInterrupted()
+		if err != nil {
+			return append(notes, "interrupted transfer receipts could not be reconciled")
+		}
+		if transfers != 0 {
+			notes = append(notes, fmt.Sprintf("%d interrupted transfers require inspection", transfers))
+		}
+		removed, preserved, err := l.S.RecoverLocalTemporaries()
+		if err != nil {
+			return append(notes, "local temporary-file receipts could not be read")
+		}
+		if removed != 0 || preserved != 0 {
+			notes = append(notes, fmt.Sprintf("temporary files: %d reconciled, %d preserved for inspection", removed, preserved))
+		}
 	}
 	if err := l.recoverShutdown(ctx); err != nil {
 		return append(notes, "previous lifecycle shutdown still requires attention")

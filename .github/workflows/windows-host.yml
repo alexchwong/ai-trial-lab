@@ -21,7 +21,23 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
-      - run: go test -count=1 ./cmd/ailab-win ./internal/release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify launcher and package refusal scenarios
+        shell: pwsh
+        env:
+          ATL_LAUNCHER_RUNNER: ${{ matrix.os }}
+        run: |
+          go test -json -count=1 ./cmd/ailab-win ./internal/release | Tee-Object -FilePath launcher.jsonl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/windows_qualification.py launcher $env:ATL_LAUNCHER_RUNNER launcher.jsonl evidence/launcher.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wsl2-diagnostics-launcher-${{ matrix.os }}-${{ github.run_attempt }}
+          path: evidence/launcher.json
+          if-no-files-found: error
   wsl2-host:
     runs-on: windows-2025
     timeout-minutes: 15

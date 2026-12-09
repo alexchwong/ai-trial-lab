@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -261,6 +262,9 @@ func run(opt setupOptions, report *setupReport) error {
 		if choice == "" {
 			return errors.New("setup cancelled")
 		}
+		if err := checkNewSelection(choice); err != nil {
+			return err
+		}
 		st.Engine = choice
 		st.EngineDistro = strings.TrimPrefix(choice, "existing:")
 		if st.EngineDistro == choice {
@@ -412,6 +416,13 @@ func finishReadyLaunch(finished <-chan error) error {
 }
 
 func preflight(st *state, unattended bool) error {
+	return preflightWithWSL(st, unattended, func() bool {
+		_, err := exec.LookPath("wsl.exe")
+		return err == nil && wslReady()
+	})
+}
+
+func preflightWithWSL(st *state, unattended bool, available func() bool) error {
 	if b := windowsBuild(); b != 0 && b < 22000 {
 		return fmt.Errorf("prerequisite_required: Windows build 22000 or newer is required (this is build %d)", b)
 	}
@@ -423,7 +434,7 @@ func preflight(st *state, unattended bool) error {
 			return errors.New("setup cancelled: not enough free space")
 		}
 	}
-	if _, err := exec.LookPath("wsl.exe"); err != nil || !wslReady() {
+	if !available() {
 		if unattended {
 			return errors.New("prerequisite_required: enable WSL2 and complete any pending restart before retrying")
 		}
@@ -550,6 +561,24 @@ func ensureDedicatedUser(st *state, ready func() bool, configure, restart func()
 	return saveState(st)
 }
 
+func checkNewSelection(choice string) error {
+	distros, err := listDistros()
+	if err != nil {
+		return err
+	}
+	if name, existing := strings.CutPrefix(choice, "existing:"); existing {
+		if !contains(distros, name) {
+			return errors.New("engine_unavailable: the selected working WSL distribution is missing")
+		}
+		if err := verifyDockerUser(name, ""); err != nil {
+			return fmt.Errorf("engine_unavailable: %w", err)
+		}
+	} else if contains(distros, distro) {
+		return errors.New("distro_ownership_unverified: An existing ailab distribution is unowned. Reopen setup and explicitly choose it as a working environment")
+	}
+	return nil
+}
+
 func chooseEngine(distros []string) string {
 	return chooseEnvironment(distros, ask, dockerDesktopRunning, verifyDockerUser)
 }
@@ -646,6 +675,17 @@ func wslReady() bool {
 }
 
 func verifyDockerUser(d, user string) error {
+	if user == "" {
+		raw, err := wslOut(d, "", "/usr/bin/id", "-u")
+		uid, parseErr := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || parseErr != nil || uid <= 0 {
+			return errors.New("configure a non-root default supervisor user in the selected WSL environment")
+		}
+		kernel, err := wslOut(d, "", "/usr/bin/uname", "-r")
+		if err != nil || !strings.Contains(strings.ToLower(kernel), "wsl2") {
+			return errors.New("the selected Linux environment must be running on WSL2")
+		}
+	}
 	for _, args := range [][]string{{"docker", "info", "--format", "{{.ID}}"}, {"docker", "compose", "version", "--short"}} {
 		if out, err := wslOut(d, user, args...); err != nil || strings.TrimSpace(out) == "" {
 			return fmt.Errorf("Docker and Compose must be available to the supervisor user in %q", d)

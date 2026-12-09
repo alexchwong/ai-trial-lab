@@ -12,11 +12,19 @@ SCHEMA = "atl.windows-qualification/1"
 ROUTES = {
     "fresh": {"W04": "rollout_candidate", "W05": "rollout_candidate",
               "W09": "rollout_candidate", "W10": "rollout_candidate"},
-    "dedicated": {"W06": "fixture", "W10": "rollout_candidate", "W11": "fixture",
+    "dedicated": {"W06": "fixture", "W07": "rollout_candidate", "W08": "rollout_candidate",
+                  "W10": "rollout_candidate", "W11": "fixture",
                   "W12": "rollout_candidate", "W13": "rollout_candidate", "W14": "fixture"},
-    "existing": {"W06": "fixture", "W10": "rollout_candidate", "W11": "fixture",
+    "existing": {"W06": "fixture", "W07": "rollout_candidate", "W08": "rollout_candidate",
+                 "W10": "rollout_candidate", "W11": "fixture",
                  "W12": "rollout_candidate", "W13": "rollout_candidate", "W14": "fixture"},
 }
+LAUNCHER_TESTS = {
+    "W02": {"TestSetupArgumentsAndSavedSelection", "TestDedicatedRecommendedBeforeProbingAlternatives"},
+    "W03": {"TestSetupArgumentsAndSavedSelection", "TestSetupReceiptRefusesOverwrite",
+            "TestUnattendedMissingPrerequisiteDoesNotChangeSelection"},
+}
+LAUNCHER_RUNNERS = {"windows-11-arm", "windows-2025"}
 JOBS = {"launcher", "wsl2-host", "package-build", "wsl2-current-install", "wsl2-fresh-candidate"}
 
 
@@ -94,6 +102,10 @@ def route_receipt(route, evidence, build, candidate, fixtures):
         raise ValueError("route result belongs to a different check")
     if status == "pass":
         compare_downloads(build, candidate, fixtures)
+    log = evidence / "lifecycle.txt"
+    observed_checks = re.findall(r"ATL_WINDOWS_CHECK (W\d\d)\s*$", log.read_text(encoding="utf-8-sig"), re.M) if log.exists() else []
+    if status == "pass" and sorted(observed_checks) != sorted(ROUTES[route]):
+        raise ValueError("required scenario assertions did not all report passing")
     return {
         "schema": SCHEMA, "route": route, "status": status, **build,
         "acceptance": {**run_identity(), "job": os.environ["GITHUB_JOB"]},
@@ -101,7 +113,7 @@ def route_receipt(route, evidence, build, candidate, fixtures):
         "host": read_json(evidence / "host.json") if (evidence / "host.json").exists() else {},
         "checks": [
             {"id": key, "subject": subject,
-             "status": "pass" if status == "pass" else "not_run",
+             "status": "pass" if key in observed_checks else "not_run",
              "evidence": ["lifecycle.txt", "activation.json"],
              "manifests": [build["candidate"]["manifest_sha256"]] if subject == "rollout_candidate"
              else [v["manifest_sha256"] for v in build["fixtures"]]}
@@ -146,6 +158,28 @@ def validate(routes, build, acceptance, results):
                     f"{route}/{key}: missing passing evidence for the exact subject")
 
 
+
+def launcher_receipt(runner, transcript):
+    passed = set()
+    for line in transcript.read_text(encoding="utf-8-sig").splitlines():
+        if line.startswith("{"):
+            event = json.loads(line)
+            if event.get("Action") == "pass" and event.get("Test"):
+                passed.add(event["Test"])
+    checks = {}
+    for check, tests in LAUNCHER_TESTS.items():
+        require(tests <= passed, f"{runner}: required launcher scenarios did not pass")
+        checks[check] = sorted(tests)
+    return {"schema": SCHEMA, "runner": runner, "acceptance": run_identity(),
+            "commit": os.environ["GITHUB_SHA"], "checks": checks}
+
+
+def validate_launcher(runner, receipt, acceptance):
+    require(receipt == {"schema": SCHEMA, "runner": runner, "acceptance": acceptance,
+                        "commit": os.environ["GITHUB_SHA"],
+                        "checks": {key: sorted(tests) for key, tests in LAUNCHER_TESTS.items()}},
+            f"{runner}: launcher test evidence is missing, stale or incomplete")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -156,6 +190,10 @@ def main():
         if command == "route":
             cmd.add_argument("route", choices=sorted(ROUTES))
             cmd.add_argument("evidence", type=Path)
+    launcher = sub.add_parser("launcher")
+    launcher.add_argument("runner", choices=sorted(LAUNCHER_RUNNERS))
+    launcher.add_argument("transcript", type=Path)
+    launcher.add_argument("output", type=Path)
     combined = sub.add_parser("aggregate")
     combined.add_argument("receipts", type=Path)
     combined.add_argument("output", type=Path)
@@ -167,6 +205,8 @@ def main():
     elif args.command == "route":
         receipt = route_receipt(args.route, args.evidence, expected_build(), args.candidate, args.fixtures)
         write_json(args.evidence / "qualification.json", receipt)
+    elif args.command == "launcher":
+        write_json(args.output, launcher_receipt(args.runner, args.transcript))
     else:
         output = {"schema": SCHEMA, "status": "fail", "acceptance": run_identity(), "routes": {}}
         try:
@@ -177,6 +217,12 @@ def main():
             for route in ROUTES:
                 output["routes"][route] = read_json(args.receipts / f"wsl2-diagnostics-{route}-{output['acceptance']['run_attempt']}" / "qualification.json")
             validate(output["routes"], build, output["acceptance"], jobs)
+            output["launcher"] = {}
+            for runner in sorted(LAUNCHER_RUNNERS):
+                attempt = output["acceptance"]["run_attempt"]
+                receipt = read_json(args.receipts / f"wsl2-diagnostics-launcher-{runner}-{attempt}" / "launcher.json")
+                validate_launcher(runner, receipt, output["acceptance"])
+                output["launcher"][runner] = receipt
             output["status"] = "pass"
         except (KeyError, ValueError, OSError) as err:
             output["reason"] = str(err)

@@ -301,8 +301,15 @@ VALUES(?,?,'install','succeeded','current-schema-fixture','{}',datetime('now'),d
                 VALUES(?,?,?,?,?,?,?,?,'present','app',?,?,?,datetime('now'),datetime('now'))""",
                         (operation + "-" + kind, lab, env["ATL_TEST_ENGINE_ID"], kind, locator, token, observed,
                          provenance, app, operation, hashlib.sha256(observed.encode()).hexdigest()))
+    credential = db.with_name("secrets.env")
+    with credential.open("x") as file:
+        file.write("ATL_DISPOSABLE_CREDENTIAL=synthetic-current-state\n")
+    credential.chmod(0o600)
+    with closing(sqlite3.connect(db)) as sql, sql:
+        sql.execute("INSERT INTO settings(key,value,version) VALUES('qualification.continuity','saved-current-setting',1)")
     preflight(env, "checkpoint")
-    return {"writer": writer, "name": name, "volume": volume, "identity": volume_identity(env, volume),
+    return {"db_inode": db.stat().st_ino, "credential_sha256": digest_file(credential),
+            "writer": writer, "name": name, "volume": volume, "identity": volume_identity(env, volume),
             "image": image, "image_id": recorded["image_id"], "content": content, "last_start": last_start}
 
 
@@ -310,7 +317,11 @@ def verify_current_app(env, db, legacy, read_data=False):
     status = installed.docker(env, "container", "inspect", "--format", "{{.State.Status}}|{{.State.StartedAt}}", legacy["writer"])
     assert status == "exited|" + legacy["last_start"], status
     assert volume_identity(env, legacy["volume"]) == legacy["identity"]
+    assert db.stat().st_ino == legacy["db_inode"]
+    assert digest_file(db.with_name("secrets.env")) == legacy["credential_sha256"]
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as sql:
+        assert sql.execute("SELECT value,version FROM settings WHERE key='qualification.continuity'").fetchone() == (
+            "saved-current-setting", 1)
         found = sql.execute("""SELECT kind,provenance,observed_identity FROM owned_object
 WHERE locator IN (?,?,?) AND state='present' ORDER BY kind""", (legacy["name"], legacy["volume"], legacy["image"])).fetchall()
         assert [(kind, provenance) for kind, provenance, _ in found] == [

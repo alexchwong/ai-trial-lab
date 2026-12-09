@@ -499,6 +499,7 @@ def activate(source, digest, installation, uid, paths, receipt):
                     receipt.get(k) == active[k] for k in ("digest", "attempt", "metadata_root")
                 ) and receipt.get("installation") == installation:
                     active["phase"] = "ready"
+                    journal.pop("setup_engine", None)
                     persist(journal)
                 if digest == active["digest"]:
                     if active["phase"] == "ready":

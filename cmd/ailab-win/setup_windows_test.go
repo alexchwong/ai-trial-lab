@@ -83,3 +83,12 @@ func TestSetupReceiptRefusesOverwrite(t *testing.T) {
 		t.Fatal("Windows alternate data stream accepted")
 	}
 }
+
+func TestUnattendedMissingPrerequisiteDoesNotChangeSelection(t *testing.T) {
+	var st state
+	err := preflightWithWSL(&st, true, func() bool { return false })
+	if err == nil || !strings.HasPrefix(err.Error(), "prerequisite_required:") ||
+		st.Stage != "" || st.Engine != "" || st.InstallationID != "" {
+		t.Fatalf("missing prerequisite returned %v and state %+v", err, st)
+	}
+}

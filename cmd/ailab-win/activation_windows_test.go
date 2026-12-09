@@ -161,10 +161,14 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	fixture := strings.TrimSuffix(verifier, "/atl_test_engine.py") + "/check-wsl-current-fixture.py"
 	qualifyWindowsCurrent(t, &st, fixture)
 	checkCorruptWSLBootstrap(t, &st)
+	passWSLCheck(t, "W13")
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "seed", generationExecutable()); err != nil {
 		t.Fatalf("could not establish the populated current-schema test fixture: %v", err)
 	}
 	checkWSLCacheCycles(t, &st, fixture)
+	passWSLCheck(t, "W06")
+	passWSLCheck(t, "W11")
+	passWSLCheck(t, "W14")
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "session-recovery", generationExecutable()); err != nil {
 		t.Fatalf("packaged WSL session recovery: %v", err)
 	}
@@ -191,6 +195,7 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	default:
 		t.Log("The unrelated WSL distro session stayed active through ATL Quit and reopen.")
 	}
+	passWSLCheck(t, "W10")
 }
 
 func checkInterruptedPackageManager(t *testing.T, st *state) {
@@ -459,6 +464,11 @@ func qualifyWindowsCurrent(t *testing.T, st *state, fixture string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if body, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "refuse-unsupported", generationExecutable()); err != nil {
+		t.Fatalf("unsupported metadata preservation: %v", err)
+	} else {
+		t.Log(strings.TrimSpace(body))
+	}
 	if body, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "interrupt-after-write", generationExecutable()); err != nil {
 		t.Fatalf("could not interrupt the exact candidate after a current-schema write: %v", err)
 	} else {
@@ -484,11 +494,25 @@ func qualifyWindowsCurrent(t *testing.T, st *state, fixture string) {
 		t.Fatalf("same-manifest recovery lost the original launch attempt: %+v %v", current, err)
 	}
 	runWSLCycle(t, st, 0, nil)
+	verifier := strings.TrimSuffix(fixture, "/check-wsl-current-fixture.py") + "/atl_test_engine.py"
+	verifyFreshInventory(t, verifier, os.Getenv("ATL_TEST_ENGINE_ID"))
 	checkPackagedWindowsLauncher(t, exe)
 	*st, err = loadState()
 	if err != nil {
 		t.Fatalf("could not reload the packaged launcher's readiness checkpoint: %v", err)
 	}
+	// Ready promotion consumes first-setup authority before any later launch.
+	if _, err := activateGeneration(st); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "refuse-missing", generationExecutable()); err != nil {
+		t.Fatalf("missing existing database preservation: %v", err)
+	} else {
+		t.Log(strings.TrimSpace(body))
+	}
+	passWSLCheck(t, "W07")
+	passWSLCheck(t, "W08")
+	passWSLCheck(t, "W12")
 	t.Logf("Initial current-schema metadata and launch interruption recovered using candidate %s.", candidate.ManifestDigest)
 }
 
