@@ -56,11 +56,17 @@ if $automatic; then
   fi
 fi
 stage=download-exact-ci-artifacts
-run=$(gh run list --repo alexchwong/ai-trial-lab --workflow windows-host.yml --commit "$commit" --event push --branch devel --status success \
+run=$(gh run list --repo alexchwong/ai-trial-lab --workflow windows-host.yml --commit "$commit" --event push --branch devel \
   --limit 1 --json databaseId --jq '.[0].databaseId // empty')
 if [[ ! "$run" =~ ^[0-9]+$ ]]; then
   echo 'The checkout has no pushed Windows package-build run.' | tee "$staging/evidence/host-error.txt" >&2
   exit 1
+fi
+if $automatic; then
+  stage=await-exact-ci-candidate
+  echo "Checking Windows CI run $run for $short. Qualification will continue when its packages pass."
+  gh run watch "$run" --repo alexchwong/ai-trial-lab --exit-status --interval 45
+  stage=download-exact-ci-artifacts
 fi
 mkdir -p "$staging/artifacts/candidate" "$staging/artifacts/cache" "$staging/artifacts/legacy"
 gh run download "$run" --repo alexchwong/ai-trial-lab --name windows-activation-package --dir "$staging/artifacts"
