@@ -162,6 +162,16 @@ class GenerationRecovery(unittest.TestCase):
         self.assertTrue(legacy.is_symlink())
         self.assertEqual(set(durable["legacy"]["files"]), {legacy.name, helper.name, "MANIFEST.json"})
         self.assertEqual(helper.read_bytes(), files[helper])
+        # The same manifest and helper also remain evidence if the old
+        # executable had already been lost before conversion.
+        legacy.unlink()
+        durable.pop("legacy")
+        with patch.object(os, "fstat", side_effect=fixture_owner):
+            module["record_legacy"](durable)
+            module["compatibility_link"](durable, self.active)
+        self.assertEqual(durable["legacy"]["missing"], ["ailab"])
+        self.assertEqual(set(durable["legacy"]["files"]), {helper.name, "MANIFEST.json"})
+        self.assertTrue(legacy.is_symlink())
 
 
 class DiagnosticBundle(unittest.TestCase):

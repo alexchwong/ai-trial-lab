@@ -71,7 +71,7 @@ jobs:
           legacy=ec03c4062ce30251dc34afd93704233dc5fcd102
           source="$(mktemp -d)"
           git archive "$legacy" | tar -xf - -C "$source"
-          (cd "$source" && AILAB_SOURCE_SHA="$legacy" AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" windows-amd64)
+          (cd "$source" && GOFLAGS=-buildvcs=false AILAB_SOURCE_SHA="$legacy" AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" windows-amd64)
           mkdir -p dist/wsl-legacy
           cp "$source"/dist/AI-Trial-Lab-*-windows-amd64-*.zip dist/wsl-legacy/
           python3 scripts/check_artifact.py --expect-commit "$legacy" dist/wsl-legacy/*.zip

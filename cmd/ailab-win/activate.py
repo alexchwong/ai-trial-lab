@@ -180,11 +180,16 @@ def legacy_file(path, linked=False):
 
 def record_legacy(state):
     legacy = BASE / "ailab"
-    if state.get("legacy") or legacy.is_symlink() or not legacy.exists():
+    if state.get("legacy") or legacy.is_symlink():
         return
     manifest = BASE / "MANIFEST.json"
-    with os.fdopen(trusted_file(manifest, os.O_RDONLY), "rb") as file:
-        body = file.read(1048577)
+    try:
+        with os.fdopen(trusted_file(manifest, os.O_RDONLY), "rb") as file:
+            body = file.read(1048577)
+    except FileNotFoundError:
+        if legacy.exists():
+            raise ValueError("update_recovery_required: legacy executable has no manifest")
+        return
     prior = decode(body)["files"]
     files = {"MANIFEST.json": legacy_file(manifest)}
     if hashlib.sha256(body).hexdigest() != files["MANIFEST.json"]["digest"]:
@@ -203,7 +208,10 @@ def record_legacy(state):
             raise ValueError(f"update_recovery_required: legacy {flat_name} differs from its manifest")
         files[flat_name] = evidence
     if "ailab" not in files:
-        raise ValueError("update_recovery_required: legacy executable ownership is uncertain")
+        if legacy.exists():
+            raise ValueError("update_recovery_required: legacy executable ownership is uncertain")
+        if "ailab" not in missing:
+            missing.append("ailab")
     state["legacy"] = {"files": files, "missing": missing}
     persist(state)
 
@@ -223,8 +231,8 @@ def compatibility_link(state, record):
             legacy_file(BASE / name) != evidence
         ):
             raise ValueError("update_recovery_required: legacy recovery evidence differs")
-    if recovery:
-        evidence = recovery["files"]["ailab"]
+    evidence = recovery["files"].get("ailab") if recovery else None
+    if evidence:
         if not DIGEST.fullmatch(evidence["digest"]):
             raise ValueError("update_recovery_required: invalid legacy executable digest")
         backup = BASE / ("legacy-ailab-" + evidence["digest"])
@@ -238,7 +246,7 @@ def compatibility_link(state, record):
             not legacy.is_symlink() and legacy_file(legacy, linked=True) != evidence
         ):
             raise ValueError("update_recovery_required: legacy executable recovery evidence differs")
-    if not recovery and legacy.exists():
+    elif legacy.exists():
         raise ValueError("update_recovery_required: legacy executable was not recorded")
     temporary = BASE / (".compatibility-" + record["attempt"])
     if not temporary.is_symlink():
