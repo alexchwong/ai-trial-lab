@@ -685,6 +685,15 @@ func verifyDockerUser(d, user string) error {
 		if err != nil || !strings.Contains(strings.ToLower(kernel), "wsl2") {
 			return errors.New("the selected Linux environment must be running on WSL2")
 		}
+		endpoint, err := wslOut(d, "", "/usr/bin/sh", "-c", `printf '%s' "${DOCKER_HOST-}"`)
+		endpoint = strings.TrimSpace(endpoint)
+		if err != nil || (endpoint != "" && !strings.HasPrefix(endpoint, "unix://")) {
+			return errors.New("the selected WSL environment must use a local Docker socket")
+		}
+		host, err := wslOut(d, "", "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+		if err != nil || !strings.HasPrefix(strings.TrimSpace(host), "unix://") {
+			return errors.New("select a local Docker context in the selected WSL environment")
+		}
 	}
 	for _, args := range [][]string{{"docker", "info", "--format", "{{.ID}}"}, {"docker", "compose", "version", "--short"}} {
 		if out, err := wslOut(d, user, args...); err != nil || strings.TrimSpace(out) == "" {

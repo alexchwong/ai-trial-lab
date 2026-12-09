@@ -592,7 +592,11 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	command := func(result string) *exec.Cmd {
-		cmd := exec.CommandContext(ctx, exe, "--unattended", "--result-file", result)
+		args := []string{"--unattended", "--result-file", result}
+		if os.Getenv("ATL_WINDOWS_TEST_ROUTE") == "existing" {
+			args = append(args, "--engine", "existing", "--distro", labDistro)
+		}
+		cmd := exec.CommandContext(ctx, exe, args...)
 		cmd.Env = append(os.Environ(), "LOCALAPPDATA="+filepath.Dir(appDir))
 		return cmd
 	}

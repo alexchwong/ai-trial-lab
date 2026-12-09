@@ -65,7 +65,7 @@ func OpenNormal(ctx context.Context, e engine.Engine, path string, allowFresh bo
 		}
 		return nil, errors.New("metadata_unsupported: database is absent but local installation evidence remains; preserve the lab for inspection")
 	}
-	if err := requireLocalSetupEngine(ctx, e); err != nil {
+	if err := RequireLocalSetupEngine(ctx, e); err != nil {
 		return nil, err
 	}
 	id, err := e.ID(ctx)
@@ -100,19 +100,21 @@ func AdmitCurrentClaim(ctx context.Context, e engine.Engine, s *store.Store) (Cl
 	if err != nil {
 		return Claim{}, err
 	}
-	if err := requireLocalSetupEngine(ctx, e); err != nil {
+	if err := RequireLocalSetupEngine(ctx, e); err != nil {
 		return Claim{}, err
 	}
 	return acquireFresh(ctx, e, s, intent.Engine)
 }
 
-func requireLocalSetupEngine(ctx context.Context, e engine.Engine) error {
+// RequireLocalSetupEngine verifies the actual selected Docker context before
+// first-setup authorization or Windows installation readiness.
+func RequireLocalSetupEngine(ctx context.Context, e engine.Engine) error {
 	if endpoint := os.Getenv("DOCKER_HOST"); endpoint != "" && !strings.HasPrefix(endpoint, "unix://") {
-		return errors.New("lab_engine_conflict: setup requires a local Linux Docker endpoint")
+		return errors.New("engine_unavailable: setup requires a local Linux Docker endpoint")
 	}
 	p := e.Probe(ctx)
 	if !p.Reachable || !p.Local || p.OS != "linux" {
-		return errors.New("lab_engine_conflict: setup requires a reachable local Linux Docker engine")
+		return errors.New("engine_unavailable: setup requires a reachable local Linux Docker engine")
 	}
 	return nil
 }

@@ -95,9 +95,12 @@ func (l *Lab) redeem(t string) (string, bool) {
 func (l *Lab) windowsLaunch() release.WindowsLaunch {
 	admission := l.startupAdmission
 	if l.buildIdentity.Disposition == "safety_rollout_candidate" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		if _, err := ownership.VerifyEstablished(ctx, l.claimEngine(), l.S); err != nil {
+		e := l.claimEngine()
+		if err := ownership.RequireLocalSetupEngine(ctx, e); err != nil || admission == "engine_unavailable" {
+			admission = "engine_unavailable"
+		} else if _, err := ownership.VerifyEstablished(ctx, e, l.S); err != nil {
 			admission = "lab_engine_conflict"
 			if ownership.VerifiedRetired(l.S) {
 				admission = "retired_lab"

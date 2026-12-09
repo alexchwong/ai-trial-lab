@@ -183,7 +183,7 @@ func (r *setupReport) ready(st *state, g generation, launch release.WindowsLaunc
 	}
 	if packageBuild.Disposition == "safety_rollout_candidate" && launch.Admission != "established" {
 		switch launch.Admission {
-		case "retired_lab", "metadata_unsupported", "lab_engine_conflict":
+		case "retired_lab", "metadata_unsupported", "lab_engine_conflict", "engine_unavailable":
 			return fmt.Errorf("%s: open AI Trial Lab to inspect the preserved installation", launch.Admission)
 		default:
 			return errors.New("lab_engine_conflict: the supervisor has not verified the lab claim")
@@ -255,7 +255,7 @@ func (d *startupDiagnostic) Write(p []byte) (int, error) {
 }
 
 func (d *startupDiagnostic) failure(err error) error {
-	for _, code := range []string{"metadata_unsupported", "lab_engine_conflict", "generation_superseded", "update_recovery_required"} {
+	for _, code := range []string{"metadata_unsupported", "lab_engine_conflict", "generation_superseded", "update_recovery_required", "engine_unavailable"} {
 		if strings.Contains(string(d.tail), code+":") {
 			return fmt.Errorf("%s: review the launcher log before reopening this same package", code)
 		}

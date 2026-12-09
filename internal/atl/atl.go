@@ -379,6 +379,7 @@ func (l *Lab) Startup(ctx context.Context) []string {
 	if l.buildIdentity.Disposition == "safety_rollout_candidate" {
 		l.startupAdmission = "lab_engine_conflict"
 		if !pr.Reachable || !pr.Local || pr.OS != "linux" {
+			l.startupAdmission = "engine_unavailable"
 			return append(notes, "lifecycle ownership requires a reachable local Linux engine")
 		}
 		if active, err := l.S.ActiveMaintenance(); err == nil && active.Action == "start_new_lab" {
