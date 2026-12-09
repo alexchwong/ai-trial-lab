@@ -279,6 +279,11 @@ def activate(source, digest, installation, uid, paths, receipt):
             dest = GENERATIONS / pending["digest"]
             if on_disk == (active and active["digest"]) and pending["phase"] == "verified" and dest.exists():
                 verify_tree(dest, pending["digest"])
+                if stage.exists():
+                    if directory_id(stage) != pending.get("stage_identity"):
+                        raise ValueError("update_recovery_required: staging identity differs")
+                    shutil.rmtree(stage)
+                    sync_dir(BASE)
                 select_generation(pending)
                 on_disk = pending["digest"]
             if on_disk == pending["digest"] and not pending.get("repair_identity"):
@@ -338,8 +343,11 @@ def activate(source, digest, installation, uid, paths, receipt):
             journal["retired"].remove(retired)
             persist(journal)
         dest = GENERATIONS / digest
+        reusable = any(r and r["digest"] == digest for r in [journal["previous"], *journal["retired"]])
         if repair_identity is None and (dest.exists() or dest.is_symlink()):
-            raise ValueError("update_recovery_required: target generation already exists")
+            if not reusable:
+                raise ValueError("update_recovery_required: target generation already exists")
+            verify_tree(dest, digest)
         candidate = dict(digest=digest, attempt=uuid.uuid4().hex, phase="staging", uid=uid, **binding)
         if repair_identity is not None:
             candidate["repair_identity"] = repair_identity
@@ -352,6 +360,13 @@ def activate(source, digest, installation, uid, paths, receipt):
         persist(journal)
         verify_tree(stage, digest, source=source)
         verify_tree(stage, digest)
+        if active and repair_identity is None:
+            prior_manifest = decode((GENERATIONS / active["digest"] / "MANIFEST.json").read_bytes())
+            candidate_manifest = decode((stage / "MANIFEST.json").read_bytes())
+            if prior_manifest["safety_disposition"] == "safety_rollout_candidate" and (
+                candidate_manifest["safety_disposition"] != "safety_rollout_candidate"
+            ):
+                raise ValueError("update_recovery_required: candidate cannot open the current lifecycle schema")
         observed = decode(subprocess.check_output([str(stage / "linux/ailab"), "preflight"], **normal))
         if observed["schema"] != "ailab.preflight/1" or observed["build"]["manifest_sha256"] != digest or any(
             observed[k] != v for k, v in binding.items()
@@ -361,8 +376,12 @@ def activate(source, digest, installation, uid, paths, receipt):
         persist(journal)
         if repair_identity is not None:
             return repair_generation(journal, candidate)
-        os.rename(stage, dest)
-        sync_dir(GENERATIONS)
+        if reusable and dest.exists():
+            verify_tree(dest, digest)
+            shutil.rmtree(stage)
+        else:
+            os.rename(stage, dest)
+            sync_dir(GENERATIONS)
         sync_dir(BASE)
         select_generation(candidate)
         compatibility_link()

@@ -56,6 +56,12 @@ jobs:
           if-no-files-found: error
   wsl2-activation:
     needs: package-build
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [dedicated, existing]
+    env:
+      ATL_WINDOWS_TEST_ROUTE: ${{ matrix.route }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -72,12 +78,20 @@ jobs:
       - name: Exercise the packaged activation and live supervisor lock
         run: |
           $distro = "ATL-CI-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          wsl.exe -d $distro -u root --exec /usr/sbin/useradd --create-home --shell /bin/bash atl-ci
-          if ($LASTEXITCODE -ne 0) { throw 'Could not create the fixture supervisor user.' }
-          wsl.exe --manage $distro --set-default-user atl-ci
-          if ($LASTEXITCODE -ne 0) { throw 'Could not select the fixture supervisor user.' }
-          wsl.exe --terminate $distro
-          if ($LASTEXITCODE -ne 0) { throw 'Could not restart the disposable distro.' }
+          if ($env:ATL_WINDOWS_TEST_ROUTE -eq 'existing') {
+            wsl.exe -d $distro -u root --exec /usr/bin/apt-get update -qq
+            if ($LASTEXITCODE -ne 0) { throw 'Could not update the disposable Ubuntu package index.' }
+            wsl.exe -d $distro -u root --exec /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y -qq docker.io docker-compose-v2
+            if ($LASTEXITCODE -ne 0) { throw 'Could not provision Docker in the disposable existing distro.' }
+            wsl.exe -d $distro -u root --exec /usr/sbin/useradd --create-home --shell /bin/bash --groups docker atl-ci
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create the fixture supervisor user.' }
+            wsl.exe --manage $distro --set-default-user atl-ci
+            if ($LASTEXITCODE -ne 0) { throw 'Could not select the fixture supervisor user.' }
+            wsl.exe --terminate $distro
+            if ($LASTEXITCODE -ne 0) { throw 'Could not restart the disposable distro.' }
+            wsl.exe -d $distro -u root --exec /usr/bin/systemctl enable --now docker
+            if ($LASTEXITCODE -ne 0) { throw 'Could not start the disposable existing engine.' }
+          }
           $archive = Get-ChildItem ci-artifacts -Filter '*.zip' | Select-Object -First 1
           Expand-Archive $archive.FullName -DestinationPath ci-artifacts/extracted
           $exe = Get-ChildItem ci-artifacts/extracted -Recurse -Filter 'Start AI Lab.exe' | Select-Object -First 1
