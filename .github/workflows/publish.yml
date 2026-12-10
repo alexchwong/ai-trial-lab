@@ -2,13 +2,17 @@ name: publish
 
 # Manual, owner-approved publication of a verified main-package run. The release environment must
 # require the owner's approval. It checks the named run (successful, main, exact SHA, version,
-# manifests, digests), promotes exactly those bytes, re-downloads them and checks the public hashes.
+# manifests, digests) and the matching full Windows receipt, promotes their
+# exact artifacts, re-downloads them and checks the public hashes.
 # A published version is never replaced.
 on:
   workflow_dispatch:
     inputs:
       run_id:
         description: "main-package workflow run ID to publish"
+        required: true
+      windows_run_id:
+        description: "Passing Windows qualification run ID for the same main commit"
         required: true
       sha:
         description: "Expected commit SHA of that run"
@@ -32,6 +36,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RUN_ID: ${{ inputs.run_id }}
       SHA: ${{ inputs.sha }}
+      WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,13 +44,14 @@ jobs:
       - name: Check the named run
         run: |
           set -euo pipefail
-          gh run view "$RUN_ID" --json workflowName,conclusion,headBranch,headSha,event > run.json
-          cat run.json
-          test "$(jq -r .workflowName run.json)" = main-package
-          test "$(jq -r .conclusion run.json)" = success
-          test "$(jq -r .headBranch run.json)" = main
-          test "$(jq -r .event run.json)" = push
-          test "$(jq -r .headSha run.json)" = "$SHA"
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ && "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > run.json
+          jq -e --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" '
+            .name == "main-package" and .path == ".github/workflows/main-package.yml" and
+            .status == "completed" and .conclusion == "success" and .event == "push" and
+            .head_branch == "main" and .head_sha == $sha and
+            .repository.full_name == $repo and .head_repository.full_name == $repo
+          ' run.json >/dev/null
           git fetch -q origin main
           git merge-base --is-ancestor "$SHA" origin/main
       - name: Refuse to replace a published version
@@ -61,18 +67,25 @@ jobs:
           set -euo pipefail
           gh run download "$RUN_ID" --pattern "AI-Trial-Lab-final-$SHA-*" --dir artifacts
           mkdir release
-          find artifacts -name '*.zip' -exec cp {} release/ \;
-          cat artifacts/*/SHA256SUMS-*.txt | sed 's#\./##' | sort -u > expected.txt
-          (cd release && sha256sum *.zip | sort) > actual.txt
-          diff expected.txt actual.txt
-          python3 scripts/check_artifact.py release/*.zip --expect-commit "$SHA"
-          for z in release/*.zip; do case "$z" in *"-$VERSION-"*) ;; *) echo "version mismatch: $z" >&2; exit 1;; esac; done
+          for target in linux-amd64 linux-arm64; do
+            dir="artifacts/AI-Trial-Lab-final-$SHA-$target"
+            zip="AI-Trial-Lab-$VERSION-$target-${SHA:0:7}.zip"
+            (cd "$dir" && sha256sum "./$zip" | cmp "SHA256SUMS-$target.txt" -)
+            cp -- "$dir/$zip" release/
+          done
+          python3 scripts/check_artifact.py --lifecycle-rollout-candidate --expect-commit "$SHA" release/*.zip
+      - name: Promote the exact qualified Windows ZIP
+        run: |
+          set -euo pipefail
+          windows_zip=$(GITHUB_SHA="$SHA" python3 scripts/windows_qualification.py release-candidate "$WINDOWS_RUN_ID" release)
+          test "$windows_zip" = "AI-Trial-Lab-$VERSION-windows-amd64-${SHA:0:7}.zip"
+          python3 scripts/check_artifact.py --lifecycle-rollout-candidate --expect-commit "$SHA" "release/$windows_zip"
           (cd release && sha256sum *.zip > SHA256SUMS)
       - name: Publish the verified bytes
         run: |
           set -euo pipefail
           gh release create "v$VERSION" release/*.zip release/SHA256SUMS --target "$SHA" --title "AI Trial Lab $VERSION" \
-            --notes "Built by main-package run $RUN_ID from $SHA. Verify downloads with SHA256SUMS."
+            --notes "Linux qualified in run $RUN_ID and Windows in run $WINDOWS_RUN_ID at $SHA. Verify downloads with SHA256SUMS."
       - name: Re-download and check public hashes
         run: |
           set -euo pipefail

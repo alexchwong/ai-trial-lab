@@ -780,16 +780,14 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during, afterReopen 
 		if err != nil {
 			t.Fatal("the original generation is unavailable after the second launch")
 		}
-		if err := quitPackagedWSL(strings.TrimSpace(bootstrap), true); err != nil {
-			t.Fatalf("authenticated Quit of the packaged Windows launcher: %v", err)
+		quitCtx, cancel := context.WithTimeout(ctx, 65*time.Second)
+		defer cancel()
+		shutdown, err := requestPackagedQuit(quitCtx, strings.TrimSpace(bootstrap), true)
+		if err == nil {
+			err = shutdown.wait(quitCtx, done)
 		}
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("packaged Windows launcher did not exit cleanly: %v", err)
-			}
-		case <-ctx.Done():
-			t.Fatal("packaged Windows launcher remained after Quit")
+		if err != nil {
+			t.Fatalf("authenticated Quit of the packaged Windows launcher: %v", err)
 		}
 		finished()
 	}
@@ -956,9 +954,17 @@ print(record["digest"])
 }
 
 func quitPackagedWSL(raw string, migrated bool) error {
+	_, err := requestPackagedQuit(context.Background(), raw, migrated)
+	return err
+}
+
+var shutdownAttemptID = regexp.MustCompile(`^mt_[0-9a-f]{20}$`)
+
+func requestPackagedQuit(ctx context.Context, raw string, migrated bool) (packagedQuit, error) {
+	var attempt packagedQuit
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() != "lab.localhost" {
-		return errors.New("invalid WSL bootstrap URL")
+		return attempt, errors.New("invalid WSL bootstrap URL")
 	}
 	origin := "http://" + u.Host
 	client := &http.Client{
@@ -968,23 +974,27 @@ func quitPackagedWSL(raw string, migrated bool) error {
 			return (&net.Dialer{}).DialContext(ctx, network, "127.0.0.1:"+u.Port())
 		}},
 	}
-	bootstrap, err := client.Get(raw)
+	bootstrapReq, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
-		return err
+		return attempt, errors.New("could not construct Quit authentication request")
+	}
+	bootstrap, err := client.Do(bootstrapReq)
+	if err != nil {
+		return attempt, errors.New("could not redeem the Quit authentication link")
 	}
 	bootstrap.Body.Close()
 	if bootstrap.StatusCode != http.StatusSeeOther || len(bootstrap.Cookies()) == 0 {
-		return fmt.Errorf("bootstrap returned HTTP %d", bootstrap.StatusCode)
+		return attempt, fmt.Errorf("bootstrap returned HTTP %d", bootstrap.StatusCode)
 	}
-	sessionReq, err := http.NewRequest(http.MethodGet, origin+"/api/v1/session", nil)
+	sessionReq, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/api/v1/session", nil)
 	if err != nil {
-		return err
+		return attempt, err
 	}
 	cookie := bootstrap.Cookies()[0]
 	sessionReq.AddCookie(cookie)
 	session, err := client.Do(sessionReq)
 	if err != nil {
-		return err
+		return attempt, err
 	}
 	var token struct {
 		CSRF string `json:"csrf"`
@@ -992,15 +1002,15 @@ func quitPackagedWSL(raw string, migrated bool) error {
 	decodeErr := json.NewDecoder(session.Body).Decode(&token)
 	session.Body.Close()
 	if session.StatusCode != http.StatusOK || decodeErr != nil || token.CSRF == "" {
-		return fmt.Errorf("session read returned HTTP %d", session.StatusCode)
+		return attempt, fmt.Errorf("session read returned HTTP %d", session.StatusCode)
 	}
 	quitBody := `{"mode":"leave_running"}`
 	if migrated {
 		quitBody = `{"mode":"stop_all"}`
 	}
-	req, err := http.NewRequest(http.MethodPost, origin+"/api/v1/quit", strings.NewReader(quitBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/api/v1/quit", strings.NewReader(quitBody))
 	if err != nil {
-		return err
+		return attempt, err
 	}
 	req.AddCookie(cookie)
 	req.Header.Set("Origin", origin)
@@ -1009,13 +1019,25 @@ func quitPackagedWSL(raw string, migrated bool) error {
 	req.Header.Set("Idempotency-Key", "wsl-ci-quit-"+rand.Text())
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return attempt, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("Quit admission returned HTTP %d", resp.StatusCode)
+		return attempt, fmt.Errorf("Quit admission returned HTTP %d", resp.StatusCode)
 	}
-	return nil
+	if migrated {
+		var accepted struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&accepted); err != nil || !shutdownAttemptID.MatchString(accepted.ID) {
+			return attempt, errors.New("Quit admission did not return a valid shutdown attempt ID")
+		}
+		statusURL := origin + "/api/v1/maintenance/shutdown/" + accepted.ID
+		attempt.status = func(ctx context.Context) (quitObservation, error) {
+			return observeQuit(ctx, client, statusURL, cookie)
+		}
+	}
+	return attempt, nil
 }
 
 func tailDiagnostic(body []byte) []byte {

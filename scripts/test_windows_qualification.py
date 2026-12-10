@@ -1,11 +1,18 @@
 import copy
+import io
+import json
 import os
+from pathlib import Path
+import tempfile
 import unittest
+import zipfile
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from windows_qualification import (
     DETERMINISTIC_JOBS, EVIDENCE_JOBS, JOBS, PACKAGE_ARTIFACTS, ROUTE_JOBS, ROUTES,
-    RUN_JOBS, SCHEMA, route_scenarios, select_evidence, select_run_jobs, validate,
+    RUN_JOBS, SCHEMA, AGGREGATE_JOB, WORKFLOW_NAME, WORKFLOW_PATH, LAUNCHER_TESTS,
+    archive_identity, release_candidate, route_scenarios, select_evidence, select_run_jobs, validate,
 )
 
 
@@ -182,6 +189,102 @@ class RetryEvidenceTest(unittest.TestCase):
             self.build["build"][key] = str(self.add_artifact(f"{prefix}-2"))
         with self.assertRaisesRegex(ValueError, "predates the current build"):
             select_evidence(self.run, self.first_attempt, self.artifacts, self.build)
+
+
+    def test_release_promotes_only_exact_bytes_from_current_main_qualification(self):
+        self.run["workflow"] = WORKFLOW_NAME
+        for job in [*self.first_attempt.values(), self.second_attempt]:
+            job["workflow_name"] = WORKFLOW_NAME
+        aggregate = {**self.second_attempt, "id": 101, "name": AGGREGATE_JOB}
+        receipt_id = str(self.add_artifact("windows-qualification-2"))
+        run = {"id": 124, "name": WORKFLOW_NAME, "path": WORKFLOW_PATH, "head_branch": "main",
+               "head_sha": self.commit, "repository": {"full_name": "owner/repo"},
+               "head_repository": {"full_name": "owner/repo"}, "run_attempt": 2, "event": "push",
+               "status": "completed", "conclusion": "success"}
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / "release"
+            output.mkdir()
+            filename = "AI-Trial-Lab-0.1.0-windows-amd64-aaaaaaa.zip"
+            original = root / filename
+            with zipfile.ZipFile(original, "w") as archive:
+                archive.writestr("ATL/MANIFEST.json", json.dumps({
+                    "source": {"commit": self.commit}, "target": "windows-amd64", "version": "0.1.0",
+                    "kind": "candidate", "safety_disposition": "safety_rollout_candidate",
+                }))
+            self.build["build"]["workflow"] = WORKFLOW_NAME
+            receipt = {
+                **self.build, "schema": SCHEMA, "status": "pass", "qualification": "deterministic",
+                "test_only": {}, "fixtures": [{"manifest_sha256": str(i) * 64} for i in range(3)],
+                "candidate": archive_identity(original),
+                "acceptance": self.run, "selection": self.select(),
+                "jobs": dict.fromkeys(DETERMINISTIC_JOBS, "success"),
+                "launcher": {"windows-2025": {
+                    "schema": SCHEMA, "runner": "windows-2025", "commit": self.commit,
+                    "acceptance": {**self.run, "run_attempt": "1"},
+                    "checks": {key: sorted(tests) for key, tests in LAUNCHER_TESTS.items()},
+                }},
+                "routes": {},
+            }
+            build = {key: receipt[key] for key in ("candidate", "fixtures", "build", "test_only", "qualification")}
+            for route in ROUTES:
+                receipt["routes"][route] = {
+                    **build, "schema": SCHEMA, "route": route, "status": "pass",
+                    "acceptance": {**self.run, "job": ROUTE_JOBS[route].split(" (")[0],
+                                   "run_attempt": "2" if route == "existing" else "1"},
+                    "target": {"kernel": "WSL2", "distro": "ailab", "engine_sha256": "e" * 64,
+                               "docker": "29", "compose": "2"},
+                    "host": {"caption": "Windows Server 2025", "architecture": "AMD64", "build": "26100",
+                             "wsl_version": "3.0.5"},
+                    "checks": [
+                        {"id": key, "subject": subject, "status": "pass", "evidence": ["lifecycle.txt"],
+                         "manifests": [receipt["candidate"]["manifest_sha256"]] if subject == "rollout_candidate"
+                         else [v["manifest_sha256"] for v in receipt["fixtures"]]}
+                        for key, subject in route_scenarios(route, build).items()
+                    ],
+                }
+            endpoint = "repos/owner/repo/actions/runs/124"
+            response = {endpoint: run, f"{endpoint}/attempts/2/jobs?per_page=100": [self.second_attempt, aggregate],
+                        f"{endpoint}/attempts/1/jobs?per_page=100": list(self.first_attempt.values()),
+                        f"{endpoint}/artifacts?per_page=100": self.artifacts}
+            package = original.read_bytes()
+
+            def download(repository, artifact_id, member, destination, directory):
+                self.assertEqual(repository, "owner/repo")
+                if artifact_id == receipt_id:
+                    self.assertEqual(member, "qualification.json")
+                    destination.write_text(json.dumps(receipt))
+                else:
+                    self.assertEqual(artifact_id, self.build["build"]["artifact_id"])
+                    self.assertEqual(member, filename)
+                    destination.write_bytes(package)
+
+            def api(path, field=None):
+                return response[path]
+
+            with patch.dict(os.environ, GITHUB_REPOSITORY="owner/repo"), \
+                    patch("windows_qualification.github_api", side_effect=api), \
+                    patch("windows_qualification.download_member", side_effect=download), redirect_stdout(io.StringIO()):
+                release_candidate("124", output)
+                target = output / filename
+                self.assertEqual(target.read_bytes(), original.read_bytes())
+                target.unlink()
+                for key, bad, message in (
+                    ("head_branch", "devel", "wrong Windows qualification workflow run"),
+                    ("status", "in_progress", "qualification run did not pass"),
+                    ("conclusion", "failure", "qualification run did not pass"),
+                ):
+                    with self.subTest(key=key), patch.dict(run, {key: bad}), self.assertRaisesRegex(ValueError, message):
+                        release_candidate("124", output)
+                with patch.dict(receipt, {"status": "fail"}), self.assertRaisesRegex(ValueError, "passing full qualification"):
+                    release_candidate("124", output)
+                with patch.dict(self.second_attempt, {"conclusion": "failure"}), self.assertRaisesRegex(ValueError, "attempt 2"):
+                    release_candidate("124", output)
+                package += b"different ZIP bytes"
+                with self.assertRaisesRegex(ValueError, "ZIP or manifest differs"):
+                    release_candidate("124", output)
+                self.assertFalse(list(output.iterdir()))
 
 
 if __name__ == "__main__":

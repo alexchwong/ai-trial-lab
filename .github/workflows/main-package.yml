@@ -1,9 +1,9 @@
 name: main-package
 
 # Push to main (the owner's merge of a qualified release PR): rerun the tests, build the final
-# installers from the exact event SHA, verify them and upload them as workflow artifacts with
-# version, manifest, provenance and SHA-256. This workflow never publishes and has no release-write
-# privilege; publication is the separate, owner-approved publish.yml.
+# native installers from the event SHA and qualify those exact archives. Windows
+# acceptance and artifacts are owned by windows-host.yml. Publication remains a
+# separate, owner-approved step.
 on:
   push:
     branches: [main]
@@ -42,61 +42,122 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubuntu-latest, targets: "linux-amd64 windows-amd64"}
-          - {runner: ubuntu-24.04-arm, targets: "linux-arm64 windows-arm64"}
-          - {runner: macos-latest, targets: "darwin-arm64"}
-          - {runner: macos-15-intel, targets: "darwin-amd64"}
+          - {runner: ubuntu-24.04, target: linux-amd64}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    env:
+      ATL_RELEASE_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
-      - name: Require NEWS section for this version
-        run: grep -q "^## $(scripts/version.sh)\$" NEWS.md
-      - name: Build final installers from the event SHA
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Build and verify the exact native release archive
+        env:
+          ATL_CHECK_PACKAGE_REBUILD: "1"
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          grep -Fxq "## $(scripts/version.sh)" NEWS.md
+          scripts/build-deterministic-ci-package.sh "$ATL_RELEASE_TARGET"
+          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-rollout-candidate \
+            dist/lifecycle-candidate/rollout/*.zip
+      - name: Qualify the worker and deterministic acquisition from the exact ZIP
+        run: |
+          scripts/with-ci-test-engine.sh bash -euc '
+            scripts/check-pinned-buildkit-worker.sh
+            ATL_TEST_RESUME=1 python3 -u scripts/check-deterministic-installation.py \
+              --source-commit "$GITHUB_SHA" "$1"
+          ' atl-release dist/lifecycle-candidate/rollout/*.zip
+      - name: Record the ZIP digest
+        run: |
+          cd dist/lifecycle-candidate/rollout
+          sha256sum ./*.zip > "SHA256SUMS-$ATL_RELEASE_TARGET.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AI-Trial-Lab-final-${{ github.sha }}-${{ matrix.target }}
+          path: |
+            dist/lifecycle-candidate/rollout/*.zip
+            dist/lifecycle-candidate/rollout/SHA256SUMS-*.txt
+          if-no-files-found: error
+
+  native-lifecycle:
+    needs: installers
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: linux-amd64}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    env:
+      ATL_RELEASE_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: actions/download-artifact@v4
+        with:
+          name: AI-Trial-Lab-final-${{ github.sha }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/atl-qualified-native
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Exercise fresh and current lab upgrades with the exact native ZIP
+        run: |
+          set -euo pipefail
+          version=$(scripts/version.sh)
+          name="AI-Trial-Lab-$version-$ATL_RELEASE_TARGET-${GITHUB_SHA:0:7}.zip"
+          qualified="$RUNNER_TEMP/atl-qualified-native"
+          (cd "$qualified" && sha256sum -c "SHA256SUMS-$ATL_RELEASE_TARGET.txt")
+          AILAB_KIND=dev scripts/build-release.sh "$version" "$ATL_RELEASE_TARGET"
+          for variant in 2 3; do
+            AILAB_KIND=dev AILAB_SAFETY_CANDIDATE_TEST=1 AILAB_TEST_HELPER_VARIANT="$variant" \
+              scripts/build-release.sh "$version" "$ATL_RELEASE_TARGET"
+          done
+          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" "dist/$name"
+          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-candidate-test \
+            dist/lifecycle-candidate/variant-*/*.zip
+          scripts/with-ci-test-engine.sh python3 scripts/check-lifecycle-candidate.py \
+            "dist/$name" "$qualified/$name" \
+            --variant "dist/lifecycle-candidate/variant-2/$name" --variant "dist/lifecycle-candidate/variant-3/$name"
+
+  macos-advisory:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-latest, target: darwin-arm64}
+          - {runner: macos-15-intel, target: darwin-amd64}
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Build and check the advisory macOS package
         env:
           AILAB_KIND: final
-          AILAB_SOURCE_SHA: ${{ github.sha }}
-          WINDOWS_SIGN_CMD: ${{ secrets.WINDOWS_SIGN_CMD }}
           MACOS_SIGN_ID: ${{ secrets.MACOS_SIGN_ID }}
           MACOS_NOTARY_PROFILE: ${{ secrets.MACOS_NOTARY_PROFILE }}
         run: |
-          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
-          scripts/build-release.sh "$(scripts/version.sh)" ${{ matrix.targets }}
-      - name: Verify (layout, manifest commit, checksums, no credentials)
-        run: python3 scripts/check_artifact.py dist/*.zip --expect-commit "${{ github.sha }}"
-      - name: Installed supervisor Quit, relaunch and SIGTERM
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          archives=(dist/*-linux-*.zip dist/*-darwin-*.zip)
-          test "${#archives[@]}" -eq 1
-          python3 scripts/check-installed-shutdown.py "${archives[0]}" --expect-commit "$GITHUB_SHA"
-      - name: Rebuild and require byte-identical zips
-        if: runner.os == 'Linux'
-        env:
-          AILAB_KIND: final
-          AILAB_SOURCE_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          mv dist first
-          scripts/build-release.sh "$(scripts/version.sh)" ${{ matrix.targets }}
-          for f in first/*.zip; do cmp "$f" "dist/$(basename "$f")"; done
-          rm -rf dist && mv first dist
-      - name: Record digests
-        run: (cd dist && { sha256sum ./*.zip 2>/dev/null || shasum -a 256 ./*.zip; } > SHA256SUMS-${{ matrix.runner }}.txt && cat SHA256SUMS-*.txt)
+          scripts/build-release.sh "$(scripts/version.sh)" "${{ matrix.target }}"
+          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" dist/*.zip
+          python3 scripts/check-installed-shutdown.py dist/*.zip --expect-commit "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
-          name: AI-Trial-Lab-final-${{ github.sha }}-${{ matrix.runner }}
+          name: AI-Trial-Lab-macos-advisory-${{ github.sha }}-${{ matrix.target }}
           path: |
             dist/*.zip
-            dist/SHA256SUMS-*.txt
             dist/SIGNING.txt
-            dist/SIZES.txt
           if-no-files-found: error

@@ -1,5 +1,9 @@
 # News
 
+## Deterministic Installation and Shared webSpell v1.4 development
+
+- After Quit, the Windows launcher cancels its readiness check when the supervisor exits.
+
 ## Deterministic Installation and Shared webSpell v1.1 development
 
 - ATL installs apps without an OpenClaw bootstrap or a model provider.

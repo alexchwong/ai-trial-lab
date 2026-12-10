@@ -154,16 +154,14 @@ func checkPackagedWSLFresh(t *testing.T, diagnostic bool) {
 		if err != nil {
 			t.Fatal("could not obtain a fresh Quit session")
 		}
-		if err := quitPackagedWSL(bootstrap, true); err != nil {
-			t.Fatalf("Windows authenticated Quit failed: %v", err)
+		quitCtx, cancel := context.WithTimeout(ctx, 65*time.Second)
+		defer cancel()
+		shutdown, err := requestPackagedQuit(quitCtx, bootstrap, true)
+		if err == nil {
+			err = shutdown.wait(quitCtx, done)
 		}
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("the launcher did not exit cleanly after Quit: %v", err)
-			}
-		case <-time.After(65 * time.Second):
-			t.Fatal("the launcher did not exit after Quit")
+		if err != nil {
+			t.Fatalf("Windows authenticated Quit failed: %v", err)
 		}
 	}
 	done := run(filepath.Join(profile, "activated.json"))
@@ -376,7 +374,7 @@ func checkWSLDeterministic(t *testing.T, ctx context.Context, commit string, res
 	if err != nil {
 		t.Fatalf("deterministic acquisition and endpoint checks on Windows Server: %v\n%s", err, tailDiagnostic(diagnostics.Bytes()))
 	}
-	names, err := wslOut(labDistro, "", "docker", "ps", "--all", "--filter", "name=^/atl_installer_openclaw$", "--quiet")
+	names, err := wslDockerOut(labDistro, "", os.Getenv("ATL_WINDOWS_TEST_ROUTE") == "existing", "ps", "--all", "--filter", "name=^/atl_installer_openclaw$", "--quiet")
 	if err != nil || strings.TrimSpace(names) != "" {
 		t.Fatalf("could not confirm the deterministic package ran without an OpenClaw installer: %v", err)
 	}

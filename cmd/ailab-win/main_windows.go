@@ -10,6 +10,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	_ "embed"
 	"encoding/json"
@@ -427,18 +428,11 @@ func finishReadyLaunch(finished <-chan error) error {
 }
 
 func waitWithSharedWeb(finished <-chan error) error {
-	poll := time.NewTicker(5 * time.Second)
-	defer poll.Stop()
-	for {
-		select {
-		case err := <-finished:
-			return err
-		case <-poll.C:
-			if launch, err := readWindowsLaunch(); err == nil {
-				_ = verifySharedWeb(launch, packageIdentity())
-			}
+	return waitForSupervisor(finished, 5*time.Second, func(ctx context.Context) {
+		if launch, err := readWindowsLaunchContext(ctx); err == nil {
+			_ = verifySharedWebContext(ctx, launch, packageIdentity())
 		}
-	}
+	})
 }
 
 func preflight(st *state, unattended bool) error {
@@ -642,8 +636,14 @@ func chooseEnvironment(distros []string, confirm func(string) bool, desktopRunni
 }
 
 func readWindowsLaunch() (release.WindowsLaunch, error) {
+	return readWindowsLaunchContext(context.Background())
+}
+
+func readWindowsLaunchContext(ctx context.Context) (release.WindowsLaunch, error) {
 	var launch release.WindowsLaunch
-	raw, err := wslOut(labDistro, "", generationExecutable(), "windows-launch")
+	probe, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	raw, err := wslOutContext(probe, labDistro, "", generationExecutable(), "windows-launch")
 	if err != nil {
 		return launch, err
 	}
@@ -674,16 +674,27 @@ func wslScript(stage, arg string) (string, error) {
 }
 
 func wslOut(d, user string, args ...string) (string, error) {
+	return wslOutContext(context.Background(), d, user, args...)
+}
+
+func wslOutContext(ctx context.Context, d, user string, args ...string) (string, error) {
 	a := []string{"-d", d}
 	if user != "" {
 		a = append(a, "-u", user)
 	}
 	a = append(a, "--cd", "~", "--exec")
-	return runOut("wsl.exe", append(a, args...)...)
+	return runOutContext(ctx, "wsl.exe", append(a, args...)...)
 }
 
 func runOut(name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
+	return runOutContext(context.Background(), name, args...)
+}
+
+func runOutContext(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if ctx.Done() != nil {
+		cmd.WaitDelay = time.Second
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb

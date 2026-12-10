@@ -484,7 +484,8 @@ def main():
     if args.archive is None:
         parser.error("the native route requires an exact package ZIP")
     env = os.environ.copy()
-    root = preflight(env, "resume" if args.resume else "begin")
+    admission = "resume" if args.resume or env.get("ATL_TEST_RESUME") == "1" else "begin"
+    root = preflight(env, admission)
     env["AILAB_HOME"] = str(root / "lab")
     with tempfile.TemporaryDirectory(prefix="package-", dir=root) as bundle:
         subprocess.run(["unzip", "-q", args.archive, "-d", bundle], check=True)

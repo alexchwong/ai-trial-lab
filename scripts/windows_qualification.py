@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 import zipfile
 
 SCHEMA = "atl.windows-qualification/1"
@@ -39,7 +41,10 @@ EVIDENCE_JOBS = {
     **{f"wsl2-diagnostics-launcher-{runner}": f"launcher ({runner})" for runner in LAUNCHER_RUNNERS},
 }
 RUN_JOBS = (DETERMINISTIC_JOBS - {"launcher", "deterministic-wsl-current"}) | set(EVIDENCE_JOBS.values())
+WORKFLOW_NAME = "Windows launcher and WSL2 host checks"
+WORKFLOW_PATH = ".github/workflows/windows-host.yml"
 PACKAGE_JOB = "deterministic-package"
+AGGREGATE_JOB = "windows-qualification"
 PACKAGE_ARTIFACTS = {"artifact_id": "atl-v11-windows-candidate",
                      "fixtures_artifact_id": "atl-v11-windows-current-schema-fixtures",
                      "test_only_artifact_id": "atl-v11-windows-test-only"}
@@ -264,6 +269,18 @@ def select_run_jobs(acceptance, attempt_jobs, names):
     return jobs
 
 
+def artifact_from_job(prefix, job, artifacts, acceptance):
+    name = f"{prefix}-{job['run_attempt']}"
+    matches = [artifact for artifact in artifacts if artifact["name"] == name]
+    require(len(matches) == 1 and not matches[0]["expired"], f"{name}: missing, duplicate or expired artifact")
+    artifact = matches[0]
+    require(str(artifact["workflow_run"]["id"]) == acceptance["run_id"]
+            and artifact["workflow_run"]["head_sha"] == os.environ["GITHUB_SHA"]
+            and job["started_at"] <= artifact["created_at"] <= job["completed_at"],
+            f"{name}: artifact does not belong to that job execution")
+    return name, str(artifact["id"])
+
+
 def select_evidence(acceptance, jobs, artifacts, build):
     for name, job in jobs.items():
         require(job["status"] == "completed" and job["conclusion"] == "success",
@@ -272,24 +289,13 @@ def select_evidence(acceptance, jobs, artifacts, build):
     require(valid_attempt({key: build["build"][key] for key in acceptance}, acceptance)
             and build["build"]["run_attempt"] == package_attempt, "wrong package build attempt")
 
-    def artifact_from_job(prefix, job):
-        name = f"{prefix}-{job['run_attempt']}"
-        matches = [artifact for artifact in artifacts if artifact["name"] == name]
-        require(len(matches) == 1 and not matches[0]["expired"], f"{name}: missing, duplicate or expired artifact")
-        artifact = matches[0]
-        require(str(artifact["workflow_run"]["id"]) == acceptance["run_id"]
-                and artifact["workflow_run"]["head_sha"] == os.environ["GITHUB_SHA"]
-                and job["started_at"] <= artifact["created_at"] <= job["completed_at"],
-                f"{name}: artifact does not belong to that job execution")
-        return name, str(artifact["id"])
-
     for key, prefix in PACKAGE_ARTIFACTS.items():
-        name, artifact_id = artifact_from_job(prefix, jobs[PACKAGE_JOB])
+        name, artifact_id = artifact_from_job(prefix, jobs[PACKAGE_JOB], artifacts, acceptance)
         require(build["build"][key] == artifact_id, f"{name}: replaced package artifact")
 
     evidence = {}
     for prefix, name in EVIDENCE_JOBS.items():
-        artifact, artifact_id = artifact_from_job(prefix, jobs[name])
+        artifact, artifact_id = artifact_from_job(prefix, jobs[name], artifacts, acceptance)
         require(int(jobs[name]["run_attempt"]) >= int(package_attempt), f"{name}: predates the current build")
         evidence[prefix] = {"name": artifact, "artifact_id": artifact_id, "attempt": str(jobs[name]["run_attempt"]),
                             "job_id": jobs[name]["id"]}
@@ -305,21 +311,96 @@ def github_api(endpoint, field=None):
     return [entry for page in pages for entry in page[field]]
 
 
+def verify_run(run, acceptance, branch):
+    require(str(run["id"]) == acceptance["run_id"] and run["name"] == acceptance["workflow"] == WORKFLOW_NAME
+            and run["head_sha"] == os.environ["GITHUB_SHA"] and run["head_branch"] == branch
+            and run["repository"]["full_name"] == acceptance["repository"]
+            and run["head_repository"]["full_name"] == acceptance["repository"]
+            and run["path"] == WORKFLOW_PATH and str(run["run_attempt"]) == acceptance["run_attempt"],
+            "wrong Windows qualification workflow run")
+    if branch == "main":
+        require(run["event"] == "push", "Windows release qualification requires a push to main")
+
+
+def run_job_history(endpoint, acceptance, names):
+    attempts = ((str(number), github_api(f"{endpoint}/attempts/{number}/jobs?per_page=100", "jobs"))
+                for number in range(int(acceptance["run_attempt"]), 0, -1))
+    return select_run_jobs(acceptance, attempts, names)
+
+
 def select_live_evidence(build, acceptance):
     require(build["qualification"] == "deterministic" and len(build["fixtures"]) == 3 and "test_only" in build,
             "full qualification requires every package fixture")
+    branch = os.environ["GITHUB_REF_NAME"]
+    require(branch in ("devel", "main"), "unsupported Windows qualification ref")
     endpoint = f"repos/{acceptance['repository']}/actions/runs/{acceptance['run_id']}"
-    run = github_api(endpoint)
-    require(str(run["id"]) == acceptance["run_id"] and run["name"] == acceptance["workflow"]
-            and run["head_sha"] == os.environ["GITHUB_SHA"] and run["head_branch"] == "devel"
-            and run["repository"]["full_name"] == acceptance["repository"]
-            and run["path"] == ".github/workflows/windows-host.yml"
-            and str(run["run_attempt"]) == acceptance["run_attempt"], "wrong Windows workflow run")
-    attempts = ((str(number), github_api(f"{endpoint}/attempts/{number}/jobs?per_page=100", "jobs"))
-                for number in range(int(acceptance["run_attempt"]), 0, -1))
-    jobs = select_run_jobs(acceptance, attempts, RUN_JOBS)
+    verify_run(github_api(endpoint), acceptance, branch)
+    jobs = run_job_history(endpoint, acceptance, RUN_JOBS)
     artifacts = github_api(f"{endpoint}/artifacts?per_page=100", "artifacts")
     return select_evidence(acceptance, jobs, artifacts, build)
+
+
+def download_member(repository, artifact_id, name, destination, directory):
+    """Read a single expected root member by immutable ID, without extracting paths."""
+    with (directory / "download.zip").open("wb") as stream:
+        subprocess.run(["gh", "api", f"repos/{repository}/actions/artifacts/{artifact_id}/zip"],
+                       stdout=stream, stderr=subprocess.PIPE, check=True)
+    with zipfile.ZipFile(directory / "download.zip") as archive:
+        require(archive.namelist() == [name], "unexpected contents of Windows release artifact")
+        with archive.open(name) as source, destination.open("xb") as dest:
+            shutil.copyfileobj(source, dest)
+
+
+def validate_release_receipt(receipt, acceptance, jobs, artifacts):
+    require(receipt["schema"] == SCHEMA and receipt["status"] == "pass"
+            and receipt["qualification"] == "deterministic", "Windows release requires a passing full qualification receipt")
+    require(valid_attempt(receipt["acceptance"], acceptance)
+            and receipt["acceptance"]["run_attempt"] == str(jobs[AGGREGATE_JOB]["run_attempt"]),
+            "Windows qualification receipt is stale or belongs to another run")
+    build = {key: receipt[key] for key in ("candidate", "fixtures", "build", "test_only", "qualification")}
+    require(len(build["fixtures"]) == 3, "Windows qualification receipt is missing a fixture")
+    selected = select_evidence(acceptance, {name: jobs[name] for name in RUN_JOBS}, artifacts, build)
+    require(selected == receipt["selection"], "Windows qualification no longer matches the latest route and package executions")
+    validate(receipt["routes"], build, acceptance, receipt["jobs"])
+    require(set(receipt["launcher"]) == LAUNCHER_RUNNERS, "Windows qualification launcher coverage is incomplete")
+    for runner in LAUNCHER_RUNNERS:
+        validate_launcher(runner, receipt["launcher"][runner], acceptance)
+    candidate = build["candidate"]
+    require((candidate["target"], candidate["kind"], candidate["disposition"]) ==
+            ("windows-amd64", "candidate", "safety_rollout_candidate"), "Windows release cannot use a test-only package")
+    require(re.fullmatch(r"AI-Trial-Lab-[A-Za-z0-9._-]+-windows-amd64-[a-f0-9]{7}\.zip", candidate["filename"]),
+            "invalid Windows candidate filename")
+    return candidate
+
+
+def release_candidate(run_id, output):
+    require(re.fullmatch(r"[1-9][0-9]*", run_id), "invalid Windows qualification run ID")
+    repository = os.environ["GITHUB_REPOSITORY"]
+    endpoint = f"repos/{repository}/actions/runs/{run_id}"
+    run = github_api(endpoint)
+    acceptance = {"repository": repository, "workflow": WORKFLOW_NAME, "run_id": run_id, "run_attempt": str(run["run_attempt"])}
+    verify_run(run, acceptance, "main")
+    require(run["status"] == "completed" and run["conclusion"] == "success", "Windows qualification run did not pass")
+    jobs = run_job_history(endpoint, acceptance, RUN_JOBS | {AGGREGATE_JOB})
+    aggregate = jobs[AGGREGATE_JOB]
+    require(aggregate["status"] == "completed" and aggregate["conclusion"] == "success", "Windows aggregate did not pass")
+    artifacts = github_api(f"{endpoint}/artifacts?per_page=100", "artifacts")
+    _, receipt_id = artifact_from_job(AGGREGATE_JOB, aggregate, artifacts, acceptance)
+    _, package_id = artifact_from_job(PACKAGE_ARTIFACTS["artifact_id"], jobs[PACKAGE_JOB], artifacts, acceptance)
+    with tempfile.TemporaryDirectory(dir=output) as staging:
+        directory = Path(staging)
+        receipt_path = directory / "qualification.json"
+        download_member(repository, receipt_id, "qualification.json", receipt_path, directory)
+        receipt = read_json(receipt_path)
+        candidate = validate_release_receipt(receipt, acceptance, jobs, artifacts)
+        archive = directory / candidate["filename"]
+        download_member(repository, package_id, archive.name, archive, directory)
+        compare_downloads(receipt, archive, None)
+        latest = github_api(endpoint)
+        verify_run(latest, acceptance, "main")
+        require(latest["status"] == "completed" and latest["conclusion"] == "success", "Windows qualification was superseded")
+        archive.rename(output / archive.name)
+        print(archive.name)
 
 
 def evidence_file(directory, prefix, filename, selected):
@@ -346,6 +427,9 @@ def main():
     launcher.add_argument("output", type=Path)
     selection = sub.add_parser("select-evidence")
     selection.add_argument("output", type=Path)
+    publication = sub.add_parser("release-candidate")
+    publication.add_argument("run_id")
+    publication.add_argument("output", type=Path)
     combined = sub.add_parser("aggregate")
     combined.add_argument("selection", type=Path)
     combined.add_argument("receipts", type=Path)
@@ -368,6 +452,8 @@ def main():
             raise
         write_json(args.output, selected)
         print(",".join(entry["artifact_id"] for entry in selected.values()))
+    elif args.command == "release-candidate":
+        release_candidate(args.run_id, args.output)
     else:
         output = {"schema": SCHEMA, "status": "fail", "acceptance": run_identity(), "routes": {}}
         try:

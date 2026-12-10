@@ -2,7 +2,7 @@ name: Windows launcher and WSL2 host checks
 
 on:
   push:
-    branches: [devel]
+    branches: [devel, main]
   workflow_dispatch:
 
 permissions:
@@ -12,6 +12,7 @@ permissions:
 jobs:
   pinned-buildkit-worker:
     if: >-
+      (github.ref_name == 'main' && github.event_name == 'push') ||
       (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')) ||
       (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') &&
       (contains(github.event.head_commit.message, '[atl-wsl-railpack]') || contains(github.event.head_commit.message, '[atl-wsl-current-diagnostics]')))
@@ -27,6 +28,7 @@ jobs:
 
   deterministic-package:
     if: >-
+      (github.ref_name == 'main' && github.event_name == 'push') ||
       (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')) ||
       (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') &&
       (contains(github.event.head_commit.message, '[atl-wsl-current-diagnostics]') ||
@@ -35,8 +37,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      ATL_WSL_FIVE_CYCLES: ${{ contains(github.event.head_commit.message, '[atl-wsl-existing-five-cycles]') }}
-      ATL_WSL_RAILPACK_DIAGNOSTIC: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && !contains(github.event.head_commit.message, '[atl-wsl-feasibility]') }}
+      ATL_WSL_FIVE_CYCLES: ${{ github.ref_name == 'devel' && contains(github.event.head_commit.message, '[atl-wsl-existing-five-cycles]') }}
+      ATL_WSL_RAILPACK_DIAGNOSTIC: ${{ github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && !contains(github.event.head_commit.message, '[atl-wsl-feasibility]') }}
     outputs:
       identity: ${{ steps.identity.outputs.json }}
       candidate-id: ${{ steps.upload.outputs.artifact-id }}
@@ -55,6 +57,9 @@ jobs:
           python3 -B scripts/test-wsl-qualification.py
           python3 -B -m unittest discover -s scripts -p test_windows_qualification.py
       - name: Build the exact Windows x64 candidate and test-only refusal fixture
+        env:
+          WSL_FEASIBILITY: ${{ github.ref_name == 'devel' && contains(github.event.head_commit.message, '[atl-wsl-feasibility]') }}
+          WINDOWS_SIGN_CMD: ${{ github.ref_name == 'main' && secrets.WINDOWS_SIGN_CMD || '' }}
         run: |
           export ATL_WEBSPELL_PAYLOADS="$RUNNER_TEMP/webspell"
           export ATL_RAILPACK_PAYLOADS="$RUNNER_TEMP/railpack"
@@ -62,11 +67,11 @@ jobs:
           scripts/build-webspell-package.sh amd64 "$ATL_WEBSPELL_PAYLOADS/linux-amd64"
           scripts/build-railpack-package.sh amd64 "$ATL_RAILPACK_PAYLOADS/linux-amd64"
           scripts/download-buildctl.sh linux-amd64 "$ATL_BUILDCTL_PAYLOADS/linux-amd64"
-          if [[ "${{ contains(github.event.head_commit.message, '[atl-wsl-feasibility]') }}" != true ]]; then
+          if [[ "$WSL_FEASIBILITY" != true ]]; then
             export ATL_WSL_OVERLAYFS_CANDIDATE=1
           fi
           AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
-          unset ATL_WSL_OVERLAYFS_CANDIDATE
+          unset ATL_WSL_OVERLAYFS_CANDIDATE WINDOWS_SIGN_CMD
           if [[ "$ATL_WSL_RAILPACK_DIAGNOSTIC" == true ]]; then exit 0; fi
           unset ATL_WEBSPELL_PAYLOADS ATL_RAILPACK_PAYLOADS ATL_BUILDCTL_PAYLOADS
           for variant in 1 2 3; do
@@ -370,8 +375,9 @@ jobs:
 
   deterministic-wsl-current:
     if: >-
-      github.ref_name == 'devel' && (!contains(github.event.head_commit.message, '[atl-quick-check]') ||
-      (github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-wsl-current-diagnostics]')))
+      (github.ref_name == 'main' && github.event_name == 'push') ||
+      (github.ref_name == 'devel' && (!contains(github.event.head_commit.message, '[atl-quick-check]') ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-wsl-current-diagnostics]'))))
     needs: [pinned-buildkit-worker, deterministic-package]
     strategy:
       fail-fast: false
@@ -422,7 +428,7 @@ jobs:
             !evidence/*.raw
 
   deterministic-wsl-fresh:
-    if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
+    if: ((github.ref_name == 'main' && github.event_name == 'push') || (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')))
     needs: [pinned-buildkit-worker, deterministic-package]
     runs-on: windows-2025
     timeout-minutes: 130
@@ -466,7 +472,7 @@ jobs:
             !evidence/*.raw
 
   deterministic-windows-archive-check:
-    if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
+    if: ((github.ref_name == 'main' && github.event_name == 'push') || (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')))
     needs: deterministic-package
     runs-on: ubuntu-24.04
     env:
@@ -488,7 +494,7 @@ jobs:
           python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-rollout-candidate ci-artifacts/candidate/*.zip
 
   launcher:
-    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
+    if: ((github.ref_name == 'main' && github.event_name == 'push') || (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')))
     strategy:
       fail-fast: false
       matrix:
@@ -518,7 +524,7 @@ jobs:
           path: evidence/launcher.json
           if-no-files-found: error
   wsl2-host:
-    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
+    if: ((github.ref_name == 'main' && github.event_name == 'push') || (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')))
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -526,7 +532,7 @@ jobs:
       - name: Boot Ubuntu and verify a WSL2 kernel
         run: ./scripts/check-wsl2-host.ps1
   windows-qualification:
-    if: always() && !contains(github.event.head_commit.message, '[atl-quick-check]')
+    if: always() && ((github.ref_name == 'main' && github.event_name == 'push') || (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')))
     needs: [launcher, wsl2-host, pinned-buildkit-worker, deterministic-package, deterministic-windows-archive-check,
             deterministic-wsl-current, deterministic-wsl-fresh]
     runs-on: ubuntu-latest
@@ -563,7 +569,7 @@ jobs:
 
   inventory-timing:
     if: >-
-      github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') &&
+      github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') &&
       (contains(github.event.head_commit.message, '[atl-wsl-inventory]') || contains(github.event.head_commit.message, '[atl-wsl-path]'))
     strategy:
       fail-fast: false

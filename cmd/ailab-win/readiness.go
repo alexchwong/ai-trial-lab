@@ -61,6 +61,10 @@ func verifiedSignIn(launch release.WindowsLaunch, identity string) (string, erro
 }
 
 func verifySharedWeb(launch release.WindowsLaunch, identity string) error {
+	return verifySharedWebContext(context.Background(), launch, identity)
+}
+
+func verifySharedWebContext(ctx context.Context, launch release.WindowsLaunch, identity string) error {
 	if launch.Identity != identity || launch.ProbeCookie == "" || launch.Proof == "" {
 		return errDifferentSupervisor
 	}
@@ -71,7 +75,7 @@ func verifySharedWeb(launch release.WindowsLaunch, identity string) error {
 	const maxResponse = 4096
 	origin := "http://" + browser.Host
 	target := "http://127.0.0.1:" + browser.Port() + release.WindowsSharedWebPath
-	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
 	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -115,4 +119,30 @@ func verifySharedWeb(launch release.WindowsLaunch, identity string) error {
 		return errors.New("supervisor declined the Windows verification report")
 	}
 	return nil
+}
+
+// waitForSupervisor keeps one readiness probe in flight at a time. The
+// selected supervisor's exit cancels an in-flight WSL or loopback request.
+func waitForSupervisor(finished <-chan error, interval time.Duration, check func(context.Context)) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if ctx.Err() == nil {
+					check(ctx)
+				}
+			}
+		}
+	}()
+	err := <-finished
+	cancel()
+	<-drained
+	return err
 }

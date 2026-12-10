@@ -15,5 +15,15 @@ if [[ "${2:-}" != --without-railpack ]]; then
   scripts/build-railpack-package.sh "$arch" "$ATL_RAILPACK_PAYLOADS/linux-$arch"
 fi
 scripts/download-buildctl.sh "$target" "$ATL_BUILDCTL_PAYLOADS/$target"
-AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" "$target"
+build() {
+  AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" "$target"
+}
+build
+if [[ "${ATL_CHECK_PACKAGE_REBUILD:-0}" == 1 ]]; then
+  first=(dist/lifecycle-candidate/rollout/*.zip)
+  test "${#first[@]}" -eq 1
+  cp "${first[0]}" "$payloads/original.zip"
+  build
+  cmp "$payloads/original.zip" "${first[0]}"
+fi
 sha256sum dist/lifecycle-candidate/rollout/*.zip

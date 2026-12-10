@@ -564,3 +564,25 @@ PATH (A27), and one hosted five-cycle existing-route diagnostic (A28). The
 historical dedicated failure reproduced locally as a shutdown cancellation race.
 Hosted attribution remains unresolved. Dedicated hosted confirmation and full
 qualification require separate approval.
+
+
+The v1.4 existing-route diagnostic passed five cycles at `d3b0601` in 94.855 s
+compared with 265.895 s on `9b8a009`. Matching phase totals fell by 48.261 s
+for readiness, 67.732 s for guest checks including both nested inventory checks,
+and 28.288 s for authenticated Quit. The runs reported the same Windows runner
+image, WSL and Docker versions. SQLite quick checks passed before and after the
+five cycles. [Five-cycle evidence](https://github.com/alexchwong/ai-trial-lab/actions/runs/48557316765/job/149191499456)
+· [Baseline](https://github.com/alexchwong/ai-trial-lab/actions/runs/48544773409/job/149147258352)
+
+The baseline existing route passed all three acquisitions and the SQLite checks
+through acquisition, then the Windows launcher remained alive after Quit. The
+launcher now cancels its periodic endpoint probe when the supervisor exits. The
+hosted harness reads the authenticated shutdown attempt and records a bounded
+failure with target outcome counts when it needs attention. The precise cause
+of the baseline failure remains unresolved. Hosted post-acquisition Quit and
+dedicated private reopen require confirmation on the updated candidate.
+
+The release workflow on `main` now qualifies the Linux amd64 and arm64 rollout
+archives and promotes the exact Windows x64 ZIP accepted by the full Windows
+workflow on the same SHA. Publication validates the latest Windows qualification
+receipt against the original ZIP and manifest. See the [release procedure](releases.md).

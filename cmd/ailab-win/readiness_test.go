@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/release"
 )
@@ -62,5 +64,39 @@ func TestWindowsLoopbackReadiness(t *testing.T) {
 				t.Fatalf("wrong manifest error: %v", err)
 			}
 		})
+	}
+}
+
+func TestSupervisorExitCancelsReadinessProbe(t *testing.T) {
+	finished := make(chan error, 1)
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	probeExit := make(chan struct{})
+	go func() {
+		result <- waitForSupervisor(finished, time.Millisecond, func(ctx context.Context) {
+			close(started)
+			<-ctx.Done()
+			close(probeExit)
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("readiness check did not start")
+	}
+	childErr := errors.New("supervisor finished")
+	finished <- childErr
+	select {
+	case err := <-result:
+		if !errors.Is(err, childErr) {
+			t.Fatalf("launcher lost the supervisor's exit result: %v", err)
+		}
+		select {
+		case <-probeExit:
+		default:
+			t.Fatal("readiness check remained after supervisor exit")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("in-flight readiness prevented launcher exit")
 	}
 }

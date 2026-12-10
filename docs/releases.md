@@ -23,19 +23,23 @@ Owner-controlled. An agent never merges to `main`, tags or publishes.
    and a supported evidence adapter. A missing or failed CPU baseline blocks that configuration's
    claim; a missing accelerator result leaves only that accelerator claim unqualified. Record results
    per configuration in `docs/STATUS.md`.
-4. **Merge.** The owner reviews the recorded evidence, decides which configurations and accelerator
-   claims the release states, and merges the qualified PR. `main-package.yml` rebuilds the final ZIPs from the
-   event SHA, verifies them, checks byte-identical rebuilds and uploads them with version, manifest,
-   provenance and SHA-256. It has no release-write permission and never publishes.
-5. **Compare.** Before publishing Windows x64 installation and lifecycle claims, match the raw final ZIP
-   and exact manifest SHA-256 to their hosted acceptance receipt. A rebuild, repack or signing change
-   needs acceptance on its own distributable bytes. Record any future publication integration required
-   to produce that evidence. For other configuration claims, compare the final payload with the
-   qualified candidate (manifest `files` hashes) and repeat affected checks if content changed.
-6. **Publish.** Run `publish.yml` manually with the `main-package` run ID and SHA. The `release`
-   environment must require the owner's approval. It checks the run (success, `main`, push, SHA),
-   refuses an already published version, verifies digests and manifests, publishes those exact bytes
-   as `v<VERSION>`, re-downloads them and checks the public hashes.
+4. **Merge.** The owner reviews the recorded evidence, decides which configuration and
+   accelerator claims to make, and merges the qualified PR. On the resulting `main` SHA,
+   `main-package.yml` builds the Linux amd64 and arm64 rollout ZIPs with their pinned
+   dependencies. It checks byte-identical packaging and runs deterministic installation and
+   lifecycle acceptance on those ZIPs. macOS builds continue as advisory artifacts.
+5. **Qualify the Windows distributable.** On the same `main` SHA, `windows-host.yml` builds
+   one Windows x64 rollout ZIP with OverlayFS and runs the full fresh, dedicated and existing
+   WSL routes. If signing is configured, it happens before the archive is built. The aggregate
+   receipt identifies the exact ZIP and manifest and binds the latest passing route attempts
+   and prerequisite jobs to the original package artifact.
+6. **Publish.** Run `publish.yml` manually with the successful `main-package` run ID, the
+   successful Windows qualification run ID and their common SHA. The owner approves the
+   `release` environment. The workflow verifies both run identities, the exact Linux rollout
+   ZIPs and the Windows receipt against the selected main SHA. It downloads the Windows ZIP
+   by the receipt's immutable artifact ID and compares both hashes. It publishes those three
+   archives as `v<VERSION>` and re-downloads them to verify the public hashes. A rebuilt or
+   re-signed Windows ZIP needs its own passing hosted receipt.
 
-Configure in the repository settings: a `release` environment with the owner as required reviewer,
-and optional signing secrets `WINDOWS_SIGN_CMD`, `MACOS_SIGN_ID`, `MACOS_NOTARY_PROFILE`.
+Configure the repository's `release` environment with the owner as required reviewer.
+Optional signing secrets are `WINDOWS_SIGN_CMD`, `MACOS_SIGN_ID` and `MACOS_NOTARY_PROFILE`.
