@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 //go:embed schema/*.json
@@ -153,6 +154,12 @@ type Recipe struct {
 	Check           Check        `json:"check"`
 	Build           *BuildSource `json:"build,omitempty"`
 	SharedSearchEnv string       `json:"shared_search_env,omitempty"`
+	Env             []RecipeEnv  `json:"env,omitempty"`
+}
+
+type RecipeEnv struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 type BuildSource struct {
@@ -200,6 +207,13 @@ func DecodeRecipe(b []byte) (*Recipe, error) {
 	}
 	if r.StoragePath != "" && badTarget(r.StoragePath) {
 		return nil, fmt.Errorf("recipe storage path is reserved")
+	}
+	seenEnv := make(map[string]bool, len(r.Env))
+	for _, setting := range r.Env {
+		if seenEnv[setting.Name] || setting.Name == r.SharedSearchEnv || strings.ContainsAny(setting.Value, "\r\n\x00") {
+			return nil, fmt.Errorf("invalid or duplicate recipe environment setting %q", setting.Name)
+		}
+		seenEnv[setting.Name] = true
 	}
 	if r.Image == "" && r.Build == nil {
 		return nil, fmt.Errorf("recipe requires an image or a pinned source archive")

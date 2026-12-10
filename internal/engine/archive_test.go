@@ -43,3 +43,26 @@ func TestTaglessImportUsesTheImmutableIDOfTheSelectedImageStore(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerShapeAcceptsDockerCapabilityNamesAndConsumedSystemPaths(t *testing.T) {
+	c := Container{
+		Labels:   map[string]string{LabelApp: "build_test", LabelOperation: "test"},
+		ImageRef: BuildWorkerImage("arm64"),
+		User:     "1000:1000", NetworkMode: "atl_app_build_test", Networks: []string{"atl_app_build_test"},
+		Entrypoint: []string{"rootlesskit", "buildkitd"}, Command: []string{"--oci-worker-snapshotter=native"},
+		SecurityOpt: []string{"seccomp=unconfined", "apparmor=unconfined"},
+		CapDrop:     []string{"ALL"}, MemoryBytes: 4 << 30, NanoCPUs: 2_000_000_000, PidsLimit: 256,
+		boundedLogs: true,
+	}
+	c.Mounts = append(c.Mounts, Mount{Type: "volume", Destination: BuildWorkerState, RW: true})
+	for _, name := range workerCapabilities {
+		c.CapAdd = append(c.CapAdd, "CAP_"+name)
+	}
+	if _, err := verifyWorkerShape(c); err != nil {
+		t.Fatal(err)
+	}
+	c.CapAdd = append(c.CapAdd, "CAP_SYS_ADMIN")
+	if _, err := verifyWorkerShape(c); err == nil {
+		t.Fatal("worker profile accepted an extra capability")
+	}
+}

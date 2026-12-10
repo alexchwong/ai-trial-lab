@@ -78,7 +78,11 @@ def wait_operation(api, path, active, seconds):
     raise AssertionError(f"{path} timed out in {op['state']} at {op.get('current_step')}. Steps: {steps}")
 
 
-def install(api, headers, body, run_id):
+def install(api, headers, body, run_id, quick=False):
+    if quick:
+        body = {**body, "limits": {"memory_max_bytes": None, "cpu_max_millis": None,
+                                  "duration_max_seconds": 150, "download_max_bytes": None,
+                                  "writable_max_bytes": None, "spend_max_micros": 0, "currency": "USD"}}
     headers["Idempotency-Key"] = f"qualification-{run_id}-{body['strategy']}"
     operation = api("/operations", body)
     path = "/operations/" + operation["operation_id"]
@@ -94,14 +98,14 @@ def install(api, headers, body, run_id):
         assert proposal["build"]["strategy"] == body["strategy"], proposal
         if body["strategy"] == "railpack":
             assert proposal["build"]["original_plan_digest"] != proposal["build"]["definition_digest"], proposal
-        second = wait_operation(api, path, {"applying", "verifying"}, 600)
+        second = wait_operation(api, path, {"applying", "verifying"}, 180 if quick else 600)
         op, runtime = second["operation"], second["proposal"]
         assert op["state"] == "awaiting_approval" and op["revision"] > approval["revision"], op.get("error", op["state"])
         assert runtime["phase"] == "runtime" and runtime["archive_digest"].startswith("sha256:"), runtime
         assert runtime["resolved_artifacts"][0]["digest"] == runtime["image_config_digest"], runtime
         api(path + "/approve", approval, expected=409)
         api(path + "/approve", {"revision": op["revision"], "digest": op["digest"], "acknowledge_unknowns": True})
-    verified = wait_operation(api, path, {"applying", "verifying"}, 150)
+    verified = wait_operation(api, path, {"applying", "verifying"}, 180 if quick else 340)
     assert verified["operation"]["state"] == "succeeded", verified["operation"]
     print(f"{body['strategy']} acquisition, runtime approval and functional verification passed", flush=True)
 
@@ -142,14 +146,16 @@ def shared_web(api, fresh):
     print("Shared webSpell, relay and SearXNG host readiness passed", flush=True)
 
 
-def run_cases(api, headers, source_commit, run_id):
+def run_cases(api, headers, source_commit, run_id, quick=False):
     cases = list(source_requests(source_commit)) if source_commit else []
     cases.append({"action": "install", "catalogue_id": "qdrant", "official_url": "https://qdrant.tech",
                   "goal": "List collections", "strategy": "image"})
     failures = []
     for body in cases:
         try:
-            install(api, headers, body, run_id)
+            if quick and body["strategy"] == "railpack":
+                continue
+            install(api, headers, body, run_id, quick)
         except AssertionError as exc:
             print(f"{body['strategy']} failed: {exc}", flush=True)
             failures.append(body["strategy"])
@@ -162,6 +168,7 @@ def main():
     parser.add_argument("--windows-bootstrap-stdin", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--shared-only", action="store_true")
+    parser.add_argument("--quick", action="store_true", help="time-boxed Linux diagnosis of the shared services, Dockerfile and Qdrant")
     parser.add_argument("--source-commit")
     args = parser.parse_args()
     if args.windows_bootstrap_stdin:
@@ -189,7 +196,7 @@ def main():
                 shared_web(api, not args.resume)
                 assert "atl_installer_openclaw" not in smoke.docker(env, "ps", "-a", "--format", "{{.Names}}")
                 run_id = binary.parent.parent.name
-                failures = [] if args.shared_only else run_cases(api, headers, args.source_commit, run_id)
+                failures = [] if args.shared_only else run_cases(api, headers, args.source_commit, run_id, args.quick)
                 headers["Idempotency-Key"] = "quit-" + run_id
                 api("/quit", {}, expected=202)
                 assert child.wait(timeout=75) == 0

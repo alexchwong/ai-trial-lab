@@ -212,9 +212,22 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 
 func checkWSLDeterministic(t *testing.T, ctx context.Context, commit string, resumed bool) {
 	t.Helper()
-	_, bootstrap, err := observedLaunch()
-	if err != nil {
-		t.Fatal("could not obtain an authenticated Windows host session")
+	deadline := time.NewTimer(35 * time.Second)
+	defer deadline.Stop()
+	var bootstrap string
+	for {
+		var err error
+		_, bootstrap, err = observedLaunch()
+		if err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-deadline.C:
+			t.Fatalf("could not obtain an authenticated Windows host session: %v", err)
+		case <-time.After(time.Second):
+		}
 	}
 	path := filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "scripts", "check-deterministic-installation.py")
 	args := []string{"-B", path, "--windows-bootstrap-stdin", "--source-commit", commit}

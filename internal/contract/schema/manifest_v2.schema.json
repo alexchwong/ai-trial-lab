@@ -601,6 +601,28 @@
       "destinations"
      ]
     },
+    "env": {
+     "type": "array",
+     "maxItems": 64,
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "name": {
+        "type": "string",
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,126}$"
+       },
+       "value": {
+        "type": "string",
+        "maxLength": 2048
+       }
+      },
+      "required": [
+       "name",
+       "value"
+      ]
+     }
+    },
     "shared_search_env": {
      "type": "string",
      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"

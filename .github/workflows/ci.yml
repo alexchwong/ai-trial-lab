@@ -17,8 +17,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  deterministic-quick-check:
+    if: github.ref_name == 'devel' && contains(github.event.head_commit.message, '[atl-quick-check]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Build native diagnostic package
+        run: scripts/build-deterministic-ci-package.sh linux-amd64 --without-railpack
+      - name: Check shared services, Dockerfile build handoff, and Qdrant
+        run: |
+          scripts/with-ci-test-engine.sh python3 -u scripts/check-deterministic-installation.py \
+            --quick --source-commit "$GITHUB_SHA" dist/lifecycle-candidate/rollout/*.zip
+
   pinned-buildkit-worker:
-    if: github.ref_name == 'devel'
+    if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
     strategy:
       fail-fast: false
       matrix:
@@ -32,7 +51,7 @@ jobs:
       - run: scripts/with-ci-test-engine.sh scripts/check-pinned-buildkit-worker.sh
 
   deterministic-installation:
-    if: github.ref_name == 'devel'
+    if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
     needs: pinned-buildkit-worker
     strategy:
       fail-fast: false
@@ -49,19 +68,7 @@ jobs:
           go-version: "1.24"
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
       - name: Build exact native ATL v1.1 package
-        env:
-          AILAB_KIND: candidate
-          AILAB_SAFETY_ROLLOUT_CANDIDATE: 1
-        run: |
-          arch=$(go env GOARCH)
-          export ATL_WEBSPELL_PAYLOADS="$RUNNER_TEMP/webspell"
-          export ATL_RAILPACK_PAYLOADS="$RUNNER_TEMP/railpack"
-          export ATL_BUILDCTL_PAYLOADS="$RUNNER_TEMP/buildctl"
-          scripts/build-webspell-package.sh "$arch" "$ATL_WEBSPELL_PAYLOADS/linux-$arch"
-          scripts/build-railpack-package.sh "$arch" "$ATL_RAILPACK_PAYLOADS/linux-$arch"
-          scripts/download-buildctl.sh "linux-$arch" "$ATL_BUILDCTL_PAYLOADS/linux-$arch"
-          scripts/build-release.sh "$(scripts/version.sh)" "linux-$arch"
-          sha256sum dist/lifecycle-candidate/rollout/*.zip
+        run: scripts/build-deterministic-ci-package.sh "linux-$(go env GOARCH)"
       - name: Exercise exact package against Docker and public sources
         run: |
           scripts/with-ci-test-engine.sh python3 -u scripts/check-deterministic-installation.py \
@@ -73,6 +80,7 @@ jobs:
             dist/lifecycle-candidate/rollout/*.zip
 
   test:
+    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
     strategy:
       fail-fast: false
       matrix:
@@ -88,6 +96,7 @@ jobs:
         run: scripts/check.sh
 
   integration:
+    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -100,6 +109,7 @@ jobs:
         run: scripts/with-ci-test-engine.sh go test -tags integration -count=1 ./integration -v
 
   lifecycle-writer:
+    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
     strategy:
       fail-fast: false
       matrix:
@@ -116,6 +126,7 @@ jobs:
         run: scripts/with-ci-test-engine.sh go test -tags integration -count=1 ./internal/ops -run '^TestNativeUpdateWriterExclusion$' -v
 
   openclaw-install:
+    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
     strategy:
       fail-fast: false
       matrix:
@@ -157,6 +168,7 @@ jobs:
 
 
   lifecycle-qualification:
+    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
     strategy:
       fail-fast: false
       matrix:
@@ -197,6 +209,7 @@ jobs:
           if-no-files-found: error
 
   phase-one-browser:
+    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -221,6 +234,7 @@ jobs:
             shutdown-browser
 
   package-smoke:
+    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

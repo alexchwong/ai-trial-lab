@@ -151,6 +151,10 @@ func (m *Manager) runtimeProposal(op *Op, artifact contract.Artifact, configDige
 		Ports:           []contract.Port{{Name: "http", Protocol: "tcp", ContainerPort: r.Port}},
 		NetworkGrantIDs: []string{}, DeviceGrantIDs: []string{},
 	}
+	for _, setting := range r.Env {
+		value := setting.Value
+		service.Env = append(service.Env, contract.EnvVar{Name: setting.Name, Value: &value})
+	}
 	retention := contract.Retention{KeepDataOnRemove: true}
 	var grants []contract.Grant
 	if in(resources.SharedSearch, op.Request.ResourceIDs) {

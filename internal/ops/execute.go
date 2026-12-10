@@ -872,6 +872,11 @@ func (m *Manager) runCheck(ctx context.Context, rt *Runtime, ch contract.Check) 
 			if err == nil || time.Now().After(deadline) || ctx.Err() != nil {
 				break
 			}
+			if observed, err := m.E.ContainerState(ctx, rt.ContainerID); err == nil &&
+				!observed.Running && (observed.State == "exited" || observed.State == "dead") {
+				set("fail", fmt.Sprintf("application exited before HTTP readiness (exit %d)", observed.ExitCode))
+				return cr, ""
+			}
 			time.Sleep(3 * time.Second)
 		}
 		ct, body := "", ""

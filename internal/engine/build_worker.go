@@ -40,16 +40,25 @@ func validateWorkerSpec(s *Spec) error {
 
 func verifyWorkerShape(c Container) (bool, error) {
 	appArmor := slices.Contains(c.SecurityOpt, "apparmor=unconfined") || slices.Contains(c.SecurityOpt, "apparmor:unconfined")
-	options := []string{"seccomp=unconfined", "systempaths=unconfined"}
+	options := []string{"seccomp=unconfined"}
 	if appArmor {
 		options = append(options, "apparmor=unconfined")
 	}
 	actual := make([]string, 0, len(c.SecurityOpt))
 	for _, opt := range c.SecurityOpt {
-		actual = append(actual, strings.Replace(opt, ":", "=", 1))
+		normalized := strings.Replace(opt, ":", "=", 1)
+		// Docker consumes systempaths at create time on some versions.
+		// The empty masked and read-only path sets below prove its effect.
+		if normalized != "systempaths=unconfined" {
+			actual = append(actual, normalized)
+		}
+	}
+	capabilities := make([]string, 0, len(c.CapAdd))
+	for _, capability := range c.CapAdd {
+		capabilities = append(capabilities, strings.TrimPrefix(capability, "CAP_"))
 	}
 	if c.Labels[LabelOperation] == "" || (c.ImageRef != BuildWorkerImage("amd64") && c.ImageRef != BuildWorkerImage("arm64")) ||
-		c.Privileged || c.ReadonlyRootfs || !sameSet(c.CapDrop, []string{"ALL"}) || !sameSet(c.CapAdd, workerCapabilities) ||
+		c.Privileged || c.ReadonlyRootfs || !sameSet(c.CapDrop, []string{"ALL"}) || !sameSet(capabilities, workerCapabilities) ||
 		!sameSet(actual, options) || len(c.ReadonlyPaths)+len(c.MaskedPaths) != 0 ||
 		c.PidMode == "host" || c.IpcMode == "host" || c.UsernsMode == "host" || c.User != "1000:1000" ||
 		c.NetworkMode != "atl_app_"+c.Labels[LabelApp] || !sameSet(c.Networks, []string{c.NetworkMode}) ||

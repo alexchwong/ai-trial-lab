@@ -8,6 +8,11 @@
   "source": "https://github.com/qdrant/qdrant/tree/v1.16.2",
   "storage_path": "/qdrant/storage",
   "port": 6333,
+  "env": [
+    {"name": "QDRANT__STORAGE__SNAPSHOTS_PATH", "value": "/qdrant/storage/snapshots"},
+    {"name": "QDRANT_INIT_FILE_PATH", "value": "/qdrant/storage/.qdrant-initialized"},
+    {"name": "QDRANT__TELEMETRY_DISABLED", "value": "true"}
+  ],
   "check": {
     "id": "collections",
     "feature": "List collections",
