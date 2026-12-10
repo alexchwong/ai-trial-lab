@@ -37,6 +37,28 @@ def cache_images():
     return {line.split()[0]: line for line in rows.splitlines()}
 
 
+def approve_packaged_display(url, headers, source_sha):
+    def post(endpoint, payload, timeout, expected=200):
+        code, _, body = native["installed"].request(
+            url, "POST", "/api/v1/display/" + endpoint, headers, json.dumps(payload).encode(), timeout=timeout)
+        result = json.loads(body)
+        assert code == expected, f"display/{endpoint}: expected HTTP {expected}, got {code}: {result}"
+        return result
+
+    plan = post("plan", {}, 45)
+    digest = plan["digest"]
+    assert plan["lock_qualified"] is False
+    wrong = post("approve", {"digest": "sha256:" + "1" * 64}, 12, expected=409)
+    assert wrong.get("code") == "digest_mismatch", wrong
+    unacknowledged = post("approve", {"digest": digest}, 12, expected=409)
+    assert unacknowledged.get("code") == "lock_unqualified", unacknowledged
+    status = post("approve", {"digest": digest, "acknowledge_unqualified": True}, 180)
+    ref = plan["reference"] + "@" + digest
+    assert status["installed"] is True and status["image"] == ref
+    print(json.dumps({"source_sha": source_sha, "browser_artifact": ref, "lock_sha256": plan["lock_sha256"]}),
+          flush=True)
+
+
 def check_session_recovery():
     installed = native["installed"]
     env = os.environ
@@ -130,7 +152,7 @@ def check_session_recovery():
         try:
             url = installed.wait_for_supervisor(program, env, child)
             headers = installed.owner_session(url)
-            installed.approve_packaged_display(url, headers, manifest["source"]["commit"])
+            approve_packaged_display(url, headers, manifest["source"]["commit"])
             ticket = display(url, headers)
             time.sleep(122)  # Production tickets expire after two minutes.
             refused(url, headers, ticket)
