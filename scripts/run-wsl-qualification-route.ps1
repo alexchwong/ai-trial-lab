@@ -72,6 +72,7 @@ try {
     $raw = Join-Path $env:TEMP ("atl-qualification-" + [guid]::NewGuid().ToString('N') + '.txt')
 
     $stage = 'wsl2-boot'
+    Write-Host "ATL_WSL_STAGE $stage"
     if ($GuestId) {
         Invoke-Checked wsl.exe @('--version')
         Invoke-Checked wsl.exe @('--install','--web-download','--distribution','Ubuntu-24.04','--name',$distro,'--no-launch')
@@ -83,6 +84,7 @@ try {
     }
     $provisionSeconds = $started.Elapsed.TotalSeconds
     $stage = 'route-provision'
+    Write-Host "ATL_WSL_STAGE $stage"
     $env:ATL_WINDOWS_TEST_SENTINEL = $distro
     if ($Route -eq 'existing') {
         if ($GuestId) { $sentinel = "ATL-VM-$GuestId-sentinel" }
@@ -102,6 +104,7 @@ try {
     }
 
     $stage = 'packages'
+    Write-Host "ATL_WSL_STAGE $stage"
     $wslVersion = @(Invoke-Checked wsl.exe @('--version'))[0]
     $observedVersion = [regex]::Match($wslVersion, '\d+\.\d+(?:\.\d+)*').Value
     if (-not $observedVersion) { throw 'WSL did not report a version.' }
@@ -146,6 +149,7 @@ try {
         $env:ATL_WINDOWS_CACHE_QUALIFICATION_PACKAGES = $packages -join ';'
     }
     $stage = 'lifecycle'
+    Write-Host "ATL_WSL_STAGE $stage"
     $status = 'fail'
     Push-Location $env:GITHUB_WORKSPACE
     try {
@@ -156,7 +160,7 @@ try {
         try {
             $ErrorActionPreference = 'Continue'
             & $go.Source @testArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $raw | ForEach-Object {
-                if ($_ -match '^ATL_RAILPACK_PHASE \{' -or
+                if ($_ -match '^ATL_RAILPACK_(PHASE \{|BUILDKIT |NPM_PROXY )' -or
                     $_ -match '^/operations/op_[a-f0-9]+ [a-z_]+(?: [a-z0-9_ ]{1,80})?$' -or
                     $_ -match '^(Shared webSpell, relay and SearXNG host readiness passed|(?:dockerfile|railpack|image) acquisition, runtime approval and functional verification passed)$') {
                     Write-Host $_

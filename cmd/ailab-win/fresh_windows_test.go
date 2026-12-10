@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -258,6 +259,57 @@ func checkFreshTestOnlyRefusal(t *testing.T, ctx context.Context, candidate rele
 	}
 }
 
+// Relay only the fixed-format timing records. Launcher logs also contain
+// diagnostics that must go through the end-of-job redaction step.
+var liveRailpackRecord = regexp.MustCompile(
+	`^(ATL_RAILPACK_BUILDKIT [0-9T:.Z-]+ operation=op_[a-f0-9]+ vertex=[0-9]+ phase=[a-z_]+ event=[a-z_]+ duration_seconds=[0-9.-]+|ATL_RAILPACK_NPM_PROXY operation=op_[a-f0-9]+ result=(observed|not_observed|unavailable))$`,
+)
+
+func relayRailpackTiming(ctx context.Context, dir string) {
+	type logVersion struct {
+		size     int64
+		modified time.Time
+	}
+	files := make(map[string]logVersion)
+	printed := make(map[string]bool)
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	read := func() {
+		for _, name := range []string{launcherLogName + ".2", launcherLogName + ".1", launcherLogName} {
+			path := filepath.Join(dir, name)
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() || info.Size() > launcherLogLimit {
+				continue
+			}
+			version := logVersion{info.Size(), info.ModTime()}
+			if files[name] == version {
+				continue
+			}
+			body, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			files[name] = version
+			for _, raw := range bytes.Split(body, []byte{'\n'}) {
+				line := string(bytes.TrimSuffix(raw, []byte{'\r'}))
+				if liveRailpackRecord.MatchString(line) && !printed[line] {
+					printed[line] = true
+					fmt.Println(line)
+				}
+			}
+		}
+	}
+	for {
+		read()
+		select {
+		case <-ctx.Done():
+			read()
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func checkWSLDeterministic(t *testing.T, ctx context.Context, commit string, resumed bool) {
 	t.Helper()
 	deadline := time.NewTimer(35 * time.Second)
@@ -291,7 +343,16 @@ func checkWSLDeterministic(t *testing.T, ctx context.Context, commit string, res
 	var diagnostics bytes.Buffer
 	output := io.MultiWriter(os.Stdout, &diagnostics)
 	cmd.Stdout, cmd.Stderr = output, output
-	if err := cmd.Run(); err != nil {
+	stream, stopStreaming := context.WithCancel(ctx)
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		relayRailpackTiming(stream, appDir)
+	}()
+	err := cmd.Run()
+	stopStreaming()
+	<-drained
+	if err != nil {
 		t.Fatalf("deterministic acquisition and endpoint checks on Windows Server: %v\n%s", err, tailDiagnostic(diagnostics.Bytes()))
 	}
 	names, err := wslOut(labDistro, "", "docker", "ps", "--all", "--filter", "name=^/atl_installer_openclaw$", "--quiet")

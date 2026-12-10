@@ -63,8 +63,9 @@ either marker before qualification.
 A `devel` iteration push with both `[atl-quick-check]` and `[atl-wsl-railpack]`
 starts the Windows Railpack diagnostic. It first requires the pinned worker probe,
 then installs the verified Windows candidate into a fresh disposable Windows
-Server 2025/WSL2 environment. Look for `wsl-railpack-diagnostic` and its phase
-and disk observations. A passing diagnostic records the feature response from
+Server 2025/WSL2 environment. The live job log streams the operation stages,
+BuildKit timings, and guest disk samples. The job also uploads those observations
+in its diagnostic artifact. A passing diagnostic records the feature response from
 the Windows host. An unmarked candidate push runs the full native and Windows
 gates, including all three WSL routes and their required receipts.
 
