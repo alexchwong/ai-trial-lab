@@ -45,9 +45,15 @@ def dedicated_root(env):
     return root
 
 
+def docker_argv(env, *args):
+    if script := env.get("ATL_TEST_WSL_DOCKER_PATH"):
+        return ["/usr/bin/python3", "-I", script, "docker", *args]
+    return ["docker", *args]
+
+
 def docker(env, *args):
     try:
-        return subprocess.check_output(["docker", "--host", env["DOCKER_HOST"], *args],
+        return subprocess.check_output(docker_argv(env, "--host", env["DOCKER_HOST"], *args),
                                        env=env, text=True, stderr=subprocess.PIPE, timeout=20).strip()
     except (OSError, subprocess.SubprocessError) as exc:
         raise Refused(f"Docker inspection failed for {' '.join(args[:2])}") from exc

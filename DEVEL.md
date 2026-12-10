@@ -95,6 +95,13 @@ A `[atl-quick-check] [atl-wsl-inventory]` push compares checkout and guest-local
 inventory script timings and Docker CLI and socket timings on both hosted engines.
 Search the two inventory-timing job logs for `ATL_WSL_PROBE`.
 
+A `[atl-quick-check] [atl-wsl-existing-five-cycles]` push builds the verified
+Windows candidate and three fixture packages and runs only the existing-engine
+diagnostic on Windows Server 2025. It repeats the first five normal activation
+cycles, checks SQLite read-only, and uploads phase timings and package identities.
+The diagnostic has its own run-specific concurrency group and issues no
+qualification receipt.
+
 A `[atl-quick-check] [atl-wsl-path]` push times Docker with and without inherited
 Windows PATH entries on the existing engine. Look for `ATL_WSL_PATH` in the job log.
 

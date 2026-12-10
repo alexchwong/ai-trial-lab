@@ -186,7 +186,20 @@ def check_session_recovery():
             new_headers = installed.owner_session(url)
             assert headers["Cookie"] != new_headers["Cookie"], "reopen reused owner authentication"
             refused(url, new_headers, fresh)
-            assert display(url, new_headers) != fresh, "the reopened lab did not mint a new display ticket"
+            try:
+                assert display(url, new_headers) != fresh, "the reopened lab did not mint a new display ticket"
+            except AssertionError:
+                with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as connection:
+                    connection.execute("PRAGMA query_only=ON")
+                    state = connection.execute(
+                        "SELECT state, management_kind, private FROM app WHERE id=?", (app,)).fetchone()
+                    reason = connection.execute("SELECT value FROM settings WHERE key=?", ("drift:" + app,)).fetchone()
+                    audit = connection.execute(
+                        "SELECT max(at) FROM audit_event WHERE action='app.suspended' AND subject=?", (app,)).fetchone()
+                    print("ATL_WSL_REOPEN " + json.dumps({
+                        "app_state_kind_private": state, "drift_reason": reason, "suspended_at": audit[0],
+                    }), flush=True)
+                raise
             assert docker(env, "inspect", "--format", status, ordinary) == running
             assert docker(env, "inspect", "--format", status, writer) == starting
             assert docker(env, "inspect", "--format", status, legacy["writer"]) == stopped
@@ -248,7 +261,11 @@ elif action == "interrupt-after-write":
     # selected daemon created the claim, but before the effect returned.
     wrapper = root / "claim-interruption-bin"
     wrapper.mkdir(mode=0o700)
-    docker_path = shutil.which("docker")
+    if path_script := os.environ.get("ATL_TEST_WSL_DOCKER_PATH"):
+        policy = runpy.run_path(path_script)
+        docker_path, _ = policy["resolve"]("docker", os.environ["PATH"], Path("/proc/self/mountinfo").read_text())
+    else:
+        docker_path = shutil.which("docker")
     assert docker_path
     (wrapper / "docker").write_text("""#!/bin/sh
 if [ "$1" = volume ] && [ "$2" = create ]; then

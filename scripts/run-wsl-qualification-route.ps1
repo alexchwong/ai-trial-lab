@@ -7,6 +7,7 @@ param(
     [switch]$OverlayFS,
     [switch]$SQLiteDiagnostic,
     [switch]$CheckSQLite,
+    [switch]$FiveCycles,
     [ValidateSet('native','overlayfs')][string]$ExpectedSnapshotter = 'native',
     [string]$GuestId
 )
@@ -44,7 +45,10 @@ if ($SQLiteDiagnostic -and ($Route -ne 'existing' -or $GuestId)) {
 if ($CheckSQLite -and ($Route -eq 'fresh' -or $GuestId)) {
     throw 'SQLite qualification checkpoints require a hosted populated route.'
 }
-$env:ATL_WINDOWS_SQLITE_CHECKPOINTS = if ($CheckSQLite -or $SQLiteDiagnostic) { '1' } else { '' }
+if ($FiveCycles -and ($Route -ne 'existing' -or $GuestId -or $SQLiteDiagnostic -or $RailpackDiagnostic)) {
+    throw 'Five-cycle diagnostics require the hosted existing route.'
+}
+$env:ATL_WINDOWS_SQLITE_CHECKPOINTS = if ($CheckSQLite -or $SQLiteDiagnostic -or $FiveCycles) { '1' } else { '' }
 $env:ATL_WINDOWS_EXPECTED_SNAPSHOTTER = $ExpectedSnapshotter
 $env:ATL_WINDOWS_OVERLAYFS_DIAGNOSTIC = if ($OverlayFS) { '1' } else { '' }
 $env:ATL_WINDOWS_SQLITE_DIAGNOSTIC = if ($SQLiteDiagnostic) { '1' } else { '' }
@@ -170,8 +174,8 @@ try {
     try {
         $go = Get-Command go.exe -CommandType Application -TotalCount 1 -ErrorAction Stop
         $phases = Join-Path $Evidence 'wsl-phases.jsonl'
-        $testName = if ($RailpackDiagnostic) { 'TestPackagedWSLRailpackDiagnostic' } elseif ($Route -eq 'fresh') { 'TestPackagedWSLFreshCandidate' } else { 'TestPackagedWSLActivation' }
-        $testTimeout = if ($OverlayFS) { '-timeout=34m' } else { '-timeout=125m' }
+        $testName = if ($FiveCycles) { 'TestPackagedWSLExistingFiveCycles' } elseif ($RailpackDiagnostic) { 'TestPackagedWSLRailpackDiagnostic' } elseif ($Route -eq 'fresh') { 'TestPackagedWSLFreshCandidate' } else { 'TestPackagedWSLActivation' }
+        $testTimeout = if ($FiveCycles) { '-timeout=20m' } elseif ($OverlayFS) { '-timeout=34m' } else { '-timeout=125m' }
         $testArgs = 'test', '-count=1', $testTimeout, '-v', './cmd/ailab-win', '-run', ('^' + $testName + '$')
         $originalPreference = $ErrorActionPreference
         try {
@@ -235,13 +239,20 @@ try {
         $result.artifact_id = $env:ATL_QUALIFICATION_ARTIFACT
         $result.fixtures_artifact_id = $env:ATL_QUALIFICATION_FIXTURES_ARTIFACT
     }
-    if ($RailpackDiagnostic -or $SQLiteDiagnostic) {
+    if ($FiveCycles) {
+        $result.mode = 'existing-five-cycles'
+        $result.requested_cycles = 5
+        $result.build = $env:ATL_QUALIFICATION_BUILD | ConvertFrom-Json
+        $result.artifact_id = $env:ATL_QUALIFICATION_ARTIFACT
+        $result.fixtures_artifact_id = $env:ATL_QUALIFICATION_FIXTURES_ARTIFACT
+    }
+    if ($RailpackDiagnostic -or $SQLiteDiagnostic -or $FiveCycles) {
         $result.run_id = $env:GITHUB_RUN_ID
         $result.run_attempt = $env:GITHUB_RUN_ATTEMPT
         $result.job = $env:GITHUB_JOB
     }
     $result | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $Evidence 'result.json')
-    if (!$RailpackDiagnostic -and !$SQLiteDiagnostic -and $candidate -and $receiptTool -and $env:ATL_QUALIFICATION_BUILD) {
+    if (!$RailpackDiagnostic -and !$SQLiteDiagnostic -and !$FiveCycles -and $candidate -and $receiptTool -and $env:ATL_QUALIFICATION_BUILD) {
         Invoke-Checked python (@($receiptTool, 'route', $candidate, $Route, $Evidence) + $fixtureArgs) | Out-Null
     }
 }

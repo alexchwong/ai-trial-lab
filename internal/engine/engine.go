@@ -15,8 +15,10 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/alexchwong/ai-trial-lab/internal/store"
+	"github.com/alexchwong/ai-trial-lab/internal/wsldocker"
 )
 
 // MinPrivateVersion is the first engine release with the CVE-2024-29018
@@ -34,14 +36,29 @@ type CLI struct {
 	Env    []string
 }
 
-// Run executes docker with a fixed argv.
-func (c CLI) Run(ctx context.Context, stdin []byte, args ...string) ([]byte, []byte, error) {
+func (c CLI) command(ctx context.Context, args ...string) *exec.Cmd {
 	bin := c.Binary
 	if bin == "" {
 		bin = "docker"
 	}
+	if os.Getenv(wsldocker.ExistingEnv) == "1" {
+		bin, args = wsldocker.Command(bin, args)
+	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = append(os.Environ(), c.Env...)
+	return cmd
+}
+
+// Run executes docker with a fixed argv.
+func (c CLI) Run(ctx context.Context, stdin []byte, args ...string) ([]byte, []byte, error) {
+	cmd := c.command(ctx, args...)
+	var killed atomic.Bool
+	cancel := cmd.Cancel
+	cmd.Cancel = func() error {
+		err := cancel()
+		killed.Store(err == nil)
+		return err
+	}
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -49,6 +66,9 @@ func (c CLI) Run(ctx context.Context, stdin []byte, args ...string) ([]byte, []b
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
 	if err != nil {
+		if killed.Load() {
+			err = errors.Join(ctx.Err(), err)
+		}
 		err = fmt.Errorf("docker %s: %w: %s", firstN(args, 3), err, strings.TrimSpace(lastLine(errb.String())))
 	}
 	return out.Bytes(), errb.Bytes(), err
@@ -62,12 +82,7 @@ type Streamer interface {
 
 // Stream starts docker with a fixed argv and returns its attached stdio.
 func (c CLI) Stream(ctx context.Context, args ...string) (io.WriteCloser, io.ReadCloser, func() error, error) {
-	bin := c.Binary
-	if bin == "" {
-		bin = "docker"
-	}
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = append(os.Environ(), c.Env...)
+	cmd := c.command(ctx, args...)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, nil, nil, err
@@ -91,12 +106,7 @@ type OutputStreamer interface {
 // StreamOutput starts docker with a fixed argv, no stdin (EOF) and both
 // output streams piped. The caller must drain both streams before wait.
 func (c CLI) StreamOutput(ctx context.Context, args ...string) (io.ReadCloser, io.ReadCloser, func() error, error) {
-	bin := c.Binary
-	if bin == "" {
-		bin = "docker"
-	}
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = append(os.Environ(), c.Env...)
+	cmd := c.command(ctx, args...)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, nil, nil, err

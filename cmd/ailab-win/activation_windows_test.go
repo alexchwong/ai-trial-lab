@@ -22,9 +22,18 @@ import (
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/release"
+	"github.com/alexchwong/ai-trial-lab/internal/wsldocker"
 )
 
 func TestPackagedWSLActivation(t *testing.T) {
+	testPackagedWSLActivation(t, false)
+}
+
+func TestPackagedWSLExistingFiveCycles(t *testing.T) {
+	testPackagedWSLActivation(t, true)
+}
+
+func testPackagedWSLActivation(t *testing.T, fiveCycles bool) {
 	if os.Getenv("ATL_WINDOWS_ROLLOUT_CANDIDATE") == "" {
 		t.Skip("requires a disposable GitHub-hosted WSL2 job and a verified package")
 	}
@@ -36,6 +45,9 @@ func TestPackagedWSLActivation(t *testing.T) {
 	guest := os.Getenv("ATL_WINDOWS_TEST_GUEST_ID")
 	if !hosted && (!regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(guest) || (!existingAILab && name != "ATL-VM-"+guest)) {
 		t.Fatal("invalid disposable WSL binding")
+	}
+	if fiveCycles && (!hosted || route != "existing" || os.Getenv("ATL_WINDOWS_SQLITE_CHECKPOINTS") != "1") {
+		t.Fatal("five-cycle diagnostics require the hosted existing route and SQLite checks")
 	}
 	if !hosted {
 		// Recheck the host here for direct go test invocations as well.
@@ -132,21 +144,21 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		}
 		t.Log("Verified owned dedicated bootstrap repaired root-only Docker access.")
 	}
-	if _, err := wslOut(labDistro, "", "docker", "compose", "version", "--short"); err != nil {
+	if _, err := wslDockerOut(labDistro, "", route == "existing", "compose", "version", "--short"); err != nil {
 		t.Fatalf("the actual supervisor user lacks Docker Compose access: %v", err)
 	}
-	engineBefore, err := wslOut(labDistro, "", "docker", "info", "--format", "{{.ID}}")
+	engineBefore, err := wslDockerOut(labDistro, "", route == "existing", "info", "--format", "{{.ID}}")
 	if err != nil || strings.TrimSpace(engineBefore) == "" {
 		t.Fatalf("could not bind the selected disposable engine: %v", err)
 	}
 	t.Logf("Verified normal-user Docker access on the %s route.", route)
 	verifier := bindDisposableWSLEngine(t, strings.TrimSpace(engineBefore))
-	version, err := wslOut(labDistro, "", "docker", "version", "--format", "{{.Server.Version}}")
+	version, err := wslDockerOut(labDistro, "", route == "existing", "version", "--format", "{{.Client.Version}}|{{.Server.Version}}")
 	if err != nil {
 		t.Fatal(err)
 	}
 	engineHash := sha256.Sum256([]byte(strings.TrimSpace(engineBefore)))
-	t.Logf("Docker server %s, engine ID SHA-256 %x.", strings.TrimSpace(version), engineHash)
+	t.Logf("Docker client|server %s, engine ID SHA-256 %x.", strings.TrimSpace(version), engineHash)
 	engineReady()
 	if os.Getenv("ATL_WINDOWS_TEST_EVIDENCE") != "" {
 		writeWSLTarget(t, strings.TrimSpace(engineBefore))
@@ -173,9 +185,23 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	seed()
 	sqliteCheckpoint(t, "seeded")
 	cycles := wslPhase("package-cycles", 0)
-	checkWSLCacheCycles(t, &st, fixture)
+	cycleCount := 10
+	if fiveCycles {
+		cycleCount = 5
+	}
+	checkWSLCacheCycles(t, &st, fixture, cycleCount)
 	cycles()
+	if fiveCycles {
+		select {
+		case err := <-sentinelDone:
+			t.Fatalf("the original unrelated WSL sentinel process stopped during the five cycles: %v", err)
+		default:
+		}
+	}
 	sqliteCheckpoint(t, "after-package-cycles")
+	if fiveCycles {
+		return
+	}
 	passWSLCheck(t, "W06")
 	passWSLCheck(t, "W11")
 	passWSLCheck(t, "W14")
@@ -221,7 +247,7 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		t.Fatal("the unrelated WSL sentinel distro stopped after ATL Quit")
 	}
 	t.Logf("Ten seconds after ATL Quit, lab distro running=%t, unrelated distro running=true.", contains(runningNames, labDistro))
-	engineAfter, err := wslOut(labDistro, "", "docker", "info", "--format", "{{.ID}}")
+	engineAfter, err := wslDockerOut(labDistro, "", route == "existing", "info", "--format", "{{.ID}}")
 	if err != nil || strings.TrimSpace(engineAfter) != strings.TrimSpace(engineBefore) {
 		t.Fatalf("selected Docker engine changed during the lifecycle test: %v", err)
 	}
@@ -455,6 +481,11 @@ func bindDisposableWSLEngine(t *testing.T, engineID string) string {
 		"ATL_TEST_RUN_ID": hex.EncodeToString(random[:]), "ATL_TEST_ROOT": root,
 		"AILAB_HOME": root + "/lab", "DOCKER_HOST": "unix:///var/run/docker.sock",
 	}
+	existing := os.Getenv("ATL_WINDOWS_TEST_ROUTE") == "existing"
+	if existing {
+		entries["ATL_TEST_WSL_DOCKER_PATH"] = strings.TrimSpace(clientRoot) + "/internal/wsldocker/docker_path.py"
+		entries[wsldocker.ExistingEnv] = "1"
+	}
 	bridged := strings.Split(os.Getenv("WSLENV"), ":")
 	for key, value := range entries {
 		t.Setenv(key, value)
@@ -476,10 +507,10 @@ func bindDisposableWSLEngine(t *testing.T, engineID string) string {
 		t.Fatalf("disposable-engine preflight: %v", err)
 	}
 	label := "atl.fixture.run=" + entries["ATL_TEST_RUN_ID"]
-	if _, err := wslOut(labDistro, "", "docker", "volume", "create", "--label", label, "atl_lab_owner"); err != nil {
+	if _, err := wslDockerOut(labDistro, "", existing, "volume", "create", "--label", label, "atl_lab_owner"); err != nil {
 		t.Fatal("could not create the isolated foreign marker fixture")
 	}
-	before, err := wslOut(labDistro, "", "docker", "volume", "inspect", "atl_lab_owner")
+	before, err := wslDockerOut(labDistro, "", existing, "volume", "inspect", "atl_lab_owner")
 	if err != nil {
 		t.Fatal("could not inspect the isolated foreign marker fixture")
 	}
@@ -492,11 +523,11 @@ func bindDisposableWSLEngine(t *testing.T, engineID string) string {
 		"/usr/bin/python3", "-I", verifier, "begin"); err == nil || !strings.Contains(err.Error(), "pre-existing container, claim or volume") {
 		t.Fatalf("preflight did not refuse the exact foreign marker: %v", err)
 	}
-	after, err := wslOut(labDistro, "", "docker", "volume", "inspect", "atl_lab_owner")
+	after, err := wslDockerOut(labDistro, "", existing, "volume", "inspect", "atl_lab_owner")
 	if err != nil || before != after || !strings.Contains(after, entries["ATL_TEST_RUN_ID"]) {
 		t.Fatal("the foreign marker was not preserved exactly")
 	}
-	if _, err := wslOut(labDistro, "", "docker", "volume", "rm", "atl_lab_owner"); err != nil {
+	if _, err := wslDockerOut(labDistro, "", existing, "volume", "rm", "atl_lab_owner"); err != nil {
 		t.Fatal("could not remove the recorded test-only marker")
 	}
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", verifier, "resume"); err != nil {
@@ -577,7 +608,7 @@ func qualifyWindowsCurrent(t *testing.T, st *state, fixture string) {
 	t.Logf("Initial current-schema metadata and launch interruption recovered using candidate %s.", candidate.ManifestDigest)
 }
 
-func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
+func checkWSLCacheCycles(t *testing.T, st *state, fixture string, count int) {
 	t.Helper()
 	packages := filepath.SplitList(os.Getenv("ATL_WINDOWS_CACHE_QUALIFICATION_PACKAGES"))
 	if len(packages) != 3 {
@@ -607,7 +638,7 @@ func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
 		6: {"helper-copy"},
 		7: {"metadata-copy"},
 	}
-	for cycle := 1; cycle <= 10; cycle++ {
+	for cycle := 1; cycle <= count; cycle++ {
 		finished := wslPhase("package-cycle", cycle)
 		i := (cycle - 1) % len(packages)
 		packageBuild = builds[i]
@@ -644,6 +675,9 @@ func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
 		}
 		t.Logf("Schema-3 cycle %d manifest %s, installed generations %d.", cycle, packageBuild.ManifestDigest, len(strings.Fields(items)))
 		finished()
+	}
+	if count == 5 {
+		return
 	}
 	retention := wslPhase("reconcile-retention", 0)
 	if _, err := activateGeneration(st); err != nil {
@@ -807,7 +841,7 @@ func runWSLCycle(t *testing.T, st *state, cycle int, during func()) {
 	}
 	activate()
 	ready := wslPhase("supervisor-start-and-ready", cycle)
-	cmd := exec.Command("wsl.exe", "-d", labDistro, "--cd", "~", "--exec", generationExecutable(), "supervise")
+	cmd := exec.Command("wsl.exe", supervisorArgs(st)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	log, err := openLauncherLog(appDir)
 	if err != nil {

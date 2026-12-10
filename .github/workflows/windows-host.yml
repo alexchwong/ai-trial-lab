@@ -30,10 +30,12 @@ jobs:
       (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')) ||
       (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') &&
       (contains(github.event.head_commit.message, '[atl-wsl-current-diagnostics]') ||
+      contains(github.event.head_commit.message, '[atl-wsl-existing-five-cycles]') ||
       (contains(github.event.head_commit.message, '[atl-wsl-railpack]') && !contains(github.event.head_commit.message, '[atl-wsl-overlayfs-only]'))))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
+      ATL_WSL_FIVE_CYCLES: ${{ contains(github.event.head_commit.message, '[atl-wsl-existing-five-cycles]') }}
       ATL_WSL_RAILPACK_DIAGNOSTIC: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && !contains(github.event.head_commit.message, '[atl-wsl-feasibility]') }}
     outputs:
       identity: ${{ steps.identity.outputs.json }}
@@ -71,12 +73,15 @@ jobs:
             AILAB_KIND=dev AILAB_SAFETY_CANDIDATE_TEST=1 AILAB_TEST_HELPER_VARIANT="$variant" scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
           done
           python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-candidate-test dist/lifecycle-candidate/variant-*/*.zip
-          AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+          if [[ "$ATL_WSL_FIVE_CYCLES" != true ]]; then
+            AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+          fi
       - id: identity
         run: |
           args=(--deterministic)
           if [[ "$ATL_WSL_RAILPACK_DIAGNOSTIC" != true ]]; then
-            args+=(--fixtures dist/lifecycle-candidate --test-only dist/*.zip)
+            args+=(--fixtures dist/lifecycle-candidate)
+            if [[ "$ATL_WSL_FIVE_CYCLES" != true ]]; then args+=(--test-only dist/*.zip); fi
           fi
           identity=$(python3 scripts/windows_qualification.py build dist/lifecycle-candidate/rollout/*.zip "${args[@]}")
           echo "json=$identity" >> "$GITHUB_OUTPUT"
@@ -88,7 +93,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - id: test-only
-        if: env.ATL_WSL_RAILPACK_DIAGNOSTIC != 'true'
+        if: env.ATL_WSL_RAILPACK_DIAGNOSTIC != 'true' && env.ATL_WSL_FIVE_CYCLES != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: atl-v11-windows-test-only-${{ github.run_attempt }}
@@ -311,6 +316,55 @@ jobs:
             evidence/*.json
             evidence/sqlite-checkpoints.jsonl
             evidence/wsl-phases.jsonl
+            evidence/launcher.log*
+            !evidence/*.raw
+
+  wsl-existing-five-cycles:
+    if: >-
+      github.ref_name == 'devel' && github.event_name == 'push' &&
+      contains(github.event.head_commit.message, '[atl-quick-check]') &&
+      contains(github.event.head_commit.message, '[atl-wsl-existing-five-cycles]')
+    needs: [deterministic-package]
+    concurrency:
+      group: atl-wsl-existing-five-cycles-${{ github.run_id }}-${{ github.run_attempt }}
+      cancel-in-progress: false
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
+      ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
+      ATL_QUALIFICATION_FIXTURES_ARTIFACT: ${{ needs.deterministic-package.outputs.fixtures-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
+          merge-multiple: true
+          path: ci-artifacts/candidate
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.deterministic-package.outputs.fixtures-id }}
+          merge-multiple: true
+          path: ci-artifacts/cache
+      - name: Measure five activation cycles on the existing WSL route
+        shell: powershell
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route existing -FiveCycles -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: atl-wsl-existing-five-cycles-${{ github.run_attempt }}
+          path: |
+            evidence/*.txt
+            evidence/*.json
+            evidence/*.jsonl
             evidence/launcher.log*
             !evidence/*.raw
 

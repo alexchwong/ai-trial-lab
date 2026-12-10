@@ -17,7 +17,7 @@ import tempfile
 import time
 import zipfile
 
-from atl_test_engine import preflight
+from atl_test_engine import docker_argv, preflight
 
 spec = importlib.util.spec_from_file_location("installed_fixture", Path(__file__).with_name("check-installed-shutdown.py"))
 installed = importlib.util.module_from_spec(spec)
@@ -73,7 +73,7 @@ def schema(db):
 
 
 def claim_absent(env):
-    p = subprocess.run(["docker", "--host", env["DOCKER_HOST"], "volume", "inspect", "atl_lab_owner"],
+    p = subprocess.run(docker_argv(env, "--host", env["DOCKER_HOST"], "volume", "inspect", "atl_lab_owner"),
                        env=env, capture_output=True, text=True, timeout=20)
     return p.returncode != 0 and "no such volume" in p.stderr.lower()
 
@@ -243,7 +243,7 @@ def read_retained_volume(env, foreign_image, volume):
     verifier = installed.docker(env, "run", "--detach", "--pull=never", "--network=none", "--read-only",
                                 "--mount", f"type=volume,source={volume},target=/data,readonly", foreign_image, "fake-app")
     try:
-        contents = subprocess.check_output(["docker", "cp", verifier + ":/data/marker", "-"], env=env, timeout=20)
+        contents = subprocess.check_output(docker_argv(env, "cp", verifier + ":/data/marker", "-"), env=env, timeout=20)
         with tarfile.open(fileobj=io.BytesIO(contents)) as archive:
             return archive.extractfile("marker").read()
     finally:

@@ -47,7 +47,8 @@ try:
 except OSError:
     pass
 try:
-    engine = subprocess.check_output(["docker", "info", "--format", "{{.ID}}|{{.DockerRootDir}}"],
+    docker = ["/usr/bin/python3", "-I", script, "docker"] if (script := os.environ.get("ATL_TEST_WSL_DOCKER_PATH")) else ["docker"]
+    engine = subprocess.check_output([*docker, "info", "--format", "{{.ID}}|{{.DockerRootDir}}"],
                                      timeout=5, stderr=subprocess.DEVNULL, text=True)
     identity, root = engine.strip().split("|", 1)
     if identity == os.environ["ATL_TEST_ENGINE_ID"] and root.startswith("/"):

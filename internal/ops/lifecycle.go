@@ -178,10 +178,18 @@ func (m *Manager) doLifecycle(ctx context.Context, op *Op) (string, error) {
 // revalidate checks committed grants and the observed boundary before a
 // restart. An empty result means the runtime may start.
 func (m *Manager) revalidate(ctx context.Context, appID string, rt *Runtime) []string {
-	var bad []string
+	bad, interrupted := m.observeBoundary(ctx, appID, rt)
+	if interrupted {
+		bad = append(bad, "runtime observation was interrupted")
+	}
+	return bad
+}
+
+// observeBoundary keeps completed findings even when a later Docker call is interrupted.
+func (m *Manager) observeBoundary(ctx context.Context, appID string, rt *Runtime) (bad []string, interrupted bool) {
 	gs, err := m.Reg.Grants(appID, "", "committed")
 	if err != nil {
-		return []string{"grant store unavailable"}
+		return []string{"grant store unavailable"}, false
 	}
 	committed := map[string]bool{}
 	for _, g := range gs {
@@ -204,13 +212,17 @@ func (m *Manager) revalidate(ctx context.Context, appID string, rt *Runtime) []s
 		}
 	}
 	cs, err := m.E.Inspect(ctx, rt.ContainerID)
+	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+		return bad, true
+	}
 	if err != nil || len(cs) != 1 {
-		return append(bad, "runtime cannot be observed")
+		return append(bad, "runtime cannot be observed"), false
 	}
 	bad = append(bad, engine.Verify(cs[0], rt.Expect())...)
 	if rt.Private {
 		pubs, err := m.E.ListContainers(ctx, map[string]string{engine.LabelManaged: "true", engine.LabelApp: appID, engine.LabelRole: "publish"})
-		if err != nil || len(pubs) > 0 {
+		interrupted = ctx.Err() == context.Canceled && errors.Is(err, context.Canceled)
+		if !interrupted && (err != nil || len(pubs) > 0) {
 			bad = append(bad, "a private runtime has a host publication")
 		}
 		for _, p := range rt.Ports {
@@ -228,7 +240,7 @@ func (m *Manager) revalidate(ctx context.Context, appID string, rt *Runtime) []s
 		}
 	}
 	sort.Strings(bad)
-	return bad
+	return bad, interrupted
 }
 
 // linkShallow checks a link's provider from the records only: a managed,
@@ -325,6 +337,9 @@ func (m *Manager) CheckDrift(ctx context.Context) {
 		return
 	}
 	for _, r := range rows {
+		if ctx.Err() != nil {
+			return
+		}
 		app := r.Str("id")
 		if act, err := m.S.DB.QueryRow("SELECT id FROM operation WHERE app_id=? AND state IN ('applying','verifying')", app); err == nil && act.Str("id") != "" {
 			continue
@@ -333,20 +348,26 @@ func (m *Manager) CheckDrift(ctx context.Context) {
 		if rt == nil {
 			continue
 		}
-		bad := m.revalidate(ctx, app, rt)
+		// PrivateEligible observes the boundary again before admitting private
+		// work, including on reopen after an interrupted periodic check.
+		bad, _ := m.observeBoundary(ctx, app, rt)
 		if len(bad) == 0 {
 			continue
 		}
 		if m.OnRevoke != nil {
 			m.OnRevoke(app)
 		}
-		if err := m.containDriftedRuntime(ctx, app, rt, bad); err != nil {
+		// Shutdown drains the checker. Give a completed finding its own
+		// observation window so shutdown cannot cancel its containment.
+		contain, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*engine.StopObservationWindow+5*time.Second)
+		if err := m.containDriftedRuntime(contain, app, rt, bad); err != nil {
 			bad = append(bad, "runtime access containment was not confirmed")
 			m.S.Audit("supervisor", "containment.incomplete", app, nil)
 		}
-		if err := m.SB.RemoveAuxiliary(ctx, app); err != nil {
+		if err := m.SB.RemoveAuxiliary(contain, app); err != nil {
 			bad = append(bad, "auxiliary access removal was not confirmed")
 		}
+		cancel()
 		m.suspend(app, bad)
 	}
 }

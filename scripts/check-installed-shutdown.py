@@ -40,7 +40,8 @@ def owner_session(url):
 
 
 def docker(env, *args, timeout=20):
-    return subprocess.check_output(["docker", *args], env=env, text=True, timeout=timeout).strip()
+    from atl_test_engine import docker_argv
+    return subprocess.check_output(docker_argv(env, *args), env=env, text=True, timeout=timeout).strip()
 
 
 def wait_for_supervisor(binary, env, child):

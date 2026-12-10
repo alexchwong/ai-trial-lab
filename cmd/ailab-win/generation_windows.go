@@ -93,9 +93,12 @@ func bindSetupEnvironment(st *state, report *setupReport, prepare bool) error {
 		report.result.User = user
 	}
 	if st.SetupPending || prepare {
-		engine, err := wslOut(labDistro, "", "docker", "info", "--format", "{{.ID}}")
+		engine, err := wslDockerOut(labDistro, "", st.EngineDistro != "", "info", "--format", "{{.ID}}")
 		engine = strings.TrimSpace(engine)
-		if err != nil || !dockerEngineID.MatchString(engine) {
+		if err != nil {
+			return fmt.Errorf("engine_unavailable: the Docker identity could not be observed as the supervisor user: %w", err)
+		}
+		if !dockerEngineID.MatchString(engine) {
 			return errors.New("engine_unavailable: the Docker identity could not be observed as the supervisor user")
 		}
 		if st.SetupPending && st.SetupEngine != "" && (st.SetupEngine != engine || st.SetupUser != user) {

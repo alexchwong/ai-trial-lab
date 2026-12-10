@@ -552,3 +552,15 @@ Reopen then refused the stale test-run inventory. The Windows route harness now
 checkpoints the bound disposable engine after authenticated Quit and before
 reopen. The installed supervisor still verifies the recorded inventory at
 startup. [Fresh route evidence](https://github.com/alexchwong/ai-trial-lab/actions/runs/48530843835/job/149099130524)
+
+### Deterministic Installation and Shared webSpell v1.4
+
+The owner approved the 10 December 2026 revision on `devel` at
+`59b6b726a76609c3638241800f69210474eabb0b`. The approved attachment has
+SHA-256 `6bf0668189b4b2757d80fe364f0e9e6681353cadaa8029df49e5bbdac8defd78`.
+
+The scope covers the shutdown regression (A26), existing-WSL Docker subprocess
+PATH (A27), and one hosted five-cycle existing-route diagnostic (A28). The
+historical dedicated failure reproduced locally as a shutdown cancellation race.
+Hosted attribution remains unresolved. Dedicated hosted confirmation and full
+qualification require separate approval.

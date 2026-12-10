@@ -106,6 +106,16 @@ prior runtime. Failed updates preserve candidates for inspection.
 App creation checks image volume declarations. Startup then checks the actual mount sources
 and access against the approved runtime before executing it.
 
+Shutdown closes private admission before cancelling periodic drift observations.
+An interrupted Docker observation is discarded. Completed findings still enter
+containment and the suspension audit. Every private launch revalidates the
+observed runtime before use, including the first launch after reopening.
+
+On an existing WSL route, the launcher and supervisor resolve Docker in the guest
+using absolute Linux PATH entries. They exclude Windows-drive mounts, use the
+same filtered PATH for Docker's helpers, and preserve the selected user and
+engine context. The inherited PATH still applies to other commands.
+
 ## Networks
 
 - `atl_app_<subject>`: internal, one per app and per OpenClaw instance.

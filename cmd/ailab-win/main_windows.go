@@ -28,6 +28,7 @@ import (
 	"unsafe"
 
 	"github.com/alexchwong/ai-trial-lab/internal/release"
+	"github.com/alexchwong/ai-trial-lab/internal/wsldocker"
 )
 
 //go:embed bootstrap.sh
@@ -347,11 +348,19 @@ func launchGeneration(st *state, g generation, openBrowser func(string)) error {
 	return launchAndObserve(st, g, nil, openBrowser)
 }
 
+func supervisorArgs(st *state, env ...string) []string {
+	args := []string{"-d", labDistro, "--cd", "~", "--exec", "/usr/bin/env"}
+	args = append(args, env...)
+	if st.EngineDistro != "" {
+		args = append(args, wsldocker.ExistingEnv+"=1")
+	}
+	return append(args, generationExecutable(), "supervise")
+}
+
 func launchAndObserve(st *state, g generation, report *setupReport, openBrowser func(string)) error {
 	// Distinguish the child started here from a same-generation lock winner.
 	startID := rand.Text()
-	sup := exec.Command("wsl.exe", "-d", labDistro, "--cd", "~", "--exec",
-		"/usr/bin/env", "AILAB_WINDOWS_START_ID="+startID, generationExecutable(), "supervise")
+	sup := exec.Command("wsl.exe", supervisorArgs(st, "AILAB_WINDOWS_START_ID="+startID)...)
 	sup.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	sup.Stdout = logFile
 	var diagnostic startupDiagnostic
@@ -488,7 +497,7 @@ func ensureDistro(st *state) error {
 		if !contains(distros, st.EngineDistro) {
 			return fmt.Errorf("engine_unavailable: The previously selected Linux environment %q is missing. Restore it or use the lab engine recovery process", st.EngineDistro)
 		}
-		if err := verifyDockerUser(st.EngineDistro, ""); err != nil {
+		if err := verifyExistingDockerUser(st.EngineDistro, ""); err != nil {
 			return fmt.Errorf("engine_unavailable: %w", err)
 		}
 		return nil
@@ -587,7 +596,7 @@ func checkNewSelection(choice string) error {
 		if !contains(distros, name) {
 			return errors.New("engine_unavailable: the selected working WSL distribution is missing")
 		}
-		if err := verifyDockerUser(name, ""); err != nil {
+		if err := verifyExistingDockerUser(name, ""); err != nil {
 			return fmt.Errorf("engine_unavailable: %w", err)
 		}
 	} else if contains(distros, distro) {
@@ -597,7 +606,7 @@ func checkNewSelection(choice string) error {
 }
 
 func chooseEngine(distros []string) string {
-	return chooseEnvironment(distros, ask, dockerDesktopRunning, verifyDockerUser)
+	return chooseEnvironment(distros, ask, dockerDesktopRunning, verifyExistingDockerUser)
 }
 
 func chooseEnvironment(distros []string, confirm func(string) bool, desktopRunning func() bool, verify func(string, string) error) string {
@@ -691,7 +700,23 @@ func wslReady() bool {
 	return err == nil
 }
 
+func wslDockerOut(d, user string, existing bool, args ...string) (string, error) {
+	binary := "docker"
+	if existing {
+		binary, args = wsldocker.Command(binary, args)
+	}
+	return wslOut(d, user, append([]string{binary}, args...)...)
+}
+
+func verifyExistingDockerUser(d, user string) error {
+	return verifyDockerRoute(d, user, true)
+}
+
 func verifyDockerUser(d, user string) error {
+	return verifyDockerRoute(d, user, false)
+}
+
+func verifyDockerRoute(d, user string, existing bool) error {
 	if user == "" {
 		raw, err := wslOut(d, "", "/usr/bin/id", "-u")
 		uid, parseErr := strconv.Atoi(strings.TrimSpace(raw))
@@ -707,13 +732,20 @@ func verifyDockerUser(d, user string) error {
 		if err != nil || (endpoint != "" && !strings.HasPrefix(endpoint, "unix://")) {
 			return errors.New("the selected WSL environment must use a local Docker socket")
 		}
-		host, err := wslOut(d, "", "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
-		if err != nil || !strings.HasPrefix(strings.TrimSpace(host), "unix://") {
+		host, err := wslDockerOut(d, "", existing, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+		if err != nil {
+			return fmt.Errorf("select a working local Docker context in the selected WSL environment: %w", err)
+		}
+		if !strings.HasPrefix(strings.TrimSpace(host), "unix://") {
 			return errors.New("select a local Docker context in the selected WSL environment")
 		}
 	}
-	for _, args := range [][]string{{"docker", "info", "--format", "{{.ID}}"}, {"docker", "compose", "version", "--short"}} {
-		if out, err := wslOut(d, user, args...); err != nil || strings.TrimSpace(out) == "" {
+	for _, args := range [][]string{{"info", "--format", "{{.ID}}"}, {"compose", "version", "--short"}} {
+		out, err := wslDockerOut(d, user, existing, args...)
+		if err != nil {
+			return fmt.Errorf("Docker and Compose must be available to the supervisor user in %q: %w", d, err)
+		}
+		if strings.TrimSpace(out) == "" {
 			return fmt.Errorf("Docker and Compose must be available to the supervisor user in %q", d)
 		}
 	}
