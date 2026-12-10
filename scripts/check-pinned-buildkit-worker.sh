@@ -15,7 +15,14 @@ if [[ "${1:-}" == --github-wsl ]]; then
   ATL_TEST_RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   shift
 fi
-if [[ "$#" -gt 1 || ( "$#" -eq 1 && "$1" != --snapshot-benchmark ) ]]; then
+snapshotter=native
+case "${1:-}" in
+  "") ;;
+  --snapshot-benchmark) ;;
+  --snapshot-benchmark-overlay) snapshotter=overlayfs ;;
+  *) echo 'Unexpected worker probe argument.' >&2; exit 2 ;;
+esac
+if [[ "$#" -gt 1 ]]; then
   echo 'Unexpected worker probe argument.' >&2
   exit 2
 fi
@@ -64,7 +71,7 @@ container="$(docker create --name "atl_worker_${ATL_TEST_RUN_ID}" --label "$labe
   --user 1000:1000 --memory 4294967296 --memory-swap 4294967296 --cpus 2 --pids-limit 256 \
   --cap-drop ALL --security-opt seccomp=unconfined --security-opt systempaths=unconfined "${opts[@]}" \
   --tmpfs /tmp:rw,nosuid,nodev,size=67108864 --mount "type=volume,source=$volume,target=/home/user/.local/share/buildkit" \
-  "$image" --oci-worker-snapshotter=native)"
+  "$image" "--oci-worker-snapshotter=$snapshotter")"
 docker inspect --format 'User={{.Config.User}} Entrypoint={{json .Config.Entrypoint}} Cmd={{json .Config.Cmd}} Privileged={{.HostConfig.Privileged}} CapAdd={{json .HostConfig.CapAdd}} CapDrop={{json .HostConfig.CapDrop}} SecurityOpt={{json .HostConfig.SecurityOpt}}' "$container"
 docker start "$container" >/dev/null
 for _ in {1..20}; do
@@ -75,9 +82,14 @@ for _ in {1..20}; do
   if workers="$(timeout 3s docker exec "$container" buildctl --addr unix:///run/user/1000/buildkit/buildkitd.sock debug workers 2>/dev/null)" &&
      awk 'NR > 1 && NF > 1 { found=1 } END { exit !found }' <<<"$workers"; then
     printf '%s\n' "$workers"
-    echo 'Pinned sandboxed native-snapshotter worker is ready.'
-    if [[ "${1:-}" == --snapshot-benchmark ]]; then
-      bash "$here/compare-buildkit-storage.sh" "$container"
+    echo "Pinned sandboxed $snapshotter worker is ready."
+    if [[ -n "${1:-}" ]]; then
+      profile="$(timeout 5s docker exec "$container" buildctl --addr unix:///run/user/1000/buildkit/buildkitd.sock debug workers --verbose)"
+      if ! grep -Eq "org\.mobyproject\.buildkit\.worker\.snapshotter:[[:space:]]+$snapshotter[[:space:]]*$" <<<"$profile"; then
+        echo "Worker did not report the requested $snapshotter snapshotter." >&2
+        exit 1
+      fi
+      bash "$here/compare-buildkit-storage.sh" "$container" "$snapshotter"
     fi
     exit 0
   fi

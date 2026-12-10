@@ -3,11 +3,12 @@
 set -euo pipefail
 
 worker="$1"
+snapshotter="$2"
 work=/home/user/.local/share/buildkit/atl-storage-probe
 addr=unix:///run/user/1000/buildkit/buildkitd.sock
 guest() { docker exec "$worker" "$@"; }
 
-echo 'ATL_STORAGE_PROBE: pinned native worker; local synthetic input; no Railpack, npm or registry in solve'
+printf 'ATL_STORAGE_PROBE: pinned %s worker; local synthetic input; no Railpack, npm or registry in solve\n' "$snapshotter"
 guest sh -ec 'printf "guest kernel: "; uname -r; printf "storage: "; df -k "$1"' sh "${work%/*}"
 
 # Write the same 128 MiB and 8,192 independent files on both hosts. Loading
@@ -47,7 +48,7 @@ for sample in small large; do
   ' sh "$work" "$sample"
 
   printf 'ATL_STORAGE_PROBE BuildKit %s start\n' "$sample"
-  time timeout 240s docker exec "$worker" buildctl --addr "$addr" build \
+  time timeout 360s docker exec "$worker" buildctl --addr "$addr" build \
     --frontend dockerfile.v0 --local "context=$work/$sample" --local "dockerfile=$work/$sample" \
     --opt platform=linux/amd64 --no-cache --progress plain --output type=tar,dest=/dev/null
   printf 'ATL_STORAGE_PROBE BuildKit %s complete\n' "$sample"
