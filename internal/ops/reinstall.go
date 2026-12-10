@@ -36,6 +36,14 @@ type ReinstallRecord struct {
 	VerifiedOperation string                 `json:"verified_operation"`
 }
 
+func (r *ReinstallRecord) configImageID() string {
+	var manifest contract.Manifest
+	if json.Unmarshal(r.Manifest, &manifest) == nil && manifest.ImageConfigDigest != "" {
+		return manifest.ImageConfigDigest
+	}
+	return r.ImageID
+}
+
 func (m *Manager) reinstallRecord(appID string) *ReinstallRecord {
 	r, err := m.S.DB.QueryRow("SELECT body FROM reinstall_record WHERE app_id=? AND state='current'", appID)
 	if err != nil {
@@ -189,9 +197,9 @@ func (m *Manager) planReinstall(ctx context.Context, appID string) (*ReinstallPl
 			p.Blocked = append(p.Blocked, "the retained source-built image archive is unavailable")
 		} else {
 			fi, statErr := f.Stat()
-			hash, id, inspectErr := engine.ImageArchive(f, "linux/"+m.Arch)
+			identity, inspectErr := engine.ImageArchive(f, "linux/"+m.Arch)
 			closeErr := f.Close()
-			if errors.Join(statErr, inspectErr, closeErr) != nil || "sha256:"+hash != rec.ArchiveDigest || id != rec.ImageID {
+			if errors.Join(statErr, inspectErr, closeErr) != nil || "sha256:"+identity.SHA256 != rec.ArchiveDigest || identity.ConfigID != rec.configImageID() || (rec.ImageID != identity.ConfigID && rec.ImageID != identity.ManifestID) {
 				p.Blocked = append(p.Blocked, "the retained source-built image archive no longer matches its receipt")
 			} else {
 				p.ArchiveDigest, p.ArchiveBytes = rec.ArchiveDigest, fi.Size()
@@ -316,7 +324,7 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 			m.recordJournalFailure(op.ID, err)
 			return
 		}
-		if err := m.importBuilt(ctx, op.AppID, op.ID, rec.ArchiveDigest, rec.ImageID, "linux/"+m.Arch); err != nil {
+		if id, err := m.importBuilt(ctx, op.AppID, op.ID, rec.ArchiveDigest, rec.configImageID(), "linux/"+m.Arch); err != nil || id != rec.ImageID {
 			m.recordJournalFailure(op.ID, err)
 			return
 		}

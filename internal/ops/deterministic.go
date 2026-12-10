@@ -63,8 +63,9 @@ func (m *Manager) savedRuntimeProposal(ctx context.Context, op *Op) (*contract.P
 		return nil, errors.New("no verified installation record is available")
 	}
 	var artifact contract.Artifact
+	configID := rec.configImageID()
 	if rec.ArchiveDigest != "" {
-		artifact = contract.Artifact{ID: "image", Kind: "local_image", Source: rec.ImageID, Digest: &rec.ImageID}
+		artifact = contract.Artifact{ID: "image", Kind: "local_image", Source: configID, Digest: &configID}
 	} else {
 		ref, digest, ok := strings.Cut(rec.ImageRef, "@")
 		if !ok {
@@ -78,7 +79,7 @@ func (m *Manager) savedRuntimeProposal(ctx context.Context, op *Op) (*contract.P
 			return nil, fmt.Errorf("the recorded data volume %s could not be verified", volume.Name)
 		}
 	}
-	p, err := m.runtimeProposal(op, artifact, rec.ImageID, rec.ArchiveDigest)
+	p, err := m.runtimeProposal(op, artifact, configID, rec.ArchiveDigest)
 	if err != nil {
 		return nil, err
 	}

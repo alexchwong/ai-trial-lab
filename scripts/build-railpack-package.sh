@@ -46,13 +46,20 @@ docker build --platform "linux/$arch" --iidfile "$work/image.iid" "$work"
 image_id="$(cat "$work/image.iid")"
 [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]
 docker save --output "$out/railpack.tar" "$image_id"
-python3 - "$out" "$arch" "$image_id" <<'PY'
+python3 - "$out" "$arch" <<'PY'
 import hashlib
 import json
 from pathlib import Path
 import sys
+import tarfile
 root = Path(sys.argv[1])
 with (root / "railpack.tar").open("rb") as archive:
     digest = hashlib.file_digest(archive, "sha256").hexdigest()
-(root / "railpack.json").write_text(json.dumps({"version": "0.46.1", "platform": "linux/" + sys.argv[2], "archive_sha256": digest, "image_id": sys.argv[3]}, sort_keys=True) + "\n")
+with tarfile.open(root / "railpack.tar") as archive:
+    manifest, = json.load(archive.extractfile("manifest.json"))
+    if manifest.get("RepoTags"):
+        raise ValueError("the dependency image archive unexpectedly contains tags")
+    with archive.extractfile(manifest["Config"]) as config:
+        config_id = "sha256:" + hashlib.file_digest(config, "sha256").hexdigest()
+(root / "railpack.json").write_text(json.dumps({"version": "0.46.1", "platform": "linux/" + sys.argv[2], "archive_sha256": digest, "image_id": config_id}, sort_keys=True) + "\n")
 PY

@@ -31,6 +31,7 @@ type buildReceipt struct {
 	Proposal    string `json:"proposal_digest"`
 	Archive     string `json:"archive_digest"`
 	Image       string `json:"image_id"`
+	EngineImage string `json:"engine_image_id"`
 	Platform    string `json:"platform"`
 	Size        int64  `json:"archive_bytes"`
 	CompletedAt string `json:"completed_at"`
@@ -296,12 +297,12 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 		f.Close()
 		return nil, err
 	}
-	hash, id, err := engine.ImageArchive(f, plan.Platform)
+	image, err := engine.ImageArchive(f, plan.Platform)
 	closeErr := errors.Join(f.Sync(), f.Close())
 	if err := errors.Join(err, closeErr); err != nil {
 		return nil, err
 	}
-	digest := "sha256:" + hash
+	digest := "sha256:" + image.SHA256
 	dest := m.builtImagePath(digest)
 	if err := store.PublishTemporary(export, dest); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, err
@@ -309,10 +310,11 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	if err := m.stillApproved(st); err != nil {
 		return nil, err
 	}
-	if err := m.importBuilt(ctx, st.op.AppID, st.op.ID, digest, id, plan.Platform); err != nil {
+	observed, err := m.importBuilt(ctx, st.op.AppID, st.op.ID, digest, image.ConfigID, plan.Platform)
+	if err != nil {
 		return nil, err
 	}
-	return &buildReceipt{"atl.build/1", st.op.ID, st.op.AppID, engineID, st.digest, digest, id, plan.Platform, fi.Size(), store.Now()}, nil
+	return &buildReceipt{"atl.build/1", st.op.ID, st.op.AppID, engineID, st.digest, digest, image.ConfigID, observed, plan.Platform, fi.Size(), store.Now()}, nil
 }
 
 func (m *Manager) cleanBuild(ctx context.Context, owner, worker, volume string) error {
@@ -329,21 +331,21 @@ func (m *Manager) cleanBuild(ctx context.Context, owner, worker, volume string) 
 	return errors.Join(m.SB.RemoveAuxiliaryRole(ctx, owner, "egress"), m.E.RemoveVolume(ctx, volume), m.E.RemoveNetwork(ctx, sandbox.AppNetwork(owner)))
 }
 
-func (m *Manager) importBuilt(ctx context.Context, app, op, digest, id, platform string) error {
+func (m *Manager) importBuilt(ctx context.Context, app, op, digest, id, platform string) (string, error) {
 	path := m.builtImagePath(digest)
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return "", err
 	}
-	sha, config, err := engine.ImageArchive(f, platform)
+	identity, err := engine.ImageArchive(f, platform)
 	closeErr := f.Close()
 	if err := errors.Join(err, closeErr); err != nil {
-		return err
+		return "", err
 	}
-	if "sha256:"+sha != digest || config != id {
-		return errors.New("saved image archive differs from the approved bytes")
+	if "sha256:"+identity.SHA256 != digest || identity.ConfigID != id {
+		return "", errors.New("saved image archive differs from the approved bytes")
 	}
-	return m.E.ImportImageArchive(engine.WithAcquisitionOwner(ctx, app, op, "import"), path, id)
+	return m.E.ImportImageArchive(engine.WithAcquisitionOwner(ctx, app, op, "import"), path, identity)
 }
 
 type boundedBuildLog struct{ body []byte }

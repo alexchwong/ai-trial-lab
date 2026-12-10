@@ -292,12 +292,13 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 		}
 		if st.p.SchemaVersion == contract.ProposalV2 && a.Kind == "local_image" {
 			digest, id := st.p.ArchiveDigest, st.p.ImageConfigDigest
-			if st.reinstall != nil && st.reinstall.ArchiveDigest == digest && st.reinstall.ImageID == id {
-				if err := m.importBuilt(ctx, st.op.AppID, st.op.ID, digest, id, "linux/"+m.Arch); err != nil {
-					return nil, nil, nil, err
+			if st.reinstall != nil && st.reinstall.ArchiveDigest == digest && st.reinstall.configImageID() == id {
+				observed, err := m.importBuilt(ctx, st.op.AppID, st.op.ID, digest, id, "linux/"+m.Arch)
+				if err != nil || observed != st.reinstall.ImageID {
+					return nil, nil, nil, errors.Join(err, errors.New("retained image identity differs from the runtime record"))
 				}
-				st.images[x.ArtifactID], st.imageIDs[x.ArtifactID] = id, id
-				return map[string]any{"ref": id, "image_id": id}, nil, nil, nil
+				st.images[x.ArtifactID], st.imageIDs[x.ArtifactID] = observed, observed
+				return map[string]any{"ref": observed, "image_id": observed}, nil, nil, nil
 			}
 			row, err := m.S.DB.QueryRow("SELECT observation_json FROM operation_step WHERE operation_id=? AND revision=? AND step_id='build' AND state='done'", st.op.ID, st.rev-1)
 			if err != nil {
@@ -310,11 +311,12 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 				receipt.Engine != selected || receipt.Image != id || receipt.Archive != digest || receipt.Platform != "linux/"+m.Arch {
 				return nil, nil, nil, errors.New("local image does not match the approved build receipt")
 			}
-			if err := m.importBuilt(ctx, st.op.AppID, st.op.ID, digest, id, receipt.Platform); err != nil {
-				return nil, nil, nil, err
+			observed, err := m.importBuilt(ctx, st.op.AppID, st.op.ID, digest, id, receipt.Platform)
+			if err != nil || observed != receipt.EngineImage {
+				return nil, nil, nil, errors.Join(err, errors.New("imported image identity differs from the successful build receipt"))
 			}
-			st.images[x.ArtifactID], st.imageIDs[x.ArtifactID] = id, id
-			return map[string]any{"ref": id, "image_id": id, "size_bytes": receipt.Size}, nil, nil, nil
+			st.images[x.ArtifactID], st.imageIDs[x.ArtifactID] = observed, observed
+			return map[string]any{"ref": observed, "image_id": observed, "size_bytes": receipt.Size}, nil, nil, nil
 		}
 		if lim := st.p.Limits.DownloadMaxBytes; lim != nil {
 			// Re-resolve independently right before the pull.
@@ -331,7 +333,7 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if st.p.SchemaVersion == contract.ProposalV2 && id != st.p.ImageConfigDigest {
+		if st.p.SchemaVersion == contract.ProposalV2 && id != st.p.ImageConfigDigest && id != *a.Digest {
 			return nil, nil, nil, errors.New("observed image ID does not match the approved image configuration")
 		}
 		st.images[x.ArtifactID], st.imageIDs[x.ArtifactID] = ref, id

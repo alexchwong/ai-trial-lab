@@ -58,15 +58,15 @@ func (m *Manager) railpackPlan(ctx context.Context, op *Op, archivePath string, 
 	if err != nil {
 		return nil, err
 	}
-	hash, id, err := engine.ImageArchive(pkg, lock.Platform)
+	identity, err := engine.ImageArchive(pkg, lock.Platform)
 	closeErr := pkg.Close()
 	if err := errors.Join(err, closeErr); err != nil {
 		return nil, err
 	}
-	if hash != lock.Archive || id != lock.Image {
+	if identity.SHA256 != lock.Archive || identity.ConfigID != lock.Image {
 		return nil, errors.New("planner archive does not match its packaged identity")
 	}
-	plan.PlannerID = id
+	plan.PlannerID = identity.ConfigID
 	owner := "prepare_" + op.ID
 	planRecord, err := contract.Encode(plan)
 	if err != nil {
@@ -75,7 +75,8 @@ func (m *Manager) railpackPlan(ctx context.Context, op *Op, archivePath string, 
 	if err := m.S.SetSetting("prepare.planner:"+op.ID, string(planRecord), -1); err != nil {
 		return nil, err
 	}
-	if err := m.E.ImportImageArchive(engine.WithAcquisitionOwner(ctx, owner, op.ID, "planner-image"), path, id); err != nil {
+	id, err := m.E.ImportImageArchive(engine.WithAcquisitionOwner(ctx, owner, op.ID, "planner-image"), path, identity)
+	if err != nil {
 		return nil, err
 	}
 	if err := m.SB.EnsureAppNetwork(ctx, owner); err != nil {

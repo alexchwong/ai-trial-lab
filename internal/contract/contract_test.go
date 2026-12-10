@@ -280,3 +280,32 @@ func TestOrderBreaksTiesByProposalOrder(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestBuildProposalOmitsRuntimeAuthority(t *testing.T) {
+	p := &Proposal{
+		SchemaVersion: ProposalV2, Phase: "build", RequestID: "req_1", Revision: 1,
+		Limits: Limits{Currency: "USD"}, Estimates: Estimates{Currency: "USD"},
+		Build: &BuildPlan{
+			Source: BuildSource{URL: "https://example.org/source.tar.gz", ArchiveDigest: digestA,
+				Bases: []string{}, Destinations: []string{}},
+			Strategy: "dockerfile", Worker: "worker@" + digestA, Frontend: "frontend@" + digestA, Platform: "linux/amd64",
+			ContextDigest: digestA, DefinitionDigest: digestA, Images: []BuildImage{},
+		},
+	}
+	body, err := Encode(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeProposal(body); err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil || fields["launch"] != nil || fields["recovery"] != nil {
+		t.Fatalf("build proposal carries runtime fields: %s", body)
+	}
+	fields["launch"] = json.RawMessage(`{"interface":"api","service_id":"app","port_name":null,"path":null,"argv":null}`)
+	body, _ = json.Marshal(fields)
+	if _, err := DecodeProposal(body); err == nil {
+		t.Fatal("decoded launch authority in a build proposal")
+	}
+}

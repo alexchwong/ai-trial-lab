@@ -383,12 +383,13 @@ func (l *Lab) runWebSpell(ctx context.Context, p sharedWebPlan, search *installe
 		staged.Close()
 		return errors.New("webSpell archive changed during staging")
 	}
-	hash, config, err := engine.ImageArchive(staged, p.Payload.Platform)
+	identity, err := engine.ImageArchive(staged, p.Payload.Platform)
 	closeErr = staged.Close()
-	if err != nil || closeErr != nil || hash != p.Payload.ArchiveSHA || config != image {
+	if err != nil || closeErr != nil || identity.SHA256 != p.Payload.ArchiveSHA || identity.ConfigID != image {
 		return errors.New("webSpell archive does not match its approved identity")
 	}
-	if err := l.Eng.ImportImageArchive(engine.WithAcquisitionOwner(ctx, webSpellOwner, p.digest(), "import"), stage.Path, image); err != nil {
+	image, err = l.Eng.ImportImageArchive(engine.WithAcquisitionOwner(ctx, webSpellOwner, p.digest(), "import"), stage.Path, identity)
+	if err != nil {
 		return err
 	}
 	if old, err := l.Eng.ContainerState(ctx, installer.SearchContainer()); err == nil && old.Labels["atl.config"] != p.SearchConfig {
