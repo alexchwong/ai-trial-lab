@@ -146,15 +146,15 @@ def shared_web(api, fresh):
     print("Shared webSpell, relay and SearXNG host readiness passed", flush=True)
 
 
-def run_cases(api, headers, source_commit, run_id, quick=False):
+def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="dockerfile"):
     cases = list(source_requests(source_commit)) if source_commit else []
     cases.append({"action": "install", "catalogue_id": "qdrant", "official_url": "https://qdrant.tech",
                   "goal": "List collections", "strategy": "image"})
     failures = []
     for body in cases:
+        if quick and body["strategy"] not in ({"railpack"} if quick_source == "railpack" else {"image", "dockerfile"}):
+            continue
         try:
-            if quick and body["strategy"] == "railpack":
-                continue
             install(api, headers, body, run_id, quick)
         except AssertionError as exc:
             print(f"{body['strategy']} failed: {exc}", flush=True)
@@ -168,7 +168,8 @@ def main():
     parser.add_argument("--windows-bootstrap-stdin", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--shared-only", action="store_true")
-    parser.add_argument("--quick", action="store_true", help="time-boxed Linux diagnosis of the shared services, Dockerfile and Qdrant")
+    parser.add_argument("--quick", action="store_true", help="time-boxed Linux diagnosis of a selected acquisition path")
+    parser.add_argument("--quick-source", choices=("dockerfile", "railpack"), default="dockerfile")
     parser.add_argument("--source-commit")
     args = parser.parse_args()
     if args.windows_bootstrap_stdin:
@@ -196,7 +197,7 @@ def main():
                 shared_web(api, not args.resume)
                 assert "atl_installer_openclaw" not in smoke.docker(env, "ps", "-a", "--format", "{{.Names}}")
                 run_id = binary.parent.parent.name
-                failures = [] if args.shared_only else run_cases(api, headers, args.source_commit, run_id, args.quick)
+                failures = [] if args.shared_only else run_cases(api, headers, args.source_commit, run_id, args.quick, args.quick_source)
                 headers["Idempotency-Key"] = "quit-" + run_id
                 api("/quit", {}, expected=202)
                 assert child.wait(timeout=75) == 0

@@ -21,6 +21,8 @@ jobs:
     if: github.ref_name == 'devel' && contains(github.event.head_commit.message, '[atl-quick-check]')
     runs-on: ubuntu-24.04
     timeout-minutes: 14
+    env:
+      ATL_QUICK_SOURCE: ${{ contains(github.event.head_commit.message, '[atl-quick-railpack]') && 'railpack' || 'dockerfile' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,11 +32,16 @@ jobs:
           go-version: "1.24"
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
       - name: Build native diagnostic package
-        run: scripts/build-deterministic-ci-package.sh linux-amd64 --without-railpack
-      - name: Check shared services, Dockerfile build handoff, and Qdrant
+        run: |
+          if [[ "$ATL_QUICK_SOURCE" == railpack ]]; then
+            scripts/build-deterministic-ci-package.sh linux-amd64
+          else
+            scripts/build-deterministic-ci-package.sh linux-amd64 --without-railpack
+          fi
+      - name: Check the selected acquisition path on the exact package
         run: |
           scripts/with-ci-test-engine.sh python3 -u scripts/check-deterministic-installation.py \
-            --quick --source-commit "$GITHUB_SHA" dist/lifecycle-candidate/rollout/*.zip
+            --quick --quick-source "$ATL_QUICK_SOURCE" --source-commit "$GITHUB_SHA" dist/lifecycle-candidate/rollout/*.zip
 
   pinned-buildkit-worker:
     if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
