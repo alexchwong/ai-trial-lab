@@ -95,6 +95,9 @@ A `[atl-quick-check] [atl-wsl-inventory]` push compares checkout and guest-local
 inventory script timings and Docker CLI and socket timings on both hosted engines.
 Search the two inventory-timing job logs for `ATL_WSL_PROBE`.
 
+A `[atl-quick-check] [atl-wsl-path]` push times Docker with and without inherited
+Windows PATH entries on the existing engine. Look for `ATL_WSL_PATH` in the job log.
+
 To retry a failed WSL route on the original candidate, find its numeric job ID
 with `gh run view RUN_ID --json jobs`, then use `gh run rerun RUN_ID --job JOB_ID`.
 A same-run retry retrieves the original candidate and fixtures by immutable

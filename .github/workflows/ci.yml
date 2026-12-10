@@ -22,6 +22,7 @@ jobs:
       github.ref_name == 'devel' && contains(github.event.head_commit.message, '[atl-quick-check]') &&
       !contains(github.event.head_commit.message, '[atl-wsl-railpack]') &&
       !contains(github.event.head_commit.message, '[atl-wsl-current-diagnostics]') &&
+      !contains(github.event.head_commit.message, '[atl-wsl-path]') &&
       !contains(github.event.head_commit.message, '[atl-buildkit-storage]')
     runs-on: ubuntu-24.04
     timeout-minutes: 14
