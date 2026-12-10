@@ -159,6 +159,18 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		return map[string]string{"state": "starting"}, nil
 	})
+	h("POST "+p+"/webspell/decline", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var b struct {
+			Digest string `json:"digest"`
+		}
+		if err := decode(r, &b); err != nil {
+			return nil, err
+		}
+		if err := l.declineSharedWeb(r.Context(), b.Digest); err != nil {
+			return nil, err
+		}
+		return map[string]string{"state": "declined"}, nil
+	})
 	h("POST "+p+"/bootstrap/plan", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PlanBootstrap(r.Context()) })
 	h("POST "+p+"/bootstrap/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		if l.deterministicPackage() {

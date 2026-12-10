@@ -242,12 +242,16 @@ func (m *Manager) railpackPlanPath(digest string) string {
 	return filepath.Join(m.Paths.Staging, "railpack-"+strings.TrimPrefix(digest, "sha256:")+".json")
 }
 
+func railpackProxyURL(ip string) string {
+	return fmt.Sprintf("http://%s:%d", ip, sandbox.EgressPort)
+}
+
 func railpackEffectivePlan(raw []byte, proxyIP string) ([]byte, []string, error) {
 	ip, err := netip.ParseAddr(proxyIP)
 	if err != nil || !ip.Is4() || !ip.IsPrivate() {
 		return nil, nil, errors.New("invalid Railpack build proxy address")
 	}
-	proxy := fmt.Sprintf("http://%s:%d", ip, sandbox.EgressPort)
+	proxy := railpackProxyURL(ip.String())
 	commandProxy := fmt.Sprintf("env HTTP_PROXY=%s HTTPS_PROXY=%s http_proxy=%s https_proxy=%s ", proxy, proxy, proxy, proxy)
 	var plan map[string]any
 	if err := contract.DecodeJSON(raw, &plan); err != nil {

@@ -119,3 +119,41 @@ JOIN operation_step step ON step.operation_id=operation.id WHERE operation.id=?`
 		t.Fatalf("incomplete build handoff: %v, %v", row, err)
 	}
 }
+
+func TestRailpackProxyOnlyPrefixesBuildCommands(t *testing.T) {
+	const command = `sh -c 'printf "%s" "one argument"'`
+	raw, err := json.Marshal(map[string]any{
+		"steps": []any{map[string]any{
+			"secrets":  []string{"*"},
+			"commands": []any{map[string]string{"cmd": command}, map[string]string{"path": "/source"}},
+		}},
+		"deploy": map[string]string{"startCommand": command},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	effective, _, err := railpackEffectivePlan(raw, "172.20.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan struct {
+		Steps []struct {
+			Secrets  []string
+			Commands []map[string]string
+		}
+		Deploy map[string]string
+	}
+	if err := json.Unmarshal(effective, &plan); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "env HTTP_PROXY=http://172.20.0.5:3128 HTTPS_PROXY=http://172.20.0.5:3128 http_proxy=http://172.20.0.5:3128 https_proxy=http://172.20.0.5:3128 "
+	step := plan.Steps[0]
+	if len(step.Secrets) != 0 || step.Commands[0]["cmd"] != prefix+command ||
+		len(step.Commands[1]) != 1 || step.Commands[1]["path"] != "/source" ||
+		plan.Deploy["startCommand"] != command {
+		t.Fatalf("unexpected Railpack build transformation: %s", effective)
+	}
+	if _, _, err := railpackEffectivePlan(raw, "192.0.2.5"); err == nil {
+		t.Fatal("Railpack accepted a proxy address outside the private network range")
+	}
+}

@@ -118,13 +118,14 @@ type webSpellPayload struct {
 }
 
 type sharedWebPlan struct {
-	Payload      webSpellPayload `json:"webspell"`
-	SearchImage  string          `json:"searxng_image"`
-	SearchConfig string          `json:"searxng_config_sha256"`
-	Name         string          `json:"instance_name"`
-	Manifest     string          `json:"manifest_sha256"`
-	Destinations []string        `json:"search_destinations"`
-	ArchiveSize  int64           `json:"archive_bytes"`
+	Payload       webSpellPayload `json:"webspell"`
+	SearchImage   string          `json:"searxng_image"`
+	SearchConfig  string          `json:"searxng_config_sha256"`
+	Name          string          `json:"instance_name"`
+	Manifest      string          `json:"manifest_sha256"`
+	Destinations  []string        `json:"search_destinations"`
+	ArchiveSize   int64           `json:"archive_bytes"`
+	SetupRevision string          `json:"setup_revision,omitempty"`
 }
 
 func (l *Lab) webSpellFile(name string) (string, error) {
@@ -181,6 +182,10 @@ func (l *Lab) sharedPlan(ctx context.Context) (sharedWebPlan, *installer.SearchS
 		return p, nil, err
 	}
 	p.Name, p.SearchImage, p.SearchConfig = search.InstanceName, image, search.ConfigHash()
+	p.SetupRevision, _, err = l.S.GetSetting("shared.webspell.setup_revision")
+	if err != nil {
+		return p, nil, err
+	}
 	p.Manifest, p.ArchiveSize = l.buildIdentity.ManifestDigest, fi.Size()
 	p.Destinations = search.Infra.SearXNG.Destinations
 	return p, &search, nil
@@ -192,17 +197,17 @@ func (p sharedWebPlan) digest() string {
 }
 
 func (l *Lab) admitSharedWeb(ctx context.Context, digest string, owner bool) error {
+	l.shutdown.mu.Lock()
+	defer l.shutdown.mu.Unlock()
+	if l.shutdown.closing || l.shutdown.maintenance != "" || l.shutdown.preparingLeave {
+		return shuttingDown()
+	}
 	plan, search, err := l.sharedPlan(ctx)
 	if err != nil {
 		return err
 	}
 	if plan.digest() != digest {
 		return &apiError{Code: "shared_plan_changed", HTTP: 409, Reason: "Review the current shared service plan."}
-	}
-	l.shutdown.mu.Lock()
-	defer l.shutdown.mu.Unlock()
-	if l.shutdown.closing || l.shutdown.maintenance != "" || l.shutdown.preparingLeave {
-		return shuttingDown()
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -237,6 +242,26 @@ func (l *Lab) admitSharedWeb(ctx context.Context, digest string, owner bool) err
 		}
 	}()
 	return nil
+}
+
+func (l *Lab) declineSharedWeb(ctx context.Context, digest string) error {
+	l.shutdown.mu.Lock()
+	defer l.shutdown.mu.Unlock()
+	if l.shutdown.closing || l.shutdown.maintenance != "" || l.shutdown.preparingLeave {
+		return shuttingDown()
+	}
+	plan, _, err := l.sharedPlan(ctx)
+	if err != nil {
+		return err
+	}
+	approved, _, err := l.S.GetSetting("shared.webspell.approved")
+	if err != nil {
+		return err
+	}
+	if digest != plan.digest() || digest == approved {
+		return &apiError{Code: "shared_plan_changed", HTTP: 409, Reason: "Review the current shared service plan."}
+	}
+	return l.S.SetSetting("shared.webspell.setup_revision", randomHex(16), -1)
 }
 
 func (l *Lab) superviseSharedWeb(ctx context.Context) {
@@ -289,6 +314,9 @@ func (l *Lab) sharedWebStatus(ctx context.Context) map[string]any {
 	response := map[string]any{"state": "awaiting_approval", "plan": p, "digest": digest}
 	approved, _, _ := l.S.GetSetting("shared.webspell.approved")
 	if approved != digest {
+		if p.SetupRevision != "" {
+			response["state"] = "declined"
+		}
 		return response
 	}
 	l.mu.RLock()

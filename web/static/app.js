@@ -2692,11 +2692,17 @@ async function showWebSpell() {
       detail.append(el("p", {}, "webSpell " + v.plan.webspell.version + " · " + bytes(v.plan.archive_bytes)),
         el("p", {}, "SearXNG · Bing / general"), el("code", {}, v.plan.searxng_image));
     }
-    if (v.state === "awaiting_approval") {
+    if (["awaiting_approval", "declined"].includes(v.state)) {
       detail.append(button("Approve shared service setup", async () => {
         const result = await act(detail, () => api("POST", "/webspell/approve", { digest: v.digest }), "Starting shared web services.");
         if (result) await refresh();
       }, "primary"));
+      if (v.state === "awaiting_approval") {
+        detail.append(button("Skip shared service setup", async () => {
+          const result = await act(detail, () => api("POST", "/webspell/decline", { digest: v.digest }), "You can set up these services later.");
+          if (result) await refresh();
+        }));
+      }
     }
     if (v.state === "ready") {
       const mcp = v.mcp_url, search = v.searxng_url;

@@ -78,8 +78,11 @@ VALUES(?,?, 'build',1,'build_source',?,'intent',?)`, st.op.ID, st.rev, st.digest
 	m.step(st.op.ID, "building_source")
 	receipt, err := m.solveSource(ctx, st)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, errJournalUnavailable) || errors.Is(err, engine.ErrOwnershipJournal) {
+		if errors.Is(err, errJournalUnavailable) || errors.Is(err, engine.ErrOwnershipJournal) {
 			m.recordJournalFailure(st.op.ID, err)
+			return
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
 		if _, _, recordErr := m.S.DB.Exec("UPDATE operation_step SET state='failed',error=?,finished_at=? WHERE operation_id=? AND revision=? AND step_id='build'", redact.String(err.Error()), store.Now(), st.op.ID, st.rev); recordErr != nil {
@@ -113,6 +116,23 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	if m.E.Ownership == nil {
 		return nil, errors.New("source builds require verified package and lab ownership")
 	}
+	owner := "build_" + st.op.ID
+	cleanupRequired := plan.Strategy == "railpack"
+	if cleanupRequired {
+		owner = "prepare_" + st.op.ID
+	}
+	volume := "atl_" + owner + "_state"
+	var worker string
+	defer func() {
+		if !cleanupRequired {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.Background(), cleanupBuildTimeout)
+		defer cancel()
+		if err := m.cleanBuild(cleanup, owner, worker, volume); err != nil {
+			result = errors.Join(result, fmt.Errorf("%w: cleanup build resources: %v", errJournalUnavailable, err))
+		}
+	}()
 	expectedFrontend := dockerfileFrontend(m.Arch)
 	if plan.Strategy == "railpack" {
 		expectedFrontend = railpackFrontend(m.Arch)
@@ -198,12 +218,7 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	owner := "build_" + st.op.ID
-	if plan.Strategy == "railpack" {
-		owner = "prepare_" + st.op.ID
-	}
 	scope := map[string]string{engine.LabelManaged: "true", engine.LabelApp: owner, engine.LabelRole: engine.BuildWorkerRole, engine.LabelOperation: st.op.ID}
-	volume := "atl_" + owner + "_state"
 	name := sandbox.ContainerName(owner, "worker")
 	m.step(st.op.ID, "acquiring_build_worker")
 	if err := m.E.Pull(engine.WithAcquisitionOwner(ctx, owner, st.op.ID, "worker-image"), plan.Worker); err != nil {
@@ -213,16 +228,8 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 		if err := m.SB.EnsureAppNetwork(ctx, owner); err != nil {
 			return nil, err
 		}
+		cleanupRequired = true
 	}
-	var worker string
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), cleanupBuildTimeout)
-		defer cancel()
-		cleanupErr := m.cleanBuild(cleanup, owner, worker, volume)
-		if cleanupErr != nil {
-			result = errors.Join(result, fmt.Errorf("%w: cleanup build resources: %v", errJournalUnavailable, cleanupErr))
-		}
-	}()
 	var allow []sandbox.Allow
 	for _, dest := range plan.Source.Destinations {
 		allow = append(allow, sandbox.Allow{Dest: dest})
@@ -300,7 +307,7 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	diagnostics := &boundedBuildLog{}
 	cmd.Stderr, cmd.Stdout = diagnostics, diagnostics
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("BuildKit solve failed: %w: %s", err, redact.String(string(diagnostics.body)))
+		return nil, fmt.Errorf("BuildKit solve failed: %w: %s", errors.Join(err, ctx.Err()), redact.String(string(diagnostics.body)))
 	}
 	m.step(st.op.ID, "validating_build_archive")
 	f, err := os.Open(export)
@@ -316,6 +323,14 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	closeErr := errors.Join(f.Sync(), f.Close())
 	if err := errors.Join(err, closeErr); err != nil {
 		return nil, err
+	}
+	if plan.Strategy == "railpack" {
+		proxy := railpackProxyURL(plan.ProxyIP)
+		for _, variable := range image.RuntimeEnv {
+			if strings.Contains(variable, proxy) {
+				return nil, errors.New("the exported image runtime environment contains the Railpack build proxy")
+			}
+		}
 	}
 	digest := "sha256:" + image.SHA256
 	dest := m.builtImagePath(digest)
@@ -344,7 +359,11 @@ func (m *Manager) cleanBuild(ctx context.Context, owner, worker, volume string) 
 			return err
 		}
 	}
-	return errors.Join(m.SB.RemoveAuxiliaryRole(ctx, owner, "egress"), m.E.RemoveVolume(ctx, volume), m.closeBuildNetwork(ctx, owner))
+	volumeErr := m.E.RemoveVolume(ctx, volume)
+	if errors.Is(volumeErr, engine.ErrNotFound) {
+		volumeErr = nil
+	}
+	return errors.Join(m.SB.RemoveAuxiliaryRole(ctx, owner, "egress"), volumeErr, m.closeBuildNetwork(ctx, owner))
 }
 
 func (m *Manager) closeBuildNetwork(ctx context.Context, owner string) error {
@@ -378,6 +397,13 @@ func (m *Manager) importBuilt(ctx context.Context, app, op, digest, id, platform
 type boundedBuildLog struct{ body []byte }
 
 func (w *boundedBuildLog) Write(p []byte) (int, error) {
-	w.body = append(w.body, p[:min(len(p), max(0, MaxStepOutput-len(w.body)))]...)
+	if len(p) >= MaxStepOutput {
+		w.body = append(w.body[:0], p[len(p)-MaxStepOutput:]...)
+		return len(p), nil
+	}
+	if excess := len(w.body) + len(p) - MaxStepOutput; excess > 0 {
+		w.body = w.body[:copy(w.body, w.body[excess:])]
+	}
+	w.body = append(w.body, p...)
 	return len(p), nil
 }

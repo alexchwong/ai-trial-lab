@@ -18,6 +18,7 @@ type ArchiveImage struct {
 	SHA256     string
 	ConfigID   string
 	ManifestID string
+	RuntimeEnv []string
 }
 
 // ImageArchive verifies the metadata of a single tagless Docker archive.
@@ -82,7 +83,10 @@ func ImageArchive(file *os.File, platform string) (ArchiveImage, error) {
 	entry := manifest[0]
 	config := metadata[entry.Config]
 	configDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(config))
-	var cfg struct{ OS, Architecture string }
+	var cfg struct {
+		OS, Architecture string
+		Config           struct{ Env []string }
+	}
 	if err := json.Unmarshal(config, &cfg); err != nil || cfg.OS+"/"+cfg.Architecture != platform {
 		return image, errors.New("image archive configuration has the wrong platform")
 	}
@@ -113,6 +117,7 @@ func ImageArchive(file *os.File, platform string) (ArchiveImage, error) {
 		image.ManifestID = digest
 	}
 	image.SHA256, image.ConfigID = fmt.Sprintf("%x", hash.Sum(nil)), configDigest
+	image.RuntimeEnv = cfg.Config.Env
 	return image, nil
 }
 

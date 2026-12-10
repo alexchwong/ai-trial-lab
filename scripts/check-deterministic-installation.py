@@ -79,9 +79,10 @@ def wait_operation(api, path, active, seconds):
 
 
 def install(api, headers, body, run_id, quick=False):
+    build_budget = 300 if body["strategy"] == "railpack" else 150
     if quick:
         body = {**body, "limits": {"memory_max_bytes": None, "cpu_max_millis": None,
-                                  "duration_max_seconds": 150, "download_max_bytes": None,
+                                  "duration_max_seconds": build_budget, "download_max_bytes": None,
                                   "writable_max_bytes": None, "spend_max_micros": 0, "currency": "USD"}}
     headers["Idempotency-Key"] = f"qualification-{run_id}-{body['strategy']}"
     operation = api("/operations", body)
@@ -98,7 +99,7 @@ def install(api, headers, body, run_id, quick=False):
         assert proposal["build"]["strategy"] == body["strategy"], proposal
         if body["strategy"] == "railpack":
             assert proposal["build"]["original_plan_digest"] != proposal["build"]["definition_digest"], proposal
-        second = wait_operation(api, path, {"applying", "verifying"}, 180 if quick else 600)
+        second = wait_operation(api, path, {"applying", "verifying"}, build_budget + 70 if quick else 600)
         op, runtime = second["operation"], second["proposal"]
         assert op["state"] == "awaiting_approval" and op["revision"] > approval["revision"], op.get("error", op["state"])
         assert runtime["phase"] == "runtime" and runtime["archive_digest"].startswith("sha256:"), runtime
@@ -107,7 +108,24 @@ def install(api, headers, body, run_id, quick=False):
         api(path + "/approve", {"revision": op["revision"], "digest": op["digest"], "acknowledge_unknowns": True})
     verified = wait_operation(api, path, {"applying", "verifying"}, 180 if quick else 340)
     assert verified["operation"]["state"] == "succeeded", verified["operation"]
+    if body.get("catalogue_id") == "qdrant" and not quick:
+        qdrant_storage(api, verified["operation"]["app_id"], run_id)
     print(f"{body['strategy']} acquisition, runtime approval and functional verification passed", flush=True)
+
+
+def qdrant_storage(api, app_id, run_id):
+    launch = api(f"/apps/{app_id}/launch", {})
+    endpoint = launch["url"]
+    assert endpoint.startswith("http://127.0.0.1:"), endpoint
+    fixture = "/collections/atl_qualification_" + hashlib.sha256(run_id.encode()).hexdigest()[:12]
+    payload = json.dumps({"vectors": {"size": 3, "distance": "Cosine"}}).encode()
+    code, _, response = smoke.request(endpoint, "PUT", fixture, {"Content-Type": "application/json"}, payload)
+    assert code == 200 and json.loads(response)["result"] is True, (code, response)
+    code, _, response = smoke.request(endpoint, "GET", fixture)
+    assert code == 200 and json.loads(response)["result"]["config"]["params"]["vectors"]["size"] == 3, (code, response)
+    code, _, response = smoke.request(endpoint, "DELETE", fixture)
+    assert code == 200 and json.loads(response)["result"] is True, (code, response)
+    print("Qdrant collection create, read and delete passed", flush=True)
 
 
 def connect(url):
@@ -128,7 +146,12 @@ def shared_web(api, fresh):
     plan = api("/webspell")
     if fresh:
         assert plan["state"] == "awaiting_approval", plan
-    if plan["state"] == "awaiting_approval":
+        previous = plan["digest"]
+        assert api("/webspell/decline", {"digest": previous})["state"] == "declined"
+        api("/webspell/approve", {"digest": previous}, expected=409)
+        plan = api("/webspell")
+        assert plan["state"] == "declined" and plan["digest"] != previous, plan
+    if plan["state"] in {"awaiting_approval", "declined"}:
         api("/webspell/approve", {"digest": "sha256:" + "0" * 64}, expected=409)
         assert api("/webspell/approve", {"digest": plan["digest"]})["state"] == "starting"
         api("/webspell/approve", {"digest": plan["digest"]}, expected=409)
