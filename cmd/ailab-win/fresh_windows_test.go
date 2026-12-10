@@ -157,6 +157,7 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 			t.Fatal("the launcher did not exit after Quit")
 		}
 	}
+	deterministic := os.Getenv("ATL_WINDOWS_TEST_DETERMINISTIC") == "1"
 	smoke := func(action string) {
 		path := strings.TrimSuffix(verifier, "/atl_test_engine.py") + "/check-wsl-openclaw.py"
 		body, err := wslOut(distro, "", "/usr/bin/python3", "-I", path, action,
@@ -171,16 +172,35 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	verifyFreshInventory(t, verifier, strings.TrimSpace(id))
 	passWSLCheck(t, "W04")
 	passWSLCheck(t, "W05")
-	smoke("smoke")
-	passWSLCheck(t, "W09")
+	if deterministic {
+		checkWSLDeterministic(t, ctx, candidate.Commit, false)
+		passWSLCheck(t, "D01")
+	} else {
+		smoke("smoke")
+		passWSLCheck(t, "W09")
+	}
 	quit(done)
-	smoke("after-quit")
+	if !deterministic {
+		smoke("after-quit")
+	}
 	done = run(filepath.Join(profile, "reopened.json"))
-	smoke("reopened")
+	if deterministic {
+		checkWSLDeterministic(t, ctx, candidate.Commit, true)
+		passWSLCheck(t, "D02")
+	} else {
+		smoke("reopened")
+	}
 	if observe(func() { quit(done) }) == first {
 		t.Fatal("reopen reused a consumed Windows sign-in URL")
 	}
-	smoke("after-quit")
+	if deterministic {
+		state, err := wslOut(distro, "", "docker", "ps", "--filter", "label=atl.managed=true", "--format", "{{.Names}}")
+		if err != nil || strings.TrimSpace(state) != "" {
+			t.Fatalf("owned runtimes remained after exact-package Quit: %v", err)
+		}
+	} else {
+		smoke("after-quit")
+	}
 	select {
 	case err := <-unrelatedDone:
 		t.Fatalf("the unrelated WSL session was stopped: %v", err)
@@ -188,6 +208,26 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	}
 	writeWSLTarget(t, strings.TrimSpace(id))
 	passWSLCheck(t, "W10")
+}
+
+func checkWSLDeterministic(t *testing.T, ctx context.Context, commit string, resumed bool) {
+	t.Helper()
+	_, bootstrap, err := observedLaunch()
+	if err != nil {
+		t.Fatal("could not obtain an authenticated Windows host session")
+	}
+	path := filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "scripts", "check-deterministic-installation.py")
+	args := []string{"-B", path, "--windows-bootstrap-stdin", "--source-commit", commit}
+	if resumed {
+		args = append(args, "--resume", "--shared-only")
+	}
+	cmd := exec.CommandContext(ctx, "python", args...)
+	cmd.Stdin = strings.NewReader(bootstrap + "\n")
+	body, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("deterministic acquisition and endpoint checks on Windows Server: %v\n%s", err, tailDiagnostic(body))
+	}
+	t.Log(strings.TrimSpace(string(body)))
 }
 
 func passWSLCheck(t *testing.T, id string) {

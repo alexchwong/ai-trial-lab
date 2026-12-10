@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import secrets
 import tempfile
 import time
 import urllib.request
@@ -96,13 +98,76 @@ def install(api, headers, body, run_id):
     print(f"{body['strategy']} acquisition, runtime approval and functional verification passed", flush=True)
 
 
+def connect(url):
+    headers = smoke.owner_session(url)
+
+    def api(path, body=None, expected=None):
+        reply = smoke.request(url, "POST" if body is not None else "GET", "/api/v1" + path,
+                              headers, None if body is None else json.dumps(body).encode(), timeout=60)
+        status, _, data = reply
+        if (expected is not None and status != expected) or (expected is None and status >= 300):
+            raise AssertionError(f"{path} returned {status}: {data[:1000]!r}")
+        return json.loads(data)
+
+    return api, headers
+
+
+def shared_web(api, fresh):
+    plan = api("/webspell")
+    if fresh:
+        assert plan["state"] == "awaiting_approval", plan
+    if plan["state"] == "awaiting_approval":
+        api("/webspell/approve", {"digest": "sha256:" + "0" * 64}, expected=409)
+        assert api("/webspell/approve", {"digest": plan["digest"]})["state"] == "starting"
+        api("/webspell/approve", {"digest": plan["digest"]}, expected=409)
+    deadline = time.monotonic() + 200
+    while time.monotonic() < deadline:
+        current = api("/webspell")
+        if current["state"] not in {"starting", "windows_verification_pending"}:
+            break
+        time.sleep(1)
+    assert current["state"] == "ready", current
+    assert current["mcp_url"].startswith("http://127.0.0.1:")
+    assert current["mcp_url"].endswith("/mcp")
+    assert current["searxng_url"].startswith("http://127.0.0.1:")
+    assert current["mcp_url"].removesuffix("/mcp") != current["searxng_url"]
+    print("Shared webSpell, relay and SearXNG host readiness passed", flush=True)
+
+
+def run_cases(api, headers, source_commit, run_id):
+    cases = [{"action": "install", "catalogue_id": "qdrant", "official_url": "https://qdrant.tech",
+              "goal": "List collections", "strategy": "image"}]
+    if source_commit:
+        cases.extend(source_requests(source_commit))
+    failures = []
+    for body in cases:
+        try:
+            install(api, headers, body, run_id)
+        except AssertionError as exc:
+            print(f"{body['strategy']} failed: {exc}", flush=True)
+            failures.append(body["strategy"])
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("archive", type=Path)
+    parser.add_argument("archive", type=Path, nargs="?")
+    parser.add_argument("--windows-bootstrap-stdin", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--shared-only", action="store_true")
     parser.add_argument("--source-commit")
     args = parser.parse_args()
+    if args.windows_bootstrap_stdin:
+        if args.archive is not None or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.name != "nt":
+            parser.error("Windows-host qualification requires the disposable GitHub-hosted launcher test")
+        api, headers = connect(sys.stdin.readline().strip())
+        shared_web(api, not args.resume)
+        if not args.shared_only:
+            failures = run_cases(api, headers, args.source_commit, secrets.token_hex(8))
+            assert not failures, f"Acquisition cases failed: {', '.join(failures)}"
+        return
+    if args.archive is None:
+        parser.error("the native route requires an exact package ZIP")
     env = os.environ.copy()
     root = preflight(env, "resume" if args.resume else "begin")
     env["AILAB_HOME"] = str(root / "lab")
@@ -113,54 +178,12 @@ def main():
             child = subprocess.Popen([binary, "supervise"], env=env, stdout=log, stderr=log)
             try:
                 url = smoke.wait_for_supervisor(binary, env, child)
-                headers = smoke.owner_session(url)
-
-                def api(path, body=None, expected=None):
-                    reply = smoke.request(url, "POST" if body is not None else "GET", "/api/v1" + path,
-                                          headers, None if body is None else json.dumps(body).encode(), timeout=60)
-                    status, _, data = reply
-                    if (expected is not None and status != expected) or (expected is None and status >= 300):
-                        raise AssertionError(f"{path} returned {status}: {data[:1000]!r}")
-                    return json.loads(data)
-
-                plan = api("/webspell")
-                if not args.resume:
-                    assert plan["state"] == "awaiting_approval", plan
-                if plan["state"] == "awaiting_approval":
-                    api("/webspell/approve", {"digest": "sha256:" + "0" * 64}, expected=409)
-                    assert api("/webspell/approve", {"digest": plan["digest"]})["state"] == "starting"
-                    api("/webspell/approve", {"digest": plan["digest"]}, expected=409)
-                deadline = time.monotonic() + 200
-                while time.monotonic() < deadline:
-                    current = api("/webspell")
-                    if current["state"] != "starting":
-                        break
-                    time.sleep(1)
-                assert current["state"] == "ready", current
-                assert current["mcp_url"].startswith("http://127.0.0.1:")
-                assert current["mcp_url"].endswith("/mcp")
-                assert current["searxng_url"].startswith("http://127.0.0.1:")
-                assert current["mcp_url"].removesuffix("/mcp") != current["searxng_url"]
+                api, headers = connect(url)
+                shared_web(api, not args.resume)
                 assert "atl_installer_openclaw" not in smoke.docker(env, "ps", "-a", "--format", "{{.Names}}")
-                print("Shared webSpell, relay and SearXNG host readiness passed", flush=True)
-                if args.shared_only:
-                    headers["Idempotency-Key"] = "quit-" + binary.parent.parent.name
-                    api("/quit", {}, expected=202)
-                    assert child.wait(timeout=75) == 0
-                    return
-
-                cases = [{"action": "install", "catalogue_id": "qdrant", "official_url": "https://qdrant.tech",
-                          "goal": "List collections", "strategy": "image"}]
-                if args.source_commit:
-                    cases.extend(source_requests(args.source_commit))
-                failures = []
-                for body in cases:
-                    try:
-                        install(api, headers, body, binary.parent.parent.name)
-                    except AssertionError as exc:
-                        print(f"{body['strategy']} failed: {exc}", flush=True)
-                        failures.append(body["strategy"])
-                headers["Idempotency-Key"] = "quit-" + binary.parent.parent.name
+                run_id = binary.parent.parent.name
+                failures = [] if args.shared_only else run_cases(api, headers, args.source_commit, run_id)
+                headers["Idempotency-Key"] = "quit-" + run_id
                 api("/quit", {}, expected=202)
                 assert child.wait(timeout=75) == 0
                 assert not failures, f"Acquisition cases failed: {', '.join(failures)}"

@@ -21,6 +21,104 @@ jobs:
         shell: pwsh
         run: ./scripts/check-pinned-buildkit-wsl.ps1
 
+  deterministic-package:
+    if: github.ref_name == 'atl-v1.1-qualification'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      identity: ${{ steps.identity.outputs.json }}
+      candidate-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Build the exact Windows x64 candidate and test-only refusal fixture
+        run: |
+          export ATL_WEBSPELL_PAYLOADS="$RUNNER_TEMP/webspell"
+          export ATL_RAILPACK_PAYLOADS="$RUNNER_TEMP/railpack"
+          export ATL_BUILDCTL_PAYLOADS="$RUNNER_TEMP/buildctl"
+          scripts/build-webspell-package.sh amd64 "$ATL_WEBSPELL_PAYLOADS/linux-amd64"
+          scripts/build-railpack-package.sh amd64 "$ATL_RAILPACK_PAYLOADS/linux-amd64"
+          scripts/download-buildctl.sh linux-amd64 "$ATL_BUILDCTL_PAYLOADS/linux-amd64"
+          AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+          unset ATL_WEBSPELL_PAYLOADS ATL_RAILPACK_PAYLOADS ATL_BUILDCTL_PAYLOADS
+          AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+      - id: identity
+        run: |
+          identity=$(python3 scripts/windows_qualification.py build dist/lifecycle-candidate/rollout/*.zip --deterministic)
+          echo "json=$identity" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: atl-v11-windows-candidate-${{ github.run_attempt }}
+          path: dist/lifecycle-candidate/rollout/*.zip
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atl-v11-windows-test-only-${{ github.run_attempt }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  deterministic-wsl-fresh:
+    if: github.ref_name == 'atl-v1.1-qualification'
+    needs: [pinned-buildkit-worker, deterministic-package]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
+      ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
+      ATL_WINDOWS_TEST_DETERMINISTIC: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: atl-v11-windows-candidate-${{ github.run_attempt }}
+          path: ci-artifacts/candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: atl-v11-windows-test-only-${{ github.run_attempt }}
+          path: ci-artifacts/test-only
+      - name: Verify acquisition and Windows loopback on the installed candidate
+        shell: powershell
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: atl-v11-windows-diagnostics-${{ github.run_attempt }}
+          path: |
+            evidence/*.txt
+            evidence/*.json
+            evidence/launcher.log*
+            !evidence/*.raw
+
+  deterministic-windows-archive-check:
+    if: github.ref_name == 'atl-v1.1-qualification'
+    needs: deterministic-package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: atl-v11-windows-candidate-${{ github.run_attempt }}
+          path: ci-artifacts/candidate
+      - run: python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-rollout-candidate ci-artifacts/candidate/*.zip
+
   launcher:
     if: github.ref_name != 'atl-v1.1-qualification'
     strategy:

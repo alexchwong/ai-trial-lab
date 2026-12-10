@@ -52,12 +52,15 @@ def run_identity():
             "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
 
 
-def identity(candidate, fixtures):
+def identity(candidate, fixtures, deterministic=False):
     result = archive_identity(candidate)
     if (result["target"], result["kind"], result["disposition"]) != (
         "windows-amd64", "candidate", "safety_rollout_candidate"
     ) or result["commit"] != os.environ["GITHUB_SHA"]:
         raise ValueError("build output is not the normal Windows rollout candidate")
+    if fixtures is None:
+        require(deterministic, "expected three distinct fixture manifests")
+        return {"candidate": result, "fixtures": [], "build": run_identity(), "qualification": "deterministic"}
     variants = [archive_identity(path) for path in sorted(fixtures.glob("variant-*/*.zip"))]
     if len(variants) != 3 or len({v["manifest_sha256"] for v in variants}) != 3:
         raise ValueError("expected three distinct fixture manifests")
@@ -102,9 +105,14 @@ def route_receipt(route, evidence, build, candidate, fixtures):
         raise ValueError("route result belongs to a different check")
     if status == "pass":
         compare_downloads(build, candidate, fixtures)
+    scenarios = ROUTES[route]
+    if build.get("qualification") == "deterministic":
+        require(route == "fresh", "this deterministic receipt is for a fresh package")
+        scenarios = {"W04": "rollout_candidate", "W05": "rollout_candidate", "W10": "rollout_candidate",
+                     "D01": "rollout_candidate", "D02": "rollout_candidate"}
     log = evidence / "lifecycle.txt"
-    observed_checks = re.findall(r"ATL_WINDOWS_CHECK (W\d\d)\s*$", log.read_text(encoding="utf-8-sig"), re.M) if log.exists() else []
-    if status == "pass" and sorted(observed_checks) != sorted(ROUTES[route]):
+    observed_checks = re.findall(r"ATL_WINDOWS_CHECK ([WD]\d\d)\s*$", log.read_text(encoding="utf-8-sig"), re.M) if log.exists() else []
+    if status == "pass" and sorted(observed_checks) != sorted(scenarios):
         raise ValueError("required scenario assertions did not all report passing")
     return {
         "schema": SCHEMA, "route": route, "status": status, **build,
@@ -117,7 +125,7 @@ def route_receipt(route, evidence, build, candidate, fixtures):
              "evidence": ["lifecycle.txt", "activation.json"],
              "manifests": [build["candidate"]["manifest_sha256"]] if subject == "rollout_candidate"
              else [v["manifest_sha256"] for v in build["fixtures"]]}
-            for key, subject in ROUTES[route].items()
+            for key, subject in scenarios.items()
         ],
     }
 
@@ -204,7 +212,9 @@ def main():
     for command in ("build", "compare", "route"):
         cmd = sub.add_parser(command)
         cmd.add_argument("candidate", type=Path)
-        cmd.add_argument("--fixtures", type=Path, required=command == "build")
+        cmd.add_argument("--fixtures", type=Path)
+        if command == "build":
+            cmd.add_argument("--deterministic", action="store_true")
         if command == "route":
             cmd.add_argument("route", choices=sorted(ROUTES))
             cmd.add_argument("evidence", type=Path)
@@ -217,7 +227,7 @@ def main():
     combined.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.command == "build":
-        print(json.dumps(identity(args.candidate, args.fixtures), separators=(",", ":")))
+        print(json.dumps(identity(args.candidate, args.fixtures, args.deterministic), separators=(",", ":")))
     elif args.command == "compare":
         compare_downloads(expected_build(), args.candidate, args.fixtures)
     elif args.command == "route":
