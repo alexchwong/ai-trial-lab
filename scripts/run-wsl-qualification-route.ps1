@@ -138,7 +138,7 @@ try {
     try {
         $go = Get-Command go.exe -CommandType Application -TotalCount 1 -ErrorAction Stop
         $testName = if ($Route -eq 'fresh') { 'TestPackagedWSLFreshCandidate' } else { 'TestPackagedWSLActivation' }
-        $testArgs = 'test', '-count=1', '-timeout=35m', '-v', './cmd/ailab-win', '-run', ('^' + $testName + '$')
+        $testArgs = 'test', '-count=1', '-timeout=46m', '-v', './cmd/ailab-win', '-run', ('^' + $testName + '$')
         $originalPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
