@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -83,6 +84,7 @@ func (m *Manager) railpackPlan(ctx context.Context, op *Op, archivePath string, 
 		return nil, err
 	}
 	var planner string
+	keepEgress := false
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.Background(), cleanupBuildTimeout)
 		defer cancel()
@@ -96,7 +98,9 @@ func (m *Manager) railpackPlan(ctx context.Context, op *Op, archivePath string, 
 				return
 			}
 		}
-		result = errors.Join(result, m.SB.RemoveAuxiliaryRole(cctx, owner, "egress"), m.E.RemoveNetwork(cctx, sandbox.AppNetwork(owner)))
+		if result != nil || !keepEgress {
+			result = errors.Join(result, m.closeRailpackEgress(cctx, op.ID))
+		}
 	}()
 	var allow []sandbox.Allow
 	for _, d := range plan.Source.Destinations {
@@ -166,7 +170,11 @@ func (m *Manager) railpackPlan(ctx context.Context, op *Op, archivePath string, 
 	if err := contract.DecodeJSON(raw, &reports); err != nil {
 		return nil, err
 	}
-	effective, bases, err := railpackEffectivePlan(reports.Plan)
+	plan.ProxyIP, plan.ProxyContainerID, err = m.railpackEgress(ctx, op.ID, "", false)
+	if err != nil {
+		return nil, err
+	}
+	effective, bases, err := railpackEffectivePlan(reports.Plan, plan.ProxyIP)
 	if err != nil {
 		return nil, err
 	}
@@ -183,14 +191,64 @@ func (m *Manager) railpackPlan(ctx context.Context, op *Op, archivePath string, 
 			return nil, err
 		}
 	}
+	keepEgress = true
 	return bases, nil
+}
+
+func (m *Manager) railpackEgress(ctx context.Context, operation, expectedID string, restart bool) (string, string, error) {
+	owner := "prepare_" + operation
+	proxy, err := m.E.ContainerState(ctx, sandbox.ContainerName(owner, "egress"))
+	if err != nil {
+		return "", "", err
+	}
+	if proxy.Labels[engine.LabelApp] != owner || proxy.Labels[engine.LabelOperation] != operation ||
+		proxy.Labels[engine.LabelRole] != "egress" || (expectedID != "" && proxy.ID != expectedID) ||
+		m.E.Ownership.CanStart(ctx, proxy.ID) != nil {
+		return "", "", errors.New("Railpack build proxy ownership does not match the operation")
+	}
+	network := sandbox.AppNetwork(owner)
+	if _, err := m.SB.AppNetworkIdentity(ctx, owner); err != nil {
+		return "", "", errors.New("Railpack build proxy has no verified internal network")
+	}
+	if !proxy.Running {
+		if !restart {
+			return "", "", errors.New("Railpack preparation proxy is stopped")
+		}
+		if err := m.E.Start(ctx, proxy.ID); err != nil {
+			return "", "", err
+		}
+	}
+	raw, err := m.E.ContainerIP(ctx, proxy.ID, network)
+	ip, parseErr := netip.ParseAddr(raw)
+	if err != nil || parseErr != nil || !ip.Is4() || !ip.IsPrivate() {
+		return "", "", errors.New("Railpack build proxy has no private IPv4 address on its operation network")
+	}
+	return ip.String(), proxy.ID, nil
+}
+
+func (m *Manager) closeRailpackEgress(ctx context.Context, operation string) error {
+	record, _, err := m.S.GetSetting("prepare.planner:" + operation)
+	if err != nil || record == "" {
+		return err
+	}
+	owner := "prepare_" + operation
+	if err := m.SB.RemoveAuxiliaryRole(ctx, owner, "egress"); err != nil {
+		return err
+	}
+	return m.closeBuildNetwork(ctx, owner)
 }
 
 func (m *Manager) railpackPlanPath(digest string) string {
 	return filepath.Join(m.Paths.Staging, "railpack-"+strings.TrimPrefix(digest, "sha256:")+".json")
 }
 
-func railpackEffectivePlan(raw []byte) ([]byte, []string, error) {
+func railpackEffectivePlan(raw []byte, proxyIP string) ([]byte, []string, error) {
+	ip, err := netip.ParseAddr(proxyIP)
+	if err != nil || !ip.Is4() || !ip.IsPrivate() {
+		return nil, nil, errors.New("invalid Railpack build proxy address")
+	}
+	proxy := fmt.Sprintf("http://%s:%d", ip, sandbox.EgressPort)
+	commandProxy := fmt.Sprintf("env HTTP_PROXY=%s HTTPS_PROXY=%s http_proxy=%s https_proxy=%s ", proxy, proxy, proxy, proxy)
 	var plan map[string]any
 	if err := contract.DecodeJSON(raw, &plan); err != nil {
 		return nil, nil, err
@@ -226,7 +284,7 @@ func railpackEffectivePlan(raw []byte) ([]byte, []string, error) {
 				return nil, nil, errors.New("expected a structured Railpack command")
 			}
 			if argv, ok := entry["cmd"].(string); ok {
-				entry["cmd"] = "env HTTP_PROXY=http://atl-egress:3128 HTTPS_PROXY=http://atl-egress:3128 http_proxy=http://atl-egress:3128 https_proxy=http://atl-egress:3128 " + argv
+				entry["cmd"] = commandProxy + argv
 			}
 		}
 	}

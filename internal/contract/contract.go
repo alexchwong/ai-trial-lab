@@ -182,6 +182,8 @@ type BuildPlan struct {
 	PlannerID         string       `json:"planner_id,omitempty"`
 	OriginalDigest    string       `json:"original_plan_digest,omitempty"`
 	InformationDigest string       `json:"information_digest,omitempty"`
+	ProxyIP           string       `json:"proxy_ip,omitempty"`
+	ProxyContainerID  string       `json:"proxy_container_id,omitempty"`
 	Source            BuildSource  `json:"source"`
 	Worker            string       `json:"worker"`
 	Frontend          string       `json:"frontend"`

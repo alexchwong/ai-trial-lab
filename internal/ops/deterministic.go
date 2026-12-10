@@ -53,6 +53,12 @@ func (m *Manager) planDeterministic(ctx context.Context, op *Op) {
 		}
 	}
 	if err != nil && ctx.Err() == nil {
+		cleanup, cancel := context.WithTimeout(ctx, cleanupBuildTimeout)
+		defer cancel()
+		if cleanupErr := m.closeRailpackEgress(cleanup, op.ID); cleanupErr != nil {
+			m.pendingReconciliation(op.ID, "preparation_cleanup", errors.Join(err, cleanupErr).Error())
+			return
+		}
 		m.fail(op.ID, Blocked, "preparation_failed", err.Error())
 	}
 }

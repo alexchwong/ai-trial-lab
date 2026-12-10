@@ -27,7 +27,7 @@ REGISTRY_DESTINATIONS = [
 ]
 RAILPACK_DESTINATIONS = [
     "ghcr.io:443", "pkg-containers.githubusercontent.com:443", "mise-versions.jdx.dev:443",
-    "nodejs.org:443", "registry.npmjs.org:443",
+    "nodejs.org:443", "registry.npmjs.org:443", "deb.debian.org:80",
 ]
 
 

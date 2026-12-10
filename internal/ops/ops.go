@@ -775,6 +775,11 @@ func (m *Manager) Cancel(opID string) (*Op, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	note, complete := m.cleanupOperation(ctx, op)
+	if complete {
+		if err := m.closeRailpackEgress(ctx, op.ID); err != nil {
+			note, complete = "Railpack preparation effects require observation: "+err.Error(), false
+		}
+	}
 	if !complete {
 		m.pendingReconciliation(opID, "cancel_pending_reconciliation", "Cancellation requested and authority revoked, but "+note+". Cancel again or clean up once the engine is available.")
 		return m.Get(opID)

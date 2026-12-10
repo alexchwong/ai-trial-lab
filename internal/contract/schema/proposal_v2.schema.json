@@ -710,6 +710,14 @@
      "type": "string",
      "pattern": "^sha256:[0-9a-f]{64}$"
     },
+    "proxy_ip": {
+     "type": "string",
+     "maxLength": 15
+    },
+    "proxy_container_id": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
     "information_digest": {
      "type": "string",
      "pattern": "^sha256:[0-9a-f]{64}$"

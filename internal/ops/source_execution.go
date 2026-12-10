@@ -199,6 +199,9 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	owner := "build_" + st.op.ID
+	if plan.Strategy == "railpack" {
+		owner = "prepare_" + st.op.ID
+	}
 	scope := map[string]string{engine.LabelManaged: "true", engine.LabelApp: owner, engine.LabelRole: engine.BuildWorkerRole, engine.LabelOperation: st.op.ID}
 	volume := "atl_" + owner + "_state"
 	name := sandbox.ContainerName(owner, "worker")
@@ -206,8 +209,10 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	if err := m.E.Pull(engine.WithAcquisitionOwner(ctx, owner, st.op.ID, "worker-image"), plan.Worker); err != nil {
 		return nil, err
 	}
-	if err := m.SB.EnsureAppNetwork(ctx, owner); err != nil {
-		return nil, err
+	if plan.Strategy != "railpack" {
+		if err := m.SB.EnsureAppNetwork(ctx, owner); err != nil {
+			return nil, err
+		}
 	}
 	var worker string
 	defer func() {
@@ -222,7 +227,12 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	for _, dest := range plan.Source.Destinations {
 		allow = append(allow, sandbox.Allow{Dest: dest})
 	}
-	if err := m.SB.EnsureEgress(ctx, owner, st.op.ID, allow); err != nil {
+	if plan.Strategy == "railpack" {
+		ip, _, err := m.railpackEgress(ctx, st.op.ID, plan.ProxyContainerID, true)
+		if err != nil || plan.ProxyContainerID == "" || ip != plan.ProxyIP {
+			return nil, errors.Join(err, errors.New("the approved Railpack proxy address or container changed; prepare a new build plan"))
+		}
+	} else if err := m.SB.EnsureEgress(ctx, owner, st.op.ID, allow); err != nil {
 		return nil, err
 	}
 	if err := m.E.EnsureVolume(ctx, volume, scope); err != nil {
@@ -334,7 +344,18 @@ func (m *Manager) cleanBuild(ctx context.Context, owner, worker, volume string) 
 			return err
 		}
 	}
-	return errors.Join(m.SB.RemoveAuxiliaryRole(ctx, owner, "egress"), m.E.RemoveVolume(ctx, volume), m.E.RemoveNetwork(ctx, sandbox.AppNetwork(owner)))
+	return errors.Join(m.SB.RemoveAuxiliaryRole(ctx, owner, "egress"), m.E.RemoveVolume(ctx, volume), m.closeBuildNetwork(ctx, owner))
+}
+
+func (m *Manager) closeBuildNetwork(ctx context.Context, owner string) error {
+	id, err := m.SB.AppNetworkIdentity(ctx, owner)
+	if errors.Is(err, engine.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return m.SB.RemoveAppNetwork(ctx, owner, id)
 }
 
 func (m *Manager) importBuilt(ctx context.Context, app, op, digest, id, platform string) (string, error) {
