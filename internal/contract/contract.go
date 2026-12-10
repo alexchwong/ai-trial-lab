@@ -164,13 +164,14 @@ type RecipeEnv struct {
 }
 
 type BuildSource struct {
-	URL           string   `json:"url"`
-	ArchiveDigest string   `json:"archive_digest"`
-	Subdirectory  string   `json:"subdirectory"`
-	Dockerfile    string   `json:"dockerfile"`
-	Target        string   `json:"target"`
-	Bases         []string `json:"bases"`
-	Destinations  []string `json:"destinations"`
+	BuildTimeoutSeconds int64    `json:"build_timeout_seconds,omitempty"`
+	URL                 string   `json:"url"`
+	ArchiveDigest       string   `json:"archive_digest"`
+	Subdirectory        string   `json:"subdirectory"`
+	Dockerfile          string   `json:"dockerfile"`
+	Target              string   `json:"target"`
+	Bases               []string `json:"bases"`
+	Destinations        []string `json:"destinations"`
 }
 
 type BuildImage struct {

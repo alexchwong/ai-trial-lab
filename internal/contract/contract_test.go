@@ -299,6 +299,25 @@ func TestBuildProposalOmitsRuntimeAuthority(t *testing.T) {
 	if _, err := DecodeProposal(body); err != nil {
 		t.Fatal(err)
 	}
+	extended := *p.Build
+	extended.Source.BuildTimeoutSeconds = 5400
+	p.Build = &extended
+	extendedBody, err := Encode(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeProposal(extendedBody)
+	if err != nil || decoded.Build.Source.BuildTimeoutSeconds != 5400 || Digest(extendedBody) == Digest(body) {
+		t.Fatalf("explicit worker budget was not bound to the approval: %v", err)
+	}
+	extended.Source.BuildTimeoutSeconds = 7201
+	oversizedBody, err := Encode(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeProposal(oversizedBody); err == nil {
+		t.Fatal("accepted a worker budget beyond two hours")
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil || fields["launch"] != nil || fields["recovery"] != nil {
 		t.Fatalf("build proposal carries runtime fields: %s", body)

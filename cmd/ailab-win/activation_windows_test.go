@@ -76,7 +76,7 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		(route == "existing" && sentinel == name) {
 		t.Fatal("expected a separate disposable WSL sentinel distro")
 	}
-	sentinelProcess := exec.Command("wsl.exe", "-d", sentinel, "-u", "root", "--exec", "/usr/bin/sleep", "3300")
+	sentinelProcess := exec.Command("wsl.exe", "-d", sentinel, "-u", "root", "--exec", "/usr/bin/sleep", "8100")
 	if err := sentinelProcess.Start(); err != nil {
 		t.Fatalf("could not start the unrelated WSL sentinel process: %v", err)
 	}
@@ -607,7 +607,7 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during func(context.
 	t.Helper()
 	timeout := 2 * time.Minute
 	if during != nil {
-		timeout = 38 * time.Minute
+		timeout = 105 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

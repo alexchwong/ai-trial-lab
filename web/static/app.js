@@ -1248,6 +1248,7 @@ function approvalView(op, v) {
         b.strategy === "dockerfile" ? el("dt", {}, "Dockerfile and target") : null,
         b.strategy === "dockerfile" ? el("dd", {}, [source.dockerfile || "Dockerfile", source.target].filter(Boolean).join(" · ")) : null,
         el("dt", {}, "Build platform"), el("dd", {}, b.platform),
+        el("dt", {}, "Build time limit"), el("dd", {}, (L.duration_max_seconds || 1800) + " seconds"),
         el("dt", {}, "Allowed build destinations"), el("dd", {}, source.destinations.join(", ") || "None")),
       details("build-inputs-" + op.id, "Exact build inputs", false,
         el("dl", {}, el("dt", {}, "BuildKit worker"), el("dd", {}, el("code", {}, b.worker)),
@@ -1778,6 +1779,8 @@ function renderRecipeForm(container, opts) {
   const image = el("input", { value: saved?.image || "" });
   const source = el("input", { type: "url" }), fingerprint = el("input"), subDir = el("input"), dockerfile = el("input"), target = el("input");
   const bases = el("input"), destinations = el("input");
+  const buildTimeout = el("input", { type: "number", min: "1", max: "120", step: "1",
+    value: saved?.build?.build_timeout_seconds ? String(Math.ceil(saved.build.build_timeout_seconds / 60)) : "" });
   const port = el("input", { type: "number", min: "1", max: "65535", value: saved?.port || "8080", required: true });
   const storage = el("input", { value: saved?.storage_path || "" });
   const path = el("input", { value: saved?.check?.http?.path || "/", required: true });
@@ -1836,6 +1839,12 @@ function renderRecipeForm(container, opts) {
       if (source.value) r.recipe.build = { url: source.value, archive_digest: fingerprint.value,
         subdirectory: subDir.value, dockerfile: dockerfile.value, target: target.value,
         bases: list(bases), destinations: list(destinations) };
+      if (r.recipe.build && buildTimeout.value) {
+        const seconds = Number(buildTimeout.value) * 60;
+        r.recipe.build.build_timeout_seconds = seconds;
+        r.limits = { duration_max_seconds: Math.max(3600, seconds), memory_max_bytes: null, cpu_max_millis: null,
+          download_max_bytes: null, writable_max_bytes: null, spend_max_micros: 0, currency: "USD" };
+      }
     }
     const gen = state.gen;
     const response = await act(feedback, () => idemCall("recipe:" + (app?.id || name.value) + ":" + action, "POST", "/operations", r), "Request accepted.");
@@ -1848,7 +1857,8 @@ function renderRecipeForm(container, opts) {
         details("recipe-build", "Source build", false, field("GitHub repository, ref or public archive URL", source),
           field("Archive SHA-256", fingerprint, "Required for a public archive. ATL resolves a GitHub repository or ref to a commit."),
           field("Application subdirectory", subDir), field("Dockerfile basename", dockerfile), field("Build target", target),
-          field("Base image selectors", bases, "Comma-separated registry image names."), field("Build destinations", destinations, "Comma-separated host:port destinations.")),
+          field("Base image selectors", bases, "Comma-separated registry image names."), field("Build destinations", destinations, "Comma-separated host:port destinations."),
+          field("Build time limit (minutes)", buildTimeout, "The default is 30 minutes.")),
         field("Storage directory", storage, "Leave blank after confirming the app needs no persistent volume."),
         field("Functional check", checkKind), httpFields, cliFields,
         field("Shared SearXNG URL setting", searchEnv, "Specify the environment variable documented by this app."),

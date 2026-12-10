@@ -254,16 +254,18 @@ func (s *SearchService) Ensure(ctx context.Context, image, op string) error {
 	if err := s.E.Start(ctx, id); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(60 * time.Second)
+	ready, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
 	for {
-		err := s.Check(ctx)
+		err := s.Check(ready)
 		if err == nil {
 			return nil
 		}
-		if ctx.Err() != nil || time.Now().After(deadline) {
+		select {
+		case <-ready.Done():
 			return fmt.Errorf("the search service did not become ready: %w", err)
+		case <-time.After(2 * time.Second):
 		}
-		time.Sleep(time.Second)
 	}
 }
 
@@ -271,11 +273,20 @@ func (s *SearchService) Ensure(ctx context.Context, image, op string) error {
 // without contacting any upstream.
 func (s *SearchService) Check(ctx context.Context) error {
 	base := "http://searxng:" + strconv.Itoa(s.Infra.SearXNG.Port)
-	res, err := s.SB.HTTPCall(ctx, SearchSubject, "GET", base+"/healthz", "", "", 3*time.Second)
-	if err != nil || res.Status != 200 {
-		return errors.New("the search service health check failed")
+	res, err := s.SB.HTTPCall(ctx, SearchSubject, "GET", base+"/healthz", "", "", 8*time.Second)
+	if err != nil {
+		return fmt.Errorf("the search service health probe: %w", err)
 	}
-	res, err = s.SB.HTTPCall(ctx, SearchSubject, "GET", base+"/config", "", "", 4*time.Second)
+	if res.Status != 200 {
+		return fmt.Errorf("the search service health probe returned HTTP %d", res.Status)
+	}
+	res, err = s.SB.HTTPCall(ctx, SearchSubject, "GET", base+"/config", "", "", 12*time.Second)
+	if err != nil {
+		return fmt.Errorf("the search service configuration probe: %w", err)
+	}
+	if res.Status != 200 || res.Truncated {
+		return fmt.Errorf("the search service configuration probe returned HTTP %d (truncated: %t)", res.Status, res.Truncated)
+	}
 	var cfg struct {
 		Engines []struct {
 			Name    string `json:"name"`
@@ -284,8 +295,8 @@ func (s *SearchService) Check(ctx context.Context) error {
 		Autocomplete string `json:"autocomplete"`
 		InstanceName string `json:"instance_name"`
 	}
-	if err != nil || res.Status != 200 || res.Truncated || json.Unmarshal([]byte(res.Body), &cfg) != nil {
-		return errors.New("the search service configuration could not be read")
+	if json.Unmarshal([]byte(res.Body), &cfg) != nil {
+		return errors.New("the search service configuration probe returned invalid JSON")
 	}
 	if s.InstanceName != "" && cfg.InstanceName != s.InstanceName {
 		return errors.New("the search backend returned a different instance identity")

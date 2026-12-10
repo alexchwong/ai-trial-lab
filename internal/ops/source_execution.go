@@ -40,6 +40,13 @@ type buildReceipt struct {
 const cleanupBuildTimeout = 60 * time.Second
 const cleanupRailpackBuildTimeout = 4 * time.Minute
 
+func sourceWorkerTimeout(source contract.BuildSource) time.Duration {
+	if source.BuildTimeoutSeconds > 0 {
+		return time.Duration(source.BuildTimeoutSeconds) * time.Second
+	}
+	return 30 * time.Minute
+}
+
 func sourceBuildCleanupTimeout(strategy string) time.Duration {
 	if strategy == "railpack" {
 		return cleanupRailpackBuildTimeout
@@ -225,7 +232,7 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	if err != nil || idErr != nil || engineID == "" || strings.TrimSpace(string(checkID)) != engineID {
 		return nil, errors.New("build client and supervisor selected different Docker engines")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, sourceWorkerTimeout(plan.Source))
 	defer cancel()
 	scope := map[string]string{engine.LabelManaged: "true", engine.LabelApp: owner, engine.LabelRole: engine.BuildWorkerRole, engine.LabelOperation: st.op.ID}
 	name := sandbox.ContainerName(owner, "worker")

@@ -233,7 +233,7 @@ func (l *Lab) admitSharedWeb(ctx context.Context, digest string, owner bool) err
 	l.shutdown.workers.Add(1)
 	go func() {
 		defer l.shutdown.workers.Done()
-		ctx, cancel := context.WithTimeout(l.ctx, 3*time.Minute)
+		ctx, cancel := context.WithTimeout(l.ctx, 6*time.Minute)
 		defer cancel()
 		err := l.runWebSpell(ctx, plan, search)
 		l.mu.Lock()

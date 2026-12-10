@@ -83,8 +83,12 @@ def wait_operation(api, path, active, seconds):
 
 
 def install(api, headers, body, run_id, quick=False, engine_env=None):
-    build_budget = 460 if body["strategy"] == "railpack" else 150
-    if quick:
+    hosted_railpack = os.name == "nt" and body["strategy"] == "railpack" and not quick
+    build_budget = 90 * 60 if hosted_railpack else 460 if body["strategy"] == "railpack" else 150
+    if hosted_railpack:
+        body = {**body, "recipe": {**body["recipe"], "build": {
+            **body["recipe"]["build"], "build_timeout_seconds": build_budget}}}
+    if quick or hosted_railpack:
         body = {**body, "limits": {"memory_max_bytes": None, "cpu_max_millis": None,
                                   "duration_max_seconds": build_budget, "download_max_bytes": None,
                                   "writable_max_bytes": None, "spend_max_micros": 0, "currency": "USD"}}
@@ -107,10 +111,10 @@ def install(api, headers, body, run_id, quick=False, engine_env=None):
         build_wait = build_budget + cleanup_wait if quick else 600
         if not quick and body["strategy"] == "railpack":
             build_wait = 12 * 60
-        if os.name == "nt" and body["strategy"] == "railpack" and not quick:
-            # Windows Server WSL2 can take longer to write native BuildKit snapshots.
-            # Observe the full approved worker deadline and its cleanup window.
-            build_wait = 30 * 60 + cleanup_wait
+        if hosted_railpack:
+            assert proposal["build"]["source"]["build_timeout_seconds"] == build_budget, proposal
+            assert proposal["limits"]["duration_max_seconds"] == build_budget, proposal
+            build_wait = build_budget + cleanup_wait
         second = wait_operation(api, path, {"applying", "verifying"}, build_wait)
         op, runtime = second["operation"], second["proposal"]
         assert op["state"] == "awaiting_approval" and op["revision"] > approval["revision"], op.get("error", op["state"])
@@ -191,8 +195,18 @@ def connect(url):
     headers = smoke.owner_session(url)
 
     def api(path, body=None, expected=None):
-        reply = smoke.request(url, "POST" if body is not None else "GET", "/api/v1" + path,
-                              headers, None if body is None else json.dumps(body).encode(), timeout=60)
+        method = "POST" if body is not None else "GET"
+        payload = None if body is None else json.dumps(body).encode()
+        attempts = 4 if os.name == "nt" and method == "GET" else 1
+        for attempt in range(attempts):
+            try:
+                reply = smoke.request(url, method, "/api/v1" + path, headers, payload, timeout=60)
+                break
+            except (ConnectionError, TimeoutError) as exc:
+                if attempt + 1 >= attempts:
+                    raise
+                print(f"Transient Windows loopback read failure ({type(exc).__name__}); checking again", flush=True)
+                time.sleep(2 ** attempt)
         status, _, data = reply
         accepted = expected if isinstance(expected, tuple) else (expected,)
         if (expected is not None and status not in accepted) or (expected is None and status >= 300):
@@ -241,7 +255,7 @@ def shared_web(api, fresh, env=None):
         api("/webspell/approve", {"digest": "sha256:" + "0" * 64}, expected=409)
         assert api("/webspell/approve", {"digest": plan["digest"]})["state"] == "starting"
         api("/webspell/approve", {"digest": plan["digest"]}, expected=409)
-    deadline = time.monotonic() + 200
+    deadline = time.monotonic() + 380
     while time.monotonic() < deadline:
         current = api("/webspell")
         if current["state"] not in {"starting", "windows_verification_pending"}:

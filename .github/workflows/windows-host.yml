@@ -88,7 +88,7 @@ jobs:
       matrix:
         route: [dedicated, existing]
     runs-on: windows-2025
-    timeout-minutes: 55
+    timeout-minutes: 135
     env:
       ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
       ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
@@ -129,7 +129,7 @@ jobs:
     if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
     needs: [pinned-buildkit-worker, deterministic-package]
     runs-on: windows-2025
-    timeout-minutes: 52
+    timeout-minutes: 130
     env:
       ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
       ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}

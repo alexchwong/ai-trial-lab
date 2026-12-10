@@ -44,9 +44,9 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	if !strings.HasPrefix(sentinel, "ATL-CI-") || !contains(distros, sentinel) {
 		t.Fatal("fresh test requires the separate provisioned WSL sentinel")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 42*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 110*time.Minute)
 	defer cancel()
-	unrelated := exec.CommandContext(ctx, "wsl.exe", "-d", sentinel, "--exec", "/usr/bin/sleep", "3300")
+	unrelated := exec.CommandContext(ctx, "wsl.exe", "-d", sentinel, "--exec", "/usr/bin/sleep", "8100")
 	if err := unrelated.Start(); err != nil {
 		t.Fatal(err)
 	}

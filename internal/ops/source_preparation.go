@@ -420,10 +420,16 @@ func (m *Manager) buildProposal(ctx context.Context, op *Op) (*contract.Proposal
 		}
 		plan.Images = append(plan.Images, contract.BuildImage{Selector: canonicalImage(ref, false), Ref: canonicalImage(ref, true) + "@" + r.PlatformDigest})
 	}
+	limits := op.Request.Limits
+	workerSeconds := int64(sourceWorkerTimeout(plan.Source) / time.Second)
+	if seconds := limits.DurationMaxSeconds; seconds != nil && *seconds > 0 && *seconds < workerSeconds {
+		workerSeconds = *seconds
+	}
+	limits.DurationMaxSeconds = &workerSeconds
 	zero := int64(0)
 	return &contract.Proposal{
 		SchemaVersion: contract.ProposalV2, Phase: "build", Build: plan, Revision: 1, RequestID: op.Request.RequestID,
-		Limits: op.Request.Limits, Estimates: contract.Estimates{Currency: op.Request.Limits.Currency, InstallerCostMicros: &zero},
+		Limits: limits, Estimates: contract.Estimates{Currency: op.Request.Limits.Currency, InstallerCostMicros: &zero},
 	}, nil
 }
 
