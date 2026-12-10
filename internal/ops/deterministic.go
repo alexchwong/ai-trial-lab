@@ -132,6 +132,7 @@ func (m *Manager) imageRegistry(ref registry.Ref) (registry.Client, error) {
 		case "registry-1.docker.io":
 			client.HTTP = m.Fetch.PublicClient("https://registry-1.docker.io", "https://auth.docker.io",
 				"https://production.cloudflare.docker.com", "https://production.cloudfront.docker.com",
+				"https://docker-images-prod.s3.dualstack.us-east-1.amazonaws.com",
 				"https://docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com")
 		case "ghcr.io":
 			client.HTTP = m.Fetch.PublicClient("https://ghcr.io", "https://pkg-containers.githubusercontent.com")

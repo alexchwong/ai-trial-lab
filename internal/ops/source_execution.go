@@ -78,7 +78,7 @@ VALUES(?,?, 'build',1,'build_source',?,'intent',?)`, st.op.ID, st.rev, st.digest
 	m.step(st.op.ID, "building_source")
 	receipt, err := m.solveSource(ctx, st)
 	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, errJournalUnavailable) || errors.Is(err, engine.ErrOwnershipJournal) {
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, errJournalUnavailable) || errors.Is(err, engine.ErrOwnershipJournal) {
 			m.recordJournalFailure(st.op.ID, err)
 			return
 		}
@@ -202,6 +202,7 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	scope := map[string]string{engine.LabelManaged: "true", engine.LabelApp: owner, engine.LabelRole: engine.BuildWorkerRole, engine.LabelOperation: st.op.ID}
 	volume := "atl_" + owner + "_state"
 	name := sandbox.ContainerName(owner, "worker")
+	m.step(st.op.ID, "acquiring_build_worker")
 	if err := m.E.Pull(engine.WithAcquisitionOwner(ctx, owner, st.op.ID, "worker-image"), plan.Worker); err != nil {
 		return nil, err
 	}
@@ -242,6 +243,7 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 		BuildWorker: true, WorkerAppArmor: strings.Contains(string(caps), "apparmor"), Argv: []string{"--oci-worker-snapshotter=native"},
 		MemoryBytes: memory, CPUMillis: cpu, PidsLimit: 256, TmpfsBytes: 64 << 20, Env: sandbox.ProxyEnv(),
 		Volumes: []engine.VolumeMount{{Name: volume, Target: engine.BuildWorkerState}}, Labels: scope}
+	m.step(st.op.ID, "creating_build_worker")
 	worker, err = m.E.Create(ctx, spec, filepath.Join(root, "worker.env"))
 	if err != nil {
 		return nil, err
@@ -249,6 +251,7 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	if err := m.E.Start(ctx, worker); err != nil {
 		return nil, err
 	}
+	m.step(st.op.ID, "connecting_build_worker")
 	addr := "docker-container://" + worker
 	workerCtx, done := context.WithTimeout(ctx, 20*time.Second)
 	for {
@@ -282,12 +285,14 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	for _, proxy := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
 		args = append(args, "--opt", "build-arg:"+proxy+"="+sandbox.ProxyEnv()[proxy])
 	}
+	m.step(st.op.ID, "solving_source")
 	cmd := hostClient(ctx, args...)
 	diagnostics := &boundedBuildLog{}
 	cmd.Stderr, cmd.Stdout = diagnostics, diagnostics
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("BuildKit solve failed: %w: %s", err, redact.String(string(diagnostics.body)))
 	}
+	m.step(st.op.ID, "validating_build_archive")
 	f, err := os.Open(export)
 	if err != nil {
 		return nil, err
@@ -310,6 +315,7 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	if err := m.stillApproved(st); err != nil {
 		return nil, err
 	}
+	m.step(st.op.ID, "importing_build_archive")
 	observed, err := m.importBuilt(ctx, st.op.AppID, st.op.ID, digest, image.ConfigID, plan.Platform)
 	if err != nil {
 		return nil, err

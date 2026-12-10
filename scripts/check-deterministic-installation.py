@@ -22,7 +22,7 @@ spec.loader.exec_module(smoke)
 
 REGISTRY_DESTINATIONS = [
     "registry-1.docker.io:443", "auth.docker.io:443", "production.cloudflare.docker.com:443",
-    "production.cloudfront.docker.com:443",
+    "production.cloudfront.docker.com:443", "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443",
     "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com:443",
 ]
 RAILPACK_DESTINATIONS = [
@@ -62,9 +62,15 @@ def source_requests(commit):
 
 def wait_operation(api, path, active, seconds):
     deadline = time.monotonic() + seconds
+    last = None
     while time.monotonic() < deadline:
         current = api(path)
-        if current["operation"]["state"] not in active:
+        op = current["operation"]
+        progress = (op["state"], op.get("current_step"))
+        if progress != last:
+            print(f"{path} {progress[0]} {progress[1] or ''}".rstrip(), flush=True)
+            last = progress
+        if op["state"] not in active:
             return current
         time.sleep(1)
     op = current["operation"]
