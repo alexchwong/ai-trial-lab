@@ -121,6 +121,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
+          merge-multiple: true
           path: ci-artifacts/candidate
       - name: Install the fresh candidate and exercise Railpack from Windows
         shell: powershell
@@ -162,10 +163,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
+          merge-multiple: true
           path: ci-artifacts/candidate
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.deterministic-package.outputs.fixtures-id }}
+          merge-multiple: true
           path: ci-artifacts/cache
       - name: Verify lifecycle and acquisition on the current WSL route
         shell: powershell
@@ -202,10 +205,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
+          merge-multiple: true
           path: ci-artifacts/candidate
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.deterministic-package.outputs.test-only-id }}
+          merge-multiple: true
           path: ci-artifacts/test-only
       - name: Verify acquisition and Windows loopback on the installed candidate
         shell: powershell
@@ -231,6 +236,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
+          merge-multiple: true
           path: ci-artifacts/candidate
       - run: python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-rollout-candidate ci-artifacts/candidate/*.zip
 
