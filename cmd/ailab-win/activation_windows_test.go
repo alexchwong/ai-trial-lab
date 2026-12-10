@@ -226,7 +226,7 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 
 func sqliteCheckpoint(t *testing.T, stage string) {
 	t.Helper()
-	if os.Getenv("ATL_WINDOWS_SQLITE_DIAGNOSTIC") != "1" {
+	if os.Getenv("ATL_WINDOWS_SQLITE_CHECKPOINTS") != "1" {
 		return
 	}
 	probe := filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "scripts", "wsl_sqlite_evidence.py")

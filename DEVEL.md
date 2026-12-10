@@ -77,8 +77,10 @@ and populated existing-engine route. Its read-only checkpoints are uploaded
 even when the route fails. Add `[atl-wsl-overlayfs-only]` to iterate on the
 Railpack diagnostic while an independent SQLite job is still running. Both jobs
 run on disposable Windows Server 2025
-runners. Their artifacts are diagnostic evidence. Review these results before
-running the full qualification for a changed worker profile.
+runners. Their artifacts are diagnostic evidence. The unmarked Windows x64
+qualification build pins OverlayFS, with live read-only SQLite checks in both
+populated WSL routes. The full qualification job still requires all route
+receipts and prerequisite jobs for the same ZIP.
 
 To retry a failed WSL route on the original candidate, find its numeric job ID
 with `gh run view RUN_ID --json jobs`, then use `gh run rerun RUN_ID --job JOB_ID`.

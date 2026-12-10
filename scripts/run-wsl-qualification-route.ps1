@@ -6,6 +6,8 @@ param(
     [switch]$RailpackDiagnostic,
     [switch]$OverlayFS,
     [switch]$SQLiteDiagnostic,
+    [switch]$CheckSQLite,
+    [ValidateSet('native','overlayfs')][string]$ExpectedSnapshotter = 'native',
     [string]$GuestId
 )
 $ErrorActionPreference = 'Stop'
@@ -39,6 +41,11 @@ if ($OverlayFS -and !$RailpackDiagnostic) { throw 'OverlayFS requires the Railpa
 if ($SQLiteDiagnostic -and ($Route -ne 'existing' -or $GuestId)) {
     throw 'The SQLite diagnostic requires the hosted existing route.'
 }
+if ($CheckSQLite -and ($Route -eq 'fresh' -or $GuestId)) {
+    throw 'SQLite qualification checkpoints require a hosted populated route.'
+}
+$env:ATL_WINDOWS_SQLITE_CHECKPOINTS = if ($CheckSQLite -or $SQLiteDiagnostic) { '1' } else { '' }
+$env:ATL_WINDOWS_EXPECTED_SNAPSHOTTER = $ExpectedSnapshotter
 $env:ATL_WINDOWS_OVERLAYFS_DIAGNOSTIC = if ($OverlayFS) { '1' } else { '' }
 $env:ATL_WINDOWS_SQLITE_DIAGNOSTIC = if ($SQLiteDiagnostic) { '1' } else { '' }
 $env:ATL_WINDOWS_RAILPACK_DIAGNOSTIC = if ($RailpackDiagnostic) { '1' } else { '' }
@@ -210,7 +217,7 @@ try {
     $result = @{ route = $Route; status = $status; stage = $stage; commit = $Commit }
     if ($RailpackDiagnostic) {
         $result.mode = if ($OverlayFS) { 'overlayfs-railpack' } else { 'railpack-diagnostic' }
-        $result.expected_snapshotter = if ($OverlayFS) { 'overlayfs' } else { 'native' }
+        $result.expected_snapshotter = $ExpectedSnapshotter
         $result.clock = 'job elapsed stopwatch; phase timestamps in railpack-phases.jsonl'
         $result.route_elapsed_seconds = $started.Elapsed.TotalSeconds
         $result.candidate = ($env:ATL_QUALIFICATION_BUILD | ConvertFrom-Json).candidate

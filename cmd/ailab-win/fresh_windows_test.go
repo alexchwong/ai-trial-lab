@@ -235,10 +235,7 @@ func verifyRailpackProxyObservation(t *testing.T) {
 	if !strings.HasPrefix(operation, "op_") {
 		t.Fatal("missing Railpack build approval")
 	}
-	snapshotter := "native"
-	if os.Getenv("ATL_WINDOWS_OVERLAYFS_DIAGNOSTIC") == "1" {
-		snapshotter = "overlayfs"
-	}
+	snapshotter := os.Getenv("ATL_WINDOWS_EXPECTED_SNAPSHOTTER")
 	var proxy, profile bool
 	for _, name := range []string{launcherLogName, launcherLogName + ".1", launcherLogName + ".2"} {
 		body, err := os.ReadFile(filepath.Join(appDir, name))

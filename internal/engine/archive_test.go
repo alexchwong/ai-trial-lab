@@ -46,7 +46,7 @@ func TestTaglessImportUsesTheImmutableIDOfTheSelectedImageStore(t *testing.T) {
 
 func TestWorkerShapeAcceptsDockerCapabilityNamesAndConsumedSystemPaths(t *testing.T) {
 	c := Container{
-		Labels:   map[string]string{LabelApp: "build_test", LabelOperation: "test"},
+		Labels:   map[string]string{LabelApp: "build_test", LabelOperation: "test", LabelRole: BuildWorkerRole},
 		ImageRef: BuildWorkerImage("arm64"),
 		User:     "1000:1000", NetworkMode: "atl_app_build_test", Networks: []string{"atl_app_build_test"},
 		Entrypoint: []string{"rootlesskit", "buildkitd"}, Command: []string{"--oci-worker-snapshotter=native"},
@@ -58,9 +58,20 @@ func TestWorkerShapeAcceptsDockerCapabilityNamesAndConsumedSystemPaths(t *testin
 	for _, name := range workerCapabilities {
 		c.CapAdd = append(c.CapAdd, "CAP_"+name)
 	}
-	if _, err := verifyWorkerShape(c); err != nil {
-		t.Fatal(err)
+	native, err := ObservedContainerOwnership(c)
+	if err != nil || !MatchEstablishedContainerOwnership(c, native) {
+		t.Fatalf("the native worker no longer matches its ownership record: %v", err)
 	}
+	c.Command = []string{"--oci-worker-snapshotter=overlayfs"}
+	overlay, err := ObservedContainerOwnership(c)
+	if err != nil || !MatchEstablishedContainerOwnership(c, overlay) || MatchEstablishedContainerOwnership(c, native) {
+		t.Fatalf("the OverlayFS profile must have a distinct ownership identity: %v", err)
+	}
+	c.Command = []string{"--oci-worker-snapshotter=fuse-overlayfs"}
+	if _, err := ObservedContainerOwnership(c); err == nil {
+		t.Fatal("the worker accepted an unapproved snapshotter")
+	}
+	c.Command = []string{"--oci-worker-snapshotter=overlayfs"}
 	c.CapAdd = append(c.CapAdd, "CAP_SYS_ADMIN")
 	if _, err := verifyWorkerShape(c); err == nil {
 		t.Fatal("worker profile accepted an extra capability")

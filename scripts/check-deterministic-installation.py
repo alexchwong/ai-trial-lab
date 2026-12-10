@@ -374,7 +374,7 @@ def check_public_web_functions(shared):
           f"with {len(search.get('unresponsive_engines', []))} unresponsive upstream engines", flush=True)
 
 
-def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="dockerfile", engine_env=None, sqlite_probe=None):
+def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="dockerfile", engine_env=None, sqlite_probe=None, expected_snapshotter=None):
     cases = list(source_requests(source_commit)) if source_commit else []
     cases.append({"action": "install", "catalogue_id": "qdrant", "official_url": "https://qdrant.tech",
                   "goal": "List collections", "strategy": "image"})
@@ -384,7 +384,7 @@ def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="do
             continue
         try:
             install(api, headers, body, run_id, quick, engine_env,
-                    expected_snapshotter="native" if sqlite_probe else None)
+                    expected_snapshotter=expected_snapshotter)
         except (AssertionError, ConnectionError, TimeoutError) as exc:
             if sqlite_probe:
                 reason = str(exc)
@@ -428,13 +428,14 @@ def main():
         if args.archive is not None or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.name != "nt":
             parser.error("Windows-host qualification requires the disposable GitHub-hosted launcher test")
         api, headers = connect(sys.stdin.readline().strip())
+        expected_snapshotter = os.environ.get("ATL_WINDOWS_EXPECTED_SNAPSHOTTER")
         shared_web(api, not args.resume)
         if args.windows_railpack_diagnostic:
             from wsl_railpack_evidence import Feasibility, run_diagnostic
             body = next(body for body in source_requests(args.source_commit) if body["strategy"] == "railpack")
             def acquire(mark):
                 if not args.overlayfs_feasibility:
-                    install(api, headers, body, secrets.token_hex(8), mark=mark)
+                    install(api, headers, body, secrets.token_hex(8), mark=mark, expected_snapshotter=expected_snapshotter)
                     return
                 feasibility = Feasibility(api, mark)
                 try:
@@ -446,12 +447,13 @@ def main():
             run_diagnostic(args.windows_railpack_diagnostic, acquire)
         elif not args.shared_only:
             sqlite_probe = None
-            if os.environ.get("ATL_WINDOWS_SQLITE_DIAGNOSTIC") == "1":
+            if os.environ.get("ATL_WINDOWS_SQLITE_CHECKPOINTS") == "1":
                 from wsl_sqlite_evidence import checkpoint
                 def sqlite_probe(stage, first_error=None):
                     return checkpoint(os.environ["ATL_WINDOWS_DIAGNOSTIC_DISTRO"], stage, first_error)
                 assert sqlite_probe("before-acquisition") == "ok", "SQLite integrity failed before acquisition"
-            failures = run_cases(api, headers, args.source_commit, secrets.token_hex(8), sqlite_probe=sqlite_probe)
+            failures = run_cases(api, headers, args.source_commit, secrets.token_hex(8),
+                                 sqlite_probe=sqlite_probe, expected_snapshotter=expected_snapshotter)
             assert not failures, f"Acquisition cases failed: {', '.join(failures)}"
         return
     if args.archive is None:

@@ -535,3 +535,14 @@ populated installation. The paired WSL benchmark showed 8.092 seconds for the
 synthetic OverlayFS build. Its native control hit the six-minute cap. The last
 full Windows run failed on all three routes, including SQLite errors on the two
 populated routes. [Paired benchmark](https://github.com/alexchwong/ai-trial-lab/actions/runs/48508865882/job/149021658810) · [Full Windows run](https://github.com/alexchwong/ai-trial-lab/actions/runs/48497972894)
+
+The cold packaged OverlayFS Railpack diagnostic passed on Windows Server 2025
+at `28d9bbc`. It took 114.078 seconds from build approval to HTTP 200 from the
+Windows host. The verified runtime used `is-number@7.0.0` fetched through the
+approved npm proxy. The run matched the installed image and archive identities
+and verified cleanup after Quit. [OverlayFS Railpack run](https://github.com/alexchwong/ai-trial-lab/actions/runs/48526667821/job/149084355277)
+
+The native-profile SQLite reproduction was ended at the owner's direction
+after the OverlayFS result. The Windows qualification candidate uses the tested
+worker and checks SQLite before and after acquisition and after reopen on both
+populated routes. The previous malformed-database errors remain unexplained.

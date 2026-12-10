@@ -20,11 +20,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Probe pinned BuildKit on Windows Server WSL2
+      - name: Probe pinned OverlayFS BuildKit on Windows Server WSL2
         shell: pwsh
-        env:
-          ATL_OVERLAYFS_PROBE: ${{ contains(github.event.head_commit.message, '[atl-wsl-feasibility]') }}
-        run: ./scripts/check-pinned-buildkit-wsl.ps1 -OverlayFS:($env:ATL_OVERLAYFS_PROBE -eq 'true')
+        run: ./scripts/check-pinned-buildkit-wsl.ps1 -OverlayFS
 
   deterministic-package:
     if: >-
@@ -59,7 +57,11 @@ jobs:
           scripts/build-webspell-package.sh amd64 "$ATL_WEBSPELL_PAYLOADS/linux-amd64"
           scripts/build-railpack-package.sh amd64 "$ATL_RAILPACK_PAYLOADS/linux-amd64"
           scripts/download-buildctl.sh linux-amd64 "$ATL_BUILDCTL_PAYLOADS/linux-amd64"
+          if [[ "${{ contains(github.event.head_commit.message, '[atl-wsl-feasibility]') }}" != true ]]; then
+            export ATL_WSL_OVERLAYFS_CANDIDATE=1
+          fi
           AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+          unset ATL_WSL_OVERLAYFS_CANDIDATE
           if [[ "$ATL_WSL_RAILPACK_DIAGNOSTIC" == true ]]; then exit 0; fi
           unset ATL_WEBSPELL_PAYLOADS ATL_RAILPACK_PAYLOADS ATL_BUILDCTL_PAYLOADS
           for variant in 1 2 3; do
@@ -166,7 +168,7 @@ jobs:
           path: ci-artifacts/candidate
       - name: Install the fresh candidate and exercise Railpack from Windows
         shell: powershell
-        run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -RailpackDiagnostic -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -RailpackDiagnostic -ExpectedSnapshotter overlayfs -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
       - name: Record job queue and elapsed runner time
         if: always()
         shell: pwsh
@@ -227,7 +229,7 @@ jobs:
           path: ci-artifacts/candidate
       - name: Install the fresh candidate and exercise Railpack from Windows
         shell: powershell
-        run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -RailpackDiagnostic -OverlayFS -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -RailpackDiagnostic -OverlayFS -ExpectedSnapshotter overlayfs -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
       - name: Record job queue and elapsed runner time
         if: always()
         shell: pwsh
@@ -346,7 +348,7 @@ jobs:
           path: ci-artifacts/cache
       - name: Verify lifecycle and acquisition on the current WSL route
         shell: powershell
-        run: ./scripts/run-wsl-qualification-route.ps1 -Route $env:ATL_WINDOWS_TEST_ROUTE -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route $env:ATL_WINDOWS_TEST_ROUTE -CheckSQLite -ExpectedSnapshotter overlayfs -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -354,6 +356,7 @@ jobs:
           path: |
             evidence/*.txt
             evidence/*.json
+            evidence/sqlite-checkpoints.jsonl
             evidence/launcher.log*
             !evidence/*.raw
 
@@ -390,7 +393,7 @@ jobs:
           path: ci-artifacts/test-only
       - name: Verify acquisition and Windows loopback on the installed candidate
         shell: powershell
-        run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -ExpectedSnapshotter overlayfs -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
       - uses: actions/upload-artifact@v4
         if: always()
         with:
