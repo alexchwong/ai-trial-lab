@@ -124,6 +124,10 @@ func checkPackagedWSLFresh(t *testing.T, diagnostic bool) {
 			}
 			select {
 			case err := <-done:
+				if _, statErr := os.Lstat(path); statErr == nil {
+					result := readSetupReceipt(t, path)
+					t.Fatalf("Windows launcher exited before readiness (%s/%s): %v", result.Stage, result.Code, err)
+				}
 				t.Fatalf("Windows launcher exited before publishing readiness: %v", err)
 			case <-deadline:
 				t.Fatal("timed out waiting for exact Windows readiness")
@@ -196,6 +200,7 @@ func checkPackagedWSLFresh(t *testing.T, diagnostic bool) {
 	checkWSLDeterministic(t, ctx, candidate.Commit, false)
 	passWSLCheck(t, "D01")
 	quit(done)
+	checkpointWSLInventory(t)
 	done = run(filepath.Join(profile, "reopened.json"))
 	checkWSLDeterministic(t, ctx, candidate.Commit, true)
 	passWSLCheck(t, "D02")

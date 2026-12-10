@@ -546,3 +546,9 @@ The native-profile SQLite reproduction was ended at the owner's direction
 after the OverlayFS result. The Windows qualification candidate uses the tested
 worker and checks SQLite before and after acquisition and after reopen on both
 populated routes. The previous malformed-database errors remain unexplained.
+
+The first full OverlayFS candidate passed all three fresh-route acquisitions.
+Reopen then refused the stale test-run inventory. The Windows route harness now
+checkpoints the bound disposable engine after authenticated Quit and before
+reopen. The installed supervisor still verifies the recorded inventory at
+startup. [Fresh route evidence](https://github.com/alexchwong/ai-trial-lab/actions/runs/48530843835/job/149099130524)

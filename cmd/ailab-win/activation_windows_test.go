@@ -224,6 +224,18 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	passWSLCheck(t, "W10")
 }
 
+// The successful acquisition cases create approved objects on the same leased
+// engine. Record their inventory after authenticated Quit so the exact installed
+// supervisor can apply its normal resume check during the next start.
+func checkpointWSLInventory(t *testing.T) {
+	t.Helper()
+	verifier := strings.TrimSuffix(generationExecutable(), "/linux/ailab") + "/atl_test_engine.py"
+	if _, err := wslOut(labDistro, "", "/usr/bin/timeout", "60", "/usr/bin/python3", "-I", verifier, "checkpoint"); err != nil {
+		t.Fatalf("could not checkpoint the same disposable engine before reopening: %v", err)
+	}
+	t.Log("Verified the disposable lab root and engine lease and checkpointed the post-Quit inventory.")
+}
+
 func sqliteCheckpoint(t *testing.T, stage string) {
 	t.Helper()
 	if os.Getenv("ATL_WINDOWS_SQLITE_CHECKPOINTS") != "1" {
@@ -723,6 +735,7 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during, afterReopen 
 	}
 	quit(done)
 	if afterReopen != nil {
+		checkpointWSLInventory(t)
 		reopened := filepath.Join(results, "reopened.json")
 		done = start(reopened)
 		deadline := time.After(105 * time.Second)
