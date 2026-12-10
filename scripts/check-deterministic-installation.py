@@ -213,15 +213,21 @@ def quit_packaged(api, leave=False):
     raise AssertionError("the supervisor remained busy after the final operation settled")
 
 
-def shared_web(api, fresh):
+def shared_web(api, fresh, env=None):
     plan = api("/webspell")
     if fresh:
         assert plan["state"] == "awaiting_approval", plan
         previous = plan["digest"]
+        inventory = None
+        if env is not None:
+            inventory = (smoke.docker(env, "ps", "--all", "--quiet"), smoke.docker(env, "image", "ls", "--all", "--quiet"))
         assert api("/webspell/decline", {"digest": previous})["state"] == "declined"
         api("/webspell/approve", {"digest": previous}, expected=409)
         plan = api("/webspell")
         assert plan["state"] == "declined" and plan["digest"] != previous, plan
+        if inventory is not None:
+            after = (smoke.docker(env, "ps", "--all", "--quiet"), smoke.docker(env, "image", "ls", "--all", "--quiet"))
+            assert inventory == after, "shared service decline changed the container or image inventory"
     if plan["state"] in {"awaiting_approval", "declined"}:
         api("/webspell/approve", {"digest": "sha256:" + "0" * 64}, expected=409)
         assert api("/webspell/approve", {"digest": plan["digest"]})["state"] == "starting"
@@ -288,7 +294,7 @@ def main():
             try:
                 url = smoke.wait_for_supervisor(binary, env, child)
                 api, headers = connect(url)
-                shared_web(api, not args.resume)
+                shared_web(api, not args.resume, env)
                 assert "atl_installer_openclaw" not in smoke.docker(env, "ps", "-a", "--format", "{{.Names}}")
                 run_id = binary.parent.parent.name
                 failures = [] if args.shared_only else run_cases(api, headers, args.source_commit, run_id, args.quick, args.quick_source, env)

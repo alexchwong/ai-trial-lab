@@ -53,9 +53,12 @@ Linux architecture. A separate job exercises actual shared-writer exclusion.
 
 For ATL v1.1 development on `devel`, a commit message containing
 `[atl-quick-check]` runs a time-boxed Linux amd64 diagnostic for shared service
-readiness, Dockerfile acquisition and Qdrant. Add `[atl-quick-railpack]` to
-exercise Railpack alone after shared service readiness. Run the full suite on the
-exact candidate commit without either marker before qualification.
+readiness, Dockerfile acquisition and exact archive reinstall, Qdrant readiness,
+and the leave-running decision for unused shared services. Add
+`[atl-quick-railpack]` to exercise Railpack alone after shared service readiness.
+That probe records disk and worker activity while the native snapshotter assembles
+the runtime image. Run the full suite on the exact candidate commit without
+either marker before qualification.
 
 First setup creates the current schema and a scoped claim. Unknown, incompatible
 or orphaned metadata remains intact for inspection. Legacy migration experiments
