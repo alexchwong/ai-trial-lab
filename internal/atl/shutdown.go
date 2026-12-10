@@ -251,6 +251,17 @@ func (l *Lab) drainSessions() {
 		receipt["stopped_all"] = json.RawMessage(`false`)
 		receipt["state"] = json.RawMessage(`"closed"`)
 		if l.safetyStore {
+			var shared sharedWebLeavePlan
+			if raw := receipt["shared_web"]; leave && len(raw) != 0 {
+				if err := json.Unmarshal(raw, &shared); err == nil && shared.Action == "stop" {
+					if err := l.stopSharedWebOnLeave(ctx, shared); err != nil {
+						receipt["shared_web_outcome"], _ = json.Marshal("stop_unverified")
+						l.writeDiagnostic("AI Trial Lab could not verify the shared service stopped after Quit.")
+					} else {
+						receipt["shared_web_outcome"], _ = json.Marshal("stopped")
+					}
+				}
+			}
 			observation, survivors := l.observeLeaveSurvivors(ctx)
 			receipt["engine_observation"], _ = json.Marshal(observation)
 			receipt["survivors"], _ = json.Marshal(survivors)

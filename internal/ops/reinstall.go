@@ -430,7 +430,7 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 // and the recorded functional checks. attachExisting selects the
 // existing-volume path (reinstall); otherwise named volumes are ensured.
 func (m *Manager) recreateAndVerify(ctx context.Context, op *Op, rec *ReinstallRecord, attachExisting bool) (*Runtime, *contract.Manifest, []contract.CheckResult, error) {
-	st := &execState{op: op, p: &contract.Proposal{Grants: rec.Grants, Limits: rec.Limits}, rev: 0,
+	st := &execState{op: op, p: &contract.Proposal{Grants: rec.Grants, Limits: rec.Limits}, rev: 0, stepID: "lifecycle_create",
 		images: map[string]string{rec.Service.ImageID: rec.ImageRef}, imageIDs: map[string]string{rec.Service.ImageID: rec.ImageID},
 		grants: map[string]contract.Grant{}, checks: map[string]contract.CheckResult{}}
 	if attachExisting {
@@ -448,10 +448,16 @@ func (m *Manager) recreateAndVerify(ctx context.Context, op *Op, rec *ReinstallR
 	if err := m.journalEffect(op.ID, seq, target, "create", effIntent, ""); err != nil {
 		return nil, nil, nil, err
 	}
+	if m.E.Ownership != nil {
+		if _, _, err := m.S.DB.Exec(`INSERT INTO operation_step(operation_id,revision,step_id,seq,action,ownership_label,state,started_at)
+VALUES(?,0,?,?,'create_service',?,'intent',?)`, op.ID, st.stepID, seq, label(st, st.stepID), store.Now()); err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: record lifecycle runtime intent: %v", errJournalUnavailable, err)
+		}
+	}
 	svc := rec.Service
 	rt, err := m.createService(ctx, st, &svc)
 	if err != nil {
-		if errors.Is(err, engine.ErrOwnershipJournal) {
+		if errors.Is(err, engine.ErrOwnershipJournal) || errors.Is(err, errJournalUnavailable) {
 			return nil, nil, nil, fmt.Errorf("%w: %v", errJournalUnavailable, err)
 		}
 		if journalErr := m.journalEffect(op.ID, seq, target, "create", effFailed, err.Error()); journalErr != nil {
@@ -461,6 +467,17 @@ func (m *Manager) recreateAndVerify(ctx context.Context, op *Op, rec *ReinstallR
 	}
 	if err := m.journalEffect(op.ID, seq, Item{Kind: "container", Name: rt.ContainerName, Identity: rt.ContainerID}, "create", effDone, "created"); err != nil {
 		return rt, nil, nil, err
+	}
+	if m.E.Ownership != nil {
+		body, err := json.Marshal(map[string]any{"runtime": rt})
+		if err != nil {
+			return rt, nil, nil, fmt.Errorf("%w: encode recreated runtime: %v", errJournalUnavailable, err)
+		}
+		_, changed, err := m.S.DB.Exec(`UPDATE operation_step SET observation_json=?,state='done',finished_at=?
+WHERE operation_id=? AND revision=0 AND step_id=? AND state='intent'`, string(body), store.Now(), op.ID, st.stepID)
+		if err != nil || changed != 1 {
+			return rt, nil, nil, fmt.Errorf("%w: record recreated runtime: %v", errJournalUnavailable, err)
+		}
 	}
 	m.step(op.ID, "start")
 	if err := m.startRuntime(ctx, rt, op); err != nil {

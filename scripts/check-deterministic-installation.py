@@ -185,11 +185,32 @@ def connect(url):
         reply = smoke.request(url, "POST" if body is not None else "GET", "/api/v1" + path,
                               headers, None if body is None else json.dumps(body).encode(), timeout=60)
         status, _, data = reply
-        if (expected is not None and status != expected) or (expected is None and status >= 300):
+        accepted = expected if isinstance(expected, tuple) else (expected,)
+        if (expected is not None and status not in accepted) or (expected is None and status >= 300):
             raise AssertionError(f"{path} returned {status}: {data[:1000]!r}")
         return json.loads(data)
 
     return api, headers
+
+
+def quit_packaged(api, leave=False):
+    deadline = time.monotonic() + 20
+    payload = {"mode": "leave_running"} if leave else {}
+    while time.monotonic() < deadline:
+        result = api("/quit", payload, expected=(200, 202, 409))
+        if result.get("code") == "quit_busy":
+            time.sleep(1)
+            continue
+        assert result.get("code") is None, result
+        if not leave:
+            return []
+        assert result["state"] == "attention_required" and result["shared_web"]["action"] == "stop", result
+        targets = result["shared_web"]["targets"]
+        assert targets, result
+        accepted = api("/quit", {**payload, "review": result["review"]}, expected=202)
+        assert accepted["state"] == "shutting_down", accepted
+        return [target["identity"] for target in targets]
+    raise AssertionError("the supervisor remained busy after the final operation settled")
 
 
 def shared_web(api, fresh):
@@ -272,8 +293,14 @@ def main():
                 run_id = binary.parent.parent.name
                 failures = [] if args.shared_only else run_cases(api, headers, args.source_commit, run_id, args.quick, args.quick_source, env)
                 headers["Idempotency-Key"] = "quit-" + run_id
-                api("/quit", {}, expected=202)
+                leave = args.quick and args.quick_source == "dockerfile" and not failures
+                stopped = quit_packaged(api, leave)
                 assert child.wait(timeout=75) == 0
+                if stopped:
+                    running = set(smoke.docker(env, "ps", "--quiet", "--no-trunc").splitlines())
+                    assert not running.intersection(stopped), "shared web services were still running after Quit"
+                    assert smoke.docker(env, "ps", "--quiet", "--filter", "label=atl.role=app"), "no app remained running"
+                    print("Leave apps running preserved the app and stopped its unused shared services", flush=True)
                 assert not failures, f"Acquisition cases failed: {', '.join(failures)}"
             finally:
                 if child.poll() is None:

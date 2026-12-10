@@ -18,6 +18,7 @@ type temporarySession struct {
 type leaveReview struct {
 	Token    string
 	Sessions []temporarySession
+	Shared   string
 }
 
 func (l *Lab) quitLeavingApps(w http.ResponseWriter, r *http.Request, review string) {
@@ -56,6 +57,7 @@ func (l *Lab) quitLeavingApps(w http.ResponseWriter, r *http.Request, review str
 
 	ctx, cancel := context.WithTimeout(l.ctx, 30*time.Second)
 	unresolved := l.closeTemporarySessions(ctx)
+	shared := l.previewSharedWebLeave(ctx)
 	cancel()
 
 	s.mu.Lock()
@@ -64,16 +66,17 @@ func (l *Lab) quitLeavingApps(w http.ResponseWriter, r *http.Request, review str
 		fail(w, shuttingDown())
 		return
 	}
-	if len(unresolved) != 0 && (review == "" || s.leaveReview.Token != review || !slices.Equal(s.leaveReview.Sessions, unresolved)) {
-		s.leaveReview = leaveReview{Token: randomHex(24), Sessions: unresolved}
-		writeJSON(w, map[string]any{"state": "attention_required", "review": s.leaveReview.Token, "temporary_sessions": unresolved})
+	needsReview := len(unresolved) != 0 || shared.Action != ""
+	if needsReview && (review == "" || s.leaveReview.Token != review || !slices.Equal(s.leaveReview.Sessions, unresolved) || s.leaveReview.Shared != shared.digest()) {
+		s.leaveReview = leaveReview{Token: randomHex(24), Sessions: unresolved, Shared: shared.digest()}
+		writeJSON(w, map[string]any{"state": "attention_required", "review": s.leaveReview.Token, "temporary_sessions": unresolved, "shared_web": shared})
 		return
 	}
-	if len(unresolved) == 0 && review != "" && s.leaveReview.Token != review {
+	if !needsReview && review != "" && s.leaveReview.Token != review {
 		fail(w, &apiError{Code: "conflict", Reason: "Review the current session cleanup before closing.", HTTP: http.StatusConflict, Retryable: true})
 		return
 	}
-	receipt, err := json.Marshal(map[string]any{"mode": "leave_running", "state": "accepted", "stopped_all": false, "temporary_sessions": unresolved})
+	receipt, err := json.Marshal(map[string]any{"mode": "leave_running", "state": "accepted", "stopped_all": false, "temporary_sessions": unresolved, "shared_web": shared})
 	if err == nil {
 		err = l.S.SetSetting("shutdown.receipt", string(receipt), -1)
 	}

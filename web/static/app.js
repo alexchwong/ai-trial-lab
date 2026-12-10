@@ -469,10 +469,19 @@ function openShutdown(quit) {
       if (result.state === "shutting_down") {
         closingLab(true);
       } else if (result.state === "attention_required") {
-        setKids(feedback, status("ATL could not verify that these sessions stopped. Their data is kept.", "warn"),
-          el("ul", {}, ...result.temporary_sessions.map(session => el("li", {},
-            `${session.kind === "browser" ? "Browser" : "Research worker"} for ${session.app}`))));
-        controls.replaceChildren(button("Close ATL anyway", () => leaveRunning(result.review), "danger"));
+        const sessions = result.temporary_sessions || [];
+        const shared = result.shared_web;
+        const sharedMessage = {
+          stop: "ATL will stop webSpell and shared SearXNG because no running app is using them.",
+          retain: "ATL will keep webSpell and shared SearXNG running for apps using the shared search connection.",
+          unverified: "ATL could not verify which apps use the shared services. It will preserve the shared services.",
+        };
+        setKids(feedback,
+          shared?.action ? el("p", {}, sharedMessage[shared.action]) : null,
+          sessions.length ? status("ATL could not verify that these sessions stopped. Their data is kept.", "warn") : null,
+          sessions.length ? el("ul", {}, ...sessions.map(session => el("li", {},
+            `${session.kind === "browser" ? "Browser" : "Research worker"} for ${session.app}`))) : null);
+        controls.replaceChildren(button(sessions.length ? "Close ATL anyway" : "Close ATL", () => leaveRunning(result.review), "danger"));
       }
     } catch (e) { setKids(feedback, errorView(e)); }
     return true;
