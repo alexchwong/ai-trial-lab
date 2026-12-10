@@ -54,7 +54,7 @@ def run_identity():
             "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
 
 
-def identity(candidate, fixtures, deterministic=False):
+def identity(candidate, fixtures, deterministic=False, test_only=None):
     result = archive_identity(candidate)
     if (result["target"], result["kind"], result["disposition"]) != (
         "windows-amd64", "candidate", "safety_rollout_candidate"
@@ -71,6 +71,13 @@ def identity(candidate, fixtures, deterministic=False):
            for v in variants):
         raise ValueError("fixture provenance differs from the expected source and kind")
     build = {"candidate": result, "fixtures": variants, "build": run_identity()}
+    if test_only is not None:
+        refusal = archive_identity(test_only)
+        if (refusal["kind"], refusal["disposition"]) != ("dev", "safety_test_only") or any(
+            refusal[key] != result[key] for key in ("commit", "target", "version")
+        ):
+            raise ValueError("unexpected fresh refusal fixture identity")
+        build["test_only"] = refusal
     if deterministic:
         build["qualification"] = "deterministic"
     return build
@@ -85,9 +92,11 @@ def expected_build():
     return result
 
 
-def compare_downloads(build, candidate, fixtures):
+def compare_downloads(build, candidate, fixtures, test_only=None):
     if archive_identity(candidate) != build["candidate"]:
         raise ValueError("downloaded ZIP or manifest differs from the uploaded candidate")
+    if test_only is not None and archive_identity(test_only) != build.get("test_only"):
+        raise ValueError("downloaded fresh refusal fixture differs from its verified build")
     if fixtures is not None:
         variants = [archive_identity(path) for path in sorted(fixtures.glob("variant-*/*.zip"))]
         if variants != build["fixtures"]:
@@ -228,6 +237,7 @@ def main():
         cmd = sub.add_parser(command)
         cmd.add_argument("candidate", type=Path)
         cmd.add_argument("--fixtures", type=Path)
+        cmd.add_argument("--test-only", type=Path)
         if command == "build":
             cmd.add_argument("--deterministic", action="store_true")
         if command == "route":
@@ -242,9 +252,9 @@ def main():
     combined.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.command == "build":
-        print(json.dumps(identity(args.candidate, args.fixtures, args.deterministic), separators=(",", ":")))
+        print(json.dumps(identity(args.candidate, args.fixtures, args.deterministic, args.test_only), separators=(",", ":")))
     elif args.command == "compare":
-        compare_downloads(expected_build(), args.candidate, args.fixtures)
+        compare_downloads(expected_build(), args.candidate, args.fixtures, args.test_only)
     elif args.command == "route":
         receipt = route_receipt(args.route, args.evidence, expected_build(), args.candidate, args.fixtures)
         write_json(args.evidence / "qualification.json", receipt)

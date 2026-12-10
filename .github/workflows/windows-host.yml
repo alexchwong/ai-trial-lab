@@ -7,10 +7,13 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   pinned-buildkit-worker:
-    if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
+    if: >-
+      (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')) ||
+      (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]'))
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -22,12 +25,18 @@ jobs:
         run: ./scripts/check-pinned-buildkit-wsl.ps1
 
   deterministic-package:
-    if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
+    if: >-
+      (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')) ||
+      (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      ATL_WSL_RAILPACK_DIAGNOSTIC: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') }}
     outputs:
       identity: ${{ steps.identity.outputs.json }}
       candidate-id: ${{ steps.upload.outputs.artifact-id }}
+      test-only-id: ${{ steps.test-only.outputs.artifact-id }}
+      fixtures-id: ${{ steps.fixtures.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,6 +58,7 @@ jobs:
           scripts/build-railpack-package.sh amd64 "$ATL_RAILPACK_PAYLOADS/linux-amd64"
           scripts/download-buildctl.sh linux-amd64 "$ATL_BUILDCTL_PAYLOADS/linux-amd64"
           AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+          if [[ "$ATL_WSL_RAILPACK_DIAGNOSTIC" == true ]]; then exit 0; fi
           unset ATL_WEBSPELL_PAYLOADS ATL_RAILPACK_PAYLOADS ATL_BUILDCTL_PAYLOADS
           for variant in 1 2 3; do
             AILAB_KIND=dev AILAB_SAFETY_CANDIDATE_TEST=1 AILAB_TEST_HELPER_VARIANT="$variant" scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
@@ -57,7 +67,11 @@ jobs:
           AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
       - id: identity
         run: |
-          identity=$(python3 scripts/windows_qualification.py build dist/lifecycle-candidate/rollout/*.zip --deterministic --fixtures dist/lifecycle-candidate)
+          args=(--deterministic)
+          if [[ "$ATL_WSL_RAILPACK_DIAGNOSTIC" != true ]]; then
+            args+=(--fixtures dist/lifecycle-candidate --test-only dist/*.zip)
+          fi
+          identity=$(python3 scripts/windows_qualification.py build dist/lifecycle-candidate/rollout/*.zip "${args[@]}")
           echo "json=$identity" >> "$GITHUB_OUTPUT"
       - id: upload
         uses: actions/upload-artifact@v4
@@ -66,19 +80,60 @@ jobs:
           path: dist/lifecycle-candidate/rollout/*.zip
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - id: test-only
+        if: env.ATL_WSL_RAILPACK_DIAGNOSTIC != 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: atl-v11-windows-test-only-${{ github.run_attempt }}
           path: dist/*.zip
           if-no-files-found: error
           retention-days: 7
 
-      - uses: actions/upload-artifact@v4
+      - id: fixtures
+        if: env.ATL_WSL_RAILPACK_DIAGNOSTIC != 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: atl-v11-windows-current-schema-fixtures-${{ github.run_attempt }}
           path: dist/lifecycle-candidate/variant-*/*.zip
           if-no-files-found: error
           retention-days: 7
+
+  wsl-railpack-diagnostic:
+    if: >-
+      github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]')
+    needs: [pinned-buildkit-worker, deterministic-package]
+    runs-on: windows-2025
+    timeout-minutes: 130
+    env:
+      ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
+      ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
+      ATL_WINDOWS_TEST_DETERMINISTIC: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
+          path: ci-artifacts/candidate
+      - name: Install the fresh candidate and exercise Railpack from Windows
+        shell: powershell
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -RailpackDiagnostic -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: atl-wsl-railpack-diagnostic-${{ github.run_attempt }}
+          path: |
+            evidence/*.txt
+            evidence/*.json
+            evidence/railpack-phases.jsonl
+            evidence/launcher.log*
 
   deterministic-wsl-current:
     if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
@@ -106,11 +161,11 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: atl-v11-windows-candidate-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
           path: ci-artifacts/candidate
       - uses: actions/download-artifact@v4
         with:
-          name: atl-v11-windows-current-schema-fixtures-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.deterministic-package.outputs.fixtures-id }}
           path: ci-artifacts/cache
       - name: Verify lifecycle and acquisition on the current WSL route
         shell: powershell
@@ -146,11 +201,11 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: atl-v11-windows-candidate-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
           path: ci-artifacts/candidate
       - uses: actions/download-artifact@v4
         with:
-          name: atl-v11-windows-test-only-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.deterministic-package.outputs.test-only-id }}
           path: ci-artifacts/test-only
       - name: Verify acquisition and Windows loopback on the installed candidate
         shell: powershell
@@ -175,7 +230,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: atl-v11-windows-candidate-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
           path: ci-artifacts/candidate
       - run: python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-rollout-candidate ci-artifacts/candidate/*.zip
 

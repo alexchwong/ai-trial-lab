@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$Commit,
     [Parameter(Mandatory)][string]$Artifacts,
     [Parameter(Mandatory)][string]$Evidence,
+    [switch]$RailpackDiagnostic,
     [string]$GuestId
 )
 $ErrorActionPreference = 'Stop'
@@ -29,6 +30,11 @@ function Write-Redacted([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text)
 }
 
+if ($RailpackDiagnostic -and ($Route -ne 'fresh' -or $GuestId)) {
+    throw 'Railpack diagnostics require a fresh GitHub-hosted Windows Server runner.'
+}
+$env:ATL_WINDOWS_RAILPACK_DIAGNOSTIC = if ($RailpackDiagnostic) { '1' } else { '' }
+$started = [Diagnostics.Stopwatch]::StartNew()
 $stage = 'host-preflight'
 $status = 'blocked'
 $raw = $null
@@ -75,6 +81,7 @@ try {
     } else {
         & (Join-Path $PSScriptRoot 'check-wsl2-host.ps1') -DistroName $distro
     }
+    $provisionSeconds = $started.Elapsed.TotalSeconds
     $stage = 'route-provision'
     $env:ATL_WINDOWS_TEST_SENTINEL = $distro
     if ($Route -eq 'existing') {
@@ -98,7 +105,9 @@ try {
     $wslVersion = @(Invoke-Checked wsl.exe @('--version'))[0]
     $observedVersion = [regex]::Match($wslVersion, '\d+\.\d+(?:\.\d+)*').Value
     if (-not $observedVersion) { throw 'WSL did not report a version.' }
-    @{ caption = $os.Caption; build = "$($os.BuildNumber)"; architecture = $env:PROCESSOR_ARCHITECTURE; wsl_version = $observedVersion } |
+    @{ caption = $os.Caption; build = "$($os.BuildNumber)"; architecture = $env:PROCESSOR_ARCHITECTURE; wsl_version = $observedVersion
+        runner_image = $env:ImageVersion; runner_class = 'windows-2025'; host_disk_backing = 'unavailable'
+        sentinel_provision_seconds = $provisionSeconds } |
         ConvertTo-Json | Set-Content (Join-Path $Evidence 'host.json')
     $archives = @(Get-ChildItem (Join-Path $Artifacts 'candidate') -Filter '*.zip' -File)
     if ($archives.Count -ne 1) { throw 'Expected one raw rollout candidate ZIP.' }
@@ -113,14 +122,17 @@ try {
     $launchers = @(Get-ChildItem (Join-Path $extract 'candidate') -Recurse -Filter 'Start AI Lab.exe' -File)
     if ($launchers.Count -ne 1) { throw 'Expected exactly one normal candidate launcher.' }
     $env:ATL_WINDOWS_ROLLOUT_CANDIDATE = $launchers[0].FullName
-    if ($Route -eq 'fresh') {
+    if ($Route -eq 'fresh' -and !$RailpackDiagnostic) {
         $testOnlyArchives = @(Get-ChildItem (Join-Path $Artifacts 'test-only') -Filter '*.zip' -File)
         if ($testOnlyArchives.Count -ne 1) { throw 'Expected one test-only refusal fixture.' }
+        if ($env:ATL_QUALIFICATION_BUILD) {
+            Invoke-Checked python @($receiptTool, 'compare', $candidate, '--test-only', $testOnlyArchives[0].FullName) | Out-Null
+        }
         Expand-Archive -LiteralPath $testOnlyArchives[0].FullName -DestinationPath (Join-Path $extract 'test-only')
         $testOnlyLaunchers = @(Get-ChildItem (Join-Path $extract 'test-only') -Recurse -Filter 'Start AI Lab.exe' -File)
         if ($testOnlyLaunchers.Count -ne 1) { throw 'Expected one test-only launcher.' }
         $env:ATL_WINDOWS_TEST_ONLY_PACKAGE = $testOnlyLaunchers[0].FullName
-    } else {
+    } elseif ($Route -ne 'fresh') {
         $packages = foreach ($variant in 1..3) {
             $archives = @(Get-ChildItem (Join-Path $fixtures "variant-$variant") -Filter '*.zip' -File)
             if ($archives.Count -ne 1) { throw "Expected exactly one fixture archive for $variant." }
@@ -137,13 +149,14 @@ try {
     Push-Location $env:GITHUB_WORKSPACE
     try {
         $go = Get-Command go.exe -CommandType Application -TotalCount 1 -ErrorAction Stop
-        $testName = if ($Route -eq 'fresh') { 'TestPackagedWSLFreshCandidate' } else { 'TestPackagedWSLActivation' }
+        $testName = if ($RailpackDiagnostic) { 'TestPackagedWSLRailpackDiagnostic' } elseif ($Route -eq 'fresh') { 'TestPackagedWSLFreshCandidate' } else { 'TestPackagedWSLActivation' }
         $testArgs = 'test', '-count=1', '-timeout=125m', '-v', './cmd/ailab-win', '-run', ('^' + $testName + '$')
         $originalPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
             & $go.Source @testArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $raw | ForEach-Object {
-                if ($_ -match '^/operations/op_[a-f0-9]+ [a-z_]+(?: [a-z0-9_ ]{1,80})?$' -or
+                if ($_ -match '^ATL_RAILPACK_PHASE \{' -or
+                    $_ -match '^/operations/op_[a-f0-9]+ [a-z_]+(?: [a-z0-9_ ]{1,80})?$' -or
                     $_ -match '^(Shared webSpell, relay and SearXNG host readiness passed|(?:dockerfile|railpack|image) acquisition, runtime approval and functional verification passed)$') {
                     Write-Host $_
                 }
@@ -157,6 +170,9 @@ try {
     }
     if ($testExit -ne 0 -or (Get-Content $raw -Raw) -notmatch ("(?m)^--- PASS: " + $testName + " ")) {
         throw 'The packaged lifecycle suite failed or skipped. See lifecycle.txt.'
+    }
+    if ($RailpackDiagnostic -and (Get-Content $raw -Raw) -notmatch '(?m)^ATL_RAILPACK_PHASE .*"event":"windows_feature_pass"') {
+        throw 'The Railpack diagnostic did not record a successful Windows feature response.'
     }
     $stage = 'lifecycle-scenarios-finished'
     $status = 'pass'
@@ -177,9 +193,16 @@ try {
             Remove-Item -LiteralPath $path
         }
     }
-    @{ route = $Route; status = $status; stage = $stage; commit = $Commit } |
-        ConvertTo-Json | Set-Content (Join-Path $Evidence 'result.json')
-    if ($candidate -and $receiptTool -and $env:ATL_QUALIFICATION_BUILD) {
+    $result = @{ route = $Route; status = $status; stage = $stage; commit = $Commit }
+    if ($RailpackDiagnostic) {
+        $result.mode = 'railpack-diagnostic'
+        $result.clock = 'job elapsed stopwatch; phase timestamps in railpack-phases.jsonl'
+        $result.route_elapsed_seconds = $started.Elapsed.TotalSeconds
+        $result.candidate = ($env:ATL_QUALIFICATION_BUILD | ConvertFrom-Json).candidate
+        $result.artifact_id = $env:ATL_QUALIFICATION_ARTIFACT
+    }
+    $result | ConvertTo-Json | Set-Content (Join-Path $Evidence 'result.json')
+    if (!$RailpackDiagnostic -and $candidate -and $receiptTool -and $env:ATL_QUALIFICATION_BUILD) {
         Invoke-Checked python (@($receiptTool, 'route', $candidate, $Route, $Evidence) + $fixtureArgs) | Out-Null
     }
 }

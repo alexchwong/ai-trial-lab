@@ -18,7 +18,9 @@ concurrency:
 
 jobs:
   deterministic-quick-check:
-    if: github.ref_name == 'devel' && contains(github.event.head_commit.message, '[atl-quick-check]')
+    if: >-
+      github.ref_name == 'devel' && contains(github.event.head_commit.message, '[atl-quick-check]') &&
+      !contains(github.event.head_commit.message, '[atl-wsl-railpack]')
     runs-on: ubuntu-24.04
     timeout-minutes: 14
     env:

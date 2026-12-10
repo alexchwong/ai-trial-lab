@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -338,9 +339,16 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 		args = append(args, "--opt", "build-arg:NO_PROXY=", "--opt", "build-arg:no_proxy=")
 	}
 	m.step(st.op.ID, "solving_source")
-	cmd := hostClient(ctx, args...)
 	diagnostics := &boundedBuildLog{}
-	cmd.Stderr, cmd.Stdout = diagnostics, diagnostics
+	var buildOutput io.Writer = diagnostics
+	if plan.Strategy == "railpack" && os.Getenv("AILAB_WINDOWS_START_ID") != "" {
+		progress := &railpackProgress{operation: st.op.ID, steps: make(map[string]string)}
+		diagnostics = &progress.boundedBuildLog
+		buildOutput = progress
+		args = append(args, "--progress", "plain")
+	}
+	cmd := hostClient(ctx, args...)
+	cmd.Stderr, cmd.Stdout = buildOutput, buildOutput
 	if err := cmd.Run(); err != nil {
 		solveErr := fmt.Errorf("BuildKit solve failed: %w: %s", errors.Join(err, ctx.Err()), redact.String(string(diagnostics.body)))
 		if proxyID != "" {

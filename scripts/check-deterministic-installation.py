@@ -13,7 +13,7 @@ import secrets
 import tempfile
 import time
 import urllib.request
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from atl_test_engine import preflight
 
@@ -64,7 +64,7 @@ def source_requests(commit):
         }
 
 
-def wait_operation(api, path, active, seconds):
+def wait_operation(api, path, active, seconds, mark=None):
     deadline = time.monotonic() + seconds
     last = None
     while time.monotonic() < deadline:
@@ -73,6 +73,8 @@ def wait_operation(api, path, active, seconds):
         progress = (op["state"], op.get("current_step"))
         if progress != last:
             print(f"{path} {progress[0]} {progress[1] or ''}".rstrip(), flush=True)
+            if mark:
+                mark("operation", state=progress[0], step=progress[1])
             last = progress
         if op["state"] not in active or op.get("error"):
             return current
@@ -82,7 +84,7 @@ def wait_operation(api, path, active, seconds):
     raise AssertionError(f"{path} timed out in {op['state']} at {op.get('current_step')}. Steps: {steps}")
 
 
-def install(api, headers, body, run_id, quick=False, engine_env=None):
+def install(api, headers, body, run_id, quick=False, engine_env=None, mark=None):
     hosted_railpack = os.name == "nt" and body["strategy"] == "railpack" and not quick
     build_budget = 90 * 60 if hosted_railpack else 460 if body["strategy"] == "railpack" else 150
     if hosted_railpack:
@@ -102,6 +104,9 @@ def install(api, headers, body, run_id, quick=False, engine_env=None):
     from_source = body["strategy"] in {"dockerfile", "railpack"}
     approval = {"revision": op["revision"], "digest": op["digest"], "acknowledge_unknowns": True}
     assert proposal["phase"] == ("build" if from_source else "runtime"), proposal
+    if mark:
+        mark("build_approval", operation=path.rsplit("/", 1)[-1], original_plan=proposal["build"]["original_plan_digest"],
+             effective_plan=proposal["build"]["definition_digest"], approval_digest=approval["digest"])
     api(path + "/approve", approval)
     if from_source:
         assert proposal["build"]["strategy"] == body["strategy"], proposal
@@ -115,20 +120,45 @@ def install(api, headers, body, run_id, quick=False, engine_env=None):
             assert proposal["build"]["source"]["build_timeout_seconds"] == build_budget, proposal
             assert proposal["limits"]["duration_max_seconds"] == build_budget, proposal
             build_wait = build_budget + cleanup_wait
-        second = wait_operation(api, path, {"applying", "verifying"}, build_wait)
+        second = wait_operation(api, path, {"applying", "verifying"}, build_wait, mark=mark)
         op, runtime = second["operation"], second["proposal"]
         assert op["state"] == "awaiting_approval" and op["revision"] > approval["revision"], op.get("error", op["state"])
         assert runtime["phase"] == "runtime" and runtime["archive_digest"].startswith("sha256:"), runtime
         assert runtime["resolved_artifacts"][0]["digest"] == runtime["image_config_digest"], runtime
         api(path + "/approve", approval, expected=409)
+        if mark:
+            mark("runtime_approval", approval_digest=op["digest"], archive=runtime["archive_digest"],
+                 image_id=runtime["image_config_digest"], stale_approval_status=409)
         api(path + "/approve", {"revision": op["revision"], "digest": op["digest"], "acknowledge_unknowns": True})
-    verified = wait_operation(api, path, {"applying", "verifying"}, 180 if quick else 340)
+    verified = wait_operation(api, path, {"applying", "verifying"}, 180 if quick else 340, mark=mark)
     assert verified["operation"]["state"] == "succeeded", verified["operation"]
     if body["strategy"] == "dockerfile" and engine_env is not None:
         exact_reinstall(api, headers, verified["operation"]["app_id"], runtime["archive_digest"], engine_env, run_id)
     if body.get("catalogue_id") == "qdrant" and not quick:
         qdrant_storage(api, verified["operation"]["app_id"], run_id)
+    if os.name == "nt" and from_source:
+        check_windows_feature(api, verified["operation"]["app_id"], body, mark)
     print(f"{body['strategy']} acquisition, runtime approval and functional verification passed", flush=True)
+
+
+def check_windows_feature(api, app_id, body, mark):
+    launch = api(f"/apps/{app_id}/launch", {})
+    endpoint = launch.get("url") or launch.get("endpoint", "")
+    check = body["recipe"]["check"]["http"]
+    address = urlsplit(endpoint)
+    assert (address.scheme == "http" and address.hostname == "127.0.0.1" and address.port
+            and address.username is None and not address.query and not address.fragment
+            and address.path in ("", "/", check["path"])), "app is not published on Windows loopback"
+    status, _, response = smoke.request(endpoint, "GET", check["path"])
+    assert status == 200, status
+    if body["strategy"] == "railpack":
+        result = json.loads(response)
+        assert result.get("isNumber") is True and result.get("dependencyVersion") == "7.0.0", (
+            "Windows returned the wrong Railpack feature result or package version")
+    else:
+        assert check["expect_body_contains"].encode() in response, "Windows returned the wrong Dockerfile feature result"
+    if mark:
+        mark("windows_feature_pass", status=status, isNumber=True, locked_dependency="is-number@7.0.0")
 
 
 def qdrant_storage(api, app_id, run_id):
@@ -339,13 +369,22 @@ def main():
     parser.add_argument("--quick", action="store_true", help="time-boxed Linux diagnosis of a selected acquisition path")
     parser.add_argument("--quick-source", choices=("dockerfile", "railpack"), default="dockerfile")
     parser.add_argument("--source-commit")
+    parser.add_argument("--windows-railpack-diagnostic", type=Path)
     args = parser.parse_args()
+    if args.windows_railpack_diagnostic and (not args.windows_bootstrap_stdin or args.resume or args.shared_only
+                                             or args.quick or not re.fullmatch(r"[a-f0-9]{40}", args.source_commit or "")):
+        parser.error("Railpack diagnostics require a fresh, exact Windows candidate")
     if args.windows_bootstrap_stdin:
         if args.archive is not None or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.name != "nt":
             parser.error("Windows-host qualification requires the disposable GitHub-hosted launcher test")
         api, headers = connect(sys.stdin.readline().strip())
         shared_web(api, not args.resume)
-        if not args.shared_only:
+        if args.windows_railpack_diagnostic:
+            from wsl_railpack_evidence import run_diagnostic
+            body = next(body for body in source_requests(args.source_commit) if body["strategy"] == "railpack")
+            run_diagnostic(args.windows_railpack_diagnostic,
+                           lambda mark: install(api, headers, body, secrets.token_hex(8), mark=mark))
+        elif not args.shared_only:
             failures = run_cases(api, headers, args.source_commit, secrets.token_hex(8))
             assert not failures, f"Acquisition cases failed: {', '.join(failures)}"
         return

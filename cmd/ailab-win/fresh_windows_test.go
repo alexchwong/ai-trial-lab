@@ -18,6 +18,15 @@ import (
 )
 
 func TestPackagedWSLFreshCandidate(t *testing.T) {
+	checkPackagedWSLFresh(t, false)
+}
+
+func TestPackagedWSLRailpackDiagnostic(t *testing.T) {
+	checkPackagedWSLFresh(t, true)
+}
+
+func checkPackagedWSLFresh(t *testing.T, diagnostic bool) {
+	t.Helper()
 	if os.Getenv("ATL_WINDOWS_TEST_FRESH") != "1" {
 		t.Skip("requires a disposable hosted Windows job and exact candidate")
 	}
@@ -26,6 +35,9 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	}
 	if os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || os.Getenv("RUNNER_OS") != "Windows" {
 		t.Fatal("fresh provisioning requires a disposable GitHub-hosted Windows runner")
+	}
+	if diagnostic != (os.Getenv("ATL_WINDOWS_RAILPACK_DIAGNOSTIC") == "1") {
+		t.Fatal("fresh lifecycle and Railpack diagnostic require separate test entry points")
 	}
 	exe := os.Getenv("ATL_WINDOWS_ROLLOUT_CANDIDATE")
 	candidate, err := release.VerifyWindows(exe, release.Identity{
@@ -59,23 +71,8 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	}
 	appDir = filepath.Join(profile, "AILab")
 	defer saveWSLEvidence(t)
-	testOnly := os.Getenv("ATL_WINDOWS_TEST_ONLY_PACKAGE")
-	if _, err := release.VerifyWindows(testOnly, release.Identity{
-		Version: candidate.Version, Commit: candidate.Commit, Target: candidate.Target,
-		Kind: "dev", Disposition: "safety_test_only",
-	}); err != nil {
-		t.Fatal("missing independently verified test-only refusal package")
-	}
-	testOnlyResult := filepath.Join(profile, "test-only.json")
-	refused := exec.CommandContext(ctx, testOnly, "--unattended", "--engine", "dedicated", "--result-file", testOnlyResult)
-	refused.Env = append(os.Environ(), "LOCALAPPDATA="+profile)
-	if ee, ok := refused.Run().(*exec.ExitError); !ok || ee.ExitCode() != 2 ||
-		readSetupReceipt(t, testOnlyResult).Code != "metadata_unsupported" {
-		t.Fatal("the setup option bypassed the test-only package disposition")
-	}
-	distros, err = listDistros()
-	if _, profileErr := os.Lstat(appDir); !os.IsNotExist(profileErr) || err != nil || contains(distros, distro) {
-		t.Fatal("the test-only refusal performed installation effects")
+	if !diagnostic {
+		checkFreshTestOnlyRefusal(t, ctx, candidate, profile)
 	}
 	command := func(path string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, exe, append([]string{"--unattended", "--result-file", path}, args...)...)
@@ -105,10 +102,12 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	}
 	verifier := bindDisposableWSLEngine(t, strings.TrimSpace(id))
 
-	conflict := filepath.Join(profile, "conflict.json")
-	err = command(conflict, "--engine", "existing", "--distro", sentinel, "--prepare-only").Run()
-	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 || readSetupReceipt(t, conflict).Code != "installation_selection_conflict" {
-		t.Fatal("explicit conflicting selection did not receive a preserved refusal")
+	if !diagnostic {
+		conflict := filepath.Join(profile, "conflict.json")
+		err = command(conflict, "--engine", "existing", "--distro", sentinel, "--prepare-only").Run()
+		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 || readSetupReceipt(t, conflict).Code != "installation_selection_conflict" {
+			t.Fatal("explicit conflicting selection did not receive a preserved refusal")
+		}
 	}
 	run := func(path string) <-chan error {
 		cmd := command(path)
@@ -165,6 +164,12 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	done := run(filepath.Join(profile, "activated.json"))
 	first := observe(nil)
 	verifyFreshInventory(t, verifier, strings.TrimSpace(id))
+	if diagnostic {
+		writeWSLTarget(t, strings.TrimSpace(id))
+		checkWSLDeterministic(t, ctx, candidate.Commit, false)
+		quit(done)
+		return
+	}
 	passWSLCheck(t, "W04")
 	passWSLCheck(t, "W05")
 	checkWSLDeterministic(t, ctx, candidate.Commit, false)
@@ -190,6 +195,28 @@ func TestPackagedWSLFreshCandidate(t *testing.T) {
 	passWSLCheck(t, "W10")
 }
 
+func checkFreshTestOnlyRefusal(t *testing.T, ctx context.Context, candidate release.Identity, profile string) {
+	t.Helper()
+	testOnly := os.Getenv("ATL_WINDOWS_TEST_ONLY_PACKAGE")
+	if _, err := release.VerifyWindows(testOnly, release.Identity{
+		Version: candidate.Version, Commit: candidate.Commit, Target: candidate.Target,
+		Kind: "dev", Disposition: "safety_test_only",
+	}); err != nil {
+		t.Fatal("missing independently verified test-only refusal package")
+	}
+	testOnlyResult := filepath.Join(profile, "test-only.json")
+	refused := exec.CommandContext(ctx, testOnly, "--unattended", "--engine", "dedicated", "--result-file", testOnlyResult)
+	refused.Env = append(os.Environ(), "LOCALAPPDATA="+profile)
+	if ee, ok := refused.Run().(*exec.ExitError); !ok || ee.ExitCode() != 2 ||
+		readSetupReceipt(t, testOnlyResult).Code != "metadata_unsupported" {
+		t.Fatal("the setup option bypassed the test-only package disposition")
+	}
+	distros, err := listDistros()
+	if _, profileErr := os.Lstat(appDir); !os.IsNotExist(profileErr) || err != nil || contains(distros, distro) {
+		t.Fatal("the test-only refusal performed installation effects")
+	}
+}
+
 func checkWSLDeterministic(t *testing.T, ctx context.Context, commit string, resumed bool) {
 	t.Helper()
 	deadline := time.NewTimer(35 * time.Second)
@@ -211,10 +238,14 @@ func checkWSLDeterministic(t *testing.T, ctx context.Context, commit string, res
 	}
 	path := filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "scripts", "check-deterministic-installation.py")
 	args := []string{"-B", path, "--windows-bootstrap-stdin", "--source-commit", commit}
+	if os.Getenv("ATL_WINDOWS_RAILPACK_DIAGNOSTIC") == "1" {
+		args = append(args, "--windows-railpack-diagnostic", os.Getenv("ATL_WINDOWS_TEST_EVIDENCE"))
+	}
 	if resumed {
 		args = append(args, "--resume", "--shared-only")
 	}
 	cmd := exec.CommandContext(ctx, "python", args...)
+	cmd.Env = append(os.Environ(), "ATL_WINDOWS_DIAGNOSTIC_DISTRO="+labDistro)
 	cmd.Stdin = strings.NewReader(bootstrap + "\n")
 	var diagnostics bytes.Buffer
 	output := io.MultiWriter(os.Stdout, &diagnostics)
