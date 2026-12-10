@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -75,8 +76,10 @@ func TestVerifyDetectsDrift(t *testing.T) {
 }
 
 type loggingRunner struct {
-	calls   []string
-	inspect string
+	calls       []string
+	inspect     string
+	startStderr string
+	startErr    error
 }
 
 func (r *loggingRunner) Run(_ context.Context, _ []byte, args ...string) ([]byte, []byte, error) {
@@ -86,8 +89,36 @@ func (r *loggingRunner) Run(_ context.Context, _ []byte, args ...string) ([]byte
 		return []byte("new-id"), nil, nil
 	case "container":
 		return []byte(r.inspect), nil, nil
+	case "start":
+		return nil, []byte(r.startStderr), r.startErr
 	default:
 		return nil, nil, nil
+	}
+}
+
+func TestStartPreservesDaemonErrorAndObservedContainer(t *testing.T) {
+	failed := errors.New("failed to start containers: failed-id")
+	r := &loggingRunner{
+		startErr:    failed,
+		startStderr: "Error response from daemon: listen failed: address already in use\nfailed to start containers: failed-id\n",
+		inspect: `[{
+			"Id":"failed-id",
+			"Config":{"Labels":{"atl.managed":"true","atl.role":"publish"}},
+			"State":{"Error":"socket unavailable for token=privateValue123"},
+			"HostConfig":{"PortBindings":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"41000"}]}}
+		}]`,
+	}
+	err := (Engine{R: r}).Start(context.Background(), "failed-id")
+	if !errors.Is(err, failed) || strings.Join(r.calls, ",") != "start,container" {
+		t.Fatalf("start returned %v after %q", err, r.calls)
+	}
+	for _, want := range []string{"address already in use", `role="publish"`, `ports="127.0.0.1:41000->8080/tcp"`, `state_error="socket unavailable for token=[REDACTED]"`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q missing %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "privateValue123") {
+		t.Fatal("start error contained an unredacted credential")
 	}
 }
 

@@ -107,6 +107,7 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	if err := saveState(&st); err != nil {
 		t.Fatal(err)
 	}
+	engineReady := wslPhase("selected-engine-ready", 0)
 	if route == "dedicated" {
 		checkInterruptedPackageManager(t, &st)
 	}
@@ -146,6 +147,7 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	}
 	engineHash := sha256.Sum256([]byte(strings.TrimSpace(engineBefore)))
 	t.Logf("Docker server %s, engine ID SHA-256 %x.", strings.TrimSpace(version), engineHash)
+	engineReady()
 	if os.Getenv("ATL_WINDOWS_TEST_EVIDENCE") != "" {
 		writeWSLTarget(t, strings.TrimSpace(engineBefore))
 	}
@@ -159,21 +161,29 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		t.Fatal(err)
 	}
 	fixture := strings.TrimSuffix(verifier, "/atl_test_engine.py") + "/check-wsl-current-fixture.py"
+	currentChecks := wslPhase("current-admission-and-recovery", 0)
 	qualifyWindowsCurrent(t, &st, fixture)
 	checkCorruptWSLBootstrap(t, &st)
 	passWSLCheck(t, "W13")
+	currentChecks()
+	seed := wslPhase("seed-populated-lab", 0)
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "seed", generationExecutable()); err != nil {
 		t.Fatalf("could not establish the populated current-schema test fixture: %v", err)
 	}
+	seed()
 	sqliteCheckpoint(t, "seeded")
+	cycles := wslPhase("package-cycles", 0)
 	checkWSLCacheCycles(t, &st, fixture)
+	cycles()
 	sqliteCheckpoint(t, "after-package-cycles")
 	passWSLCheck(t, "W06")
 	passWSLCheck(t, "W11")
 	passWSLCheck(t, "W14")
-	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "session-recovery", generationExecutable()); err != nil {
-		t.Fatalf("packaged WSL session recovery: %v", err)
+	recovery := wslPhase("session-recovery", 0)
+	if body, err := streamWSLFixture(fixture, "session-recovery"); err != nil {
+		t.Fatalf("packaged WSL session recovery: %v\n%s", err, tailDiagnostic([]byte(body)))
 	}
+	recovery()
 	t.Log("The packaged WSL supervisor expired its private display ticket, drained SIGTERM, and preserved ordinary and stopped app identities.")
 	if os.Getenv("ATL_WINDOWS_TEST_DETERMINISTIC") == "1" {
 		exe := os.Getenv("ATL_WINDOWS_ROLLOUT_CANDIDATE")
@@ -598,13 +608,17 @@ func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
 		7: {"metadata-copy"},
 	}
 	for cycle := 1; cycle <= 10; cycle++ {
+		finished := wslPhase("package-cycle", cycle)
 		i := (cycle - 1) % len(packages)
 		packageBuild = builds[i]
 		launcherExecutable = func() (string, error) { return packages[i], nil }
 		for _, phase := range interruptions[cycle] {
+			boundary := wslPhase("interrupt-"+phase, cycle)
 			interruptActivation(t, st, phase)
+			boundary()
 		}
 		if cycle == 2 {
+			cacheInterruption := wslPhase("interrupt-cache-cleanup", cycle)
 			if _, err := activateGeneration(st); err != nil {
 				t.Fatal(err)
 			}
@@ -614,21 +628,24 @@ func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
 				t.Fatalf("could not interrupt the approved cache removal: %v", err)
 			}
 			t.Log(strings.TrimSpace(body))
+			cacheInterruption()
 		}
 		runWSLCycle(t, st, cycle, func() {
-			body, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture,
-				"cycle-cache", generationExecutable(), fmt.Sprint(cycle))
+			checks := wslPhase("cycle-guest-checks", cycle)
+			body, err := streamWSLFixture(fixture, "cycle-cache", fmt.Sprint(cycle))
 			if err != nil {
-				t.Fatalf("managed cache qualification cycle %d: %v", cycle, err)
+				t.Fatalf("managed cache qualification cycle %d: %v\n%s", cycle, err, tailDiagnostic([]byte(body)))
 			}
-			t.Log(strings.TrimSpace(body))
+			checks()
 		})
 		items, err := wslOut(labDistro, "", "/usr/bin/ls", "-1", "/opt/ailab/generations")
 		if err != nil || len(strings.Fields(items)) > 3 {
 			t.Fatalf("schema-3 cycle %d exceeded the generation bound: %v", cycle, err)
 		}
 		t.Logf("Schema-3 cycle %d manifest %s, installed generations %d.", cycle, packageBuild.ManifestDigest, len(strings.Fields(items)))
+		finished()
 	}
+	retention := wslPhase("reconcile-retention", 0)
 	if _, err := activateGeneration(st); err != nil {
 		t.Fatalf("same-package retention reconciliation: %v", err)
 	}
@@ -636,6 +653,7 @@ func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
 	if err != nil || len(strings.Fields(generations)) != 2 {
 		t.Fatalf("same-package reopen did not retain exactly current and previous: %s %v", generations, err)
 	}
+	retention()
 }
 
 func checkPackagedWindowsLauncher(t *testing.T, exe string, during, afterReopen func(context.Context)) {
@@ -666,6 +684,7 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during, afterReopen 
 		go func() { done <- cmd.Wait() }()
 		return done
 	}
+	ready := wslPhase("launcher-start-and-authenticated-readiness", 0)
 	done := start(startReceipt)
 	deadline := time.Now().Add(60 * time.Second)
 	var bootstrap string
@@ -696,8 +715,12 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during, afterReopen 
 	if r.Status != "ready" || r.Manifest != packageBuild.ManifestDigest || r.Disposition != "started" {
 		t.Fatal("current installation did not report verified started readiness")
 	}
+	ready()
+	browser := wslPhase("windows-browser-sign-in-and-close", 0)
 	closeBrowserTab(t, strings.TrimSpace(bootstrap))
+	browser()
 	t.Log("Verified the exact supervisor through Windows loopback and signed in with the separate browser URL.")
+	reconnect := wslPhase("launcher-reconnect", 0)
 	reconnectReceipt := filepath.Join(results, "reconnect.json")
 	second := command(reconnectReceipt)
 	if err := second.Run(); err != nil {
@@ -712,11 +735,13 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during, afterReopen 
 		t.Fatalf("the second launch displaced the original Windows launcher: %v", err)
 	default:
 	}
+	reconnect()
 	if during != nil {
 		during(ctx)
 	}
 
 	quit := func(done <-chan error) {
+		finished := wslPhase("launcher-authenticated-quit", 0)
 		bootstrap, err := wslOut(labDistro, "", generationExecutable(), "url")
 		if err != nil {
 			t.Fatal("the original generation is unavailable after the second launch")
@@ -732,9 +757,11 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during, afterReopen 
 		case <-ctx.Done():
 			t.Fatal("packaged Windows launcher remained after Quit")
 		}
+		finished()
 	}
 	quit(done)
 	if afterReopen != nil {
+		reopen := wslPhase("launcher-reopen", 0)
 		checkpointWSLInventory(t)
 		reopened := filepath.Join(results, "reopened.json")
 		done = start(reopened)
@@ -755,6 +782,7 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during, afterReopen 
 		if r.Status != "ready" || r.Manifest != packageBuild.ManifestDigest || r.Disposition != "started" {
 			t.Fatal("reopen did not start the exact packaged generation")
 		}
+		reopen()
 		afterReopen(ctx)
 		quit(done)
 	}
@@ -768,6 +796,7 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during, afterReopen 
 func runWSLCycle(t *testing.T, st *state, cycle int, during func()) {
 	t.Helper()
 
+	activate := wslPhase("activate-generation", cycle)
 	g, err := activateGeneration(st)
 	if err != nil {
 		t.Fatal(err)
@@ -776,6 +805,8 @@ func runWSLCycle(t *testing.T, st *state, cycle int, during func()) {
 	if err != nil || again != g {
 		t.Fatalf("repeated activation lost the exact attempt: %+v %v", again, err)
 	}
+	activate()
+	ready := wslPhase("supervisor-start-and-ready", cycle)
 	cmd := exec.Command("wsl.exe", "-d", labDistro, "--cd", "~", "--exec", generationExecutable(), "supervise")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	log, err := openLauncherLog(appDir)
@@ -807,9 +838,12 @@ func runWSLCycle(t *testing.T, st *state, cycle int, during func()) {
 		body, _ := os.ReadFile(filepath.Join(appDir, launcherLogName))
 		t.Fatalf("wrong live identity: %s %v\n%s", running, err, body)
 	}
+	ready()
+	refusal := wslPhase("refuse-activation-while-running", cycle)
 	if _, err := activateGeneration(st); err == nil || !strings.Contains(err.Error(), "update_blocked_running") {
 		t.Fatalf("live supervisor did not block activation: %v", err)
 	}
+	refusal()
 	if cycle == 0 {
 		priorLog := logFile
 		logFile = log
@@ -828,6 +862,7 @@ func runWSLCycle(t *testing.T, st *state, cycle int, during func()) {
 	if during != nil {
 		during()
 	}
+	quit := wslPhase("supervisor-authenticated-quit", cycle)
 	bootstrap, err := wslOut(labDistro, "", generationExecutable(), "url")
 	if err != nil {
 		t.Fatal(err)
@@ -850,6 +885,7 @@ func runWSLCycle(t *testing.T, st *state, cycle int, during func()) {
 	if err := saveGenerationReady(st, g); err != nil {
 		t.Fatal(err)
 	}
+	quit()
 	if cycle == 0 {
 		// Corrupt a known payload in this disposable generation. A repair must
 		// preserve the exact attempt and the damaged directory as evidence.

@@ -16,9 +16,14 @@ scripts = Path(__file__).resolve().parent
 sys.path.insert(0, str(scripts))
 native = runpy.run_path(str(scripts / "check-lifecycle-candidate.py"))
 from atl_test_engine import describe_engine, preflight
+from wsl_phase import start_phase
 
 action, binary, *args = sys.argv[1:]
+if action == "cycle-cache":
+    inventory_ready = start_phase("cycle-preflight-inventory", int(args[0]))
 root = preflight(os.environ, "checkpoint" if action in ("verify", "cycle-cache") else "resume")
+if action == "cycle-cache":
+    inventory_ready()
 program = Path(binary)
 manifest = json.loads((program.parent.parent / "MANIFEST.json").read_text())
 if not manifest["target"].startswith("windows-"):
@@ -60,6 +65,7 @@ def approve_packaged_display(url, headers, source_sha):
 
 
 def check_session_recovery():
+    seeded = start_phase("session-fixture-setup")
     installed = native["installed"]
     env = os.environ
     app = "wsl-session-display"
@@ -122,6 +128,7 @@ def check_session_recovery():
     running = docker(env, "inspect", "--format", status, ordinary)
     assert "|running|" in running
     starting = docker(env, "inspect", "--format", status, writer)
+    seeded()
     launch = "/api/v1/apps/" + app + "/launch"
 
     def display(url, headers):
@@ -148,20 +155,31 @@ def check_session_recovery():
                                  f"durable stop intent={stopping}; exact display state={docker(env, 'inspect', '--format', '{{.State.Status}}', remaining)}")
 
     with (root / "session-recovery.log").open("wb") as log:
+        ready = start_phase("session-supervisor-start")
         child = subprocess.Popen([program, "supervise"], env=env, stdout=log, stderr=log)
         try:
             url = installed.wait_for_supervisor(program, env, child)
             headers = installed.owner_session(url)
+            ready()
+            approved = start_phase("session-display-image-approval")
             approve_packaged_display(url, headers, manifest["source"]["commit"])
+            approved()
+            launched = start_phase("session-display-launch")
             ticket = display(url, headers)
+            launched()
+            expired = start_phase("session-ticket-expiry")
             time.sleep(122)  # Production tickets expire after two minutes.
             refused(url, headers, ticket)
+            expired()
+            drained = start_phase("session-refresh-and-sigterm")
             fresh = display(url, headers)
             assert fresh != ticket, "reopen reused the expired private display ticket"
             stop(child, signal.SIGTERM)
             assert docker(env, "inspect", "--format", status, ordinary) == running
             assert docker(env, "inspect", "--format", status, writer) == starting
             assert docker(env, "inspect", "--format", status, legacy["writer"]) == stopped
+            drained()
+            reopened = start_phase("session-reopen-and-verify")
             preflight(env, "checkpoint")
             child = subprocess.Popen([program, "supervise"], env=env, stdout=log, stderr=log)
             url = installed.wait_for_supervisor(program, env, child)
@@ -173,6 +191,7 @@ def check_session_recovery():
             assert docker(env, "inspect", "--format", status, writer) == starting
             assert docker(env, "inspect", "--format", status, legacy["writer"]) == stopped
             stop(child, signal.SIGTERM)
+            reopened()
         finally:
             if child.poll() is None:
                 child.kill()
@@ -308,6 +327,7 @@ elif action == "interrupt-cache":
     print("PASS A27 process interrupted after the daemon removed the exact approved cache reference")
 elif action == "cycle-cache":
     cycle = int(args[0])
+    cleanup = start_phase("cycle-helper-cache-cleanup", cycle)
     saved = json.loads(cache.read_text())
     legacy = json.loads(receipt.read_text())
     legacy["content"] = legacy["content"].encode()
@@ -325,6 +345,8 @@ elif action == "cycle-cache":
         owner(url, headers, "POST", path + "/confirm", 202, {"id": plan["id"], "digest": plan["digest"]},
               f"wsl-cache-cycle-{cycle}")
         native["verify_cache"](url, headers, plan["id"], False)
+    cleanup()
+    retained = start_phase("cycle-verify-retained-data", cycle)
     images = cache_images()
     starting_cache = saved["starting_cache"]
     assert set(images) == {current, native["LEGACY_ALIAS"], *starting_cache}, images
@@ -334,15 +356,20 @@ elif action == "cycle-cache":
     assert native["digest_file"](Path(os.environ["AILAB_HOME"]) / "data" / "qualification-retained.txt") == saved["file"]
     assert docker(os.environ, "image", "inspect", "--format", "{{.Id}}", native["LEGACY_ALIAS"]) == saved["legacy"]
     native["verify_current_app"](os.environ, db, legacy, read_data=True)
+    retained()
     if cycle == 10:
+        foreign = start_phase("cycle-verify-foreign-cache", cycle)
         protected = native["check_legacy_cache"](root, os.environ, url, headers, saved["legacy"],
                                                   "qualification/foreign:keep-wsl", sorted(starting_cache),
                                                   allow_protected=True)
         images = cache_images()
         assert set(images) == {current} | protected, images
+        foreign()
     saved["previous"] = current
     cache.write_text(json.dumps(saved))
+    inventory = start_phase("cycle-checkpoint-inventory", cycle)
     preflight(os.environ, "checkpoint")
+    inventory()
     print(f"PASS A26 WSL cycle {cycle}/10 helper {helper}, cache: {', '.join(sorted(images.values()))}")
 elif action == "session-recovery":
     check_session_recovery()

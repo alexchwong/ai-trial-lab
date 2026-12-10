@@ -169,6 +169,7 @@ try {
     Push-Location $env:GITHUB_WORKSPACE
     try {
         $go = Get-Command go.exe -CommandType Application -TotalCount 1 -ErrorAction Stop
+        $phases = Join-Path $Evidence 'wsl-phases.jsonl'
         $testName = if ($RailpackDiagnostic) { 'TestPackagedWSLRailpackDiagnostic' } elseif ($Route -eq 'fresh') { 'TestPackagedWSLFreshCandidate' } else { 'TestPackagedWSLActivation' }
         $testTimeout = if ($OverlayFS) { '-timeout=34m' } else { '-timeout=125m' }
         $testArgs = 'test', '-count=1', $testTimeout, '-v', './cmd/ailab-win', '-run', ('^' + $testName + '$')
@@ -176,7 +177,11 @@ try {
         try {
             $ErrorActionPreference = 'Continue'
             & $go.Source @testArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $raw | ForEach-Object {
-                if ($_ -match '^ATL_(?:BUILD_WORKER |SQLITE_CHECKPOINT )' -or $_ -match '^ATL_RAILPACK_(PHASE \{|BUILDKIT |NPM_PROXY )' -or
+                if ($_ -cmatch '^ATL_WSL_TIMING (\{"event":"(?:start|finish)","phase":"[a-z0-9-]{1,72}","cycle":(?:[0-9]|10),"elapsed_ms":[0-9]{1,9},"utc":"[0-9TZ:.\-]{20,30}"\})$') {
+                    # Publish each safe record as it arrives. Cancellation may skip finally.
+                    [IO.File]::AppendAllText($phases, $Matches[1] + "`n")
+                    Write-Host $_
+                } elseif ($_ -match '^ATL_(?:BUILD_WORKER |SQLITE_CHECKPOINT )' -or $_ -match '^ATL_RAILPACK_(PHASE \{|BUILDKIT |NPM_PROXY )' -or
                     $_ -match '^/operations/op_[a-f0-9]+ [a-z_]+(?: [a-z0-9_ ]{1,80})?$' -or
                     $_ -match '^(Shared webSpell, relay and SearXNG host readiness passed|(?:dockerfile|railpack|image) acquisition, runtime approval and functional verification passed)$') {
                     Write-Host $_

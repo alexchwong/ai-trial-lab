@@ -16,6 +16,7 @@ import urllib.request
 from urllib.parse import urlencode, urlsplit
 
 from atl_test_engine import preflight
+from wsl_phase import start_phase
 
 BASE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("installed_smoke", BASE / "check-installed-shutdown.py")
@@ -138,7 +139,10 @@ def install(api, headers, body, run_id, quick=False, engine_env=None, mark=None,
                  image_id=runtime["image_config_digest"], stale_approval_status=409)
         api(path + "/approve", {"revision": op["revision"], "digest": op["digest"], "acknowledge_unknowns": True})
     verified = wait_operation(api, path, {"applying", "verifying"}, 180 if quick else 340, mark=mark)
-    assert verified["operation"]["state"] == "succeeded", verified["operation"]
+    if verified["operation"]["state"] != "succeeded":
+        if os.environ.get("ATL_WINDOWS_SQLITE_CHECKPOINTS") == "1":
+            observe_failed_windows_publish(verified["operation"].get("error") or {})
+        raise AssertionError(verified["operation"])
     if body["strategy"] == "dockerfile" and engine_env is not None:
         exact_reinstall(api, headers, verified["operation"]["app_id"], runtime["archive_digest"], engine_env, run_id)
     if body.get("catalogue_id") == "qdrant" and not quick:
@@ -374,6 +378,25 @@ def check_public_web_functions(shared):
           f"with {len(search.get('unresponsive_engines', []))} unresponsive upstream engines", flush=True)
 
 
+def observe_failed_windows_publish(error):
+    """Check the requested socket on our disposable distro after a bind failure."""
+    reason = error.get("reason", "")
+    if not re.search(r"address already in use|port is already allocated", reason, re.I):
+        return
+    port = re.search(r' role="publish" ports="127\.0\.0\.1:(\d{1,5})->\d+/tcp"', reason)
+    distro = os.environ.get("ATL_WINDOWS_DIAGNOSTIC_DISTRO", "")
+    if not port or not 0 < int(port[1]) < 65536 or distro != "ailab":
+        return
+    try:
+        result = subprocess.run(["wsl.exe", "-d", distro, "-u", "root", "--exec", "/usr/bin/ss",
+                                 "-Htnap", "sport", "=", ":" + port[1]],
+                                capture_output=True, text=True, errors="replace", timeout=5)
+        observation = result.stdout.strip()[:1500] or "no socket observed"
+        print(f"Docker publish port {port[1]} observation (ss exit {result.returncode}) {observation}", flush=True)
+    except (OSError, subprocess.TimeoutExpired):
+        print(f"Docker publish port {port[1]} observation unavailable", flush=True)
+
+
 def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="dockerfile", engine_env=None, sqlite_probe=None, expected_snapshotter=None):
     cases = list(source_requests(source_commit)) if source_commit else []
     cases.append({"action": "install", "catalogue_id": "qdrant", "official_url": "https://qdrant.tech",
@@ -429,7 +452,9 @@ def main():
             parser.error("Windows-host qualification requires the disposable GitHub-hosted launcher test")
         api, headers = connect(sys.stdin.readline().strip())
         expected_snapshotter = os.environ.get("ATL_WINDOWS_EXPECTED_SNAPSHOTTER")
+        shared_ready = start_phase("shared-services-reopened" if args.resume else "shared-services-initial-readiness")
         shared_web(api, not args.resume)
+        shared_ready()
         if args.windows_railpack_diagnostic:
             from wsl_railpack_evidence import Feasibility, run_diagnostic
             body = next(body for body in source_requests(args.source_commit) if body["strategy"] == "railpack")

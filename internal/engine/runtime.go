@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/alexchwong/ai-trial-lab/internal/redact"
 )
 
 // Label keys on every engine object ATL creates. Reconciliation and removal
@@ -449,7 +451,27 @@ func (e Engine) Start(ctx context.Context, id string) error {
 			return err
 		}
 	}
-	_, _, err := e.R.Run(ctx, nil, "start", id)
+	_, stderr, err := e.R.Run(ctx, nil, "start", id)
+	if err == nil {
+		return nil
+	}
+	for _, line := range strings.Split(string(stderr), "\n") {
+		detail, ok := strings.CutPrefix(strings.TrimSpace(line), "Error response from daemon:")
+		if !ok || strings.TrimSpace(detail) == "" {
+			continue
+		}
+		detail = redact.String(strings.TrimSpace(detail))
+		// Observe the failed start before the caller begins recovery. A failed
+		// inspect must leave the original error available to the caller.
+		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+		c, inspectErr := e.ContainerState(probe, id)
+		cancel()
+		if inspectErr == nil && (c.ID == id || c.Name == id) && c.Labels[LabelManaged] == "true" {
+			return fmt.Errorf("%w (daemon=%.800q container=%s role=%.64q ports=%.200q state_error=%.800q)",
+				err, detail, c.ID, redact.String(c.Labels[LabelRole]), strings.Join(c.Ports, ","), c.stateError)
+		}
+		return fmt.Errorf("%w (daemon=%.800q)", err, detail)
+	}
 	return err
 }
 
@@ -807,6 +829,7 @@ func (e Engine) ListContainers(ctx context.Context, labels map[string]string) ([
 // Container is an independently observed container.
 type Container struct {
 	boundedLogs    bool
+	stateError     string
 	ID             string            `json:"id"`
 	Name           string            `json:"name"`
 	ImageID        string            `json:"image_id"`
@@ -879,6 +902,7 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 		} `json:"Config"`
 		State struct {
 			Status    string `json:"Status"`
+			Error     string `json:"Error"`
 			Running   bool   `json:"Running"`
 			ExitCode  int    `json:"ExitCode"`
 			OOMKilled bool   `json:"OOMKilled"`
@@ -932,6 +956,7 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 			MemoryBytes: r.HostConfig.Memory, NanoCPUs: r.HostConfig.NanoCPUs, PidsLimit: r.HostConfig.PidsLimit,
 			NetworkMode: r.HostConfig.NetworkMode, PidMode: r.HostConfig.PidMode, IpcMode: r.HostConfig.IpcMode,
 			UsernsMode: r.HostConfig.UsernsMode}
+		c.stateError = redact.String(r.State.Error)
 		logs := r.HostConfig.LogConfig
 		c.boundedLogs = logs.Type == containerLogDriver &&
 			logs.Config["max-size"] == containerLogMaxSize &&

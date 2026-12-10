@@ -13,7 +13,8 @@ jobs:
   pinned-buildkit-worker:
     if: >-
       (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')) ||
-      (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]'))
+      (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') &&
+      (contains(github.event.head_commit.message, '[atl-wsl-railpack]') || contains(github.event.head_commit.message, '[atl-wsl-current-diagnostics]')))
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -27,7 +28,9 @@ jobs:
   deterministic-package:
     if: >-
       (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')) ||
-      (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && !contains(github.event.head_commit.message, '[atl-wsl-overlayfs-only]'))
+      (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') &&
+      (contains(github.event.head_commit.message, '[atl-wsl-current-diagnostics]') ||
+      (contains(github.event.head_commit.message, '[atl-wsl-railpack]') && !contains(github.event.head_commit.message, '[atl-wsl-overlayfs-only]'))))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -307,11 +310,14 @@ jobs:
             evidence/*.txt
             evidence/*.json
             evidence/sqlite-checkpoints.jsonl
+            evidence/wsl-phases.jsonl
             evidence/launcher.log*
             !evidence/*.raw
 
   deterministic-wsl-current:
-    if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
+    if: >-
+      github.ref_name == 'devel' && (!contains(github.event.head_commit.message, '[atl-quick-check]') ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-wsl-current-diagnostics]')))
     needs: [pinned-buildkit-worker, deterministic-package]
     strategy:
       fail-fast: false
@@ -357,6 +363,7 @@ jobs:
             evidence/*.txt
             evidence/*.json
             evidence/sqlite-checkpoints.jsonl
+            evidence/wsl-phases.jsonl
             evidence/launcher.log*
             !evidence/*.raw
 

@@ -82,6 +82,15 @@ qualification build pins OverlayFS, with live read-only SQLite checks in both
 populated WSL routes. The full qualification job still requires all route
 receipts and prerequisite jobs for the same ZIP.
 
+A `devel` push with `[atl-quick-check] [atl-wsl-current-diagnostics]` runs the
+pinned worker probe and both populated WSL routes in parallel on one OverlayFS
+candidate ZIP. Each route runs its full ten cycles, session recovery, acquisitions,
+and reopen. Combined qualification runs on an unmarked candidate.
+Search the job log for `ATL_WSL_TIMING` to see each phase start and finish with
+its cycle number and elapsed milliseconds. The job also appends these records to
+`wsl-phases.jsonl` while the route runs, so any uploaded partial artifact includes
+the last observed phase.
+
 To retry a failed WSL route on the original candidate, find its numeric job ID
 with `gh run view RUN_ID --json jobs`, then use `gh run rerun RUN_ID --job JOB_ID`.
 A same-run retry retrieves the original candidate and fixtures by immutable
