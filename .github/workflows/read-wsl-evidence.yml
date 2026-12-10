@@ -32,8 +32,8 @@ jobs:
                   continue
               body = path.read_text(errors="replace")
               lines = [line for line in body.splitlines()
-                       if re.search(r"\b(error|fail(?:ed|ure)?|unavailable|refus(?:e|ed)|malformed|reopen|denied)\b", line, re.I)]
-              for line in lines[-24:]:
+                       if re.search(r"AI Trial Lab:|^startup:|WSL_E_|(?:^| )(?:Error|error):|disk|sqlite|locked|lookup|mount", line, re.I)]
+              for line in lines[-32:]:
                   if re.search(r"authorization|password|passwd|api[_ -]?key|secret|bearer|csrf|cookie|token|challenge|private key|://", line, re.I):
                       print("[redacted sensitive line]")
                       continue
