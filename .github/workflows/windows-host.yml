@@ -545,7 +545,7 @@ jobs:
             $user = 'atl-ci'
             wsl -d $distro -u root --exec apt-get update -qq
             wsl -d $distro -u root --exec env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io docker-compose-v2
-            wsl -d $distro -u root --exec useradd --create-home --shell /bin/bash --groups docker $user
+            wsl -d $distro -u root --exec /usr/sbin/useradd --create-home --shell /bin/bash --groups docker $user
             wsl --manage $distro --set-default-user $user
             wsl --terminate $distro
           }
