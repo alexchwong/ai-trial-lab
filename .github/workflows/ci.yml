@@ -40,6 +40,23 @@ jobs:
           fi
       - name: Check the selected acquisition path on the exact package
         run: |
+          if [[ "$ATL_QUICK_SOURCE" == railpack ]]; then
+            (
+              while true; do
+                date -u
+                df -h /var/lib/docker
+                vmstat 1 2 | tail -1
+                mapfile -t workers < <(timeout 5s docker --host unix:///var/run/docker.sock ps -q --filter label=atl.role=rootless-build-worker)
+                if (( ${#workers[@]} )); then
+                  timeout 6s docker --host unix:///var/run/docker.sock stats --no-stream \
+                    --format '{{.CPUPerc}} CPU, {{.MemUsage}} memory, {{.BlockIO}} block I/O, {{.PIDs}} processes' "${workers[@]}" || true
+                fi
+                sleep 30
+              done
+            ) &
+            worker_monitor=$!
+            trap 'kill "$worker_monitor" 2>/dev/null || true' EXIT
+          fi
           scripts/with-ci-test-engine.sh python3 -u scripts/check-deterministic-installation.py \
             --quick --quick-source "$ATL_QUICK_SOURCE" --source-commit "$GITHUB_SHA" dist/lifecycle-candidate/rollout/*.zip
 

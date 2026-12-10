@@ -80,7 +80,7 @@ def wait_operation(api, path, active, seconds):
 
 
 def install(api, headers, body, run_id, quick=False):
-    build_budget = 300 if body["strategy"] == "railpack" else 150
+    build_budget = 460 if body["strategy"] == "railpack" else 150
     if quick:
         body = {**body, "limits": {"memory_max_bytes": None, "cpu_max_millis": None,
                                   "duration_max_seconds": build_budget, "download_max_bytes": None,

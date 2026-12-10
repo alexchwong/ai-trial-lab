@@ -359,21 +359,23 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 }
 
 func (m *Manager) cleanBuild(ctx context.Context, owner, worker, volume string) error {
+	relayErr := m.SB.RemoveAuxiliaryRole(ctx, owner, "egress")
 	if worker != "" {
 		if _, err := m.E.StopAndObserve(ctx, worker); err != nil {
 			if _, err := m.E.ContainRuntime(ctx, worker); err != nil {
-				return err
+				return errors.Join(relayErr, err)
 			}
 		}
 		if err := m.E.RemoveStopped(ctx, worker); err != nil {
-			return err
+			return errors.Join(relayErr, err)
 		}
 	}
+	networkErr := m.closeBuildNetwork(ctx, owner)
 	volumeErr := m.E.RemoveVolume(ctx, volume)
 	if errors.Is(volumeErr, engine.ErrNotFound) {
 		volumeErr = nil
 	}
-	return errors.Join(m.SB.RemoveAuxiliaryRole(ctx, owner, "egress"), volumeErr, m.closeBuildNetwork(ctx, owner))
+	return errors.Join(relayErr, networkErr, volumeErr)
 }
 
 func (m *Manager) closeBuildNetwork(ctx context.Context, owner string) error {
