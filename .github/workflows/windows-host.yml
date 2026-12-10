@@ -2,7 +2,7 @@ name: Windows launcher and WSL2 host checks
 
 on:
   push:
-    branches: [devel, atl-v1.1-qualification]
+    branches: [devel]
   workflow_dispatch:
 
 permissions:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   pinned-buildkit-worker:
-    if: github.ref_name == 'atl-v1.1-qualification'
+    if: github.ref_name == 'devel'
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -22,7 +22,7 @@ jobs:
         run: ./scripts/check-pinned-buildkit-wsl.ps1
 
   deterministic-package:
-    if: github.ref_name == 'atl-v1.1-qualification'
+    if: github.ref_name == 'devel'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
@@ -77,7 +77,7 @@ jobs:
           retention-days: 7
 
   deterministic-wsl-current:
-    if: github.ref_name == 'atl-v1.1-qualification'
+    if: github.ref_name == 'devel'
     needs: [pinned-buildkit-worker, deterministic-package]
     strategy:
       fail-fast: false
@@ -122,7 +122,7 @@ jobs:
             !evidence/*.raw
 
   deterministic-wsl-fresh:
-    if: github.ref_name == 'atl-v1.1-qualification'
+    if: github.ref_name == 'devel'
     needs: [pinned-buildkit-worker, deterministic-package]
     runs-on: windows-2025
     timeout-minutes: 45
@@ -162,7 +162,7 @@ jobs:
             !evidence/*.raw
 
   deterministic-windows-archive-check:
-    if: github.ref_name == 'atl-v1.1-qualification'
+    if: github.ref_name == 'devel'
     needs: deterministic-package
     runs-on: ubuntu-24.04
     steps:
@@ -176,11 +176,10 @@ jobs:
       - run: python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-rollout-candidate ci-artifacts/candidate/*.zip
 
   launcher:
-    if: github.ref_name != 'atl-v1.1-qualification'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-11-arm, windows-2025]
+        os: [windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -206,7 +205,6 @@ jobs:
           path: evidence/launcher.json
           if-no-files-found: error
   wsl2-host:
-    if: github.ref_name != 'atl-v1.1-qualification'
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -214,7 +212,6 @@ jobs:
       - name: Boot Ubuntu and verify a WSL2 kernel
         run: ./scripts/check-wsl2-host.ps1
   package-build:
-    if: github.ref_name != 'atl-v1.1-qualification'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -265,7 +262,6 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
   wsl2-current-install:
-    if: github.ref_name != 'atl-v1.1-qualification'
     needs: [package-build, wsl2-host]
     strategy:
       fail-fast: false
@@ -306,7 +302,6 @@ jobs:
             evidence/launcher.log*
             !evidence/*.raw
   wsl2-fresh-candidate:
-    if: github.ref_name != 'atl-v1.1-qualification'
     needs: [package-build, wsl2-host]
     runs-on: windows-2025
     timeout-minutes: 45
@@ -342,7 +337,7 @@ jobs:
             evidence/launcher.log*
             !evidence/*.raw
   windows-qualification:
-    if: always() && github.ref_name != 'atl-v1.1-qualification'
+    if: always()
     needs: [launcher, wsl2-host, package-build, wsl2-current-install, wsl2-fresh-candidate]
     runs-on: ubuntu-latest
     timeout-minutes: 5

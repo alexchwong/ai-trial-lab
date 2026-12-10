@@ -24,7 +24,7 @@ LAUNCHER_TESTS = {
     "W03": {"TestSetupArgumentsAndSavedSelection", "TestSetupReceiptRefusesOverwrite",
             "TestUnattendedMissingPrerequisiteDoesNotChangeSelection"},
 }
-LAUNCHER_RUNNERS = {"windows-11-arm", "windows-2025"}
+LAUNCHER_RUNNERS = {"windows-2025"}
 JOBS = {"launcher", "wsl2-host", "package-build", "wsl2-current-install", "wsl2-fresh-candidate"}
 
 

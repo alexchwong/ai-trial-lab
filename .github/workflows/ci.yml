@@ -4,7 +4,7 @@ name: ci
 # the real-Docker sandbox suite, packaged OpenClaw setup and a packaging smoke check.
 on:
   push:
-    branches: [devel, atl-v1.1-qualification]
+    branches: [devel]
   pull_request:
     branches-ignore: [main]
   workflow_dispatch:
@@ -13,12 +13,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.ref_name == 'atl-v1.1-qualification' && github.sha || 'current' }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   pinned-buildkit-worker:
-    if: github.ref_name == 'atl-v1.1-qualification'
+    if: github.ref_name == 'devel'
     strategy:
       fail-fast: false
       matrix:
@@ -32,7 +32,7 @@ jobs:
       - run: scripts/with-ci-test-engine.sh scripts/check-pinned-buildkit-worker.sh
 
   deterministic-installation:
-    if: github.ref_name == 'atl-v1.1-qualification'
+    if: github.ref_name == 'devel'
     needs: pinned-buildkit-worker
     strategy:
       fail-fast: false
@@ -73,7 +73,6 @@ jobs:
             dist/lifecycle-candidate/rollout/*.zip
 
   test:
-    if: github.ref_name != 'atl-v1.1-qualification'
     strategy:
       fail-fast: false
       matrix:
@@ -89,7 +88,6 @@ jobs:
         run: scripts/check.sh
 
   integration:
-    if: github.ref_name != 'atl-v1.1-qualification'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -102,7 +100,6 @@ jobs:
         run: scripts/with-ci-test-engine.sh go test -tags integration -count=1 ./integration -v
 
   lifecycle-writer:
-    if: github.ref_name != 'atl-v1.1-qualification'
     strategy:
       fail-fast: false
       matrix:
@@ -119,7 +116,6 @@ jobs:
         run: scripts/with-ci-test-engine.sh go test -tags integration -count=1 ./internal/ops -run '^TestNativeUpdateWriterExclusion$' -v
 
   openclaw-install:
-    if: github.ref_name != 'atl-v1.1-qualification'
     strategy:
       fail-fast: false
       matrix:
@@ -161,7 +157,6 @@ jobs:
 
 
   lifecycle-qualification:
-    if: github.ref_name != 'atl-v1.1-qualification'
     strategy:
       fail-fast: false
       matrix:
@@ -202,7 +197,6 @@ jobs:
           if-no-files-found: error
 
   phase-one-browser:
-    if: github.ref_name != 'atl-v1.1-qualification'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -227,7 +221,6 @@ jobs:
             shutdown-browser
 
   package-smoke:
-    if: github.ref_name != 'atl-v1.1-qualification'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
