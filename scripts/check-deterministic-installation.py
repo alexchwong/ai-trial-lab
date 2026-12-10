@@ -136,6 +136,11 @@ def install(api, headers, body, run_id, quick=False, engine_env=None, mark=None)
         exact_reinstall(api, headers, verified["operation"]["app_id"], runtime["archive_digest"], engine_env, run_id)
     if body.get("catalogue_id") == "qdrant" and not quick:
         qdrant_storage(api, verified["operation"]["app_id"], run_id)
+    if mark:
+        app = verified["operation"]["app_id"]
+        record = api(f"/apps/{app}/lifecycle")["reinstall_record"]
+        assert record["archive_digest"] == runtime["archive_digest"] and record["image_id"] == runtime["image_config_digest"], (
+            "installed image identity differs from its approved import")
     if os.name == "nt" and from_source:
         check_windows_feature(api, verified["operation"]["app_id"], body, mark)
     print(f"{body['strategy']} acquisition, runtime approval and functional verification passed", flush=True)
@@ -149,7 +154,14 @@ def check_windows_feature(api, app_id, body, mark):
     assert (address.scheme == "http" and address.hostname == "127.0.0.1" and address.port
             and address.username is None and not address.query and not address.fragment
             and address.path in ("", "/", check["path"])), "app is not published on Windows loopback"
-    status, _, response = smoke.request(endpoint, "GET", check["path"])
+    for attempt in range(4):
+        try:
+            status, _, response = smoke.request(endpoint, "GET", check["path"])
+            break
+        except (ConnectionError, TimeoutError):
+            if attempt == 3:
+                raise
+            time.sleep(2 ** attempt)
     assert status == 200, status
     if body["strategy"] == "railpack":
         result = json.loads(response)

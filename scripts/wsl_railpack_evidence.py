@@ -34,10 +34,17 @@ def run_diagnostic(directory, acquire):
     stop = threading.Event()
     samples = 0
     baseline = None
+    approved_at = None
 
     def mark(event, **fields):
-        record = {"event": event, "elapsed_seconds": round(time.monotonic() - started, 3),
+        nonlocal approved_at
+        now = time.monotonic()
+        if event == "build_approval":
+            approved_at = now
+        record = {"event": event, "elapsed_seconds": round(now - started, 3),
                   "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), **fields}
+        if approved_at is not None:
+            record["since_build_approval_seconds"] = round(now - approved_at, 3)
         line = json.dumps(record, separators=(",", ":"))
         with lock:
             with (directory / "railpack-phases.jsonl").open("a", encoding="utf-8") as stream:

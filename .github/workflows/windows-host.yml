@@ -107,6 +107,8 @@ jobs:
     env:
       ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
       ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
+      ATL_QUALIFICATION_FIXTURES_ARTIFACT: ${{ needs.deterministic-package.outputs.fixtures-id }}
+      ATL_QUALIFICATION_TEST_ONLY_ARTIFACT: ${{ needs.deterministic-package.outputs.test-only-id }}
       ATL_WINDOWS_TEST_DETERMINISTIC: 1
     steps:
       - uses: actions/checkout@v4
@@ -126,6 +128,29 @@ jobs:
       - name: Install the fresh candidate and exercise Railpack from Windows
         shell: powershell
         run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -RailpackDiagnostic -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+      - name: Record job queue and elapsed runner time
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $url = "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          $response = gh api $url | ConvertFrom-Json
+          $job = $response.jobs | Where-Object { $_.name -eq 'wsl-railpack-diagnostic' }
+          if (!$job -or !$job.created_at -or !$job.started_at) {
+            'Queue timing unavailable' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          $queued = [DateTimeOffset]$job.created_at
+          $started = [DateTimeOffset]$job.started_at
+          $now = [DateTimeOffset]::UtcNow
+          $record = @{
+            queued_seconds = ($started - $queued).TotalSeconds
+            runner_seconds_before_upload = ($now - $started).TotalSeconds
+          }
+          New-Item -ItemType Directory -Path evidence -Force | Out-Null
+          $record | ConvertTo-Json | Set-Content evidence/job-timing.json
+          "Railpack diagnostic queued for $($record.queued_seconds) seconds and ran for $($record.runner_seconds_before_upload) seconds before uploading evidence." >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -148,6 +173,8 @@ jobs:
     env:
       ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
       ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
+      ATL_QUALIFICATION_FIXTURES_ARTIFACT: ${{ needs.deterministic-package.outputs.fixtures-id }}
+      ATL_QUALIFICATION_TEST_ONLY_ARTIFACT: ${{ needs.deterministic-package.outputs.test-only-id }}
       ATL_WINDOWS_TEST_DETERMINISTIC: 1
       ATL_WINDOWS_TEST_ROUTE: ${{ matrix.route }}
     steps:
@@ -191,6 +218,8 @@ jobs:
     env:
       ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
       ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
+      ATL_QUALIFICATION_FIXTURES_ARTIFACT: ${{ needs.deterministic-package.outputs.fixtures-id }}
+      ATL_QUALIFICATION_TEST_ONLY_ARTIFACT: ${{ needs.deterministic-package.outputs.test-only-id }}
       ATL_WINDOWS_TEST_DETERMINISTIC: 1
     steps:
       - uses: actions/checkout@v4
@@ -229,6 +258,11 @@ jobs:
     if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')
     needs: deterministic-package
     runs-on: ubuntu-24.04
+    env:
+      ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
+      ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
+      ATL_QUALIFICATION_FIXTURES_ARTIFACT: ${{ needs.deterministic-package.outputs.fixtures-id }}
+      ATL_QUALIFICATION_TEST_ONLY_ARTIFACT: ${{ needs.deterministic-package.outputs.test-only-id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -238,7 +272,9 @@ jobs:
           artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
           merge-multiple: true
           path: ci-artifacts/candidate
-      - run: python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-rollout-candidate ci-artifacts/candidate/*.zip
+      - run: |
+          python3 scripts/windows_qualification.py compare ci-artifacts/candidate/*.zip
+          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-rollout-candidate ci-artifacts/candidate/*.zip
 
   launcher:
     if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
@@ -284,30 +320,29 @@ jobs:
             deterministic-wsl-current, deterministic-wsl-fresh]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
+      ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
+      ATL_QUALIFICATION_FIXTURES_ARTIFACT: ${{ needs.deterministic-package.outputs.fixtures-id }}
+      ATL_QUALIFICATION_TEST_ONLY_ARTIFACT: ${{ needs.deterministic-package.outputs.test-only-id }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
-          pattern: atl-v11-windows-diagnostics-*
-          path: evidence
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          pattern: wsl2-diagnostics-launcher-*
-          path: evidence
-      - name: Require the exact candidate and all mandatory route receipts
+          persist-credentials: false
+      - id: select
+        name: Select artifacts from the latest execution of each full route
         env:
-          ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
-          ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
-          ATL_QUALIFICATION_JOBS: >-
-            {"launcher":"${{ needs.launcher.result }}","wsl2-host":"${{ needs.wsl2-host.result }}",
-             "pinned-buildkit-worker":"${{ needs.pinned-buildkit-worker.result }}",
-             "deterministic-package":"${{ needs.deterministic-package.result }}",
-             "deterministic-windows-archive-check":"${{ needs.deterministic-windows-archive-check.result }}",
-             "deterministic-wsl-current":"${{ needs.deterministic-wsl-current.result }}",
-             "deterministic-wsl-fresh":"${{ needs.deterministic-wsl-fresh.result }}"}
-        run: python3 scripts/windows_qualification.py aggregate evidence combined/qualification.json
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifacts=$(python3 scripts/windows_qualification.py select-evidence selected.json)
+          echo "ids=$artifacts" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.select.outputs.ids }}
+          path: evidence
+      - name: Validate the exact candidate and all mandatory route receipts
+        if: always()
+        run: python3 scripts/windows_qualification.py aggregate selected.json evidence combined/qualification.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

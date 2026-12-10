@@ -341,7 +341,8 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	m.step(st.op.ID, "solving_source")
 	diagnostics := &boundedBuildLog{}
 	var buildOutput io.Writer = diagnostics
-	if plan.Strategy == "railpack" && os.Getenv("AILAB_WINDOWS_START_ID") != "" {
+	traceRailpack := plan.Strategy == "railpack" && os.Getenv("AILAB_WINDOWS_START_ID") != ""
+	if traceRailpack {
 		progress := &railpackProgress{operation: st.op.ID, steps: make(map[string]string)}
 		diagnostics = &progress.boundedBuildLog
 		buildOutput = progress
@@ -362,6 +363,22 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 			}
 		}
 		return nil, solveErr
+	}
+	if traceRailpack && proxyID != "" {
+		observe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		stdout, stderr, err := m.E.R.Run(observe, nil, "logs", "--tail", "80", proxyID)
+		cancel()
+		registry := "unavailable"
+		if err == nil {
+			registry = "not_observed"
+			for _, line := range strings.Split(string(stdout)+"\n"+string(stderr), "\n") {
+				if strings.HasSuffix(strings.TrimSpace(line), " allow CONNECT registry.npmjs.org:443") {
+					registry = "observed"
+					break
+				}
+			}
+		}
+		fmt.Printf("ATL_RAILPACK_NPM_PROXY operation=%s result=%s\n", st.op.ID, registry)
 	}
 	m.step(st.op.ID, "validating_build_archive")
 	f, err := os.Open(export)

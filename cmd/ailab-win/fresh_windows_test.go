@@ -166,8 +166,20 @@ func checkPackagedWSLFresh(t *testing.T, diagnostic bool) {
 	verifyFreshInventory(t, verifier, strings.TrimSpace(id))
 	if diagnostic {
 		writeWSLTarget(t, strings.TrimSpace(id))
+		stopped := false
+		defer func() {
+			if !stopped {
+				if _, bootstrap, err := observedLaunch(); err == nil {
+					if err := quitPackagedWSL(bootstrap, true); err != nil {
+						t.Errorf("could not quit the Railpack diagnostic supervisor: %v", err)
+					}
+				}
+			}
+		}()
 		checkWSLDeterministic(t, ctx, candidate.Commit, false)
 		quit(done)
+		stopped = true
+		verifyRailpackProxyObservation(t)
 		return
 	}
 	passWSLCheck(t, "W04")
@@ -193,6 +205,35 @@ func checkPackagedWSLFresh(t *testing.T, diagnostic bool) {
 	}
 	writeWSLTarget(t, strings.TrimSpace(id))
 	passWSLCheck(t, "W10")
+}
+
+func verifyRailpackProxyObservation(t *testing.T) {
+	t.Helper()
+	phases, err := os.ReadFile(filepath.Join(os.Getenv("ATL_WINDOWS_TEST_EVIDENCE"), "railpack-phases.jsonl"))
+	if err != nil {
+		t.Fatal("missing Railpack diagnostic phases")
+	}
+	var operation string
+	for _, line := range bytes.Split(phases, []byte{'\n'}) {
+		var phase struct {
+			Event     string `json:"event"`
+			Operation string `json:"operation"`
+		}
+		if json.Unmarshal(line, &phase) == nil && phase.Event == "build_approval" {
+			operation = phase.Operation
+		}
+	}
+	if !strings.HasPrefix(operation, "op_") {
+		t.Fatal("missing Railpack build approval")
+	}
+	for _, name := range []string{launcherLogName, launcherLogName + ".1", launcherLogName + ".2"} {
+		body, err := os.ReadFile(filepath.Join(appDir, name))
+		if err == nil && strings.Contains(string(body), "ATL_RAILPACK_NPM_PROXY operation="+operation+" result=observed") {
+			t.Log("The operation's approved proxy observed the npm registry connection.")
+			return
+		}
+	}
+	t.Fatal("the approved proxy did not record npm registry access for this build")
 }
 
 func checkFreshTestOnlyRefusal(t *testing.T, ctx context.Context, candidate release.Identity, profile string) {

@@ -57,9 +57,13 @@ func (p *railpackProgress) observe(line string) {
 		if strings.HasPrefix(info, "extracting") {
 			phase = "base_extract"
 		}
-		fields := strings.Fields(info)
+		completed := strings.HasSuffix(info, " done")
+		fields := strings.Fields(strings.TrimSuffix(info, " done"))
 		if n := buildProgressDuration.FindStringSubmatch(fields[len(fields)-1]); n != nil {
 			event, duration = "observed", n[1]
+			if completed {
+				event = "complete"
+			}
 		}
 	case strings.HasPrefix(info, "DONE "):
 		if n := buildProgressDuration.FindStringSubmatch(strings.TrimPrefix(info, "DONE ")); n != nil {

@@ -187,6 +187,9 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		checkPackagedWindowsLauncher(t, exe, func(ctx context.Context) {
 			checkWSLDeterministic(t, ctx, candidate.Commit, false)
 			passWSLCheck(t, "D01")
+		}, func(ctx context.Context) {
+			checkWSLDeterministic(t, ctx, candidate.Commit, true)
+			passWSLCheck(t, "D02")
 		})
 	}
 	// Query the Windows list without making a command inside either distro.
@@ -512,7 +515,7 @@ func qualifyWindowsCurrent(t *testing.T, st *state, fixture string) {
 	runWSLCycle(t, st, 0, nil)
 	verifier := strings.TrimSuffix(fixture, "/check-wsl-current-fixture.py") + "/atl_test_engine.py"
 	verifyFreshInventory(t, verifier, os.Getenv("ATL_TEST_ENGINE_ID"))
-	checkPackagedWindowsLauncher(t, exe, nil)
+	checkPackagedWindowsLauncher(t, exe, nil, nil)
 	*st, err = loadState()
 	if err != nil {
 		t.Fatalf("could not reload the packaged launcher's readiness checkpoint: %v", err)
@@ -603,7 +606,7 @@ func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
 	}
 }
 
-func checkPackagedWindowsLauncher(t *testing.T, exe string, during func(context.Context)) {
+func checkPackagedWindowsLauncher(t *testing.T, exe string, during, afterReopen func(context.Context)) {
 	t.Helper()
 	timeout := 2 * time.Minute
 	if during != nil {
@@ -622,12 +625,16 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during func(context.
 	}
 	results := t.TempDir()
 	startReceipt := filepath.Join(results, "start.json")
-	first := command(startReceipt)
-	if err := first.Start(); err != nil {
-		t.Fatal("could not start the exact packaged Windows launcher")
+	start := func(result string) <-chan error {
+		cmd := command(result)
+		if err := cmd.Start(); err != nil {
+			t.Fatal("could not start the exact packaged Windows launcher")
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		return done
 	}
-	done := make(chan error, 1)
-	go func() { done <- first.Wait() }()
+	done := start(startReceipt)
 	deadline := time.Now().Add(60 * time.Second)
 	var bootstrap string
 	for time.Now().Before(deadline) {
@@ -677,20 +684,46 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string, during func(context.
 		during(ctx)
 	}
 
-	bootstrap, err := wslOut(labDistro, "", generationExecutable(), "url")
-	if err != nil {
-		t.Fatal("the original generation is unavailable after the second launch")
-	}
-	if err := quitPackagedWSL(strings.TrimSpace(bootstrap), true); err != nil {
-		t.Fatalf("authenticated Quit of the packaged Windows launcher: %v", err)
-	}
-	select {
-	case err := <-done:
+	quit := func(done <-chan error) {
+		bootstrap, err := wslOut(labDistro, "", generationExecutable(), "url")
 		if err != nil {
-			t.Fatalf("packaged Windows launcher did not exit cleanly: %v", err)
+			t.Fatal("the original generation is unavailable after the second launch")
 		}
-	case <-ctx.Done():
-		t.Fatal("packaged Windows launcher remained after Quit")
+		if err := quitPackagedWSL(strings.TrimSpace(bootstrap), true); err != nil {
+			t.Fatalf("authenticated Quit of the packaged Windows launcher: %v", err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("packaged Windows launcher did not exit cleanly: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("packaged Windows launcher remained after Quit")
+		}
+	}
+	quit(done)
+	if afterReopen != nil {
+		reopened := filepath.Join(results, "reopened.json")
+		done = start(reopened)
+		deadline := time.After(105 * time.Second)
+		for {
+			if _, err := os.Stat(reopened); err == nil {
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("launcher exited before reopened readiness: %v", err)
+			case <-deadline:
+				t.Fatal("launcher did not publish reopened readiness")
+			case <-time.After(time.Second):
+			}
+		}
+		r := readSetupReceipt(t, reopened)
+		if r.Status != "ready" || r.Manifest != packageBuild.ManifestDigest || r.Disposition != "started" {
+			t.Fatal("reopen did not start the exact packaged generation")
+		}
+		afterReopen(ctx)
+		quit(done)
 	}
 	checkpoint, err := loadState()
 	if err != nil || checkpoint.Readiness == nil || checkpoint.Readiness.Digest != packageBuild.ManifestDigest {

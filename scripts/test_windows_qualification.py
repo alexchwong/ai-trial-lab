@@ -3,7 +3,10 @@ import os
 import unittest
 from unittest.mock import patch
 
-from windows_qualification import DETERMINISTIC_JOBS, JOBS, ROUTES, SCHEMA, route_scenarios, validate
+from windows_qualification import (
+    DETERMINISTIC_JOBS, EVIDENCE_JOBS, JOBS, PACKAGE_ARTIFACTS, ROUTE_JOBS, ROUTES,
+    RUN_JOBS, SCHEMA, route_scenarios, select_evidence, select_run_jobs, validate,
+)
 
 
 class QualificationReceiptTest(unittest.TestCase):
@@ -98,6 +101,87 @@ class QualificationReceiptTest(unittest.TestCase):
                     routes["fresh"]["checks"][0]["manifests"] = ["1" * 64]
                 with self.assertRaises(ValueError):
                     validate(routes, self.build, self.acceptance, self.jobs)
+
+
+class RetryEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        self.commit = "a" * 40
+        environment = patch.dict(os.environ, GITHUB_SHA=self.commit)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.run = {"repository": "owner/repo", "workflow": "qualification", "run_id": "124", "run_attempt": "2"}
+        self.first_attempt = {
+            name: {"id": index, "name": name, "run_attempt": 1, "run_id": 124, "head_sha": self.commit,
+                   "status": "completed", "conclusion": "success", "workflow_name": self.run["workflow"],
+                   "started_at": "2026-12-01T08:00:00Z", "completed_at": "2026-12-01T09:00:00Z"}
+            for index, name in enumerate(sorted(RUN_JOBS), start=1)
+        }
+        self.existing = ROUTE_JOBS["existing"]
+        self.second_attempt = {**self.first_attempt[self.existing], "id": 100, "run_attempt": 2}
+        self.build = {"build": {**self.run, "run_attempt": "1"}}
+        self.artifacts = []
+        for key, prefix in PACKAGE_ARTIFACTS.items():
+            self.build["build"][key] = str(self.add_artifact(f"{prefix}-1"))
+        for prefix in EVIDENCE_JOBS:
+            self.add_artifact(f"{prefix}-1")
+        self.add_artifact("atl-v11-windows-diagnostics-existing-2")
+
+    def add_artifact(self, name):
+        artifact_id = len(self.artifacts) + 1
+        self.artifacts.append({"name": name, "id": artifact_id, "expired": False,
+                               "workflow_run": {"id": 124, "head_sha": self.commit},
+                               "created_at": "2026-12-01T08:05:00Z"})
+        return artifact_id
+
+    def select(self):
+        jobs = select_run_jobs(self.run, [("2", [self.second_attempt]), ("1", self.first_attempt.values())], RUN_JOBS)
+        return select_evidence(self.run, jobs, self.artifacts, self.build)
+
+    def test_retry_uses_old_build_and_only_retried_route_gets_new_receipt(self):
+        selected = self.select()
+        self.assertEqual(selected["atl-v11-windows-diagnostics-existing"]["attempt"], "2")
+        self.assertEqual(selected["atl-v11-windows-diagnostics-existing"]["job_id"], 100)
+        self.assertEqual(selected["atl-v11-windows-diagnostics-dedicated"]["attempt"], "1")
+        self.assertEqual(selected["atl-v11-windows-diagnostics-fresh"]["attempt"], "1")
+
+    def test_refuses_newer_failed_cancelled_or_unfinished_job(self):
+        for status, conclusion in (("completed", "failure"), ("completed", "cancelled"),
+                                   ("completed", "skipped"), ("in_progress", None)):
+            with self.subTest(status=status, conclusion=conclusion), self.assertRaisesRegex(ValueError, "attempt 2"):
+                self.second_attempt.update(status=status, conclusion=conclusion)
+                self.select()
+
+    def test_refuses_old_receipt_when_latest_run_did_not_upload_one(self):
+        self.artifacts.pop()
+        self.add_artifact("atl-wsl-railpack-diagnostic-2")
+        with self.assertRaisesRegex(ValueError, "diagnostics-existing-2: missing"):
+            self.select()
+
+    def test_refuses_duplicate_expired_foreign_and_replaced_artifacts(self):
+        original = copy.deepcopy(self.artifacts)
+        for defect in ("duplicate", "expired", "foreign", "replaced", "outside_job"):
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                self.artifacts = copy.deepcopy(original)
+                if defect == "duplicate":
+                    self.add_artifact(self.artifacts[-1]["name"])
+                elif defect == "expired":
+                    self.artifacts[-1]["expired"] = True
+                elif defect == "foreign":
+                    self.artifacts[-1]["workflow_run"]["id"] = 123
+                elif defect == "outside_job":
+                    self.artifacts[-1]["created_at"] = "2026-11-29T08:05:00Z"
+                else:
+                    self.artifacts[0]["id"] = 500
+                self.select()
+
+    def test_refuses_old_route_when_package_was_rebuilt(self):
+        package = self.first_attempt["deterministic-package"]
+        package["run_attempt"] = 2
+        self.build["build"]["run_attempt"] = "2"
+        for key, prefix in PACKAGE_ARTIFACTS.items():
+            self.build["build"][key] = str(self.add_artifact(f"{prefix}-2"))
+        with self.assertRaisesRegex(ValueError, "predates the current build"):
+            select_evidence(self.run, self.first_attempt, self.artifacts, self.build)
 
 
 if __name__ == "__main__":

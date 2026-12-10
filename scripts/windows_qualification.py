@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import zipfile
 
 SCHEMA = "atl.windows-qualification/1"
@@ -28,6 +29,20 @@ LAUNCHER_RUNNERS = {"windows-2025"}
 JOBS = {"launcher", "wsl2-host", "package-build", "wsl2-current-install", "wsl2-fresh-candidate"}
 DETERMINISTIC_JOBS = {"launcher", "wsl2-host", "pinned-buildkit-worker", "deterministic-package",
                       "deterministic-windows-archive-check", "deterministic-wsl-current", "deterministic-wsl-fresh"}
+ROUTE_JOBS = {
+    "dedicated": "deterministic-wsl-current (dedicated)",
+    "existing": "deterministic-wsl-current (existing)",
+    "fresh": "deterministic-wsl-fresh",
+}
+EVIDENCE_JOBS = {
+    **{f"atl-v11-windows-diagnostics-{route}": job for route, job in ROUTE_JOBS.items()},
+    **{f"wsl2-diagnostics-launcher-{runner}": f"launcher ({runner})" for runner in LAUNCHER_RUNNERS},
+}
+RUN_JOBS = (DETERMINISTIC_JOBS - {"launcher", "deterministic-wsl-current"}) | set(EVIDENCE_JOBS.values())
+PACKAGE_JOB = "deterministic-package"
+PACKAGE_ARTIFACTS = {"artifact_id": "atl-v11-windows-candidate",
+                     "fixtures_artifact_id": "atl-v11-windows-current-schema-fixtures",
+                     "test_only_artifact_id": "atl-v11-windows-test-only"}
 
 
 def file_digest(path):
@@ -85,10 +100,14 @@ def identity(candidate, fixtures, deterministic=False, test_only=None):
 
 def expected_build():
     result = json.loads(os.environ["ATL_QUALIFICATION_BUILD"])
-    artifact = os.environ["ATL_QUALIFICATION_ARTIFACT"]
-    if not artifact.isdigit() or int(artifact) <= 0:
-        raise ValueError("normal candidate artifact has no upload identity")
-    result["build"]["artifact_id"] = artifact
+    for key, env in (("artifact_id", "ATL_QUALIFICATION_ARTIFACT"),
+                     ("fixtures_artifact_id", "ATL_QUALIFICATION_FIXTURES_ARTIFACT"),
+                     ("test_only_artifact_id", "ATL_QUALIFICATION_TEST_ONLY_ARTIFACT")):
+        if key != "artifact_id" and "test_only" not in result:
+            continue
+        artifact = os.environ[env]
+        require(artifact.isdigit() and int(artifact) > 0, f"invalid artifact ID for {key}")
+        result["build"][key] = artifact
     return result
 
 
@@ -118,16 +137,19 @@ def route_scenarios(route, build):
     if route == "fresh":
         return {"W04": "rollout_candidate", "W05": "rollout_candidate", "W10": "rollout_candidate",
                 "D01": "rollout_candidate", "D02": "rollout_candidate"}
-    return {**ROUTES[route], "D01": "rollout_candidate"}
+    return {**ROUTES[route], "D01": "rollout_candidate", "D02": "rollout_candidate"}
 
 
-def route_receipt(route, evidence, build, candidate, fixtures):
+def route_receipt(route, evidence, build, candidate, fixtures, test_only=None):
     observed = read_json(evidence / "result.json")
     status = observed["status"]
     if observed["route"] != route or observed["commit"] != build["candidate"]["commit"]:
         raise ValueError("route result belongs to a different check")
     if status == "pass":
-        compare_downloads(build, candidate, fixtures)
+        if build.get("qualification") == "deterministic":
+            require(test_only is not None if route == "fresh" else fixtures is not None,
+                    f"{route}: missing route fixtures")
+        compare_downloads(build, candidate, fixtures, test_only)
     scenarios = route_scenarios(route, build)
     log = evidence / "lifecycle.txt"
     observed_checks = re.findall(r"ATL_WINDOWS_CHECK ([WD]\d\d)\s*$", log.read_text(encoding="utf-8-sig"), re.M) if log.exists() else []
@@ -221,13 +243,88 @@ def validate_launcher(runner, receipt, acceptance):
             f"{runner}: launcher test evidence is missing, stale or incomplete")
 
 
-def latest_transcript(directory, name, filename, attempt, prefix="wsl2-diagnostics"):
-    for number in range(int(attempt), 0, -1):
-        folder = directory / f"{prefix}-{name}-{number}"
-        if folder.is_dir():
-            # A newer incomplete or failed receipt cannot be replaced by an older pass.
-            return folder / filename, str(number)
-    raise ValueError(f"missing latest required receipt for {name}")
+def select_run_jobs(acceptance, attempt_jobs, names):
+    """Find the most recent actual execution of each required job in this run."""
+    jobs = {}
+    for attempt, entries in attempt_jobs:
+        seen = set()
+        for job in entries:
+            name = job["name"]
+            if name not in names:
+                continue
+            require(name not in seen and str(job["run_attempt"]) == attempt and
+                    str(job["run_id"]) == acceptance["run_id"] and
+                    job["workflow_name"] == acceptance["workflow"] and
+                    job["head_sha"] == os.environ["GITHUB_SHA"], f"{name}: inconsistent GitHub job history")
+            seen.add(name)
+            jobs.setdefault(name, job)
+        if set(jobs) == names:
+            break
+    require(set(jobs) == names, f"missing required jobs: {', '.join(sorted(names - set(jobs)))}")
+    return jobs
+
+
+def select_evidence(acceptance, jobs, artifacts, build):
+    for name, job in jobs.items():
+        require(job["status"] == "completed" and job["conclusion"] == "success",
+                f"{name}: attempt {job['run_attempt']} has status {job['status']}/{job['conclusion']}")
+    package_attempt = str(jobs[PACKAGE_JOB]["run_attempt"])
+    require(valid_attempt({key: build["build"][key] for key in acceptance}, acceptance)
+            and build["build"]["run_attempt"] == package_attempt, "wrong package build attempt")
+
+    def artifact_from_job(prefix, job):
+        name = f"{prefix}-{job['run_attempt']}"
+        matches = [artifact for artifact in artifacts if artifact["name"] == name]
+        require(len(matches) == 1 and not matches[0]["expired"], f"{name}: missing, duplicate or expired artifact")
+        artifact = matches[0]
+        require(str(artifact["workflow_run"]["id"]) == acceptance["run_id"]
+                and artifact["workflow_run"]["head_sha"] == os.environ["GITHUB_SHA"]
+                and job["started_at"] <= artifact["created_at"] <= job["completed_at"],
+                f"{name}: artifact does not belong to that job execution")
+        return name, str(artifact["id"])
+
+    for key, prefix in PACKAGE_ARTIFACTS.items():
+        name, artifact_id = artifact_from_job(prefix, jobs[PACKAGE_JOB])
+        require(build["build"][key] == artifact_id, f"{name}: replaced package artifact")
+
+    evidence = {}
+    for prefix, name in EVIDENCE_JOBS.items():
+        artifact, artifact_id = artifact_from_job(prefix, jobs[name])
+        require(int(jobs[name]["run_attempt"]) >= int(package_attempt), f"{name}: predates the current build")
+        evidence[prefix] = {"name": artifact, "artifact_id": artifact_id, "attempt": str(jobs[name]["run_attempt"]),
+                            "job_id": jobs[name]["id"]}
+    require(len({entry["artifact_id"] for entry in evidence.values()}) == len(evidence), "duplicate evidence IDs")
+    return evidence
+
+
+def github_api(endpoint, field=None):
+    args = ["gh", "api", endpoint]
+    if field is None:
+        return json.loads(subprocess.check_output(args))
+    pages = json.loads(subprocess.check_output(args + ["--paginate", "--slurp"]))
+    return [entry for page in pages for entry in page[field]]
+
+
+def select_live_evidence(build, acceptance):
+    require(build["qualification"] == "deterministic" and len(build["fixtures"]) == 3 and "test_only" in build,
+            "full qualification requires every package fixture")
+    endpoint = f"repos/{acceptance['repository']}/actions/runs/{acceptance['run_id']}"
+    run = github_api(endpoint)
+    require(str(run["id"]) == acceptance["run_id"] and run["name"] == acceptance["workflow"]
+            and run["head_sha"] == os.environ["GITHUB_SHA"] and run["head_branch"] == "devel"
+            and run["repository"]["full_name"] == acceptance["repository"]
+            and run["path"] == ".github/workflows/windows-host.yml"
+            and str(run["run_attempt"]) == acceptance["run_attempt"], "wrong Windows workflow run")
+    attempts = ((str(number), github_api(f"{endpoint}/attempts/{number}/jobs?per_page=100", "jobs"))
+                for number in range(int(acceptance["run_attempt"]), 0, -1))
+    jobs = select_run_jobs(acceptance, attempts, RUN_JOBS)
+    artifacts = github_api(f"{endpoint}/artifacts?per_page=100", "artifacts")
+    return select_evidence(acceptance, jobs, artifacts, build)
+
+
+def evidence_file(directory, prefix, filename, selected):
+    entry = selected[prefix]
+    return directory / entry["name"] / filename, entry["attempt"]
 
 
 def main():
@@ -247,7 +344,10 @@ def main():
     launcher.add_argument("runner", choices=sorted(LAUNCHER_RUNNERS))
     launcher.add_argument("transcript", type=Path)
     launcher.add_argument("output", type=Path)
+    selection = sub.add_parser("select-evidence")
+    selection.add_argument("output", type=Path)
     combined = sub.add_parser("aggregate")
+    combined.add_argument("selection", type=Path)
     combined.add_argument("receipts", type=Path)
     combined.add_argument("output", type=Path)
     args = parser.parse_args()
@@ -256,21 +356,33 @@ def main():
     elif args.command == "compare":
         compare_downloads(expected_build(), args.candidate, args.fixtures, args.test_only)
     elif args.command == "route":
-        receipt = route_receipt(args.route, args.evidence, expected_build(), args.candidate, args.fixtures)
+        receipt = route_receipt(args.route, args.evidence, expected_build(), args.candidate, args.fixtures, args.test_only)
         write_json(args.evidence / "qualification.json", receipt)
     elif args.command == "launcher":
         write_json(args.output, launcher_receipt(args.runner, args.transcript))
+    elif args.command == "select-evidence":
+        try:
+            selected = select_live_evidence(expected_build(), run_identity())
+        except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as err:
+            write_json(args.output, {"error": str(err)})
+            raise
+        write_json(args.output, selected)
+        print(",".join(entry["artifact_id"] for entry in selected.values()))
     else:
         output = {"schema": SCHEMA, "status": "fail", "acceptance": run_identity(), "routes": {}}
         try:
             build = expected_build()
             output.update(build)
-            jobs = json.loads(os.environ["ATL_QUALIFICATION_JOBS"])
+            selected = read_json(args.selection)
+            require("error" not in selected, selected.get("error"))
+            require(set(selected) == set(EVIDENCE_JOBS), "incomplete GitHub evidence selection")
+            output["selection"] = selected
+            # Selection already checked all effective job outcomes, separately for each matrix leg.
+            jobs = dict.fromkeys(DETERMINISTIC_JOBS, "success")
             output["jobs"] = jobs
-            attempt = output["acceptance"]["run_attempt"]
-            prefix = "atl-v11-windows-diagnostics" if build.get("qualification") == "deterministic" else "wsl2-diagnostics"
             for route in ROUTES:
-                path, observed_attempt = latest_transcript(args.receipts, route, "qualification.json", attempt, prefix)
+                path, observed_attempt = evidence_file(args.receipts, f"atl-v11-windows-diagnostics-{route}",
+                                                       "qualification.json", selected)
                 receipt = read_json(path)
                 require(receipt["acceptance"]["run_attempt"] == observed_attempt, f"{route}: receipt attempt differs from artifact name")
                 for check in receipt["checks"]:
@@ -281,7 +393,8 @@ def main():
             validate(output["routes"], build, output["acceptance"], jobs)
             output["launcher"] = {}
             for runner in sorted(LAUNCHER_RUNNERS):
-                path, observed_attempt = latest_transcript(args.receipts, f"launcher-{runner}", "launcher.json", attempt)
+                path, observed_attempt = evidence_file(args.receipts, f"wsl2-diagnostics-launcher-{runner}",
+                                                       "launcher.json", selected)
                 receipt = read_json(path)
                 require(receipt["acceptance"]["run_attempt"] == observed_attempt, f"{runner}: launcher receipt attempt differs")
                 validate_launcher(runner, receipt, output["acceptance"])

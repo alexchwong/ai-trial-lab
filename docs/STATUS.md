@@ -512,3 +512,19 @@ integration and Windows ARM64 runtime are outside the hosted acceptance scope.
 Complete Windows removal remains a separate assignment. See the
 [unified checklist](ATL_Installation_Lifecycle_Safety_Checklist_v1.1.md.txt) for
 the implementation criteria and exact-package evidence gate.
+
+
+### Deterministic Windows qualification v1.2
+
+The focused Windows Railpack job records the exact candidate, approval and image
+identities, the Windows feature response, build phases and guest disk observations.
+The [first focused run](https://github.com/alexchwong/ai-trial-lab/actions/runs/48496977328)
+uses the standard Windows Server 2025 runner. Use the job summary and diagnostic
+artifact for the observed timings. A different storage configuration requires a
+comparable cold run before reporting a speed improvement.
+
+An unmarked candidate still requires every full route on that exact ZIP. A same-run
+route retry requires the original package and fixtures, plus receipts from the
+latest successful execution of each required route. The combined artifact records
+the selected job attempts. See [the development guide](../DEVEL.md) for the trigger
+and retry command.

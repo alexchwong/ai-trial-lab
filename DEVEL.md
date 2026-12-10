@@ -60,6 +60,22 @@ That probe records disk and worker activity while the native snapshotter assembl
 the runtime image. Run the full suite on the exact candidate commit without
 either marker before qualification.
 
+A `devel` iteration push with both `[atl-quick-check]` and `[atl-wsl-railpack]`
+starts the Windows Railpack diagnostic. It first requires the pinned worker probe,
+then installs the verified Windows candidate into a fresh disposable Windows
+Server 2025/WSL2 environment. Look for `wsl-railpack-diagnostic` and its phase
+and disk observations. A passing diagnostic records the feature response from
+the Windows host. An unmarked candidate push runs the full native and Windows
+gates, including all three WSL routes and their required receipts.
+
+To retry a failed WSL route on the original candidate, find its numeric job ID
+with `gh run view RUN_ID --json jobs`, then use `gh run rerun RUN_ID --job JOB_ID`.
+A same-run retry retrieves the original candidate and fixtures by immutable
+artifact ID and reruns the full route on a new runner. The aggregate checks the
+latest actual execution for each route. Expired artifacts or a rebuilt candidate
+require a fresh full evidence set. Always review the combined qualification
+result alongside the latest route logs.
+
 First setup creates the current schema and a scoped claim. Unknown, incompatible
 or orphaned metadata remains intact for inspection. Legacy migration experiments
 and snapshots are separate from ordinary setup. Restore a snapshot only in a

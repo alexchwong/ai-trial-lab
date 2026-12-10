@@ -126,7 +126,8 @@ try {
         $testOnlyArchives = @(Get-ChildItem (Join-Path $Artifacts 'test-only') -Filter '*.zip' -File)
         if ($testOnlyArchives.Count -ne 1) { throw 'Expected one test-only refusal fixture.' }
         if ($env:ATL_QUALIFICATION_BUILD) {
-            Invoke-Checked python @($receiptTool, 'compare', $candidate, '--test-only', $testOnlyArchives[0].FullName) | Out-Null
+            $fixtureArgs = @('--test-only', $testOnlyArchives[0].FullName)
+            Invoke-Checked python (@($receiptTool, 'compare', $candidate) + $fixtureArgs) | Out-Null
         }
         Expand-Archive -LiteralPath $testOnlyArchives[0].FullName -DestinationPath (Join-Path $extract 'test-only')
         $testOnlyLaunchers = @(Get-ChildItem (Join-Path $extract 'test-only') -Recurse -Filter 'Start AI Lab.exe' -File)
