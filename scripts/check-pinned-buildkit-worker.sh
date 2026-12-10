@@ -15,10 +15,15 @@ if [[ "${1:-}" == --github-wsl ]]; then
   ATL_TEST_RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   shift
 fi
+admission=begin
+if [[ "${1:-}" == --resume ]]; then
+  admission=resume
+  shift
+fi
 snapshotter=native
 case "${1:-}" in
   "") ;;
-  --snapshot-benchmark) ;;
+  --snapshot-benchmark|--snapshot-benchmark-pair) ;;
   --snapshot-benchmark-overlay) snapshotter=overlayfs ;;
   *) echo 'Unexpected worker probe argument.' >&2; exit 2 ;;
 esac
@@ -26,7 +31,14 @@ if [[ "$#" -gt 1 ]]; then
   echo 'Unexpected worker probe argument.' >&2
   exit 2
 fi
-python3 "$here/atl_test_engine.py" begin
+python3 "$here/atl_test_engine.py" "$admission"
+if [[ "${1:-}" == --snapshot-benchmark-pair ]]; then
+  # Reuse the bound engine and its recorded inventory. Each child owns and
+  # cleans a separate worker volume before the next preflight resumes.
+  bash "$here/check-pinned-buildkit-worker.sh" --resume --snapshot-benchmark-overlay
+  bash "$here/check-pinned-buildkit-worker.sh" --resume --snapshot-benchmark
+  exit 0
+fi
 
 engine_os="$(docker info --format '{{.OSType}}')"
 arch="$(docker info --format '{{.Architecture}}')"

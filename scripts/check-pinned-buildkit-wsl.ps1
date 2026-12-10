@@ -18,9 +18,5 @@ Invoke-Wsl @('env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', 'install', '-y'
 Invoke-Wsl @('systemctl', 'start', 'docker')
 $linuxScripts = (Invoke-Wsl @('wslpath', '-u', $PSScriptRoot) | Select-Object -Last 1).Trim()
 $probe = @('bash', "$linuxScripts/check-pinned-buildkit-worker.sh", '--github-wsl')
-if ($SnapshotBenchmark) {
-    Invoke-Wsl ($probe + @('--snapshot-benchmark-overlay'))
-    Invoke-Wsl ($probe + @('--snapshot-benchmark'))
-} else {
-    Invoke-Wsl $probe
-}
+if ($SnapshotBenchmark) { $probe += '--snapshot-benchmark-pair' }
+Invoke-Wsl $probe
