@@ -76,7 +76,7 @@ def install(api, headers, body, run_id):
     path = "/operations/" + operation["operation_id"]
     first = wait_operation(api, path, {"researching"}, 240)
     op = first["operation"]
-    assert op["state"] == "awaiting_approval", op
+    assert op["state"] == "awaiting_approval", op.get("error", op["state"])
     proposal = first["proposal"]
     from_source = body["strategy"] in {"dockerfile", "railpack"}
     approval = {"revision": op["revision"], "digest": op["digest"], "acknowledge_unknowns": True}
@@ -88,7 +88,7 @@ def install(api, headers, body, run_id):
             assert proposal["build"]["original_plan_digest"] != proposal["build"]["definition_digest"], proposal
         second = wait_operation(api, path, {"applying", "verifying"}, 600)
         op, runtime = second["operation"], second["proposal"]
-        assert op["state"] == "awaiting_approval" and op["revision"] > approval["revision"], op
+        assert op["state"] == "awaiting_approval" and op["revision"] > approval["revision"], op.get("error", op["state"])
         assert runtime["phase"] == "runtime" and runtime["archive_digest"].startswith("sha256:"), runtime
         assert runtime["resolved_artifacts"][0]["digest"] == runtime["image_config_digest"], runtime
         api(path + "/approve", approval, expected=409)

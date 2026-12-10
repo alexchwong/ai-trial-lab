@@ -288,7 +288,8 @@ func (c Client) get(ctx context.Context, ref Ref, path string) ([]byte, string, 
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
-		return hc.Do(req)
+		resp, err := hc.Do(req)
+		return resp, stripRequestURL(err)
 	}
 	resp, err := do("")
 	if err != nil {
@@ -355,7 +356,7 @@ func (c Client) token(ctx context.Context, hc *http.Client, scheme, challenge st
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", err
+		return "", stripRequestURL(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -375,4 +376,18 @@ func (c Client) token(ctx context.Context, hc *http.Client, scheme, challenge st
 		return "", errors.New("registry token response contained no token")
 	}
 	return t.AccessToken, nil
+}
+
+// Strip signed redirect queries from transport errors before they reach an
+// operation record or an owner-facing diagnostic.
+func stripRequestURL(err error) error {
+	var request *url.Error
+	if !errors.As(err, &request) {
+		return err
+	}
+	u, parseErr := url.Parse(request.URL)
+	if parseErr != nil {
+		return request.Err
+	}
+	return fmt.Errorf("%s %s://%s: %w", request.Op, u.Scheme, u.Host, request.Err)
 }

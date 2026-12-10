@@ -27,6 +27,8 @@ const sourceMaxBytes = 256 << 20
 const sourceExpandedMaxBytes = 1 << 30
 
 var buildDestination = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z0-9.-]+:(443|80)$`)
+var archiveCommitComment = regexp.MustCompile(`^[a-f0-9]{40}$`)
+
 var buildTarget = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 func dockerfileFrontend(arch string) string {
@@ -154,6 +156,12 @@ func unpackSource(ctx context.Context, path, digest, root string) error {
 		if err != nil {
 			return err
 		}
+		// GitHub's immutable source archives carry a PAX commit comment.
+		// No global filesystem attributes are accepted.
+		if h.Typeflag == tar.TypeXGlobalHeader && count == 0 &&
+			len(h.PAXRecords) == 1 && archiveCommitComment.MatchString(h.PAXRecords["comment"]) {
+			continue
+		}
 		name := strings.TrimSuffix(h.Name, "/")
 		if count >= 20000 || !filepath.IsLocal(name) || filepath.ToSlash(filepath.Clean(name)) != name ||
 			strings.Contains(name, "\\") || seen[name] || name == "." || strings.Contains("/"+name+"/", "/.git/") {
@@ -228,7 +236,7 @@ func inspectDockerfile(file string) ([]byte, error) {
 		if !strings.HasPrefix(line, "#") {
 			continue
 		}
-		directive := strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(line, "#")), " ", "")
+		directive := strings.Join(strings.Fields(strings.TrimPrefix(line, "#")), "")
 		if strings.HasPrefix(directive, "syntax=") {
 			return nil, errors.New("upstream syntax directive requires a separate frontend review")
 		}
