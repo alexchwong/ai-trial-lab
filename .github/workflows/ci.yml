@@ -1,7 +1,7 @@
 name: ci
 
 # Push to devel: offline tests (no model calls, no owner credentials), contract validation,
-# the real-Docker sandbox suite, packaged OpenClaw setup and a packaging smoke check.
+# the real-Docker sandbox suite and packaged deterministic installation.
 on:
   push:
     branches: [devel]
@@ -149,48 +149,6 @@ jobs:
       - name: Verify real shared-volume and bind writer interruption
         run: scripts/with-ci-test-engine.sh go test -tags integration -count=1 ./internal/ops -run '^TestNativeUpdateWriterExclusion$' -v
 
-  openclaw-install:
-    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.24"
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
-      - name: Build and verify native dev installer
-        env:
-          AILAB_KIND: dev
-          AILAB_SOURCE_SHA: ${{ github.sha }}
-          ATL_ARCH: ${{ matrix.arch }}
-        run: |
-          scripts/build-release.sh "$(scripts/version.sh)" "linux-$ATL_ARCH"
-          python3 scripts/check_artifact.py dist/*.zip --expect-commit "$GITHUB_SHA"
-          sha256sum dist/*.zip
-      - name: Install and start real OpenClaw through packaged ATL
-        env:
-          ATL_ARCH: ${{ matrix.arch }}
-        run: |
-          archives=(dist/*.zip)
-          test "${#archives[@]}" -eq 1
-          scripts/with-ci-test-engine.sh bash -euc '
-            python3 -u scripts/check-installed-shutdown.py "$1" \
-              --expect-commit "$GITHUB_SHA" --openclaw-platform "linux/$ATL_ARCH" --private-search-boundary
-            python3 -u scripts/check-openclaw-plugin-offline.py "linux/$ATL_ARCH" "$GITHUB_SHA"
-          ' atl-check "${archives[0]}"
-
-
   lifecycle-qualification:
     if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
     strategy:
@@ -278,6 +236,8 @@ jobs:
           set -euo pipefail
           d="$(ls -d dist/AI-Trial-Lab-*-linux-amd64/ | head -1)"
           "$d/ailab" version | grep -q "$(scripts/version.sh)"
+      - name: Check packaged Quit and relaunch with an offline engine
+        run: python3 -u scripts/check-installed-shutdown.py dist/*linux-amd64*.zip --expect-commit "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
           name: dev-installers-${{ github.sha }}

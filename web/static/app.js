@@ -895,7 +895,8 @@ async function pageApps(options) {
     ? el("section", { class: "card" }, status("Finding apps by name is unavailable. " + (boot.bootstrap.error || ""), "warn"),
       button("Review setup", async () => { state.reviewSetup = true; showSetup(boot); }))
     : null;
-  setKids(m, el("h2", {}, "My apps"), degraded, connect, list, personalCard(routes, personal), el("div", { id: "op-panel" }));
+  const existingPersonal = !state.deterministicSetup || personal.created ? personalCard(routes, personal) : null;
+  setKids(m, el("h2", {}, "My apps"), degraded, connect, list, existingPersonal, el("div", { id: "op-panel" }));
   renderAppList(list, apps);
   if (options?.highlight) {
     const card = [...list.querySelectorAll("[data-key]")].find(c => c.dataset.key === options.highlight);

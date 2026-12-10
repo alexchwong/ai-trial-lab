@@ -3,7 +3,7 @@
 Read this file before changing the repository. It owns development rules, safety invariants and the
 one-command checks. The specification is `docs/ATL_Redo_Technical_Specification_v1.4.md.txt` (v1.3 is kept for
 history; `docs/spec_v1.4_from_v1.3.py` regenerates v1.4 from it) as amended by
-`docs/ATL_Lifecycle_and_Private_Parity_Spec_0.1.0.md.txt`, which takes precedence where they differ; change them only on owner instruction. The approved [OpenClaw and Quit amendment](docs/ATL_OpenClaw_Installation_CI_and_Graceful_Quit_Spec_v1.1.md.txt) defines the additional acceptance criteria. `AGENTS.md`, `CLAUDE.md` and `.clinerules` point here.
+`docs/ATL_Lifecycle_and_Private_Parity_Spec_0.1.0.md.txt`, which takes precedence where they differ; change them only on owner instruction. The approved ATL Deterministic Installation and Shared webSpell v1.1 specification governs the current installer and supersedes the live OpenClaw installer acceptance in the [historical OpenClaw and Quit amendment](docs/ATL_OpenClaw_Installation_CI_and_Graceful_Quit_Spec_v1.1.md.txt). `AGENTS.md`, `CLAUDE.md` and `.clinerules` point here.
 
 ## Documents
 
@@ -71,14 +71,13 @@ A new install recommends dedicated WSL. Existing selections and current-schema
 lab identities carry forward. If a possible launch was interrupted, reopen the
 same verified archive to recover or obtain a concrete refusal.
 
-`windows-host.yml` runs on every push to `devel`. The hosted Windows Server 2025
-jobs exercise the dedicated and existing WSL2/Engine routes, the unseeded shipped
-EXE on the dedicated route, and locked OpenClaw with real authenticated search.
-The rollout candidate artifact contains the exact ZIP measured by SHA-256. The
-`windows-qualification` job requires the Windows jobs and their route receipts
-for those ZIP and manifest bytes. Use the final-SHA native results and the
-independent implementation audit for delivery. Any repack or rebuild needs its
-own exact-byte acceptance. See [release procedure](docs/releases.md).
+`windows-host.yml` qualifies the exact rollout ZIP on Windows Server 2025 with
+WSL2. The dedicated and existing Engine routes test current installations and
+interrupted activation. The fresh route installs from the shipped EXE, exercises
+deterministic acquisition, and rechecks both shared loopback endpoints after
+reopening. The `windows-qualification` job requires all three route receipts,
+launcher evidence, the pinned worker probe and the ZIP checks. Any repack or
+rebuild needs its own exact-byte acceptance. See [release procedure](docs/releases.md).
 
 Unattended setup uses the same launcher pipeline. In a disposable Windows
 environment, invoke the extracted executable with
@@ -132,72 +131,29 @@ To run this check on one native Linux or macOS package:
 python3 scripts/check-installed-shutdown.py <installer.zip> --expect-commit "$(git rev-parse HEAD)"
 ```
 
-The `openclaw-install` development CI job also tests first-time OpenClaw setup from the native
-Linux package on amd64 and arm64. It uses a disposable Docker engine and downloads the real public
-image through ATL's normal plan and approval flow. The check requires a running gateway, a
-reported version and the configured installer settings. Setup failures fail the job. To run the
-same check with a fresh disposable Linux Docker engine and the package from this checkout:
+## Shared web service qualification
+
+The native deterministic installation check covers the approved webSpell and
+SearXNG setup, local endpoint identity, public HTML and PDF text extraction, and
+real search. It also runs the image, Dockerfile and Railpack acquisition paths.
+Run it against an exact native package on a disposable hosted Docker engine:
 
 ```bash
-python3 scripts/check-installed-shutdown.py <installer.zip> --expect-commit "$(git rev-parse HEAD)" --openclaw-platform "linux/$(go env GOARCH)" --private-search-boundary
+scripts/with-ci-test-engine.sh python3 -u scripts/check-deterministic-installation.py \
+  --source-commit "$(git rev-parse HEAD)" <installer.zip>
 ```
 
-## Foundational search preflight (v1.1)
-
-Verify the candidate SearXNG platform manifests and official OpenClaw plugin archive:
-
-```bash
-python3 scripts/check-search-artifacts.py
-```
-
-On disposable native Linux amd64 and arm64 GitHub runners, before finalising the
-engine list, run the candidate probe on each runner:
+OpenClaw is available through the app catalogue. CI qualifies ATL without
+installing it. The separate SearXNG candidate preflight can measure search
+backends on disposable native Linux amd64 and arm64 runners:
 
 ```bash
 go test -tags 'integration searchpreflight' -run '^TestSearchEngineCandidates$' -count=1 -v ./integration
 ```
 
-This probe pulls the verified SearXNG image for the runner, uses the existing sandbox
-helper and restricted egress, and tries each configured candidate separately. Logs
-contain only the platform, pinned image, engine, result count and outcome. Select a
-common set from observed results. The probe does not start OpenClaw or satisfy the
-packaged Phase 1 test or the Phase 2 gate.
-
-The native packaged OpenClaw job records the credential-free plugin inventory
-and provider catalog before changing the policy. After the package check has
-pulled the pinned image, the offline archive check can also be run on that
-same disposable engine:
-
-```bash
-python3 scripts/check-openclaw-plugin-offline.py "linux/$(go env GOARCH)" "$(git rev-parse HEAD)"
-```
-
-Archive installation and catalog visibility are pre-activation evidence. Phase 1
-acceptance still requires the combined setup and the authenticated search tool.
-
-Plugin pins live only in `internal/installer/infrastructure.lock.json`; both scripts
-above read them from there. The packaged check (`check-installed-shutdown.py` with
-`--openclaw-platform`) now also approves the search plugin through the setup plan,
-checks stale-plan and missing-acknowledgement refusals, then submits concurrent
-approvals and requires exactly one worker admission. It checks the installed file
-manifest, effective ordinary installer configuration, plugin set, route catalog
-and model resolver outcomes against a pre-activation baseline on the same image.
-An unresolved credential-free reference remains unqualified. It then modifies one plugin
-file to confirm that ATL blocks the installer, and repairs it through a fresh plan
-with search turned off.
-
-The same packaged check covers the search service:
-- the plan pins, live gateway source URLs and snippets, and content-free observations
-  of search-relay connections and allowed upstream CONNECT destinations;
-- the fixed probe's explicit 503 handling against a local HTTP response fixture,
-  alongside the live gateway's bad-token and unknown-tool refusals;
-- live search before and after disabling a credential-free cloud-route
-  configuration, exact proxy environment in both states, and public evidence
-  fetch from a known official URL while the search service is stopped;
-- the service, relay and installer network topology and the installer's exact `NO_PROXY`;
-- refusal of a non-peer and an isolated container, and gateway refusal of a bad token and an unknown tool;
-- immediate relay removal on opt-out, and re-enable;
-- Quit stopping installer, relay and service, and relaunch resuming them without duplicates.
+The probe reports the platform, pinned image, engine, observed result count
+and outcome. Public search can be throttled, which is reported independently
+from local service readiness.
 
 The Phase 1 browser job runs the embedded UI at desktop and 375 px with
 fixture-backed setup states. Run it locally with Node.js 22+, Go and Chrome:
@@ -211,21 +167,9 @@ The browser results and screenshots are UI evidence. Native Linux amd64 and
 arm64 packaged tests still provide live infrastructure evidence. The separate
 macOS offline workflow reports advisory results.
 
-Both native jobs add `--private-search-boundary` to the packaged check. It runs
-with search live, creates a credential-free private installer, serves synthetic
-content from a managed private app, and launches the approved browser through
-ATL. It checks the private installer plugin policy and probes all three
-containers against the relay and service by name and observed address. The
-browser follows its existing digest-plan acknowledgement and qualification
-policy.
-
-The native browser preflight uses the production display container arguments, a synthetic
-URL and an internal Docker network. The amd64 and arm64 runners inspect listeners and read
-an RFB greeting from the engine relay. The packaged native jobs separately verify the approval
-API, embedded lock identity, private app navigation and authenticated display transport.
-
-Public search engines can throttle runners. A failed live search fails the job; it is never replaced
-by a fixture.
+The native browser preflight uses the production display container arguments,
+a synthetic URL and an internal Docker network. The amd64 and arm64 runners
+inspect listeners and read an RFB greeting from the engine relay.
 
 ## Native Linux package preflight
 
@@ -246,9 +190,8 @@ test root. A metadata directory alone does not isolate a Docker engine.
 
 The first admission reserves the engine ID for that run and records its inventory. Under the
 same binding, `ATL_TEST_RESUME=1` permits a subsequent Go suite invocation only if the observed
-inventory matches the recorded checkpoint. The native packaged test records a checkpoint for
-its private-search fixture and offline plugin check. Packaged smoke tests without live OpenClaw
-use a deliberately unavailable local socket. Hosted Linux CI selects its fresh runner daemon
+inventory matches the recorded checkpoint. The offline packaged shutdown smoke
+uses a deliberately unavailable local socket. Hosted Linux CI selects its fresh runner daemon
 through `scripts/with-ci-test-engine.sh`.
 
 ## Platform rules

@@ -798,6 +798,9 @@ func (l *Lab) PersonalStatus(ctx context.Context) map[string]any {
 // reconfigures the personal OpenClaw with a route and publishes its UI on
 // loopback.
 func (l *Lab) ConfigurePersonal(ctx context.Context, routeID string, approveCreate bool) (string, error) {
+	if l.deterministicPackage() && l.PersonalStatus(ctx)["created"] != true {
+		return "", &apiError{Code: "personal_setup_retired", Reason: "Use the OpenClaw catalogue entry to prepare a new installation.", HTTP: 409}
+	}
 	if v, _, _ := l.S.GetSetting("instance.personal.created"); v != "true" && !approveCreate {
 		return "", &apiError{Code: "approval_required", Reason: "creating your personal OpenClaw needs your approval: it adds its own state volume, network and a loopback-only web UI", HTTP: 409}
 	}

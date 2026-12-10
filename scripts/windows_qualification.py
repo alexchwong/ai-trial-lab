@@ -26,6 +26,8 @@ LAUNCHER_TESTS = {
 }
 LAUNCHER_RUNNERS = {"windows-2025"}
 JOBS = {"launcher", "wsl2-host", "package-build", "wsl2-current-install", "wsl2-fresh-candidate"}
+DETERMINISTIC_JOBS = {"launcher", "wsl2-host", "pinned-buildkit-worker", "deterministic-package",
+                      "deterministic-windows-archive-check", "deterministic-wsl-current", "deterministic-wsl-fresh"}
 
 
 def file_digest(path):
@@ -101,6 +103,15 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def route_scenarios(route, build):
+    if build.get("qualification") != "deterministic":
+        return ROUTES[route]
+    if route == "fresh":
+        return {"W04": "rollout_candidate", "W05": "rollout_candidate", "W10": "rollout_candidate",
+                "D01": "rollout_candidate", "D02": "rollout_candidate"}
+    return {**ROUTES[route], "D01": "rollout_candidate"}
+
+
 def route_receipt(route, evidence, build, candidate, fixtures):
     observed = read_json(evidence / "result.json")
     status = observed["status"]
@@ -108,13 +119,7 @@ def route_receipt(route, evidence, build, candidate, fixtures):
         raise ValueError("route result belongs to a different check")
     if status == "pass":
         compare_downloads(build, candidate, fixtures)
-    scenarios = ROUTES[route]
-    if build.get("qualification") == "deterministic":
-        if route == "fresh":
-            scenarios = {"W04": "rollout_candidate", "W05": "rollout_candidate", "W10": "rollout_candidate",
-                         "D01": "rollout_candidate", "D02": "rollout_candidate"}
-        else:
-            scenarios = {**scenarios, "D01": "rollout_candidate"}
+    scenarios = route_scenarios(route, build)
     log = evidence / "lifecycle.txt"
     observed_checks = re.findall(r"ATL_WINDOWS_CHECK ([WD]\d\d)\s*$", log.read_text(encoding="utf-8-sig"), re.M) if log.exists() else []
     if status == "pass" and sorted(observed_checks) != sorted(scenarios):
@@ -141,7 +146,8 @@ def require(condition, message):
 
 
 def validate(routes, build, acceptance, results):
-    require(set(results) == JOBS, "required job list differs")
+    deterministic = build.get("qualification") == "deterministic"
+    require(set(results) == (DETERMINISTIC_JOBS if deterministic else JOBS), "required job list differs")
     require(all(result == "success" for result in results.values()), "a required job failed, skipped or was cancelled")
     require(set(routes) == set(ROUTES), "missing or extra route evidence")
     require(build["candidate"]["commit"] == os.environ["GITHUB_SHA"], "wrong candidate commit")
@@ -150,7 +156,10 @@ def validate(routes, build, acceptance, results):
                 f"{route}: route failed, skipped or has the wrong identity")
         require(all(receipt[key] == value for key, value in build.items()),
                 f"{route}: archive, manifest, target or build provenance differs")
-        job = "wsl2-fresh-candidate" if route == "fresh" else "wsl2-current-install"
+        if deterministic:
+            job = "deterministic-wsl-fresh" if route == "fresh" else "deterministic-wsl-current"
+        else:
+            job = "wsl2-fresh-candidate" if route == "fresh" else "wsl2-current-install"
         observed = receipt["acceptance"]
         require(valid_attempt(observed, {**acceptance, "job": job}),
                 f"{route}: stale or unrelated acceptance receipt")
@@ -160,10 +169,11 @@ def validate(routes, build, acceptance, results):
                 "wsl2" in target["kernel"].lower() and
                 all(target[key] for key in ("distro", "docker", "compose")) and
                 re.fullmatch(r"[0-9a-f]{64}", target["engine_sha256"]), f"{route}: incomplete observed host identity")
-        require(len(receipt["checks"]) == len(ROUTES[route]), f"{route}: missing or duplicate checks")
+        scenarios = route_scenarios(route, build)
+        require(len(receipt["checks"]) == len(scenarios), f"{route}: missing or duplicate checks")
         checks = {check["id"]: check for check in receipt["checks"]}
-        require(set(checks) == set(ROUTES[route]), f"{route}: unexpected check IDs")
-        for key, subject in ROUTES[route].items():
+        require(set(checks) == set(scenarios), f"{route}: unexpected check IDs")
+        for key, subject in scenarios.items():
             check = checks[key]
             manifests = [build["candidate"]["manifest_sha256"]] if subject == "rollout_candidate" else [
                 v["manifest_sha256"] for v in build["fixtures"]]
@@ -202,9 +212,9 @@ def validate_launcher(runner, receipt, acceptance):
             f"{runner}: launcher test evidence is missing, stale or incomplete")
 
 
-def latest_transcript(directory, name, filename, attempt):
+def latest_transcript(directory, name, filename, attempt, prefix="wsl2-diagnostics"):
     for number in range(int(attempt), 0, -1):
-        folder = directory / f"wsl2-diagnostics-{name}-{number}"
+        folder = directory / f"{prefix}-{name}-{number}"
         if folder.is_dir():
             # A newer incomplete or failed receipt cannot be replaced by an older pass.
             return folder / filename, str(number)
@@ -248,8 +258,9 @@ def main():
             jobs = json.loads(os.environ["ATL_QUALIFICATION_JOBS"])
             output["jobs"] = jobs
             attempt = output["acceptance"]["run_attempt"]
+            prefix = "atl-v11-windows-diagnostics" if build.get("qualification") == "deterministic" else "wsl2-diagnostics"
             for route in ROUTES:
-                path, observed_attempt = latest_transcript(args.receipts, route, "qualification.json", attempt)
+                path, observed_attempt = latest_transcript(args.receipts, route, "qualification.json", attempt, prefix)
                 receipt = read_json(path)
                 require(receipt["acceptance"]["run_attempt"] == observed_attempt, f"{route}: receipt attempt differs from artifact name")
                 for check in receipt["checks"]:

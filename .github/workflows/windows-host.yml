@@ -36,6 +36,10 @@ jobs:
         with:
           go-version: '1.24'
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Verify the qualification harness
+        run: |
+          python3 -B scripts/test-wsl-qualification.py
+          python3 -B -m unittest discover -s scripts -p test_windows_qualification.py
       - name: Build the exact Windows x64 candidate and test-only refusal fixture
         run: |
           export ATL_WEBSPELL_PAYLOADS="$RUNNER_TEMP/webspell"
@@ -154,7 +158,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: atl-v11-windows-diagnostics-${{ github.run_attempt }}
+          name: atl-v11-windows-diagnostics-fresh-${{ github.run_attempt }}
           path: |
             evidence/*.txt
             evidence/*.json
@@ -213,137 +217,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Boot Ubuntu and verify a WSL2 kernel
         run: ./scripts/check-wsl2-host.ps1
-  package-build:
-    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      identity: ${{ steps.identity.outputs.json }}
-      candidate-id: ${{ steps.candidate.outputs.artifact-id }}
-      candidate-name: windows-rollout-candidate-${{ github.run_attempt }}
-      fixtures-name: windows-current-schema-fixtures-${{ github.run_attempt }}
-      test-only-name: windows-test-only-refusal-${{ github.run_attempt }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-      - run: |
-          python3 -B scripts/test-wsl-qualification.py
-          python3 -B -m unittest discover -s scripts -p test_windows_qualification.py
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
-      - name: Build one rollout candidate and three separate disposable fixtures
-        run: |
-          set -euo pipefail
-          AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
-          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-rollout-candidate dist/lifecycle-candidate/rollout/*.zip
-          for variant in 1 2 3; do
-            AILAB_KIND=dev AILAB_SAFETY_CANDIDATE_TEST=1 AILAB_TEST_HELPER_VARIANT="$variant" scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
-          done
-          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-candidate-test dist/lifecycle-candidate/variant-*/*.zip
-          AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
-          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" dist/*.zip
-      - id: identity
-        run: |
-          set -euo pipefail
-          identity=$(python3 scripts/windows_qualification.py build dist/lifecycle-candidate/rollout/*.zip --fixtures dist/lifecycle-candidate)
-          echo "json=$identity" >> "$GITHUB_OUTPUT"
-      - id: candidate
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-rollout-candidate-${{ github.run_attempt }}
-          path: dist/lifecycle-candidate/rollout/*.zip
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-current-schema-fixtures-${{ github.run_attempt }}
-          path: dist/lifecycle-candidate/variant-*/*.zip
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-test-only-refusal-${{ github.run_attempt }}
-          path: dist/*.zip
-          if-no-files-found: error
-  wsl2-current-install:
-    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
-    needs: [package-build, wsl2-host]
-    strategy:
-      fail-fast: false
-      matrix:
-        route: [dedicated, existing]
-    env:
-      ATL_WINDOWS_TEST_ROUTE: ${{ matrix.route }}
-      ATL_QUALIFICATION_BUILD: ${{ needs.package-build.outputs.identity }}
-      ATL_QUALIFICATION_ARTIFACT: ${{ needs.package-build.outputs.candidate-id }}
-    runs-on: windows-2025
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.package-build.outputs.candidate-name }}
-          path: ci-artifacts/candidate
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.package-build.outputs.fixtures-name }}
-          path: ci-artifacts/cache
-      - name: Exercise current installations and interrupted activation
-        shell: powershell
-        run: ./scripts/run-wsl-qualification-route.ps1 -Route $env:ATL_WINDOWS_TEST_ROUTE -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: wsl2-diagnostics-${{ matrix.route }}-${{ github.run_attempt }}
-          path: |
-            evidence/*.txt
-            evidence/*.json
-            evidence/launcher.log*
-            !evidence/*.raw
-  wsl2-fresh-candidate:
-    if: ${{ !contains(github.event.head_commit.message, '[atl-quick-check]') }}
-    needs: [package-build, wsl2-host]
-    runs-on: windows-2025
-    timeout-minutes: 45
-    env:
-      ATL_QUALIFICATION_BUILD: ${{ needs.package-build.outputs.identity }}
-      ATL_QUALIFICATION_ARTIFACT: ${{ needs.package-build.outputs.candidate-id }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.package-build.outputs.candidate-name }}
-          path: ci-artifacts/candidate
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.package-build.outputs.test-only-name }}
-          path: ci-artifacts/test-only
-      - name: Install and run real OpenClaw with the shipped launcher
-        shell: powershell
-        run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: wsl2-diagnostics-fresh-${{ github.run_attempt }}
-          path: |
-            evidence/*.txt
-            evidence/*.json
-            evidence/launcher.log*
-            !evidence/*.raw
   windows-qualification:
     if: always() && !contains(github.event.head_commit.message, '[atl-quick-check]')
-    needs: [launcher, wsl2-host, package-build, wsl2-current-install, wsl2-fresh-candidate]
+    needs: [launcher, wsl2-host, pinned-buildkit-worker, deterministic-package, deterministic-windows-archive-check,
+            deterministic-wsl-current, deterministic-wsl-fresh]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -351,16 +228,24 @@ jobs:
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          pattern: wsl2-diagnostics-*
+          pattern: atl-v11-windows-diagnostics-*
+          path: evidence
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: wsl2-diagnostics-launcher-*
           path: evidence
       - name: Require the exact candidate and all mandatory route receipts
         env:
-          ATL_QUALIFICATION_BUILD: ${{ needs.package-build.outputs.identity }}
-          ATL_QUALIFICATION_ARTIFACT: ${{ needs.package-build.outputs.candidate-id }}
+          ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
+          ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
           ATL_QUALIFICATION_JOBS: >-
             {"launcher":"${{ needs.launcher.result }}","wsl2-host":"${{ needs.wsl2-host.result }}",
-             "package-build":"${{ needs.package-build.result }}","wsl2-current-install":"${{ needs.wsl2-current-install.result }}",
-             "wsl2-fresh-candidate":"${{ needs.wsl2-fresh-candidate.result }}"}
+             "pinned-buildkit-worker":"${{ needs.pinned-buildkit-worker.result }}",
+             "deterministic-package":"${{ needs.deterministic-package.result }}",
+             "deterministic-windows-archive-check":"${{ needs.deterministic-windows-archive-check.result }}",
+             "deterministic-wsl-current":"${{ needs.deterministic-wsl-current.result }}",
+             "deterministic-wsl-fresh":"${{ needs.deterministic-wsl-fresh.result }}"}
         run: python3 scripts/windows_qualification.py aggregate evidence combined/qualification.json
       - uses: actions/upload-artifact@v4
         if: always()

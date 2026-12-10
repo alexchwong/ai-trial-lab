@@ -142,7 +142,12 @@ try {
         $originalPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            & $go.Source @testArgs 2>&1 | ForEach-Object { "$_" } | Set-Content -LiteralPath $raw
+            & $go.Source @testArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $raw | ForEach-Object {
+                if ($_ -match '^/operations/op_[a-f0-9]+ [a-z_]+(?: [a-z0-9_ ]{1,80})?$' -or
+                    $_ -match '^(Shared webSpell, relay and SearXNG host readiness passed|(?:dockerfile|railpack|image) acquisition, runtime approval and functional verification passed)$') {
+                    Write-Host $_
+                }
+            }
             $testExit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $originalPreference

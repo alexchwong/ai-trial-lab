@@ -3,7 +3,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from windows_qualification import JOBS, ROUTES, SCHEMA, validate
+from windows_qualification import DETERMINISTIC_JOBS, JOBS, ROUTES, SCHEMA, route_scenarios, validate
 
 
 class QualificationReceiptTest(unittest.TestCase):
@@ -51,6 +51,29 @@ class QualificationReceiptTest(unittest.TestCase):
                     jobs["launcher"] = status
                 with self.assertRaises(ValueError):
                     validate(self.routes, self.build, self.acceptance, jobs)
+
+    def test_deterministic_qualification_requires_model_free_route_evidence(self):
+        build = {**self.build, "qualification": "deterministic"}
+        routes = copy.deepcopy(self.routes)
+        jobs = dict.fromkeys(DETERMINISTIC_JOBS, "success")
+        for route, receipt in routes.items():
+            receipt["qualification"] = "deterministic"
+            receipt["acceptance"]["job"] = "deterministic-wsl-fresh" if route == "fresh" else "deterministic-wsl-current"
+            checks = {entry["id"]: entry for entry in receipt["checks"]}
+            for check_id in ("D01", "D02"):
+                checks[check_id] = {"id": check_id, "subject": "rollout_candidate", "status": "pass",
+                                    "evidence": ["check.txt"], "manifests": ["c" * 64]}
+            receipt["checks"] = [checks[check_id] for check_id in route_scenarios(route, build)]
+        validate(routes, build, self.acceptance, jobs)
+        self.assertNotIn("W09", {check["id"] for check in routes["fresh"]["checks"]})
+        for job in ("deterministic-wsl-current", "deterministic-wsl-fresh", "deterministic-windows-archive-check"):
+            with self.subTest(job=job), self.assertRaises(ValueError):
+                validate(routes, build, self.acceptance, {**jobs, job: "skipped"})
+        with self.assertRaises(ValueError):
+            validate(routes, build, self.acceptance, self.jobs)
+        routes["fresh"]["checks"] = [check for check in routes["fresh"]["checks"] if check["id"] != "D02"]
+        with self.assertRaises(ValueError):
+            validate(routes, build, self.acceptance, jobs)
 
     def test_candidate_identity_mismatch(self):
         for key in ("zip_sha256", "manifest_sha256", "commit", "target"):
