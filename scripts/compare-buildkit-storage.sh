@@ -49,6 +49,6 @@ for sample in small large; do
   printf 'ATL_STORAGE_PROBE BuildKit %s start\n' "$sample"
   time timeout 240s docker exec "$worker" buildctl --addr "$addr" build \
     --frontend dockerfile.v0 --local "context=$work/$sample" --local "dockerfile=$work/$sample" \
-    --opt platform=linux/amd64 --no-cache --progress plain --output type=cacheonly
+    --opt platform=linux/amd64 --no-cache --progress plain --output type=tar,dest=/dev/null
   printf 'ATL_STORAGE_PROBE BuildKit %s complete\n' "$sample"
 done
