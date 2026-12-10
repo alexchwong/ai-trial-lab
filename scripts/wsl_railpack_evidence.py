@@ -92,3 +92,43 @@ def run_diagnostic(directory, acquire):
         stop.set()
         sampler.join()
         disk_sample()
+
+
+class Feasibility:
+    """Bound only the diagnostic's approval-to-feature interval."""
+    def __init__(self, api, mark):
+        self.api = api
+        self.mark = mark
+        self.path = None
+        self.deadline = None
+        self.last_phase = "build_approval"
+
+    def begin(self, path, build):
+        assert build.get("worker_snapshotter") == "overlayfs", "expected the packaged OverlayFS profile"
+        self.path = path
+        self.deadline = time.monotonic() + 900
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"OverlayFS feasibility exceeded 900 seconds in {self.last_phase}")
+        return remaining
+
+    def call(self, path, body=None, expected=None):
+        current = self.api(path, body, expected, remaining=self.remaining)
+        if path == self.path and "operation" in current:
+            operation = current["operation"]
+            self.last_phase = operation.get("current_step") or operation["state"]
+        return current
+
+    def cancel(self):
+        if self.path is None:
+            return
+        self.mark("feasibility_failure", last_phase=self.last_phase,
+                  budget_expired=time.monotonic() >= self.deadline)
+        try:
+            result = self.api(self.path + "/cancel", {}, expected=(200, 409), request_timeout=270)
+            operation = result.get("operation", {})
+            self.mark("diagnostic_cancel", state=operation.get("state", "unavailable"))
+        except (AssertionError, OSError, ValueError):
+            self.mark("diagnostic_cancel", state="unavailable")

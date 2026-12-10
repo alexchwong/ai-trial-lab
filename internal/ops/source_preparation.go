@@ -390,7 +390,7 @@ func (m *Manager) buildProposal(ctx context.Context, op *Op) (*contract.Proposal
 	platform := "linux/" + m.Arch
 	plan := &contract.BuildPlan{
 		Strategy: "dockerfile", Source: src, Platform: platform, Worker: engine.BuildWorkerImage(m.Arch), Frontend: dockerfileFrontend(m.Arch),
-		ContextDigest: src.ArchiveDigest, Images: []contract.BuildImage{}, SourceReference: sourceReference, SourceCommit: sourceCommit,
+		WorkerSnapshotter: packageWorkerSnapshotter, ContextDigest: src.ArchiveDigest, Images: []contract.BuildImage{}, SourceReference: sourceReference, SourceCommit: sourceCommit,
 	}
 	if plan.Worker == "" || plan.Frontend == "" {
 		return nil, errors.New("the engine platform has no pinned source builder")

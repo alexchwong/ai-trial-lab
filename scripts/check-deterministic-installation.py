@@ -84,7 +84,7 @@ def wait_operation(api, path, active, seconds, mark=None):
     raise AssertionError(f"{path} timed out in {op['state']} at {op.get('current_step')}. Steps: {steps}")
 
 
-def install(api, headers, body, run_id, quick=False, engine_env=None, mark=None):
+def install(api, headers, body, run_id, quick=False, engine_env=None, mark=None, feasibility=None, expected_snapshotter=None):
     hosted_railpack = os.name == "nt" and body["strategy"] == "railpack" and not quick
     build_budget = 90 * 60 if hosted_railpack else 460 if body["strategy"] == "railpack" else 150
     if hosted_railpack:
@@ -104,9 +104,16 @@ def install(api, headers, body, run_id, quick=False, engine_env=None, mark=None)
     from_source = body["strategy"] in {"dockerfile", "railpack"}
     approval = {"revision": op["revision"], "digest": op["digest"], "acknowledge_unknowns": True}
     assert proposal["phase"] == ("build" if from_source else "runtime"), proposal
+    if from_source and expected_snapshotter:
+        assert proposal["build"].get("worker_snapshotter", "native") == expected_snapshotter, "unexpected worker profile"
     if mark:
         mark("build_approval", operation=path.rsplit("/", 1)[-1], original_plan=proposal["build"]["original_plan_digest"],
-             effective_plan=proposal["build"]["definition_digest"], approval_digest=approval["digest"])
+             effective_plan=proposal["build"]["definition_digest"], approval_digest=approval["digest"],
+             source_archive=proposal["build"]["context_digest"],
+             worker=proposal["build"]["worker"], expected_snapshotter=proposal["build"].get("worker_snapshotter", "native"))
+    if feasibility:
+        feasibility.begin(path, proposal["build"])
+        api = feasibility.call
     api(path + "/approve", approval)
     if from_source:
         assert proposal["build"]["strategy"] == body["strategy"], proposal
@@ -142,11 +149,11 @@ def install(api, headers, body, run_id, quick=False, engine_env=None, mark=None)
         assert record["archive_digest"] == runtime["archive_digest"] and record["image_id"] == runtime["image_config_digest"], (
             "installed image identity differs from its approved import")
     if os.name == "nt" and from_source:
-        check_windows_feature(api, verified["operation"]["app_id"], body, mark)
+        check_windows_feature(api, verified["operation"]["app_id"], body, mark, feasibility)
     print(f"{body['strategy']} acquisition, runtime approval and functional verification passed", flush=True)
 
 
-def check_windows_feature(api, app_id, body, mark):
+def check_windows_feature(api, app_id, body, mark, feasibility=None):
     launch = api(f"/apps/{app_id}/launch", {})
     endpoint = launch.get("url") or launch.get("endpoint", "")
     check = body["recipe"]["check"]["http"]
@@ -156,7 +163,8 @@ def check_windows_feature(api, app_id, body, mark):
             and address.path in ("", "/", check["path"])), "app is not published on Windows loopback"
     for attempt in range(4):
         try:
-            status, _, response = smoke.request(endpoint, "GET", check["path"])
+            timeout = min(5, feasibility.remaining()) if feasibility else 5
+            status, _, response = smoke.request(endpoint, "GET", check["path"], timeout=timeout)
             break
         except (ConnectionError, TimeoutError):
             if attempt == 3:
@@ -169,6 +177,8 @@ def check_windows_feature(api, app_id, body, mark):
             "Windows returned the wrong Railpack feature result or package version")
     else:
         assert check["expect_body_contains"].encode() in response, "Windows returned the wrong Dockerfile feature result"
+    if feasibility:
+        feasibility.remaining()
     if mark:
         mark("windows_feature_pass", status=status, isNumber=True, locked_dependency="is-number@7.0.0")
 
@@ -236,19 +246,20 @@ def exact_reinstall(api, headers, app_id, digest, env, run_id):
 def connect(url):
     headers = smoke.owner_session(url)
 
-    def api(path, body=None, expected=None):
+    def api(path, body=None, expected=None, *, remaining=None, request_timeout=60):
         method = "POST" if body is not None else "GET"
         payload = None if body is None else json.dumps(body).encode()
         attempts = 4 if os.name == "nt" and method == "GET" else 1
         for attempt in range(attempts):
             try:
-                reply = smoke.request(url, method, "/api/v1" + path, headers, payload, timeout=60)
+                timeout = min(request_timeout, remaining()) if remaining else request_timeout
+                reply = smoke.request(url, method, "/api/v1" + path, headers, payload, timeout=timeout)
                 break
             except (ConnectionError, TimeoutError) as exc:
                 if attempt + 1 >= attempts:
                     raise
                 print(f"Transient Windows loopback read failure ({type(exc).__name__}); checking again", flush=True)
-                time.sleep(2 ** attempt)
+                time.sleep(min(2 ** attempt, remaining()) if remaining else 2 ** attempt)
         status, _, data = reply
         accepted = expected if isinstance(expected, tuple) else (expected,)
         if (expected is not None and status not in accepted) or (expected is None and status >= 300):
@@ -356,7 +367,7 @@ def check_public_web_functions(shared):
           f"with {len(search.get('unresponsive_engines', []))} unresponsive upstream engines", flush=True)
 
 
-def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="dockerfile", engine_env=None):
+def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="dockerfile", engine_env=None, sqlite_probe=None):
     cases = list(source_requests(source_commit)) if source_commit else []
     cases.append({"action": "install", "catalogue_id": "qdrant", "official_url": "https://qdrant.tech",
                   "goal": "List collections", "strategy": "image"})
@@ -365,10 +376,27 @@ def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="do
         if quick and body["strategy"] not in ({"railpack"} if quick_source == "railpack" else {"image", "dockerfile"}):
             continue
         try:
-            install(api, headers, body, run_id, quick, engine_env)
-        except AssertionError as exc:
+            install(api, headers, body, run_id, quick, engine_env,
+                    expected_snapshotter="native" if sqlite_probe else None)
+        except (AssertionError, ConnectionError, TimeoutError) as exc:
+            if sqlite_probe:
+                reason = str(exc)
+                if "database disk image is malformed" in reason:
+                    first_error = "sqlite_malformed"
+                elif "timed out in" in reason or isinstance(exc, TimeoutError):
+                    first_error = "timeout"
+                else:
+                    first_error = "acquisition_failed"
+                sqlite_probe(f"{body['strategy']}-first-error", first_error)
+                raise
+            if not isinstance(exc, AssertionError):
+                raise
             print(f"{body['strategy']} failed: {exc}", flush=True)
             failures.append(body["strategy"])
+        else:
+            if sqlite_probe:
+                stage = f"after-{body['strategy']}"
+                assert sqlite_probe(stage) == "ok", f"SQLite integrity check failed at {stage}"
     return failures
 
 
@@ -382,7 +410,10 @@ def main():
     parser.add_argument("--quick-source", choices=("dockerfile", "railpack"), default="dockerfile")
     parser.add_argument("--source-commit")
     parser.add_argument("--windows-railpack-diagnostic", type=Path)
+    parser.add_argument("--overlayfs-feasibility", action="store_true")
     args = parser.parse_args()
+    if args.overlayfs_feasibility and not args.windows_railpack_diagnostic:
+        parser.error("OverlayFS feasibility requires the Windows Railpack diagnostic")
     if args.windows_railpack_diagnostic and (not args.windows_bootstrap_stdin or args.resume or args.shared_only
                                              or args.quick or not re.fullmatch(r"[a-f0-9]{40}", args.source_commit or "")):
         parser.error("Railpack diagnostics require a fresh, exact Windows candidate")
@@ -392,12 +423,28 @@ def main():
         api, headers = connect(sys.stdin.readline().strip())
         shared_web(api, not args.resume)
         if args.windows_railpack_diagnostic:
-            from wsl_railpack_evidence import run_diagnostic
+            from wsl_railpack_evidence import Feasibility, run_diagnostic
             body = next(body for body in source_requests(args.source_commit) if body["strategy"] == "railpack")
-            run_diagnostic(args.windows_railpack_diagnostic,
-                           lambda mark: install(api, headers, body, secrets.token_hex(8), mark=mark))
+            def acquire(mark):
+                if not args.overlayfs_feasibility:
+                    install(api, headers, body, secrets.token_hex(8), mark=mark)
+                    return
+                feasibility = Feasibility(api, mark)
+                try:
+                    install(api, headers, body, secrets.token_hex(8), mark=mark, feasibility=feasibility)
+                except Exception:
+                    feasibility.cancel()
+                    raise
+
+            run_diagnostic(args.windows_railpack_diagnostic, acquire)
         elif not args.shared_only:
-            failures = run_cases(api, headers, args.source_commit, secrets.token_hex(8))
+            sqlite_probe = None
+            if os.environ.get("ATL_WINDOWS_SQLITE_DIAGNOSTIC") == "1":
+                from wsl_sqlite_evidence import checkpoint
+                def sqlite_probe(stage, first_error=None):
+                    return checkpoint(os.environ["ATL_WINDOWS_DIAGNOSTIC_DISTRO"], stage, first_error)
+                assert sqlite_probe("before-acquisition") == "ok", "SQLite integrity failed before acquisition"
+            failures = run_cases(api, headers, args.source_commit, secrets.token_hex(8), sqlite_probe=sqlite_probe)
             assert not failures, f"Acquisition cases failed: {', '.join(failures)}"
         return
     if args.archive is None:

@@ -1,4 +1,4 @@
-param([switch]$SnapshotBenchmark)
+param([switch]$SnapshotBenchmark, [switch]$OverlayFS)
 
 $ErrorActionPreference = 'Stop'
 $env:WSL_UTF8 = '1'
@@ -18,5 +18,7 @@ Invoke-Wsl @('env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', 'install', '-y'
 Invoke-Wsl @('systemctl', 'start', 'docker')
 $linuxScripts = (Invoke-Wsl @('wslpath', '-u', $PSScriptRoot) | Select-Object -Last 1).Trim()
 $probe = @('bash', "$linuxScripts/check-pinned-buildkit-worker.sh", '--github-wsl')
+if ($SnapshotBenchmark -and $OverlayFS) { throw 'Choose one worker probe mode.' }
 if ($SnapshotBenchmark) { $probe += '--snapshot-benchmark-pair' }
+if ($OverlayFS) { $probe += '--overlayfs' }
 Invoke-Wsl $probe

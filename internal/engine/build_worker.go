@@ -13,7 +13,9 @@ const (
 
 var workerCapabilities = []string{"AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"}
 
-var workerArgs = []string{"--oci-worker-snapshotter=native"}
+func validWorkerArgs(args []string) bool {
+	return len(args) == 1 && (args[0] == "--oci-worker-snapshotter=native" || args[0] == "--oci-worker-snapshotter=overlayfs")
+}
 
 func BuildWorkerImage(arch string) string {
 	const repo = "docker.io/moby/buildkit@sha256:"
@@ -30,7 +32,7 @@ func validateWorkerSpec(s *Spec) error {
 	if s.Labels[LabelRole] != BuildWorkerRole || s.Labels[LabelOperation] == "" || s.Labels[LabelApp] == "" ||
 		(s.Image != BuildWorkerImage("amd64") && s.Image != BuildWorkerImage("arm64")) ||
 		s.User != "1000:1000" || s.Network != "atl_app_"+s.Labels[LabelApp] || !s.WritableRoot ||
-		s.MemoryBytes <= 0 || s.CPUMillis <= 0 || s.PidsLimit <= 0 || !slices.Equal(s.Argv, workerArgs) ||
+		s.MemoryBytes <= 0 || s.CPUMillis <= 0 || s.PidsLimit <= 0 || !validWorkerArgs(s.Argv) ||
 		len(s.ExtraNetworks)+len(s.Binds)+len(s.Devices)+len(s.Publish) != 0 ||
 		len(s.Volumes) != 1 || s.Volumes[0].Target != BuildWorkerState || s.Volumes[0].ReadOnly {
 		return errors.New("invalid rootless build worker profile")
@@ -62,7 +64,7 @@ func verifyWorkerShape(c Container) (bool, error) {
 		!sameSet(actual, options) || len(c.ReadonlyPaths)+len(c.MaskedPaths) != 0 ||
 		c.PidMode == "host" || c.IpcMode == "host" || c.UsernsMode == "host" || c.User != "1000:1000" ||
 		c.NetworkMode != "atl_app_"+c.Labels[LabelApp] || !sameSet(c.Networks, []string{c.NetworkMode}) ||
-		len(c.Devices)+len(c.Ports) != 0 || !slices.Equal(c.Command, workerArgs) ||
+		len(c.Devices)+len(c.Ports) != 0 || !validWorkerArgs(c.Command) ||
 		!slices.Equal(c.Entrypoint, []string{"rootlesskit", "buildkitd"}) ||
 		len(c.Mounts) != 1 || c.Mounts[0].Type != "volume" || !c.Mounts[0].RW || c.Mounts[0].Destination != BuildWorkerState ||
 		c.MemoryBytes <= 0 || c.NanoCPUs <= 0 || c.PidsLimit <= 0 || !c.HasBoundedLogs() {

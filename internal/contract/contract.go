@@ -190,6 +190,7 @@ type BuildPlan struct {
 	SourceCommit      string       `json:"source_commit,omitempty"`
 	Source            BuildSource  `json:"source"`
 	Worker            string       `json:"worker"`
+	WorkerSnapshotter string       `json:"worker_snapshotter,omitempty"`
 	Frontend          string       `json:"frontend"`
 	Platform          string       `json:"platform"`
 	ContextDigest     string       `json:"context_digest"`

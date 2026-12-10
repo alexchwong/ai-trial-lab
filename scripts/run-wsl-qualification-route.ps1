@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Artifacts,
     [Parameter(Mandatory)][string]$Evidence,
     [switch]$RailpackDiagnostic,
+    [switch]$OverlayFS,
+    [switch]$SQLiteDiagnostic,
     [string]$GuestId
 )
 $ErrorActionPreference = 'Stop'
@@ -33,6 +35,12 @@ function Write-Redacted([string]$Path, [string]$Text) {
 if ($RailpackDiagnostic -and ($Route -ne 'fresh' -or $GuestId)) {
     throw 'Railpack diagnostics require a fresh GitHub-hosted Windows Server runner.'
 }
+if ($OverlayFS -and !$RailpackDiagnostic) { throw 'OverlayFS requires the Railpack diagnostic.' }
+if ($SQLiteDiagnostic -and ($Route -ne 'existing' -or $GuestId)) {
+    throw 'The SQLite diagnostic requires the hosted existing route.'
+}
+$env:ATL_WINDOWS_OVERLAYFS_DIAGNOSTIC = if ($OverlayFS) { '1' } else { '' }
+$env:ATL_WINDOWS_SQLITE_DIAGNOSTIC = if ($SQLiteDiagnostic) { '1' } else { '' }
 $env:ATL_WINDOWS_RAILPACK_DIAGNOSTIC = if ($RailpackDiagnostic) { '1' } else { '' }
 $started = [Diagnostics.Stopwatch]::StartNew()
 $stage = 'host-preflight'
@@ -155,12 +163,13 @@ try {
     try {
         $go = Get-Command go.exe -CommandType Application -TotalCount 1 -ErrorAction Stop
         $testName = if ($RailpackDiagnostic) { 'TestPackagedWSLRailpackDiagnostic' } elseif ($Route -eq 'fresh') { 'TestPackagedWSLFreshCandidate' } else { 'TestPackagedWSLActivation' }
-        $testArgs = 'test', '-count=1', '-timeout=125m', '-v', './cmd/ailab-win', '-run', ('^' + $testName + '$')
+        $testTimeout = if ($OverlayFS) { '-timeout=34m' } else { '-timeout=125m' }
+        $testArgs = 'test', '-count=1', $testTimeout, '-v', './cmd/ailab-win', '-run', ('^' + $testName + '$')
         $originalPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
             & $go.Source @testArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $raw | ForEach-Object {
-                if ($_ -match '^ATL_RAILPACK_(PHASE \{|BUILDKIT |NPM_PROXY )' -or
+                if ($_ -match '^ATL_(?:BUILD_WORKER |SQLITE_CHECKPOINT )' -or $_ -match '^ATL_RAILPACK_(PHASE \{|BUILDKIT |NPM_PROXY )' -or
                     $_ -match '^/operations/op_[a-f0-9]+ [a-z_]+(?: [a-z0-9_ ]{1,80})?$' -or
                     $_ -match '^(Shared webSpell, relay and SearXNG host readiness passed|(?:dockerfile|railpack|image) acquisition, runtime approval and functional verification passed)$') {
                     Write-Host $_
@@ -200,14 +209,27 @@ try {
     }
     $result = @{ route = $Route; status = $status; stage = $stage; commit = $Commit }
     if ($RailpackDiagnostic) {
-        $result.mode = 'railpack-diagnostic'
+        $result.mode = if ($OverlayFS) { 'overlayfs-railpack' } else { 'railpack-diagnostic' }
+        $result.expected_snapshotter = if ($OverlayFS) { 'overlayfs' } else { 'native' }
         $result.clock = 'job elapsed stopwatch; phase timestamps in railpack-phases.jsonl'
         $result.route_elapsed_seconds = $started.Elapsed.TotalSeconds
         $result.candidate = ($env:ATL_QUALIFICATION_BUILD | ConvertFrom-Json).candidate
         $result.artifact_id = $env:ATL_QUALIFICATION_ARTIFACT
     }
-    $result | ConvertTo-Json | Set-Content (Join-Path $Evidence 'result.json')
-    if (!$RailpackDiagnostic -and $candidate -and $receiptTool -and $env:ATL_QUALIFICATION_BUILD) {
+    if ($SQLiteDiagnostic) {
+        $result.mode = 'sqlite-diagnostic'
+        $result.expected_snapshotter = 'native'
+        $result.build = $env:ATL_QUALIFICATION_BUILD | ConvertFrom-Json
+        $result.artifact_id = $env:ATL_QUALIFICATION_ARTIFACT
+        $result.fixtures_artifact_id = $env:ATL_QUALIFICATION_FIXTURES_ARTIFACT
+    }
+    if ($RailpackDiagnostic -or $SQLiteDiagnostic) {
+        $result.run_id = $env:GITHUB_RUN_ID
+        $result.run_attempt = $env:GITHUB_RUN_ATTEMPT
+        $result.job = $env:GITHUB_JOB
+    }
+    $result | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $Evidence 'result.json')
+    if (!$RailpackDiagnostic -and !$SQLiteDiagnostic -and $candidate -and $receiptTool -and $env:ATL_QUALIFICATION_BUILD) {
         Invoke-Checked python (@($receiptTool, 'route', $candidate, $Route, $Evidence) + $fixtureArgs) | Out-Null
     }
 }

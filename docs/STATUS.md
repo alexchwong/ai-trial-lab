@@ -528,3 +528,10 @@ route retry requires the original package and fixtures, plus receipts from the
 latest successful execution of each required route. The combined artifact records
 the selected job attempts. See [the development guide](../DEVEL.md) for the trigger
 and retry command.
+
+The v1.3 feasibility workflow tests in-kernel rootless OverlayFS on the packaged
+Windows Railpack path and traces SQLite integrity on a separate native-profile
+populated installation. The paired WSL benchmark showed 8.092 seconds for the
+synthetic OverlayFS build. Its native control hit the six-minute cap. The last
+full Windows run failed on all three routes, including SQLite errors on the two
+populated routes. [Paired benchmark](https://github.com/alexchwong/ai-trial-lab/actions/runs/48508865882/job/149021658810) · [Full Windows run](https://github.com/alexchwong/ai-trial-lab/actions/runs/48497972894)

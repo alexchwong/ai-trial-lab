@@ -24,7 +24,7 @@ snapshotter=native
 case "${1:-}" in
   "") ;;
   --snapshot-benchmark|--snapshot-benchmark-pair) ;;
-  --snapshot-benchmark-overlay) snapshotter=overlayfs ;;
+  --overlayfs|--snapshot-benchmark-overlay) snapshotter=overlayfs ;;
   *) echo 'Unexpected worker probe argument.' >&2; exit 2 ;;
 esac
 if [[ "$#" -gt 1 ]]; then
@@ -94,15 +94,22 @@ for _ in {1..20}; do
   if workers="$(timeout 3s docker exec "$container" buildctl --addr unix:///run/user/1000/buildkit/buildkitd.sock debug workers 2>/dev/null)" &&
      awk 'NR > 1 && NF > 1 { found=1 } END { exit !found }' <<<"$workers"; then
     printf '%s\n' "$workers"
-    echo "Pinned sandboxed $snapshotter worker is ready."
-    if [[ -n "${1:-}" ]]; then
-      profile="$(timeout 5s docker exec "$container" buildctl --addr unix:///run/user/1000/buildkit/buildkitd.sock debug workers --verbose)"
-      if ! grep -Eq "org\.mobyproject\.buildkit\.worker\.snapshotter:[[:space:]]+$snapshotter[[:space:]]*$" <<<"$profile"; then
-        echo "Worker did not report the requested $snapshotter snapshotter." >&2
-        exit 1
-      fi
-      bash "$here/compare-buildkit-storage.sh" "$container" "$snapshotter"
+    profile="$(timeout 5s docker exec "$container" buildctl --addr unix:///run/user/1000/buildkit/buildkitd.sock debug workers --verbose)"
+    if ! awk -v expected="$snapshotter" '
+      $1 == "ID:" { ids++ }
+      $1 == "org.mobyproject.buildkit.worker.snapshotter:" { sn++; if ($2 != expected) bad=1 }
+      $1 == "org.mobyproject.buildkit.worker.executor:" { ex++; if ($2 != "oci") bad=1 }
+      $1 == "org.mobyproject.buildkit.worker.oci.process-mode:" { pm++; if ($2 != "sandbox") bad=1 }
+      END { exit !(ids == 1 && sn == 1 && ex == 1 && pm == 1 && !bad) }
+    ' <<<"$profile"; then
+      echo "Worker did not report one sandboxed OCI worker with the requested $snapshotter snapshotter." >&2
+      exit 1
     fi
+    echo "Pinned sandboxed $snapshotter worker is ready."
+    case "${1:-}" in
+      --snapshot-benchmark|--snapshot-benchmark-overlay)
+        bash "$here/compare-buildkit-storage.sh" "$container" "$snapshotter" ;;
+    esac
     exit 0
   fi
   sleep 1

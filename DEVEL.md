@@ -69,6 +69,15 @@ in its diagnostic artifact. A passing diagnostic records the feature response fr
 the Windows host. An unmarked candidate push runs the full native and Windows
 gates, including all three WSL routes and their required receipts.
 
+Add `[atl-wsl-feasibility]` to that marker pair for the v1.3 experiments.
+The OverlayFS job requires a successful pinned worker probe, uses a distinct
+verified ZIP and allows 15 minutes from build approval to the verified Windows
+HTTP response. The independent SQLite job uses the native-profile candidate
+and populated existing-engine route. Its read-only checkpoints are uploaded
+even when the route fails. Both jobs run on disposable Windows Server 2025
+runners. Their artifacts are diagnostic evidence. Review these results before
+running the full qualification for a changed worker profile.
+
 To retry a failed WSL route on the original candidate, find its numeric job ID
 with `gh run view RUN_ID --json jobs`, then use `gh run rerun RUN_ID --job JOB_ID`.
 A same-run retry retrieves the original candidate and fixtures by immutable

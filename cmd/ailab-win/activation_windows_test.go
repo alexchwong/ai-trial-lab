@@ -165,7 +165,9 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 	if _, err := wslOut(labDistro, "", "/usr/bin/python3", "-I", fixture, "seed", generationExecutable()); err != nil {
 		t.Fatalf("could not establish the populated current-schema test fixture: %v", err)
 	}
+	sqliteCheckpoint(t, "seeded")
 	checkWSLCacheCycles(t, &st, fixture)
+	sqliteCheckpoint(t, "after-package-cycles")
 	passWSLCheck(t, "W06")
 	passWSLCheck(t, "W11")
 	passWSLCheck(t, "W14")
@@ -186,10 +188,15 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		launcherExecutable = func() (string, error) { return exe, nil }
 		checkPackagedWindowsLauncher(t, exe, func(ctx context.Context) {
 			checkWSLDeterministic(t, ctx, candidate.Commit, false)
-			passWSLCheck(t, "D01")
+			if os.Getenv("ATL_WINDOWS_SQLITE_DIAGNOSTIC") != "1" {
+				passWSLCheck(t, "D01")
+			}
 		}, func(ctx context.Context) {
 			checkWSLDeterministic(t, ctx, candidate.Commit, true)
-			passWSLCheck(t, "D02")
+			sqliteCheckpoint(t, "after-reopen")
+			if os.Getenv("ATL_WINDOWS_SQLITE_DIAGNOSTIC") != "1" {
+				passWSLCheck(t, "D02")
+			}
 		})
 	}
 	// Query the Windows list without making a command inside either distro.
@@ -215,6 +222,19 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		t.Log("The unrelated WSL distro session stayed active through ATL Quit and reopen.")
 	}
 	passWSLCheck(t, "W10")
+}
+
+func sqliteCheckpoint(t *testing.T, stage string) {
+	t.Helper()
+	if os.Getenv("ATL_WINDOWS_SQLITE_DIAGNOSTIC") != "1" {
+		return
+	}
+	probe := filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "scripts", "wsl_sqlite_evidence.py")
+	cmd := exec.Command("python", "-B", probe, labDistro, stage)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("SQLite diagnostic failed at %s: %v", stage, err)
+	}
 }
 
 func checkInterruptedPackageManager(t *testing.T, st *state) {

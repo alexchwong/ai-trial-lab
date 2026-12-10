@@ -22,7 +22,9 @@ jobs:
           persist-credentials: false
       - name: Probe pinned BuildKit on Windows Server WSL2
         shell: pwsh
-        run: ./scripts/check-pinned-buildkit-wsl.ps1
+        env:
+          ATL_OVERLAYFS_PROBE: ${{ contains(github.event.head_commit.message, '[atl-wsl-feasibility]') }}
+        run: ./scripts/check-pinned-buildkit-wsl.ps1 -OverlayFS:($env:ATL_OVERLAYFS_PROBE -eq 'true')
 
   deterministic-package:
     if: >-
@@ -31,7 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      ATL_WSL_RAILPACK_DIAGNOSTIC: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') }}
+      ATL_WSL_RAILPACK_DIAGNOSTIC: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && !contains(github.event.head_commit.message, '[atl-wsl-feasibility]') }}
     outputs:
       identity: ${{ steps.identity.outputs.json }}
       candidate-id: ${{ steps.upload.outputs.artifact-id }}
@@ -98,9 +100,46 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  wsl-overlayfs-package:
+    if: >-
+      github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && contains(github.event.head_commit.message, '[atl-wsl-feasibility]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      identity: ${{ steps.identity.outputs.json }}
+      zip-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Build the Windows OverlayFS diagnostic ZIP
+        run: |
+          export ATL_WEBSPELL_PAYLOADS="$RUNNER_TEMP/webspell"
+          export ATL_RAILPACK_PAYLOADS="$RUNNER_TEMP/railpack"
+          export ATL_BUILDCTL_PAYLOADS="$RUNNER_TEMP/buildctl"
+          scripts/build-webspell-package.sh amd64 "$ATL_WEBSPELL_PAYLOADS/linux-amd64"
+          scripts/build-railpack-package.sh amd64 "$ATL_RAILPACK_PAYLOADS/linux-amd64"
+          scripts/download-buildctl.sh linux-amd64 "$ATL_BUILDCTL_PAYLOADS/linux-amd64"
+          ATL_WSL_OVERLAYFS_DIAGNOSTIC=1 AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+      - id: identity
+        run: |
+          identity=$(python3 scripts/windows_qualification.py build dist/wsl-overlayfs-diagnostic/*.zip --deterministic)
+          echo "json=$identity" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: atl-wsl-overlayfs-zip-${{ github.run_attempt }}
+          path: dist/wsl-overlayfs-diagnostic/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
   wsl-railpack-diagnostic:
     if: >-
-      github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]')
+      github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && !contains(github.event.head_commit.message, '[atl-wsl-feasibility]')
     needs: [pinned-buildkit-worker, deterministic-package]
     runs-on: windows-2025
     timeout-minutes: 130
@@ -160,6 +199,114 @@ jobs:
             evidence/*.json
             evidence/railpack-phases.jsonl
             evidence/launcher.log*
+
+  wsl-overlayfs-railpack:
+    if: >-
+      github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && contains(github.event.head_commit.message, '[atl-wsl-feasibility]')
+    needs: [pinned-buildkit-worker, wsl-overlayfs-package]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      ATL_QUALIFICATION_BUILD: ${{ needs.wsl-overlayfs-package.outputs.identity }}
+      ATL_QUALIFICATION_ARTIFACT: ${{ needs.wsl-overlayfs-package.outputs.zip-id }}
+      ATL_WINDOWS_TEST_DETERMINISTIC: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.wsl-overlayfs-package.outputs.zip-id }}
+          merge-multiple: true
+          path: ci-artifacts/candidate
+      - name: Install the fresh candidate and exercise Railpack from Windows
+        shell: powershell
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route fresh -RailpackDiagnostic -OverlayFS -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+      - name: Record job queue and elapsed runner time
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $url = "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          $response = gh api $url | ConvertFrom-Json
+          $job = $response.jobs | Where-Object { $_.name -eq 'wsl-overlayfs-railpack' }
+          if (!$job -or !$job.created_at -or !$job.started_at) {
+            'Queue timing unavailable' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          $queued = [DateTimeOffset]$job.created_at
+          $started = [DateTimeOffset]$job.started_at
+          $now = [DateTimeOffset]::UtcNow
+          $record = @{
+            queued_seconds = ($started - $queued).TotalSeconds
+            runner_seconds_before_upload = ($now - $started).TotalSeconds
+          }
+          New-Item -ItemType Directory -Path evidence -Force | Out-Null
+          $record | ConvertTo-Json | Set-Content evidence/job-timing.json
+          "Railpack diagnostic queued for $($record.queued_seconds) seconds and ran for $($record.runner_seconds_before_upload) seconds before uploading evidence." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: atl-wsl-overlayfs-railpack-${{ github.run_attempt }}
+          path: |
+            evidence/*.txt
+            evidence/*.json
+            evidence/railpack-phases.jsonl
+            evidence/launcher.log*
+
+  wsl-sqlite-diagnostic:
+    if: >-
+      github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && contains(github.event.head_commit.message, '[atl-wsl-feasibility]')
+    needs: deterministic-package
+    runs-on: windows-2025
+    timeout-minutes: 135
+    env:
+      ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
+      ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
+      ATL_QUALIFICATION_FIXTURES_ARTIFACT: ${{ needs.deterministic-package.outputs.fixtures-id }}
+      ATL_QUALIFICATION_TEST_ONLY_ARTIFACT: ${{ needs.deterministic-package.outputs.test-only-id }}
+      ATL_WINDOWS_TEST_DETERMINISTIC: 1
+      ATL_WINDOWS_TEST_ROUTE: existing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.deterministic-package.outputs.candidate-id }}
+          merge-multiple: true
+          path: ci-artifacts/candidate
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.deterministic-package.outputs.fixtures-id }}
+          merge-multiple: true
+          path: ci-artifacts/cache
+      - name: Locate SQLite integrity failures on the native-profile existing route
+        shell: powershell
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route $env:ATL_WINDOWS_TEST_ROUTE -SQLiteDiagnostic -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: atl-wsl-sqlite-diagnostic-${{ github.run_attempt }}
+          path: |
+            evidence/*.txt
+            evidence/*.json
+            evidence/sqlite-checkpoints.jsonl
+            evidence/launcher.log*
+            !evidence/*.raw
 
   deterministic-wsl-current:
     if: github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')

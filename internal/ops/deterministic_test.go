@@ -234,3 +234,25 @@ VALUES(?,?,'install','applying','request','{}','now','now')`, operation, other);
 		t.Fatalf("a replacement without the creation receipt was removed: %s", result)
 	}
 }
+
+func TestWorkerProfileObservation(t *testing.T) {
+	const actual = "ID: 0123\n" +
+		"org.mobyproject.buildkit.worker.executor: oci\n" +
+		"org.mobyproject.buildkit.worker.oci.process-mode: sandbox\n" +
+		"org.mobyproject.buildkit.worker.snapshotter: overlayfs\n"
+	if !workerReportsProfile(actual, "overlayfs") {
+		t.Fatal("the exact sandboxed OCI OverlayFS worker was refused")
+	}
+	for _, candidate := range []string{
+		"", actual + "ID: 4567\n", actual + "org.mobyproject.buildkit.worker.snapshotter: native\n",
+		strings.Replace(actual, ": sandbox", ": no-sandbox", 1),
+		strings.Replace(actual, ": oci", ": containerd", 1),
+	} {
+		if workerReportsProfile(candidate, "overlayfs") {
+			t.Fatalf("accepted wrong or ambiguous worker observation %q", candidate)
+		}
+	}
+	if workerReportsProfile(actual, "native") {
+		t.Fatal("an OverlayFS worker was accepted for a native approval")
+	}
+}

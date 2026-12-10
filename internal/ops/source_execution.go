@@ -38,6 +38,9 @@ type buildReceipt struct {
 	CompletedAt string `json:"completed_at"`
 }
 
+// Selected at build time for the verified supervisor packaged for Windows/WSL.
+var packageWorkerSnapshotter = "native"
+
 const cleanupBuildTimeout = 60 * time.Second
 const cleanupRailpackBuildTimeout = 4 * time.Minute
 
@@ -150,6 +153,13 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 			result = errors.Join(result, fmt.Errorf("%w: cleanup build resources: %v", errJournalUnavailable, err))
 		}
 	}()
+	snapshotter := plan.WorkerSnapshotter
+	if snapshotter == "" {
+		snapshotter = "native"
+	}
+	if snapshotter != packageWorkerSnapshotter {
+		return nil, errors.New("the approved build worker profile has changed; prepare and approve the build again")
+	}
 	expectedFrontend := dockerfileFrontend(m.Arch)
 	if plan.Strategy == "railpack" {
 		expectedFrontend = railpackFrontend(m.Arch)
@@ -290,7 +300,7 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 		}
 	}
 	spec := &engine.Spec{Name: name, Image: plan.Worker, Network: sandbox.AppNetwork(owner), User: "1000:1000", WritableRoot: true,
-		BuildWorker: true, WorkerAppArmor: strings.Contains(string(caps), "apparmor"), Argv: []string{"--oci-worker-snapshotter=native"},
+		BuildWorker: true, WorkerAppArmor: strings.Contains(string(caps), "apparmor"), Argv: []string{"--oci-worker-snapshotter=" + snapshotter},
 		MemoryBytes: memory, CPUMillis: cpu, PidsLimit: 256, TmpfsBytes: 64 << 20, Env: workerEnv,
 		Volumes: []engine.VolumeMount{{Name: volume, Target: engine.BuildWorkerState}}, Labels: scope}
 	m.step(st.op.ID, "creating_build_worker")
@@ -305,8 +315,12 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	addr := "docker-container://" + worker
 	workerCtx, done := context.WithTimeout(ctx, 20*time.Second)
 	for {
-		probeCmd := hostClient(workerCtx, "--addr", addr, "debug", "workers")
-		if err := probeCmd.Run(); err == nil {
+		probeCmd := hostClient(workerCtx, "--addr", addr, "debug", "workers", "--verbose")
+		if output, err := probeCmd.Output(); err == nil {
+			if !workerReportsProfile(string(output), snapshotter) {
+				done()
+				return nil, errors.New("the bound BuildKit worker did not report the approved OCI snapshotter and process sandbox")
+			}
 			break
 		}
 		select {
@@ -317,6 +331,9 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 		}
 	}
 	done()
+	if os.Getenv("AILAB_WINDOWS_START_ID") != "" {
+		fmt.Printf("ATL_BUILD_WORKER operation=%s snapshotter=%s executor=oci sandbox=enabled\n", st.op.ID, snapshotter)
+	}
 	policy, err := buildPolicy(plan)
 	if err != nil {
 		return nil, err
@@ -415,6 +432,31 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 		return nil, err
 	}
 	return &buildReceipt{"atl.build/1", st.op.ID, st.op.AppID, engineID, st.digest, digest, image.ConfigID, observed, plan.Platform, fi.Size(), store.Now()}, nil
+}
+
+func workerReportsProfile(output, snapshotter string) bool {
+	const prefix = "org.mobyproject.buildkit.worker."
+	expected := map[string]string{
+		"ID": "", prefix + "executor": "oci", prefix + "snapshotter": snapshotter, prefix + "oci.process-mode": "sandbox",
+	}
+	for _, line := range strings.Split(output, "\n") {
+		key, value, _ := strings.Cut(strings.TrimSpace(line), ":")
+		want, relevant := expected[key]
+		if !relevant {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value == "" || value == "-" || (want != "" && value != want) {
+			return false
+		}
+		expected[key] = "-"
+	}
+	for _, value := range expected {
+		if value != "-" {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) cleanBuild(ctx context.Context, owner, worker, volume string) error {

@@ -181,6 +181,14 @@ func checkPackagedWSLFresh(t *testing.T, diagnostic bool) {
 		quit(done)
 		stopped = true
 		verifyRailpackProxyObservation(t)
+		for _, args := range [][]string{
+			{"docker", "ps", "-aq", "--filter", "label=atl.role=rootless-build-worker"},
+			{"docker", "volume", "ls", "-q", "--filter", "label=atl.role=rootless-build-worker"},
+		} {
+			if output, err := wslOut(labDistro, "", args...); err != nil || strings.TrimSpace(output) != "" {
+				t.Fatal("the diagnostic did not reclaim the operation-owned worker and its state")
+			}
+		}
 		return
 	}
 	passWSLCheck(t, "W04")
@@ -227,14 +235,22 @@ func verifyRailpackProxyObservation(t *testing.T) {
 	if !strings.HasPrefix(operation, "op_") {
 		t.Fatal("missing Railpack build approval")
 	}
+	snapshotter := "native"
+	if os.Getenv("ATL_WINDOWS_OVERLAYFS_DIAGNOSTIC") == "1" {
+		snapshotter = "overlayfs"
+	}
+	var proxy, profile bool
 	for _, name := range []string{launcherLogName, launcherLogName + ".1", launcherLogName + ".2"} {
 		body, err := os.ReadFile(filepath.Join(appDir, name))
-		if err == nil && strings.Contains(string(body), "ATL_RAILPACK_NPM_PROXY operation="+operation+" result=observed") {
-			t.Log("The operation's approved proxy observed the npm registry connection.")
-			return
+		if err == nil {
+			proxy = proxy || strings.Contains(string(body), "ATL_RAILPACK_NPM_PROXY operation="+operation+" result=observed")
+			profile = profile || strings.Contains(string(body), "ATL_BUILD_WORKER operation="+operation+" snapshotter="+snapshotter+" executor=oci sandbox=enabled")
 		}
 	}
-	t.Fatal("the approved proxy did not record npm registry access for this build")
+	if !proxy || !profile {
+		t.Fatalf("missing build evidence: approved npm proxy=%t, exact %s worker=%t", proxy, snapshotter, profile)
+	}
+	t.Log("Observed the exact sandboxed worker and the approved npm registry connection.")
 }
 
 func checkFreshTestOnlyRefusal(t *testing.T, ctx context.Context, candidate release.Identity, profile string) {
@@ -262,7 +278,7 @@ func checkFreshTestOnlyRefusal(t *testing.T, ctx context.Context, candidate rele
 // Relay only the fixed-format timing records. Launcher logs also contain
 // diagnostics that must go through the end-of-job redaction step.
 var liveRailpackRecord = regexp.MustCompile(
-	`^(ATL_RAILPACK_BUILDKIT [0-9T:.Z-]+ operation=op_[a-f0-9]+ vertex=[0-9]+ phase=[a-z_]+ event=[a-z_]+ duration_seconds=[0-9.-]+|ATL_RAILPACK_NPM_PROXY operation=op_[a-f0-9]+ result=(observed|not_observed|unavailable))$`,
+	`^(ATL_RAILPACK_BUILDKIT [0-9T:.Z-]+ operation=op_[a-f0-9]+ vertex=[0-9]+ phase=[a-z_]+ event=[a-z_]+ duration_seconds=[0-9.-]+|ATL_RAILPACK_NPM_PROXY operation=op_[a-f0-9]+ result=(observed|not_observed|unavailable)|ATL_BUILD_WORKER operation=op_[a-f0-9]+ snapshotter=(native|overlayfs) executor=oci sandbox=enabled)$`,
 )
 
 func relayRailpackTiming(ctx context.Context, dir string) {
@@ -333,6 +349,9 @@ func checkWSLDeterministic(t *testing.T, ctx context.Context, commit string, res
 	args := []string{"-B", path, "--windows-bootstrap-stdin", "--source-commit", commit}
 	if os.Getenv("ATL_WINDOWS_RAILPACK_DIAGNOSTIC") == "1" {
 		args = append(args, "--windows-railpack-diagnostic", os.Getenv("ATL_WINDOWS_TEST_EVIDENCE"))
+		if os.Getenv("ATL_WINDOWS_OVERLAYFS_DIAGNOSTIC") == "1" {
+			args = append(args, "--overlayfs-feasibility")
+		}
 	}
 	if resumed {
 		args = append(args, "--resume", "--shared-only")

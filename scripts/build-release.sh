@@ -63,6 +63,13 @@ elif [ -n "${AILAB_TEST_HELPER_VARIANT:-}" ]; then
     *) echo 'A WSL activation variant requires one Windows dev target and variant 1, 2 or 3.' >&2; exit 2 ;;
   esac
 fi
+if [ "${ATL_WSL_OVERLAYFS_DIAGNOSTIC:-0}" = 1 ]; then
+  if [ "${TARGETS[*]}:$KIND:${AILAB_SAFETY_ROLLOUT_CANDIDATE:-0}" != "windows-amd64:candidate:1" ]; then
+    echo 'The OverlayFS diagnostic requires one Windows amd64 rollout-format candidate.' >&2
+    exit 2
+  fi
+  DIST="$ROOT/dist/wsl-overlayfs-diagnostic"
+fi
 mkdir -p "$DIST"
 SIGNLOG="$DIST/SIGNING.txt"; : >> "$SIGNLOG"
 SHA="${AILAB_SOURCE_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
@@ -84,8 +91,12 @@ supervisor_linux() { # arch outfile target
   if [ "$1" = arm64 ] && [ "$(go env GOARCH)" != arm64 ]; then
     cc="${CC_LINUX_ARM64:-}"; [ -z "$cc" ] && { echo "skip: set CC_LINUX_ARM64 to cross-compile linux-arm64" >&2; return 1; }
   fi
+  local profile=
+  if [ "${ATL_WSL_OVERLAYFS_DIAGNOSTIC:-0}" = 1 ]; then
+    profile="-X github.com/alexchwong/ai-trial-lab/internal/ops.packageWorkerSnapshotter=overlayfs"
+  fi
   CC="$cc" CGO_ENABLED=1 GOOS=linux GOARCH="$1" go build -trimpath -tags netgo,osusergo \
-    -ldflags "-s -w $LDV -X github.com/alexchwong/ai-trial-lab/internal/atl.PackageTarget=$3 -linkmode external -extldflags -static" -o "$2" "$ROOT/cmd/ailab"
+    -ldflags "-s -w $LDV $profile -X github.com/alexchwong/ai-trial-lab/internal/atl.PackageTarget=$3 -linkmode external -extldflags -static" -o "$2" "$ROOT/cmd/ailab"
 }
 
 owner_guide() { cp "$ROOT/docs/Owner_Guide.md.txt" "$1/"; }

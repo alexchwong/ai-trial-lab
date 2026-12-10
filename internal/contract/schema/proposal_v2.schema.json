@@ -707,6 +707,9 @@
       "railpack"
      ]
     },
+    "worker_snapshotter": {
+     "enum": ["native", "overlayfs"]
+    },
     "planner_id": {
      "type": "string",
      "pattern": "^sha256:[0-9a-f]{64}$"
