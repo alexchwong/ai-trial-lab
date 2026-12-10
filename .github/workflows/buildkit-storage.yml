@@ -1,0 +1,31 @@
+name: BuildKit native snapshot diagnostic
+
+on:
+  push:
+    branches: [devel]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: >-
+      contains(github.event.head_commit.message, '[atl-quick-check]') &&
+      contains(github.event.head_commit.message, '[atl-buildkit-storage]')
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure local copies and pinned native snapshots on Linux x64
+        if: runner.os == 'Linux'
+        run: scripts/with-ci-test-engine.sh scripts/check-pinned-buildkit-worker.sh --snapshot-benchmark
+      - name: Measure local copies and pinned native snapshots on Windows Server WSL2
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/check-pinned-buildkit-wsl.ps1 -SnapshotBenchmark

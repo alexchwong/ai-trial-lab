@@ -13,6 +13,11 @@ if [[ "${1:-}" == --github-wsl ]]; then
   ATL_TEST_ENGINE_ID="$(docker info --format '{{.ID}}')"
   ATL_TEST_ROOT="$(mktemp -d)"
   ATL_TEST_RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+  shift
+fi
+if [[ "$#" -gt 1 || ( "$#" -eq 1 && "$1" != --snapshot-benchmark ) ]]; then
+  echo 'Unexpected worker probe argument.' >&2
+  exit 2
 fi
 python3 "$here/atl_test_engine.py" begin
 
@@ -71,6 +76,9 @@ for _ in {1..20}; do
      awk 'NR > 1 && NF > 1 { found=1 } END { exit !found }' <<<"$workers"; then
     printf '%s\n' "$workers"
     echo 'Pinned sandboxed native-snapshotter worker is ready.'
+    if [[ "${1:-}" == --snapshot-benchmark ]]; then
+      bash "$here/compare-buildkit-storage.sh" "$container"
+    fi
     exit 0
   fi
   sleep 1

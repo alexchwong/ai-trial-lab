@@ -1,3 +1,5 @@
+param([switch]$SnapshotBenchmark)
+
 $ErrorActionPreference = 'Stop'
 $env:WSL_UTF8 = '1'
 $env:WSLENV = ''
@@ -15,4 +17,6 @@ Invoke-Wsl @('apt-get', 'update', '-qq')
 Invoke-Wsl @('env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', 'install', '-y', '-qq', 'docker.io', 'python3')
 Invoke-Wsl @('systemctl', 'start', 'docker')
 $linuxScripts = (Invoke-Wsl @('wslpath', '-u', $PSScriptRoot) | Select-Object -Last 1).Trim()
-Invoke-Wsl @('bash', "$linuxScripts/check-pinned-buildkit-worker.sh", '--github-wsl')
+$probe = @('bash', "$linuxScripts/check-pinned-buildkit-worker.sh", '--github-wsl')
+if ($SnapshotBenchmark) { $probe += '--snapshot-benchmark' }
+Invoke-Wsl $probe
