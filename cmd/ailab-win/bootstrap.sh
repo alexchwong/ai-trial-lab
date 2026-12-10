@@ -73,8 +73,18 @@ engine)
     exit 4
   fi
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq
-  apt-get install -y -qq ca-certificates curl gnupg
+  # Use the official Ubuntu mirrors over TLS when the distro has its trust store.
+  use_ubuntu_https() {
+    local sources=/etc/apt/sources.list.d/ubuntu.sources
+    if [[ -s /etc/ssl/certs/ca-certificates.crt && -f "$sources" && ! -L "$sources" ]]; then
+      sed -i -E '/^URIs:/s#http://(archive|security)\.ubuntu\.com/ubuntu#https://\1.ubuntu.com/ubuntu#g' "$sources"
+    fi
+  }
+  apt_options=(-o Acquire::Retries=3 -o Acquire::https::Timeout=20)
+  use_ubuntu_https
+  apt-get "${apt_options[@]}" update -qq
+  apt-get "${apt_options[@]}" install -y -qq ca-certificates curl gnupg
+  use_ubuntu_https
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /tmp/docker.asc
   FPR=$(gpg --show-keys --with-colons /tmp/docker.asc | awk -F: '/^fpr/ {print $10; exit}')
@@ -85,13 +95,13 @@ engine)
   chmod a+r /etc/apt/keyrings/docker.asc
   . /etc/os-release
   echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list
-  apt-get update -qq
+  apt-get "${apt_options[@]}" update -qq
   # Versions are pinned by release engineering in deps.json after qualification;
   # AILAB_DOCKER_VERSION (if set) selects that exact package version.
   if [ -n "${AILAB_DOCKER_VERSION:-}" ]; then
-    apt-get install -y -qq "docker-ce=${AILAB_DOCKER_VERSION}" "docker-ce-cli=${AILAB_DOCKER_VERSION}" containerd.io docker-compose-plugin
+    apt-get "${apt_options[@]}" install -y -qq "docker-ce=${AILAB_DOCKER_VERSION}" "docker-ce-cli=${AILAB_DOCKER_VERSION}" containerd.io docker-compose-plugin
   else
-    apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-compose-plugin
+    apt-get "${apt_options[@]}" install -y -qq docker-ce docker-ce-cli containerd.io docker-compose-plugin
   fi
   usermod -aG docker "$LAB_USER"
   systemctl enable docker >/dev/null 2>&1 || true

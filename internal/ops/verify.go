@@ -535,6 +535,9 @@ func (m *Manager) policyRecheck(op *Op, p *contract.Proposal) error {
 // candidate after observing its stop. Labels find potential leftovers but
 // do not authorize their removal. The prior runtime is preserved.
 func (m *Manager) cleanupOperation(ctx context.Context, op *Op) (note string, complete bool) {
+	if handled, err := m.recoverSourceBuild(ctx, op); handled && err != nil {
+		return "interrupted build cleanup could not be verified: " + err.Error(), false
+	}
 	sel := map[string]string{engine.LabelManaged: "true", engine.LabelOperation: op.ID, engine.LabelApp: op.AppID, engine.LabelRole: "app"}
 	ids, err := m.E.ListContainers(ctx, sel)
 	if err != nil {

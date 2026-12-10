@@ -39,7 +39,14 @@ func (m *Manager) Reconcile(ctx context.Context) []string {
 		}
 		rec := map[string]any{"previous_state": op.State, "actions": []string{}}
 		var actions []string
+		build, buildErr := m.recoverSourceBuild(ctx, op)
 		switch {
+		case build && buildErr != nil:
+			actions = []string{"cleanup", "cancel"}
+			rec["detail"] = "Interrupted build resources require observation: " + buildErr.Error()
+		case build:
+			actions = []string{"retry", "cancel"}
+			rec["detail"] = "Disposable build resources were reconciled. Retry prepares a new approved build."
 		case op.Action == ActRollbackSafely:
 			actions = []string{"cancel"}
 			rec["detail"] = "The exact prior runtime start requires observation. Rollback will not be replayed."
@@ -239,6 +246,12 @@ func (m *Manager) Cleanup(ctx context.Context, opID string) (*Op, error) {
 	if err != nil {
 		return nil, err
 	}
+	if op.State == Interrupted && m.allowed(op, "cleanup") {
+		if handled, err := m.recoverSourceBuild(ctx, op); handled && err != nil {
+			m.pendingReconciliation(opID, "cleanup_incomplete", "Interrupted build cleanup could not be verified: "+err.Error())
+			return m.Get(opID)
+		}
+	}
 	if op.Action == "install" && (op.State == Failed || op.State == Cancelled || op.State == Interrupted) {
 		preview, err := m.PreviewLifecycle(ctx, op.AppID, ActCleanupFailed)
 		if err != nil {
@@ -267,6 +280,9 @@ func (m *Manager) Retry(opID, idemKey string) (*Op, error) {
 	}
 	if lifecycleActions[op.Action] || op.Request == nil {
 		return nil, errf(422, "unsupported", false, "lifecycle actions are retried by repeating the action")
+	}
+	if m.Deterministic && op.Request.SchemaVersion != contract.RequestV2 {
+		return nil, errf(409, "legacy_request", false, "Prepare a new installation from a current recipe.")
 	}
 	if op.State == Interrupted {
 		if !m.allowed(op, "retry") && !m.allowed(op, "cleanup") {
@@ -312,9 +328,11 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, newID, op.AppID, op.Action, Researching, opID, i
 	if err != nil {
 		return nil, err
 	}
-	if pf := m.Routes.Check(req.InstallerRouteID, "installer", m.subscriptionOnly(), false); !pf.OK {
-		m.fail(newID, Blocked, "installer_route_blocked", strings.Join(pf.Reasons, "; "))
-		return m.Get(newID)
+	if req.SchemaVersion == contract.RequestV1 {
+		if pf := m.Routes.Check(req.InstallerRouteID, "installer", m.subscriptionOnly(), false); !pf.OK {
+			m.fail(newID, Blocked, "installer_route_blocked", strings.Join(pf.Reasons, "; "))
+			return m.Get(newID)
+		}
 	}
 	m.spawn(newID, func(ctx context.Context) { m.research(ctx, newID) })
 	return m.Get(newID)

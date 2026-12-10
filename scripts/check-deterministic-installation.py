@@ -13,6 +13,7 @@ import secrets
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlencode
 
 from atl_test_engine import preflight
 
@@ -244,6 +245,51 @@ def shared_web(api, fresh, env=None):
     assert current["searxng_url"].startswith("http://127.0.0.1:")
     assert current["mcp_url"].removesuffix("/mcp") != current["searxng_url"]
     print("Shared webSpell, relay and SearXNG host readiness passed", flush=True)
+    return current
+
+
+def check_public_web_functions(shared):
+    def mcp_call(name, arguments):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": name, "arguments": arguments}}).encode()
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        status, reply_headers, response = smoke.request(shared["mcp_url"], "POST", "/mcp", headers, body, timeout=35)
+        assert status == 200, (name, status)
+        if reply_headers.get("Content-Type", "").startswith("text/event-stream"):
+            response = next((line[5:].strip() for line in response.splitlines() if line.startswith(b"data:")), b"")
+        result = json.loads(response)
+        assert "error" not in result and "structuredContent" in result.get("result", {}), name
+        return result["result"]["structuredContent"]
+
+    for url, phrase in (
+        ("https://www.iana.org/help/example-domains", "illustrative examples"),
+        ("https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf", "dummy pdf file"),
+    ):
+        result = mcp_call("web_page_text", {"url": url, "max_chars": 4000})
+        assert result.get("status") == "complete" and phrase in result.get("text", "").lower(), (
+            url, result.get("status"), result.get("reason"), result.get("error"))
+    print("webSpell fetched and extracted real public HTML and PDF text", flush=True)
+
+    query = "IANA example domain names"
+    result = mcp_call("web_search_results", {"query": query})
+    sources = result.get("sources", [])
+    if sources:
+        assert all(entry.get("url", "").startswith(("http://", "https://")) for entry in sources), "invalid webSpell search URL"
+        print(f"webSpell returned {len(sources)} real search sources", flush=True)
+    else:
+        assert result.get("status") in {"ok", "partial", "failed"}, result.get("status")
+        print(f"webSpell search returned no sources ({result.get('status')}, {result.get('reason', 'no reason')})", flush=True)
+
+    search_path = "/search?" + urlencode({"q": query, "format": "json"})
+    status, _, body = smoke.request(shared["searxng_url"], "GET", search_path, timeout=35)
+    if status in (429, 502, 503, 504):
+        print(f"Direct SearXNG search reported upstream or availability failure (HTTP {status})", flush=True)
+        return
+    assert status == 200, ("SearXNG JSON search", status)
+    search = json.loads(body)
+    assert isinstance(search.get("results"), list), "SearXNG response omitted its results"
+    print(f"Direct SearXNG JSON search returned {len(search['results'])} results "
+          f"with {len(search.get('unresponsive_engines', []))} unresponsive upstream engines", flush=True)
 
 
 def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="dockerfile", engine_env=None):
@@ -294,7 +340,9 @@ def main():
             try:
                 url = smoke.wait_for_supervisor(binary, env, child)
                 api, headers = connect(url)
-                shared_web(api, not args.resume, env)
+                shared = shared_web(api, not args.resume, env)
+                if not args.shared_only and (not args.quick or args.quick_source == "dockerfile"):
+                    check_public_web_functions(shared)
                 assert "atl_installer_openclaw" not in smoke.docker(env, "ps", "-a", "--format", "{{.Names}}")
                 run_id = binary.parent.parent.name
                 failures = [] if args.shared_only else run_cases(api, headers, args.source_commit, run_id, args.quick, args.quick_source, env)

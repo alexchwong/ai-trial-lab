@@ -121,6 +121,7 @@ type sharedWebPlan struct {
 	Payload       webSpellPayload `json:"webspell"`
 	SearchImage   string          `json:"searxng_image"`
 	SearchConfig  string          `json:"searxng_config_sha256"`
+	WebConfig     string          `json:"webspell_config_sha256"`
 	Name          string          `json:"instance_name"`
 	Manifest      string          `json:"manifest_sha256"`
 	Destinations  []string        `json:"search_destinations"`
@@ -182,6 +183,7 @@ func (l *Lab) sharedPlan(ctx context.Context) (sharedWebPlan, *installer.SearchS
 		return p, nil, err
 	}
 	p.Name, p.SearchImage, p.SearchConfig = search.InstanceName, image, search.ConfigHash()
+	p.WebConfig = contract.Digest(webSpellConfiguration(search.Infra.SearXNG.Port))
 	p.SetupRevision, _, err = l.S.GetSetting("shared.webspell.setup_revision")
 	if err != nil {
 		return p, nil, err
@@ -337,7 +339,11 @@ func (l *Lab) sharedWebStatus(ctx context.Context) map[string]any {
 		response["reason"] = err.Error()
 		return response
 	}
-	if err := pair.Verify(ctx); err != nil {
+	err = pair.Verify(ctx)
+	if err == nil {
+		err = l.verifyWebSpellPeer(ctx, p, search, sandbox.ContainerName(webSpellOwner, "webspell"))
+	}
+	if err != nil {
 		response["state"] = "degraded"
 		response["reason"] = err.Error()
 		return response
@@ -445,9 +451,9 @@ func (l *Lab) runWebSpell(ctx context.Context, p sharedWebPlan, search *installe
 	}
 	container := sandbox.ContainerName(webSpellOwner, "webspell")
 	configPath := filepath.Join(l.Paths.Config, "webspell.toml")
-	settings := fmt.Sprintf("[search]\nsearxng_url = \"http://%s:%d\"\nsafesearch = 1\n", webSpellRelay, search.Infra.SearXNG.Port)
-	if prev, err := os.ReadFile(configPath); err != nil || string(prev) != settings {
-		if err := l.S.WriteGeneratedFile(configPath, webSpellOwner, []byte(settings), 0644); err != nil {
+	settings := webSpellConfiguration(search.Infra.SearXNG.Port)
+	if prev, err := os.ReadFile(configPath); err != nil || string(prev) != string(settings) {
+		if err := l.S.WriteGeneratedFile(configPath, webSpellOwner, settings, 0644); err != nil {
 			return err
 		}
 	}
@@ -500,13 +506,46 @@ func (l *Lab) runWebSpell(ctx context.Context, p sharedWebPlan, search *installe
 	return nil
 }
 
+func webSpellConfiguration(port int) []byte {
+	return []byte(fmt.Sprintf("[search]\nsearxng_url = \"http://%s:%d\"\nsafesearch = 1\n", webSpellRelay, port))
+}
+
 func (l *Lab) verifyWebSpellPeer(ctx context.Context, p sharedWebPlan, search *installer.SearchService, container string) error {
-	if err := l.SB.VerifySearchLink(ctx, webSpellOwner, webSpellOwner, installer.SearchSubject, installer.SearchContainer(), search.Infra.SearXNG.Port); err != nil {
+	observed, err := l.Eng.ContainerState(ctx, container)
+	if err != nil || !observed.Running || observed.Labels[engine.LabelApp] != webSpellOwner ||
+		observed.Labels[engine.LabelRole] != "webspell" || observed.Labels[engine.LabelOperation] != p.digest() {
+		return errors.New("the approved webSpell container is unavailable")
+	}
+	expected := engine.Expect{
+		Binds:    []engine.Bind{{Source: filepath.Join(l.Paths.Config, "webspell.toml"), Target: webSpellSettings, ReadOnly: true}},
+		Networks: []string{sandbox.AppNetwork(webSpellOwner), webSpellBridge},
+	}
+	if mismatches := engine.Verify(*observed, expected); len(mismatches) != 0 {
+		return errors.New("the mounted webSpell settings or its network changed")
+	}
+	port := search.Infra.SearXNG.Port
+	if err := l.SB.VerifySearchLink(ctx, webSpellOwner, webSpellOwner, installer.SearchSubject, installer.SearchContainer(), port); err != nil {
 		return err
 	}
-	_, _, err := l.Eng.R.Run(ctx, nil, "exec", container, "python", "-c",
-		"import json, sys, urllib.request; from webspell.settings import load_settings; c=urllib.request.build_opener(urllib.request.ProxyHandler({})); s=load_settings(sys.argv[1]); assert s.search.searxng_url == sys.argv[2]; assert c.open(sys.argv[2] + '/healthz', timeout=4).status == 200; assert json.load(c.open(sys.argv[2] + '/config', timeout=4))['instance_name'] == sys.argv[3]",
-		webSpellSettings, fmt.Sprintf("http://%s:%d", webSpellRelay, search.Infra.SearXNG.Port), p.Name)
+	const verify = `
+import hashlib
+import json
+import sys
+import urllib.request
+from pathlib import Path
+from webspell.settings import load_settings
+
+path, backend, name, digest = sys.argv[1:]
+assert "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest
+assert load_settings(path).search.searxng_url == backend
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with client.open(backend + "/healthz", timeout=4) as health:
+    assert health.status == 200
+with client.open(backend + "/config", timeout=4) as config:
+    assert json.load(config)["instance_name"] == name
+`
+	_, _, err = l.Eng.R.Run(ctx, nil, "exec", observed.ID, "python", "-c", verify,
+		webSpellSettings, fmt.Sprintf("http://%s:%d", webSpellRelay, port), p.Name, p.WebConfig)
 	return err
 }
 

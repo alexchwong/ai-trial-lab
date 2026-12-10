@@ -63,6 +63,18 @@ func TestShippedRecipePlansWithoutInstaller(t *testing.T) {
 		len(p.Retention.PersistentData) != 1 || p.Retention.PersistentData[0].Target != "/qdrant/storage" {
 		t.Fatalf("unexpected proposal: %s", data)
 	}
+	if _, err := h.m.Cancel(op.ID); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := h.m.Retry(op.ID, "qdrant-test-retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.m.Wait()
+	retry, err = h.m.Get(retry.ID)
+	if err != nil || retry.State != AwaitingApproval || retry.AttemptOf != op.ID {
+		t.Fatalf("deterministic retry did not reach a new approval: %+v, %v", retry, err)
+	}
 }
 
 type registryTestTransport struct {

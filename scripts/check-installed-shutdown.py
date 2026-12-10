@@ -453,7 +453,10 @@ def openclaw_bootstrap(url, headers, env, lock, *, initial_only=False):
                 print(f"Setup stage: {stage}", flush=True)
                 last_stage = stage
             time.sleep(2)
-            result = api()
+            try:
+                result = api()
+            except (TimeoutError, ConnectionError) as error:
+                print(f"Waiting for the approved setup status after a transient read failure: {error}", flush=True)
         status = result["bootstrap"]
         want_state = "ready" if search_on else "degraded"
         assert status["state"] == want_state, f"OpenClaw setup failed or timed out (expected {want_state}): {status}"
