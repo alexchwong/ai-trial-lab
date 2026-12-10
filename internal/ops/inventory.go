@@ -104,7 +104,7 @@ func (inv *Inventory) hasData() bool {
 }
 
 func sortItems(l []Item) {
-	order := map[string]int{"grant": 0, "endpoint": 1, "helper": 2, "container": 3, "network": 4, "image": 5, "volume": 6, "bind": 7}
+	order := map[string]int{"grant": 0, "endpoint": 1, "helper": 2, "container": 3, "network": 4, "image": 5, "volume": 6, "bind": 7, "built_archive": 8}
 	sort.SliceStable(l, func(i, j int) bool {
 		if order[l[i].Kind] != order[l[j].Kind] {
 			return order[l[i].Kind] < order[l[j].Kind]
@@ -541,6 +541,9 @@ AND r.role='attempt' AND o.app_id=? AND o.action='install'`, selected, appID)
 			inv.Preserve = append(inv.Preserve, Item{Kind: "bind", Name: b.Source, Reason: "named folder or model file outside ATL's app storage"})
 		}
 	}
+	if err := m.collectBuiltArchives(appID, data, inv); err != nil {
+		return err
+	}
 	for _, x := range inv.Remove {
 		if x.Bytes != nil {
 			inv.EstimatedReclaimBytes += *x.Bytes
@@ -548,7 +551,7 @@ AND r.role='attempt' AND o.app_id=? AND o.action='install'`, selected, appID)
 	}
 	if data && inv.hasData() {
 		inv.Irreversible = append(inv.Irreversible,
-			"Deleted volumes cannot be recovered by ATL. Restoring ATL's metadata snapshot does not bring them back; only an independent data backup can.")
+			"Deleted volumes and image archives can only be recovered from an independent backup.")
 	}
 	sortItems(inv.Remove)
 	sortItems(inv.Preserve)

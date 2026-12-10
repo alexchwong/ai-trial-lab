@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
@@ -395,6 +396,25 @@ func (m *Manager) removeOne(ctx context.Context, appID string, it Item) (string,
 			return effUnresolved, "image removal could not be committed to its provenance record"
 		}
 		return effDone, "reference removed"
+	case "built_archive":
+		observed, identity, err := m.observeBuiltArchive(it.Name)
+		if errors.Is(err, os.ErrNotExist) {
+			return effDone, "already absent"
+		}
+		if err != nil || observed.Identity != it.Identity {
+			return effUnresolved, "the archive no longer matches its approved identity"
+		}
+		needed, err := m.builtArchiveReferenced(appID, it.Name)
+		if err != nil || needed {
+			return effUnresolved, "archive references could not be excluded"
+		}
+		if err := store.RemoveProtectedFile(m.builtImagePath(it.Name), it.Name, identity); err != nil {
+			return effUnresolved, err.Error()
+		}
+		if err := m.S.SetSetting("build.archive.file:"+it.Name, "", -1); err != nil {
+			return effUnresolved, "the archive was deleted but its receipt could not be retired"
+		}
+		return effDone, "deleted verified archive"
 	case "volume":
 		obs, err := m.E.InspectVolume(ctx, it.Name)
 		if errors.Is(err, engine.ErrNotFound) {
@@ -513,6 +533,17 @@ func (m *Manager) remainingCleanup(ctx context.Context, appID string) (*Inventor
 				it.Reason = "the reference now names a different image; preserved"
 				inv.Unresolved = append(inv.Unresolved, it)
 			default:
+				inv.Remove = append(inv.Remove, it)
+			}
+		case "built_archive":
+			observed, _, err := m.observeBuiltArchive(it.Name)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil || observed.Identity != it.Identity {
+				it.Reason = "the archive identity could not be verified"
+				inv.Unresolved = append(inv.Unresolved, it)
+			} else {
 				inv.Remove = append(inv.Remove, it)
 			}
 		case "volume":
@@ -654,6 +685,9 @@ func (m *Manager) observedAbsent(ctx context.Context, it Item) bool {
 	case "image":
 		_, _, err := m.E.ImageInfo(ctx, it.Name)
 		return errors.Is(err, engine.ErrNotFound)
+	case "built_archive":
+		_, _, err := m.observeBuiltArchive(it.Name)
+		return errors.Is(err, os.ErrNotExist)
 	case "volume":
 		_, err := m.E.InspectVolume(ctx, it.Name)
 		return errors.Is(err, engine.ErrNotFound)

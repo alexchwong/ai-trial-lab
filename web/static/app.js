@@ -1157,7 +1157,7 @@ async function launchApp(a, card) {
 // Inventory of a lifecycle preview: exact targets, preserved items and the
 // reclaimable estimate.
 function inventoryView(inv) {
-  const li = i => el("li", {}, i.kind + " " + i.name + (i.bytes !== null && i.bytes !== undefined ? " (" + bytes(i.bytes) + ")" : " (size unknown)") + (i.reason ? " — " + i.reason : ""));
+  const li = i => el("li", {}, (i.kind === "built_archive" ? "Built image archive" : i.kind) + " " + i.name + (i.bytes !== null && i.bytes !== undefined ? " (" + bytes(i.bytes) + ")" : " (size unknown)") + (i.reason ? " — " + i.reason : ""));
   return el("div", {},
     el("h3", {}, "Removed"), el("ul", {}, (inv.remove || []).length ? inv.remove.map(li) : el("li", {}, "nothing")),
     el("h3", {}, "Preserved"), el("ul", {}, (inv.preserve || []).length ? inv.preserve.map(li) : el("li", {}, "nothing")),

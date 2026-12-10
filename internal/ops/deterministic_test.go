@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -155,5 +157,68 @@ func TestRailpackProxyOnlyPrefixesBuildCommands(t *testing.T) {
 	}
 	if _, _, err := railpackEffectivePlan(raw, "192.0.2.5"); err == nil {
 		t.Fatal("Railpack accepted a proxy address outside the private network range")
+	}
+}
+
+func TestBuiltArchiveRemovalRequiresLastReferenceAndExactFile(t *testing.T) {
+	h := newHarness(t)
+	const owner, other, operation = "archive_owner", "archive_other", "archive_build"
+	for _, app := range []string{owner, other} {
+		if _, _, err := h.m.S.DB.Exec(`INSERT INTO app(id,name,target_json,management_kind,state,created_at,updated_at)
+VALUES(?,?, '{}','managed','retained','now','now')`, app, app); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := h.m.S.DB.Exec(`INSERT INTO operation(id,app_id,action,state,request_sha256,request_json,created_at,updated_at)
+VALUES(?,?,'install','applying','request','{}','now','now')`, operation, other); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("exact retained archive")
+	digest := contract.Digest(payload)
+	source := filepath.Join(h.m.Paths.Staging, "export.tar")
+	if err := os.WriteFile(source, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.m.publishBuiltArchive(operation, digest, source, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := h.m.observeBuiltArchive(digest)
+	if err != nil || item.Bytes == nil || *item.Bytes != int64(len(payload)) {
+		t.Fatalf("archive inventory = %+v, %v", item, err)
+	}
+	if result, _ := h.m.removeOne(t.Context(), owner, item); result != effUnresolved {
+		t.Fatalf("the active build reference was ignored: %s", result)
+	}
+	if _, _, err := h.m.S.DB.Exec("UPDATE operation SET state='succeeded' WHERE id=?", operation); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]string{"archive_digest": digest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.m.S.DB.Exec("UPDATE app SET prior_manifest_json=? WHERE id=?", string(body), other); err != nil {
+		t.Fatal(err)
+	}
+	if result, _ := h.m.removeOne(t.Context(), owner, item); result != effUnresolved {
+		t.Fatalf("the recovery reference was ignored: %s", result)
+	}
+	if _, _, err := h.m.S.DB.Exec("UPDATE app SET prior_manifest_json=NULL WHERE id=?", other); err != nil {
+		t.Fatal(err)
+	}
+	if result, reason := h.m.removeOne(t.Context(), owner, item); result != effDone {
+		t.Fatalf("last-reference deletion = %s, %s", result, reason)
+	}
+	if err := os.WriteFile(h.m.builtImagePath(digest), payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if result, _ := h.m.removeOne(t.Context(), owner, item); result != effUnresolved {
+		t.Fatalf("a replacement without the creation receipt was removed: %s", result)
 	}
 }

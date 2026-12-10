@@ -5,6 +5,7 @@ import importlib.util
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -47,7 +48,8 @@ def source_requests(commit):
             "recipe": {
                 "schema_version": "atl.recipe/1", "id": "check-" + strategy, "version": commit[:12],
                 "name": "ATL " + strategy + " qualification", "official_url": official,
-                "image": "", "source": f"{official}/tree/{commit}/{fixture}", "storage_path": "", "port": 8080,
+                "image": "", "source": f"{official}/tree/{commit}/{fixture}",
+                "storage_path": "/state" if strategy == "dockerfile" else "", "port": 8080,
                 "build": {"url": source, "archive_digest": digest,
                           "subdirectory": f"ai-trial-lab-{commit}/{fixture}",
                           "dockerfile": "Dockerfile" if strategy == "dockerfile" else "", "target": "",
@@ -79,7 +81,7 @@ def wait_operation(api, path, active, seconds):
     raise AssertionError(f"{path} timed out in {op['state']} at {op.get('current_step')}. Steps: {steps}")
 
 
-def install(api, headers, body, run_id, quick=False):
+def install(api, headers, body, run_id, quick=False, engine_env=None):
     build_budget = 460 if body["strategy"] == "railpack" else 150
     if quick:
         body = {**body, "limits": {"memory_max_bytes": None, "cpu_max_millis": None,
@@ -109,6 +111,8 @@ def install(api, headers, body, run_id, quick=False):
         api(path + "/approve", {"revision": op["revision"], "digest": op["digest"], "acknowledge_unknowns": True})
     verified = wait_operation(api, path, {"applying", "verifying"}, 180 if quick else 340)
     assert verified["operation"]["state"] == "succeeded", verified["operation"]
+    if body["strategy"] == "dockerfile" and engine_env is not None:
+        exact_reinstall(api, headers, verified["operation"]["app_id"], runtime["archive_digest"], engine_env, run_id)
     if body.get("catalogue_id") == "qdrant" and not quick:
         qdrant_storage(api, verified["operation"]["app_id"], run_id)
     print(f"{body['strategy']} acquisition, runtime approval and functional verification passed", flush=True)
@@ -127,6 +131,51 @@ def qdrant_storage(api, app_id, run_id):
     code, _, response = smoke.request(endpoint, "DELETE", fixture)
     assert code == 200 and json.loads(response)["result"] is True, (code, response)
     print("Qdrant collection create, read and delete passed", flush=True)
+
+
+def exact_reinstall(api, headers, app_id, digest, env, run_id):
+    app_path = f"/apps/{app_id}"
+    lab_file = Path(env["AILAB_HOME"]) / "data" / ".staging" / f"image-{digest.removeprefix('sha256:')}.tar"
+    assert lab_file.is_file(), digest
+    record = api(app_path + "/lifecycle")["reinstall_record"]
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", record["image_id"]), record
+    assert len(record["volumes"]) == 1 and record["volumes"][0]["identity"], record
+    endpoint = api(app_path + "/launch", {})["url"]
+    fixture = b"retained on exact reinstall"
+    assert smoke.request(endpoint, "PUT", "/fixture", body=fixture)[0] == 204
+
+    def preview(action):
+        return api(app_path + "/lifecycle/preview", {"action": action})
+
+    def apply(plan):
+        headers["Idempotency-Key"] = f"qualification-{run_id}-{plan['action']}-{plan['id']}"
+        result = api(f"/lifecycle/previews/{plan['id']}/confirm", {"digest": plan["digest"]}, expected=202)
+        final = wait_operation(api, "/operations/" + result["operation_id"], {"applying", "verifying"}, 180)
+        assert final["operation"]["state"] == "succeeded", final["operation"]
+
+    keep = preview("remove_keep_data")
+    retained_archive, = [a for a in keep["inventory"]["preserve"] if a["kind"] == "built_archive"]
+    assert retained_archive["name"] == digest and retained_archive["bytes"] > 0, retained_archive
+    apply(keep)
+    images = smoke.docker(env, "image", "ls", "--quiet", "--no-trunc", "--all").splitlines()
+    if record["image_id"] in images:
+        smoke.docker(env, "image", "rm", record["image_id"], timeout=60)
+    reinstall = preview("reinstall")
+    plan = reinstall["reinstall"]
+    assert plan["restore_archive"] and not plan["download_required"] and plan["archive_digest"] == digest, plan
+    apply(reinstall)
+    after = api(app_path + "/lifecycle")["reinstall_record"]
+    assert after["image_id"] == record["image_id"] and after["volumes"] == record["volumes"], after
+    endpoint = api(app_path + "/launch", {})["url"]
+    code, _, response = smoke.request(endpoint, "GET", "/fixture")
+    assert code == 200 and response == fixture, (code, response)
+    apply(preview("remove_keep_data"))
+    discard = preview("delete_retained_data")
+    archived, = [a for a in discard["inventory"]["remove"] if a["kind"] == "built_archive"]
+    assert archived["name"] == digest, archived
+    apply(discard)
+    assert not lab_file.exists(), "the final archive was not released after the last installation reference was deleted"
+    print("Exact archive reinstall, retained volume data and final archive cleanup passed", flush=True)
 
 
 def connect(url):
@@ -170,7 +219,7 @@ def shared_web(api, fresh):
     print("Shared webSpell, relay and SearXNG host readiness passed", flush=True)
 
 
-def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="dockerfile"):
+def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="dockerfile", engine_env=None):
     cases = list(source_requests(source_commit)) if source_commit else []
     cases.append({"action": "install", "catalogue_id": "qdrant", "official_url": "https://qdrant.tech",
                   "goal": "List collections", "strategy": "image"})
@@ -179,7 +228,7 @@ def run_cases(api, headers, source_commit, run_id, quick=False, quick_source="do
         if quick and body["strategy"] not in ({"railpack"} if quick_source == "railpack" else {"image", "dockerfile"}):
             continue
         try:
-            install(api, headers, body, run_id, quick)
+            install(api, headers, body, run_id, quick, engine_env)
         except AssertionError as exc:
             print(f"{body['strategy']} failed: {exc}", flush=True)
             failures.append(body["strategy"])
@@ -221,7 +270,7 @@ def main():
                 shared_web(api, not args.resume)
                 assert "atl_installer_openclaw" not in smoke.docker(env, "ps", "-a", "--format", "{{.Names}}")
                 run_id = binary.parent.parent.name
-                failures = [] if args.shared_only else run_cases(api, headers, args.source_commit, run_id, args.quick, args.quick_source)
+                failures = [] if args.shared_only else run_cases(api, headers, args.source_commit, run_id, args.quick, args.quick_source, env)
                 headers["Idempotency-Key"] = "quit-" + run_id
                 api("/quit", {}, expected=202)
                 assert child.wait(timeout=75) == 0

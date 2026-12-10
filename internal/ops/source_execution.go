@@ -343,9 +343,8 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 		}
 	}
 	digest := "sha256:" + image.SHA256
-	dest := m.builtImagePath(digest)
-	if err := store.PublishTemporary(export, dest); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
+	if err := m.publishBuiltArchive(st.op.ID, digest, export, fi); err != nil {
+		return nil, fmt.Errorf("%w: could not record the exact build archive: %v", errJournalUnavailable, err)
 	}
 	if err := m.stillApproved(st); err != nil {
 		return nil, err
