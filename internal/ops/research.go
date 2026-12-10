@@ -357,11 +357,11 @@ func (m *Manager) saveProposal(op *Op, raw json.RawMessage, receipt *buildReceip
 			if err != nil {
 				return err
 			}
-			n, _, err := tx.Exec("UPDATE operation_step SET state='done',observation_json=?,finished_at=? WHERE operation_id=? AND revision=? AND step_id='build' AND state='intent'", string(record), store.Now(), op.ID, base)
+			_, recovered, err := tx.Exec("UPDATE operation_step SET state='done',observation_json=?,finished_at=? WHERE operation_id=? AND revision=? AND step_id='build' AND state='intent'", string(record), store.Now(), op.ID, base)
 			if err != nil {
 				return err
 			}
-			if n != 1 {
+			if recovered != 1 {
 				return errors.New("build intent changed before the runtime proposal was recorded")
 			}
 		}

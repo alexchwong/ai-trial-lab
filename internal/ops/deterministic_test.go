@@ -73,3 +73,49 @@ func (t registryTestTransport) RoundTrip(r *http.Request) (*http.Response, error
 	cloned.URL.Host = t.host
 	return t.RoundTripper.RoundTrip(cloned)
 }
+
+func TestBuildHandoffUsesTheChangedStepCount(t *testing.T) {
+	h := newHarness(t)
+	recipe, err := InstallRecipe("qdrant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const app, operation, approval = "app_handoff", "op_handoff", "approved-build"
+	const schema = "atl.build/1"
+	image := contract.Digest([]byte("configuration"))
+	archive := contract.Digest([]byte("archive"))
+	op := &Op{ID: operation, AppID: app, Action: "install", Digest: approval, Request: &contract.Request{
+		SchemaVersion: contract.RequestV2, RequestID: "req_handoff", Recipe: recipe, Limits: defaultLimits(),
+		Checks: []contract.Check{recipe.Check},
+	}}
+	now := "2026-12-01T00:00:00Z"
+	for _, statement := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO app(id,name,target_json,management_kind,state,created_at,updated_at) VALUES(?,?, '{}','pending','new',?,?)`, []any{app, recipe.Name, now, now}},
+		{`INSERT INTO operation(id,app_id,action,state,request_sha256,request_json,current_revision,approved_revision,approved_digest,created_at,updated_at) VALUES(?,?,'install','applying','request','{}',1,1,?,?,?)`, []any{operation, app, approval, now, now}},
+		{`INSERT INTO operation_step(rowid,operation_id,revision,step_id,seq,action,ownership_label,state,started_at) VALUES(19,?,1,'build',1,'build_source',?,'intent',?)`, []any{operation, approval, now}},
+	} {
+		if _, _, err := h.m.S.DB.Exec(statement.query, statement.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := h.m.runtimeProposal(op, contract.Artifact{ID: "image", Kind: "local_image", Source: image, Digest: &image}, image, archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := contract.Encode(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := &buildReceipt{Schema: schema, Operation: operation, App: app, Proposal: approval, Archive: archive, Image: image}
+	if err := h.m.saveProposal(op, raw, receipt); err != nil {
+		t.Fatal(err)
+	}
+	row, err := h.m.S.DB.QueryRow(`SELECT operation.state, operation.current_revision, step.state AS build_state FROM operation
+JOIN operation_step step ON step.operation_id=operation.id WHERE operation.id=?`, operation)
+	if err != nil || row.Str("state") != AwaitingApproval || row.Int("current_revision") != 2 || row.Str("build_state") != "done" {
+		t.Fatalf("incomplete build handoff: %v, %v", row, err)
+	}
+}

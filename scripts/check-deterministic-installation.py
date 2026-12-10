@@ -70,7 +70,7 @@ def wait_operation(api, path, active, seconds):
         if progress != last:
             print(f"{path} {progress[0]} {progress[1] or ''}".rstrip(), flush=True)
             last = progress
-        if op["state"] not in active:
+        if op["state"] not in active or op.get("error"):
             return current
         time.sleep(1)
     op = current["operation"]

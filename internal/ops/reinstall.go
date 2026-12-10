@@ -324,8 +324,13 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 			m.recordJournalFailure(op.ID, err)
 			return
 		}
-		if id, err := m.importBuilt(ctx, op.AppID, op.ID, rec.ArchiveDigest, rec.configImageID(), "linux/"+m.Arch); err != nil || id != rec.ImageID {
+		id, err := m.importBuilt(ctx, op.AppID, op.ID, rec.ArchiveDigest, rec.configImageID(), "linux/"+m.Arch)
+		if err != nil {
 			m.recordJournalFailure(op.ID, err)
+			return
+		}
+		if id != rec.ImageID {
+			m.recordJournalFailure(op.ID, errors.New("the restored image does not match the recorded engine identity"))
 			return
 		}
 		if err := m.journalEffect(op.ID, 0, imageItem, "restore_image", effDone, "observed exact local image"); err != nil {
