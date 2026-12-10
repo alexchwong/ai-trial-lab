@@ -1374,7 +1374,7 @@ function grantText(g) {
 const MODE_TEXT = { read: "read only", read_write: "read and write", connect: "connect", publish: "publish", use: "use", inject: "use credential" };
 
 function approvalView(op, v) {
-  const p = v.proposal;
+  const p = { ...v.proposal, grants: v.proposal.grants || [], checks: v.proposal.checks || [], evidence: v.proposal.evidence || [] };
   const awaiting = op.state === "awaiting_approval";
   const req = op.request || {};
   const app = state.apps.find(a => a.id === op.app_id);
@@ -1397,6 +1397,35 @@ function approvalView(op, v) {
     el("dt", {}, "Spend you authorised for this request"), el("dd", {}, req.limits ? micros(req.limits.spend_max_micros, req.limits.currency) : "Unknown"),
     el("dt", {}, "Estimated charges in the plan"), el("dd", {}, "App: " + micros(E.app_cost_micros, E.currency) + " · Installation assistant: " + micros(E.installer_cost_micros, E.currency)),
     el("dt", {}, "Spend figure in the plan"), el("dd", {}, micros(L.spend_max_micros, L.currency) + " (the plan's own figure, not your authorised ceiling)")));
+  if (p.build) {
+    const b = p.build;
+    const source = b.source;
+    box.append(el("h4", {}, b.strategy === "railpack" ? "Railpack build approval" : "Dockerfile build approval"),
+      el("p", {}, "This approval runs the build. Starting the resulting image requires another approval."),
+      el("dl", {},
+        el("dt", {}, "Source archive"), el("dd", {}, source.url),
+        b.source_commit ? el("dt", {}, "Resolved commit") : null, b.source_commit ? el("dd", {}, el("code", {}, b.source_commit)) : null,
+        el("dt", {}, "Archive SHA-256"), el("dd", {}, el("code", {}, b.context_digest)),
+        el("dt", {}, "Application directory"), el("dd", {}, source.subdirectory || "Archive root"),
+        b.strategy === "dockerfile" ? el("dt", {}, "Dockerfile and target") : null,
+        b.strategy === "dockerfile" ? el("dd", {}, [source.dockerfile || "Dockerfile", source.target].filter(Boolean).join(" · ")) : null,
+        el("dt", {}, "Build platform"), el("dd", {}, b.platform),
+        el("dt", {}, "Allowed build destinations"), el("dd", {}, source.destinations.join(", ") || "None")),
+      details("build-inputs-" + op.id, "Exact build inputs", false,
+        el("dl", {}, el("dt", {}, "BuildKit worker"), el("dd", {}, el("code", {}, b.worker)),
+          el("dt", {}, "Frontend"), el("dd", {}, el("code", {}, b.frontend)),
+          el("dt", {}, "Build definition SHA-256"), el("dd", {}, el("code", {}, b.definition_digest)),
+          b.original_plan_digest ? el("dt", {}, "Original Railpack plan SHA-256") : null,
+          b.original_plan_digest ? el("dd", {}, el("code", {}, b.original_plan_digest)) : null),
+        el("ul", {}, (b.images || []).map(image => el("li", {}, el("code", {}, image.ref))))));
+  } else if (p.phase === "runtime") {
+    box.append(el("h4", {}, "Runtime approval"), el("dl", {},
+      el("dt", {}, "Image configuration SHA-256"), el("dd", {}, el("code", {}, p.image_config_digest)),
+      p.archive_digest ? el("dt", {}, "Built archive SHA-256") : null,
+      p.archive_digest ? el("dd", {}, el("code", {}, p.archive_digest)) : null,
+      !p.archive_digest && p.resolved_artifacts?.[0]?.digest ? el("dt", {}, "Registry manifest SHA-256") : null,
+      !p.archive_digest && p.resolved_artifacts?.[0]?.digest ? el("dd", {}, el("code", {}, p.resolved_artifacts[0].digest)) : null));
+  }
   // 3. Size and enforced limits.
   box.append(el("h4", {}, "Size and limits"), el("dl", {},
     el("dt", {}, "Download (estimate)"), el("dd", {}, bytes(E.download_bytes)),
@@ -1405,36 +1434,38 @@ function approvalView(op, v) {
     el("dt", {}, "Measured free space"), el("dd", {}, bytes(v.free_bytes && v.free_bytes.guest_free_bytes)),
     el("dt", {}, "Enforced limits"), el("dd", {}, "memory " + bytes(L.memory_max_bytes) + ", CPU " + (L.cpu_max_millis === null || L.cpu_max_millis === undefined ? "unlimited" : L.cpu_max_millis / 1000 + " cores") +
       ", duration " + (L.duration_max_seconds === null || L.duration_max_seconds === undefined ? "none" : L.duration_max_seconds + " s") + ", download ceiling " + (L.download_max_bytes === null || L.download_max_bytes === undefined ? "none requested" : bytes(L.download_max_bytes)))));
-  // 4. Access, network, publication and credentials, with changes.
-  const gt = el("table", {}, el("tr", {}, el("th", {}, "What"), el("th", {}, "Access"), el("th", {}, "Lifetime"), el("th", {}, "Exact record")));
-  for (const g of p.grants) {
-    const r = resolveRes(g.resource_id);
-    gt.append(el("tr", {}, el("td", {}, grantText(g)), el("td", {}, MODE_TEXT[g.mode] || g.mode), el("td", {}, g.scope),
-      el("td", {}, details("grant-" + op.id + "-" + g.id, "Details", false, el("span", { class: "muted" }, g.id + " · " + g.resource_id + (r && r.location ? " · " + r.location : " · location Unknown") + (g.destination ? " · " + g.destination : ""))))));
+  if (!p.build) {
+    // 4. Access, network, publication and credentials, with changes.
+    const gt = el("table", {}, el("tr", {}, el("th", {}, "What"), el("th", {}, "Access"), el("th", {}, "Lifetime"), el("th", {}, "Exact record")));
+    for (const g of p.grants) {
+      const r = resolveRes(g.resource_id);
+      gt.append(el("tr", {}, el("td", {}, grantText(g)), el("td", {}, MODE_TEXT[g.mode] || g.mode), el("td", {}, g.scope),
+        el("td", {}, details("grant-" + op.id + "-" + g.id, "Details", false, el("span", { class: "muted" }, g.id + " · " + g.resource_id + (r && r.location ? " · " + r.location : " · location Unknown") + (g.destination ? " · " + g.destination : ""))))));
+    }
+    const dests = p.grants.filter(g => g.destination && g.resource_id === "res_egress").map(g => g.destination);
+    box.append(el("h4", {}, "App access, network and credentials"), el("div", { class: "table-wrap" }, gt),
+      el("p", {}, "Internet destinations: " + (dests.length ? dests.join(", ") : "none")));
+    if (app && app.manifest && Array.isArray(app.manifest.resources)) {
+      const key = g => g.resource_id + "|" + g.mode + "|" + (g.destination || "");
+      const before = new Set(app.manifest.resources.map(key)), after = new Set(p.grants.map(key));
+      const added = p.grants.filter(g => !before.has(key(g))), removed = app.manifest.resources.filter(g => !after.has(key(g)));
+      box.append(el("p", {}, "Changes from the installed app: " + (added.length || removed.length ? "" : "none")),
+        added.length ? el("ul", {}, added.map(g => el("li", {}, "Adds " + grantText(g) + " · " + (MODE_TEXT[g.mode] || g.mode)))) : null,
+        removed.length ? el("ul", {}, removed.map(g => el("li", {}, "Removes " + grantText(g) + " · " + (MODE_TEXT[g.mode] || g.mode)))) : null);
+    }
+    // 5. Retained data, recovery, unknowns and checks.
+    const ret = p.retention || {}, rec = p.recovery || {};
+    box.append(el("h4", {}, "Data and recovery"), el("dl", {},
+      el("dt", {}, "Data kept on removal"), el("dd", {}, (ret.persistent_data || []).map(d => d.volume + " (" + d.purpose + ")").join("; ") || "none"),
+      el("dt", {}, "If it fails"), el("dd", {}, rec.rollback || "Unknown"),
+      rec.irreversible_migration ? el("dt", {}, "Migration") : null, rec.irreversible_migration ? el("dd", {}, status("This plan includes a data migration that cannot be undone.", "warn")) : null));
+    box.append(el("h4", {}, "Check that it works"));
+    const ul = el("ul", { class: "checks" });
+    for (const c of p.checks) ul.append(el("li", {}, el("div", {}, (c.mandatory ? "Required: " : "Optional: ") + c.feature),
+      el("div", {}, "Try: " + c.fixture), el("div", {}, "Should happen: " + c.expected),
+      c.kind === "interactive" ? el("div", { class: "muted" }, "Owner observation (you check this yourself)") : details("probe-" + op.id + "-" + c.id, "How ATL checks it", false, probeView(c))));
+    box.append(ul, details("evidence-" + op.id, "Evidence", false, el("ul", {}, p.evidence.map(e => el("li", {}, e.claim + " — " + e.url)))));
   }
-  const dests = p.grants.filter(g => g.destination && g.resource_id === "res_egress").map(g => g.destination);
-  box.append(el("h4", {}, "App access, network and credentials"), el("div", { class: "table-wrap" }, gt),
-    el("p", {}, "Internet destinations: " + (dests.length ? dests.join(", ") : "none")));
-  if (app && app.manifest && Array.isArray(app.manifest.resources)) {
-    const key = g => g.resource_id + "|" + g.mode + "|" + (g.destination || "");
-    const before = new Set(app.manifest.resources.map(key)), after = new Set(p.grants.map(key));
-    const added = p.grants.filter(g => !before.has(key(g))), removed = app.manifest.resources.filter(g => !after.has(key(g)));
-    box.append(el("p", {}, "Changes from the installed app: " + (added.length || removed.length ? "" : "none")),
-      added.length ? el("ul", {}, added.map(g => el("li", {}, "Adds " + grantText(g) + " · " + (MODE_TEXT[g.mode] || g.mode)))) : null,
-      removed.length ? el("ul", {}, removed.map(g => el("li", {}, "Removes " + grantText(g) + " · " + (MODE_TEXT[g.mode] || g.mode)))) : null);
-  }
-  // 5. Retained data, recovery, unknowns and checks.
-  const ret = p.retention || {}, rec = p.recovery || {};
-  box.append(el("h4", {}, "Data and recovery"), el("dl", {},
-    el("dt", {}, "Data kept on removal"), el("dd", {}, (ret.persistent_data || []).map(d => d.volume + " (" + d.purpose + ")").join("; ") || "none"),
-    el("dt", {}, "If it fails"), el("dd", {}, rec.rollback || "Unknown"),
-    rec.irreversible_migration ? el("dt", {}, "Migration") : null, rec.irreversible_migration ? el("dd", {}, status("This plan includes a data migration that cannot be undone.", "warn")) : null));
-  box.append(el("h4", {}, "Check that it works"));
-  const ul = el("ul", { class: "checks" });
-  for (const c of p.checks) ul.append(el("li", {}, el("div", {}, (c.mandatory ? "Required: " : "Optional: ") + c.feature),
-    el("div", {}, "Try: " + c.fixture), el("div", {}, "Should happen: " + c.expected),
-    c.kind === "interactive" ? el("div", { class: "muted" }, "Owner observation (you check this yourself)") : details("probe-" + op.id + "-" + c.id, "How ATL checks it", false, probeView(c))));
-  box.append(ul, details("evidence-" + op.id, "Evidence", false, el("ul", {}, p.evidence.map(e => el("li", {}, e.claim + " — " + e.url)))));
   if (!awaiting) return box;
   const unknowns = v.unknowns || [];
   if (unknowns.length) box.append(status("Unknown: " + unknowns.join("; "), "warn"));
@@ -2002,6 +2033,22 @@ function renderRecipeForm(container, opts) {
   const storage = el("input", { value: saved?.storage_path || "" });
   const path = el("input", { value: saved?.check?.http?.path || "/", required: true });
   const contains = el("input", { value: saved?.check?.http?.expect_body_contains || "", required: true });
+  const checkKind = el("select", {}, el("option", { value: "http" }, "HTTP response"), el("option", { value: "cli" }, "Command output"));
+  checkKind.value = saved?.check?.kind || "http";
+  const argv = el("input", { value: saved?.check?.cli ? JSON.stringify(saved.check.cli.argv) : "", required: true });
+  const output = el("input", { value: saved?.check?.cli?.expect_output_contains || "", required: true });
+  const httpFields = el("div", {}, field("HTTP port", port), field("Check path", path), field("Expected response text", contains));
+  const cliFields = el("div", {}, field("Check arguments", argv, 'Enter a JSON array such as ["tool", "--version"].'),
+    field("Expected command output", output));
+  const showCheck = () => {
+    const cli = checkKind.value === "cli";
+    httpFields.hidden = cli;
+    cliFields.hidden = !cli;
+    for (const input of [port, path, contains]) input.disabled = cli;
+    for (const input of [argv, output]) input.disabled = !cli;
+  };
+  checkKind.addEventListener("change", showCheck);
+  showCheck();
   const version = el("input", { value: saved?.version || "", required: true });
   const searchEnv = el("input", { value: saved?.shared_search_env || "" });
   const share = el("input", { type: "checkbox" });
@@ -2014,13 +2061,27 @@ function renderRecipeForm(container, opts) {
       private: privacy.checked, use_shared_search: share.checked };
     if (app) r.app_id = app.id;
     if (!fixed) {
-      r.recipe = { schema_version: "atl.recipe/1", id: saved?.id || "owner-recipe", version: version.value,
-        name: name.value, official_url: project.value, source: project.value, image: image.value,
-        storage_path: storage.value, port: Number(port.value),
-        check: { id: "feature", feature: "Declared HTTP interface", mandatory: true, kind: "http",
+      const cli = checkKind.value === "cli";
+      let command;
+      if (cli) {
+        try { command = JSON.parse(argv.value); }
+        catch (_) { command = null; }
+        if (!Array.isArray(command) || !command.length || command.some(arg => typeof arg !== "string") || !command[0].trim()) {
+          setKids(feedback, status("Enter the command as a JSON array of strings.", "bad"));
+          argv.focus();
+          return;
+        }
+      }
+      const check = cli ? { id: "feature", feature: "Declared command", mandatory: true, kind: "cli",
+        fixture: JSON.stringify(command), expected: output.value,
+        http: null, cli: { argv: command, expect_exit: 0, expect_output_contains: output.value, timeout_seconds: 15 } } :
+        { id: "feature", feature: "Declared HTTP interface", mandatory: true, kind: "http",
           fixture: "GET " + path.value, expected: "HTTP 200 containing " + contains.value,
           http: { method: "GET", path: path.value, port_name: "http", content_type: null, body: null,
-            expect_status: 200, expect_body_contains: contains.value }, cli: null } };
+            expect_status: 200, expect_body_contains: contains.value }, cli: null };
+      r.recipe = { schema_version: "atl.recipe/1", id: saved?.id || "owner-recipe", version: version.value,
+        name: name.value, official_url: project.value, source: project.value, image: image.value,
+        storage_path: storage.value, port: cli ? 0 : Number(port.value), check };
       if (searchEnv.value) r.recipe.shared_search_env = searchEnv.value;
       const list = input => input.value.split(",").map(s => s.trim()).filter(Boolean);
       if (source.value) r.recipe.build = { url: source.value, archive_digest: fingerprint.value,
@@ -2035,12 +2096,12 @@ function renderRecipeForm(container, opts) {
     fixed ? el("p", {}, "Uses the verified saved image and data volumes.") :
       el("fieldset", {}, el("legend", {}, "Application recipe"), field("Name", name), field("Official project URL", project),
         field("Version", version), field("Acquisition strategy", strategy), field("Container image and tag", image),
-        details("recipe-build", "Source build", false, field("Public source archive URL", source),
-          field("Archive SHA-256", fingerprint, "Use sha256: followed by the approved digest."),
+        details("recipe-build", "Source build", false, field("GitHub repository, ref or public archive URL", source),
+          field("Archive SHA-256", fingerprint, "Required for a public archive. ATL resolves a GitHub repository or ref to a commit."),
           field("Application subdirectory", subDir), field("Dockerfile basename", dockerfile), field("Build target", target),
           field("Base image selectors", bases, "Comma-separated registry image names."), field("Build destinations", destinations, "Comma-separated host:port destinations.")),
-        field("HTTP port", port), field("Storage directory", storage, "Leave blank after confirming the app needs no persistent volume."),
-        field("Check path", path), field("Expected response text", contains),
+        field("Storage directory", storage, "Leave blank after confirming the app needs no persistent volume."),
+        field("Functional check", checkKind), httpFields, cliFields,
         field("Shared SearXNG URL setting", searchEnv, "Specify the environment variable documented by this app."),
         el("label", { class: "check" }, privacy, "Private app")),
     action === "repair" ? null : el("label", { class: "check" }, share, "Use ATL’s shared SearXNG (queries go to Bing)"), submit, feedback);

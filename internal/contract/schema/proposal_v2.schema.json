@@ -710,6 +710,15 @@
      "type": "string",
      "pattern": "^sha256:[0-9a-f]{64}$"
     },
+    "source_reference": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
     "proxy_ip": {
      "type": "string",
      "maxLength": 15

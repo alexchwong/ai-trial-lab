@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,8 @@ const sourceMaxBytes = 256 << 20
 const sourceExpandedMaxBytes = 1 << 30
 
 var buildDestination = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z0-9.-]+:(443|80)$`)
+var githubSourceName = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}$`)
+var githubSourceRef = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$`)
 var archiveCommitComment = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
 var buildTarget = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
@@ -46,16 +49,103 @@ func (m *Manager) sourcePath(digest string) string {
 	return filepath.Join(m.Paths.Staging, "source-"+strings.TrimPrefix(digest, "sha256:")+".tar.gz")
 }
 
-func (m *Manager) saveSource(ctx context.Context, op *Op, src contract.BuildSource) (string, error) {
-	p := m.sourcePath(src.ArchiveDigest)
-	if f, err := os.Open(p); err == nil {
-		defer f.Close()
-		if err := verifySource(f, src.ArchiveDigest); err != nil {
+type githubSourceReceipt struct {
+	Reference string               `json:"reference"`
+	Commit    string               `json:"commit"`
+	Source    contract.BuildSource `json:"source"`
+}
+
+func (m *Manager) pinGitHubSource(ctx context.Context, opID string, src *contract.BuildSource) (string, error) {
+	key := "prepare.github:" + opID
+	raw, version, err := m.S.GetSetting(key)
+	if err != nil {
+		return "", err
+	}
+	if raw != "" {
+		var prior githubSourceReceipt
+		if err := contract.DecodeJSON([]byte(raw), &prior); err != nil {
 			return "", err
 		}
-		return p, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+		if prior.Reference != src.URL || !archiveCommitComment.MatchString(prior.Commit) {
+			return "", errors.New("the source reference changed after preparation")
+		}
+		*src = prior.Source
+		return prior.Commit, nil
+	}
+	reference := src.URL
+	commit, err := m.resolveGitHubSource(ctx, src)
+	if err != nil {
 		return "", err
+	}
+	body, err := contract.Encode(githubSourceReceipt{reference, commit, *src})
+	if err != nil {
+		return "", err
+	}
+	return commit, m.S.SetSetting(key, string(body), version)
+}
+
+func (m *Manager) resolveGitHubSource(ctx context.Context, src *contract.BuildSource) (string, error) {
+	u, err := url.Parse(src.URL)
+	if err != nil || u.Scheme != "https" || u.Host != "github.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("provide a GitHub repository or ref URL, or a public archive with its SHA-256 digest")
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 2 || !githubSourceName.MatchString(parts[0]) || !githubSourceName.MatchString(parts[1]) || strings.HasSuffix(parts[1], ".git") {
+		return "", errors.New("invalid GitHub repository")
+	}
+	ref := "HEAD"
+	if len(parts) != 2 {
+		if len(parts) < 4 || parts[2] != "tree" {
+			return "", errors.New("select a GitHub repository or its tree ref and enter the application subdirectory separately")
+		}
+		ref = strings.Join(parts[3:], "/")
+	}
+	if !githubSourceRef.MatchString(ref) || strings.Contains(ref, "..") || strings.Contains(ref, "//") ||
+		src.Subdirectory != "" && (!filepath.IsLocal(src.Subdirectory) || strings.Contains(src.Subdirectory, "\\")) {
+		return "", errors.New("invalid GitHub reference or application subdirectory")
+	}
+	repo := parts[0] + "/" + parts[1]
+	client := m.Fetch.PublicClient("https://api.github.com")
+	request, err := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/repos/"+repo+"/commits/"+url.PathEscape(ref), nil)
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set("Accept", "application/vnd.github.sha")
+	response, err := client.Do(request)
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GitHub could not resolve the selected ref (HTTP %d)", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	commit := strings.TrimSpace(string(body))
+	if !archiveCommitComment.MatchString(commit) {
+		var metadata struct {
+			SHA string `json:"sha"`
+		}
+		if err := json.Unmarshal(body, &metadata); err != nil || !archiveCommitComment.MatchString(metadata.SHA) {
+			return "", errors.New("GitHub did not return an immutable commit")
+		}
+		commit = metadata.SHA
+	}
+	src.URL = "https://codeload.github.com/" + repo + "/tar.gz/" + commit
+	return commit, nil
+}
+
+func (m *Manager) saveSource(ctx context.Context, op *Op, src *contract.BuildSource) (string, error) {
+	if src.ArchiveDigest != "" {
+		p := m.sourcePath(src.ArchiveDigest)
+		if f, err := os.Open(p); err == nil {
+			defer f.Close()
+			return p, verifySource(f, src.ArchiveDigest)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
 	}
 	u, err := url.Parse(src.URL)
 	if err != nil || u.Port() != "" || u.Scheme != "https" {
@@ -70,7 +160,7 @@ func (m *Manager) saveSource(ctx context.Context, op *Op, src contract.BuildSour
 		Source                                     contract.BuildSource
 		Destinations                               []string
 		MaxBytes, ExpandedMaxBytes, TimeoutSeconds int
-	}{op.ID, src, origins, sourceMaxBytes, sourceExpandedMaxBytes, 180})
+	}{op.ID, *src, origins, sourceMaxBytes, sourceExpandedMaxBytes, 180})
 	if err != nil {
 		return "", err
 	}
@@ -98,9 +188,12 @@ func (m *Manager) saveSource(ctx context.Context, op *Op, src contract.BuildSour
 	h := sha256.New()
 	n, copyErr := io.Copy(io.MultiWriter(stage.File, h), io.LimitReader(resp.Body, sourceMaxBytes+1))
 	err = errors.Join(copyErr, stage.File.Sync(), stage.File.Close())
-	if err != nil || n > sourceMaxBytes || fmt.Sprintf("sha256:%x", h.Sum(nil)) != src.ArchiveDigest {
+	digest := fmt.Sprintf("sha256:%x", h.Sum(nil))
+	if err != nil || n > sourceMaxBytes || src.ArchiveDigest != "" && digest != src.ArchiveDigest {
 		return "", errors.New("the source archive does not match its approved digest and size limit")
 	}
+	src.ArchiveDigest = digest
+	p := m.sourcePath(digest)
 	if err := store.PublishTemporary(stage.Path, p); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", err
 	}
@@ -259,7 +352,16 @@ func (m *Manager) buildProposal(ctx context.Context, op *Op) (*contract.Proposal
 			return nil, errors.New("each build destination must be an explicit public hostname and port")
 		}
 	}
-	archive, err := m.saveSource(ctx, op, src)
+	var sourceReference, sourceCommit string
+	if src.ArchiveDigest == "" {
+		sourceReference = src.URL
+		var err error
+		sourceCommit, err = m.pinGitHubSource(ctx, op.ID, &src)
+		if err != nil {
+			return nil, err
+		}
+	}
+	archive, err := m.saveSource(ctx, op, &src)
 	if err != nil {
 		return nil, err
 	}
@@ -271,6 +373,16 @@ func (m *Manager) buildProposal(ctx context.Context, op *Op) (*contract.Proposal
 	if err := unpackSource(ctx, archive, src.ArchiveDigest, root); err != nil {
 		return nil, err
 	}
+	if sourceCommit != "" {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) != 1 || !entries[0].IsDir() || !strings.HasSuffix(entries[0].Name(), "-"+sourceCommit) {
+			return nil, errors.New("the GitHub source archive has no matching commit root")
+		}
+		src.Subdirectory = filepath.Join(entries[0].Name(), src.Subdirectory)
+	}
 	dir, file, err := dockerfileContext(root, src)
 	if err != nil {
 		return nil, err
@@ -278,7 +390,7 @@ func (m *Manager) buildProposal(ctx context.Context, op *Op) (*contract.Proposal
 	platform := "linux/" + m.Arch
 	plan := &contract.BuildPlan{
 		Strategy: "dockerfile", Source: src, Platform: platform, Worker: engine.BuildWorkerImage(m.Arch), Frontend: dockerfileFrontend(m.Arch),
-		ContextDigest: src.ArchiveDigest, Images: []contract.BuildImage{},
+		ContextDigest: src.ArchiveDigest, Images: []contract.BuildImage{}, SourceReference: sourceReference, SourceCommit: sourceCommit,
 	}
 	if plan.Worker == "" || plan.Frontend == "" {
 		return nil, errors.New("the engine platform has no pinned source builder")

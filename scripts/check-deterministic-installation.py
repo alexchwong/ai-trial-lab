@@ -24,10 +24,11 @@ REGISTRY_DESTINATIONS = [
     "registry-1.docker.io:443", "auth.docker.io:443", "production.cloudflare.docker.com:443",
     "production.cloudfront.docker.com:443", "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443",
     "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com:443",
+    "deb.debian.org:80",
 ]
 RAILPACK_DESTINATIONS = [
     "ghcr.io:443", "pkg-containers.githubusercontent.com:443", "mise-versions.jdx.dev:443",
-    "nodejs.org:443", "registry.npmjs.org:443", "deb.debian.org:80",
+    "nodejs.org:443", "registry.npmjs.org:443",
 ]
 
 

@@ -154,8 +154,15 @@ func (m *Manager) runtimeProposal(op *Op, artifact contract.Artifact, configDige
 	const serviceID = "app"
 	service := contract.CreateService{
 		ServiceID: serviceID, ImageID: "image", Env: []contract.EnvVar{}, Mounts: []contract.Mount{},
-		Ports:           []contract.Port{{Name: "http", Protocol: "tcp", ContainerPort: r.Port}},
+		Ports:           []contract.Port{},
 		NetworkGrantIDs: []string{}, DeviceGrantIDs: []string{},
+	}
+	launch := contract.ProposalLaunch{Interface: "cli", ServiceID: serviceID}
+	if r.Check.HTTP != nil {
+		service.Ports = append(service.Ports, contract.Port{Name: "http", Protocol: "tcp", ContainerPort: r.Port})
+		launch = contract.ProposalLaunch{Interface: "web", ServiceID: serviceID, PortName: &r.Check.HTTP.PortName, Path: &r.Check.HTTP.Path}
+	} else {
+		launch.Argv = r.Check.CLI.Argv
 	}
 	for _, setting := range r.Env {
 		value := setting.Value
@@ -175,7 +182,7 @@ func (m *Manager) runtimeProposal(op *Op, artifact contract.Artifact, configDige
 		service.Mounts = append(service.Mounts, contract.Mount{ResourceID: volume, Target: r.StoragePath, Mode: "read_write"})
 		grants = append(grants, contract.Grant{ID: "data", ResourceID: volume, Subject: op.AppID, Mode: "read_write", Scope: "runtime"})
 	}
-	if !m.privateOperation(op) {
+	if launch.Interface == "web" && !m.privateOperation(op) {
 		port := "http"
 		grants = append(grants, contract.Grant{ID: "publish", ResourceID: resources.Loopback, Subject: op.AppID, Mode: "publish", Destination: &port, Scope: "runtime"})
 	}
@@ -208,6 +215,6 @@ func (m *Manager) runtimeProposal(op *Op, artifact contract.Artifact, configDige
 		Steps:             steps, Grants: grants, Limits: op.Request.Limits, Checks: op.Request.Checks, Retention: retention,
 		Estimates: contract.Estimates{DownloadBytes: artifact.SizeBytes, InstallerCostMicros: &zero, Currency: op.Request.Limits.Currency},
 		Recovery:  contract.Recovery{Rollback: "remove_new"},
-		Launch:    contract.ProposalLaunch{Interface: "web", ServiceID: serviceID, PortName: &r.Check.HTTP.PortName, Path: &r.Check.HTTP.Path},
+		Launch:    launch,
 	}, nil
 }

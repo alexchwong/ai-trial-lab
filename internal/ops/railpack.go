@@ -170,7 +170,7 @@ func (m *Manager) railpackPlan(ctx context.Context, op *Op, archivePath string, 
 	if err := contract.DecodeJSON(raw, &reports); err != nil {
 		return nil, err
 	}
-	plan.ProxyIP, plan.ProxyContainerID, err = m.railpackEgress(ctx, op.ID, "", false)
+	plan.ProxyIP, plan.ProxyContainerID, err = m.buildEgress(ctx, owner, op.ID, "", false)
 	if err != nil {
 		return nil, err
 	}
@@ -195,8 +195,7 @@ func (m *Manager) railpackPlan(ctx context.Context, op *Op, archivePath string, 
 	return bases, nil
 }
 
-func (m *Manager) railpackEgress(ctx context.Context, operation, expectedID string, restart bool) (string, string, error) {
-	owner := "prepare_" + operation
+func (m *Manager) buildEgress(ctx context.Context, owner, operation, expectedID string, restart bool) (string, string, error) {
 	proxy, err := m.E.ContainerState(ctx, sandbox.ContainerName(owner, "egress"))
 	if err != nil {
 		return "", "", err
@@ -204,15 +203,15 @@ func (m *Manager) railpackEgress(ctx context.Context, operation, expectedID stri
 	if proxy.Labels[engine.LabelApp] != owner || proxy.Labels[engine.LabelOperation] != operation ||
 		proxy.Labels[engine.LabelRole] != "egress" || (expectedID != "" && proxy.ID != expectedID) ||
 		m.E.Ownership.CanStart(ctx, proxy.ID) != nil {
-		return "", "", errors.New("Railpack build proxy ownership does not match the operation")
+		return "", "", errors.New("build proxy ownership does not match the operation")
 	}
 	network := sandbox.AppNetwork(owner)
 	if _, err := m.SB.AppNetworkIdentity(ctx, owner); err != nil {
-		return "", "", errors.New("Railpack build proxy has no verified internal network")
+		return "", "", errors.New("build proxy has no verified internal network")
 	}
 	if !proxy.Running {
 		if !restart {
-			return "", "", errors.New("Railpack preparation proxy is stopped")
+			return "", "", errors.New("build proxy is stopped")
 		}
 		if err := m.E.Start(ctx, proxy.ID); err != nil {
 			return "", "", err
@@ -221,7 +220,7 @@ func (m *Manager) railpackEgress(ctx context.Context, operation, expectedID stri
 	raw, err := m.E.ContainerIP(ctx, proxy.ID, network)
 	ip, parseErr := netip.ParseAddr(raw)
 	if err != nil || parseErr != nil || !ip.Is4() || !ip.IsPrivate() {
-		return "", "", errors.New("Railpack build proxy has no private IPv4 address on its operation network")
+		return "", "", errors.New("build proxy has no private IPv4 address on its operation network")
 	}
 	return ip.String(), proxy.ID, nil
 }
@@ -242,7 +241,7 @@ func (m *Manager) railpackPlanPath(digest string) string {
 	return filepath.Join(m.Paths.Staging, "railpack-"+strings.TrimPrefix(digest, "sha256:")+".json")
 }
 
-func railpackProxyURL(ip string) string {
+func buildProxyURL(ip string) string {
 	return fmt.Sprintf("http://%s:%d", ip, sandbox.EgressPort)
 }
 
@@ -251,7 +250,7 @@ func railpackEffectivePlan(raw []byte, proxyIP string) ([]byte, []string, error)
 	if err != nil || !ip.Is4() || !ip.IsPrivate() {
 		return nil, nil, errors.New("invalid Railpack build proxy address")
 	}
-	proxy := railpackProxyURL(ip.String())
+	proxy := buildProxyURL(ip.String())
 	commandProxy := fmt.Sprintf("env HTTP_PROXY=%s HTTPS_PROXY=%s http_proxy=%s https_proxy=%s ", proxy, proxy, proxy, proxy)
 	var plan map[string]any
 	if err := contract.DecodeJSON(raw, &plan); err != nil {

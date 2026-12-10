@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -184,6 +185,8 @@ type BuildPlan struct {
 	InformationDigest string       `json:"information_digest,omitempty"`
 	ProxyIP           string       `json:"proxy_ip,omitempty"`
 	ProxyContainerID  string       `json:"proxy_container_id,omitempty"`
+	SourceReference   string       `json:"source_reference,omitempty"`
+	SourceCommit      string       `json:"source_commit,omitempty"`
 	Source            BuildSource  `json:"source"`
 	Worker            string       `json:"worker"`
 	Frontend          string       `json:"frontend"`
@@ -198,8 +201,23 @@ func DecodeRecipe(b []byte) (*Recipe, error) {
 	if err := decodeStrict(b, recipeSchema, &r); err != nil {
 		return nil, err
 	}
-	if !r.Check.Mandatory || r.Check.Kind != "http" || r.Check.HTTP == nil || r.Check.HTTP.PortName != "http" || r.Check.HTTP.ExpectBodyContains == nil || *r.Check.HTTP.ExpectBodyContains == "" {
-		return nil, fmt.Errorf("recipe requires a mandatory HTTP assertion for the http service with expected response content")
+	if !r.Check.Mandatory {
+		return nil, fmt.Errorf("recipe requires a mandatory functional assertion")
+	}
+	switch r.Check.Kind {
+	case "http":
+		if r.Port == 0 || r.Check.CLI != nil || r.Check.HTTP == nil || r.Check.HTTP.PortName != "http" ||
+			r.Check.HTTP.ExpectBodyContains == nil || strings.TrimSpace(*r.Check.HTTP.ExpectBodyContains) == "" {
+			return nil, fmt.Errorf("recipe requires an HTTP port and expected response text")
+		}
+	case "cli":
+		check := r.Check.CLI
+		if r.Port != 0 || r.Check.HTTP != nil || check == nil || len(check.Argv) == 0 || strings.TrimSpace(check.Argv[0]) == "" ||
+			check.ExpectOutputContains == nil || strings.TrimSpace(*check.ExpectOutputContains) == "" {
+			return nil, fmt.Errorf("recipe requires an explicit CLI argument array and expected output")
+		}
+	default:
+		return nil, fmt.Errorf("recipe requires an HTTP or CLI assertion")
 	}
 	if err := CheckHTTPSURL(r.OfficialURL); err != nil {
 		return nil, err
@@ -223,6 +241,12 @@ func DecodeRecipe(b []byte) (*Recipe, error) {
 	if r.Build != nil {
 		if err := CheckHTTPSURL(r.Build.URL); err != nil {
 			return nil, err
+		}
+		if r.Build.ArchiveDigest == "" {
+			u, err := url.Parse(r.Build.URL)
+			if err != nil || u.Host != "github.com" {
+				return nil, fmt.Errorf("a standalone public source archive requires its SHA-256 digest")
+			}
 		}
 	}
 	return &r, nil

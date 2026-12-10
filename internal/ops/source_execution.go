@@ -234,13 +234,21 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	for _, dest := range plan.Source.Destinations {
 		allow = append(allow, sandbox.Allow{Dest: dest})
 	}
-	if plan.Strategy == "railpack" {
-		ip, _, err := m.railpackEgress(ctx, st.op.ID, plan.ProxyContainerID, true)
-		if err != nil || plan.ProxyContainerID == "" || ip != plan.ProxyIP {
+	if plan.Strategy != "railpack" {
+		if err := m.SB.EnsureEgress(ctx, owner, st.op.ID, allow); err != nil {
+			return nil, err
+		}
+	}
+	var buildProxy string
+	if len(allow) != 0 {
+		ip, _, err := m.buildEgress(ctx, owner, st.op.ID, plan.ProxyContainerID, plan.Strategy == "railpack")
+		if plan.Strategy == "railpack" && (plan.ProxyContainerID == "" || ip != plan.ProxyIP) {
 			return nil, errors.Join(err, errors.New("the approved Railpack proxy address or container changed; prepare a new build plan"))
 		}
-	} else if err := m.SB.EnsureEgress(ctx, owner, st.op.ID, allow); err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		buildProxy = buildProxyURL(ip)
 	}
 	if err := m.E.EnsureVolume(ctx, volume, scope); err != nil {
 		return nil, err
@@ -299,8 +307,11 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	if plan.Source.Target != "" {
 		args = append(args, "--opt", "target="+plan.Source.Target)
 	}
-	for _, proxy := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
-		args = append(args, "--opt", "build-arg:"+proxy+"="+sandbox.ProxyEnv()[proxy])
+	if plan.Strategy == "dockerfile" {
+		for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+			args = append(args, "--opt", "build-arg:"+name+"="+buildProxy)
+		}
+		args = append(args, "--opt", "build-arg:NO_PROXY=", "--opt", "build-arg:no_proxy=")
 	}
 	m.step(st.op.ID, "solving_source")
 	cmd := hostClient(ctx, args...)
@@ -324,11 +335,10 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	if err := errors.Join(err, closeErr); err != nil {
 		return nil, err
 	}
-	if plan.Strategy == "railpack" {
-		proxy := railpackProxyURL(plan.ProxyIP)
+	if buildProxy != "" {
 		for _, variable := range image.RuntimeEnv {
-			if strings.Contains(variable, proxy) {
-				return nil, errors.New("the exported image runtime environment contains the Railpack build proxy")
+			if strings.Contains(variable, buildProxy) {
+				return nil, errors.New("the exported image runtime environment contains the build proxy")
 			}
 		}
 	}
