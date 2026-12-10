@@ -67,7 +67,9 @@ def wait_operation(api, path, active, seconds):
         if current["operation"]["state"] not in active:
             return current
         time.sleep(1)
-    raise AssertionError(f"{path} timed out while in {current['operation']['state']}")
+    op = current["operation"]
+    steps = [(s["action"], s["state"], s.get("error")) for s in current.get("steps", [])]
+    raise AssertionError(f"{path} timed out in {op['state']} at {op.get('current_step')}. Steps: {steps}")
 
 
 def install(api, headers, body, run_id):
@@ -135,10 +137,9 @@ def shared_web(api, fresh):
 
 
 def run_cases(api, headers, source_commit, run_id):
-    cases = [{"action": "install", "catalogue_id": "qdrant", "official_url": "https://qdrant.tech",
-              "goal": "List collections", "strategy": "image"}]
-    if source_commit:
-        cases.extend(source_requests(source_commit))
+    cases = list(source_requests(source_commit)) if source_commit else []
+    cases.append({"action": "install", "catalogue_id": "qdrant", "official_url": "https://qdrant.tech",
+                  "goal": "List collections", "strategy": "image"})
     failures = []
     for body in cases:
         try:

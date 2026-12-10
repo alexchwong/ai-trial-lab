@@ -24,6 +24,7 @@ func ImageArchive(file *os.File, platform string) (string, string, error) {
 	tr := tar.NewReader(contents)
 	metadata := map[string][]byte{}
 	files := map[string]bool{}
+	var metadataBytes int64
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -47,7 +48,8 @@ func ImageArchive(file *os.File, platform string) (string, string, error) {
 			return "", "", errors.New("image archive carries legacy repository names")
 		}
 		if name == "manifest.json" || name == "index.json" || (h.Size <= 1<<20 && (strings.HasSuffix(name, ".json") || strings.HasPrefix(name, "blobs/sha256/"))) {
-			if h.Size > 1<<20 {
+			metadataBytes += h.Size
+			if h.Size > 1<<20 || metadataBytes > 32<<20 {
 				return "", "", errors.New("image archive metadata exceeds its byte limit")
 			}
 			body, err := io.ReadAll(tr)

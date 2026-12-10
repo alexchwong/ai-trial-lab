@@ -13,6 +13,7 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/redact"
 	"github.com/alexchwong/ai-trial-lab/internal/release"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
 )
@@ -153,8 +154,12 @@ func (m *Manager) railpackPlan(ctx context.Context, op *Op, archivePath string, 
 	}
 	out.Close()
 	err = errors.Join(wait(), <-copied, readErr)
-	if err != nil || len(raw) > 8<<20 {
-		return nil, errors.New("Railpack preparation did not produce a bounded valid plan")
+	if len(raw) > 8<<20 {
+		return nil, errors.New("Railpack preparation exceeded its plan size limit")
+	}
+	if err != nil {
+		_, reported, _ := m.E.R.Run(ctx, nil, "logs", "--tail", "20", planner)
+		return nil, fmt.Errorf("Railpack preparation failed: %s", redact.String(string(reported[:min(len(reported), 4096)])))
 	}
 	var reports struct{ Plan, Info json.RawMessage }
 	if err := contract.DecodeJSON(raw, &reports); err != nil {
@@ -201,9 +206,16 @@ func railpackEffectivePlan(raw []byte) ([]byte, []string, error) {
 		if !ok {
 			return nil, nil, errors.New("invalid Railpack step")
 		}
+		// Railpack inserts this wildcard in every normal step. Remove it
+		// from the effective plan so the frontend receives no secret selectors.
+		if secrets, ok := s["secrets"].([]any); ok && len(secrets) == 1 && secrets[0] == "*" {
+			delete(s, "secrets")
+		}
 		for _, secretKey := range []string{"secrets", "secretEnv"} {
-			if secrets, ok := s[secretKey].([]any); ok && len(secrets) > 0 {
-				return nil, nil, errors.New("source builds cannot use Railpack build secrets")
+			if value, present := s[secretKey]; present {
+				if values, ok := value.([]any); !ok || len(values) != 0 {
+					return nil, nil, errors.New("source builds cannot use Railpack build secrets")
+				}
 			}
 		}
 		commands, _ := s["commands"].([]any)

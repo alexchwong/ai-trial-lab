@@ -455,8 +455,8 @@ func DecodeProposal(b []byte) (*Proposal, error) {
 		return nil, err
 	}
 	if p.SchemaVersion == ProposalV2 {
-		if p.Phase == "build" && (p.Build == nil || p.ImageConfigDigest != "" || p.ArchiveDigest != "" || len(p.Steps)+len(p.Grants)+len(p.ResolvedArtifacts) != 0) ||
-			p.Phase == "runtime" && (p.Build != nil || !digestRe.MatchString(p.ImageConfigDigest)) {
+		if p.Phase == "build" && (p.Build == nil || p.ImageConfigDigest != "" || p.ArchiveDigest != "" || len(p.Steps)+len(p.Grants)+len(p.ResolvedArtifacts) != 0 || p.Launch.Interface != "" || p.Recovery.Rollback != "") ||
+			p.Phase == "runtime" && (p.Build != nil || !digestRe.MatchString(p.ImageConfigDigest) || p.Launch.Interface == "" || p.Recovery.Rollback == "") {
 			return nil, fmt.Errorf("proposal contains invalid build or runtime authority")
 		}
 	}
@@ -528,6 +528,13 @@ func normalise(v any) any {
 	case *Proposal:
 		c := *x
 		fixProposal(&c)
+		if c.SchemaVersion == ProposalV2 && c.Phase == "build" {
+			return struct {
+				*Proposal
+				Launch   *ProposalLaunch `json:"launch,omitempty"`
+				Recovery *Recovery       `json:"recovery,omitempty"`
+			}{Proposal: &c}
+		}
 		return &c
 	case *Manifest:
 		c := *x
