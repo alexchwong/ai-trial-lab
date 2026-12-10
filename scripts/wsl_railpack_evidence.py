@@ -102,6 +102,7 @@ class Feasibility:
         self.path = None
         self.deadline = None
         self.last_phase = "build_approval"
+        self.terminal = False
 
     def begin(self, path, build):
         assert build.get("worker_snapshotter") == "overlayfs", "expected the packaged OverlayFS profile"
@@ -119,6 +120,7 @@ class Feasibility:
         if path == self.path and "operation" in current:
             operation = current["operation"]
             self.last_phase = operation.get("current_step") or operation["state"]
+            self.terminal = operation["state"] in {"succeeded", "failed", "blocked", "cancelled"}
         return current
 
     def cancel(self):
@@ -126,6 +128,8 @@ class Feasibility:
             return
         self.mark("feasibility_failure", last_phase=self.last_phase,
                   budget_expired=time.monotonic() >= self.deadline)
+        if self.terminal:
+            return
         try:
             result = self.api(self.path + "/cancel", {}, expected=(200, 409), request_timeout=270)
             operation = result.get("operation", {})

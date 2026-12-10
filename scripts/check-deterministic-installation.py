@@ -146,8 +146,15 @@ def install(api, headers, body, run_id, quick=False, engine_env=None, mark=None,
     if mark:
         app = verified["operation"]["app_id"]
         record = api(f"/apps/{app}/lifecycle")["reinstall_record"]
-        assert record["archive_digest"] == runtime["archive_digest"] and record["image_id"] == runtime["image_config_digest"], (
-            "installed image identity differs from its approved import")
+        installed, = [item["manifest"] for item in api("/apps") if item["id"] == app]
+        operation_id = verified["operation"]["id"]
+        assert (installed["archive_digest"] == runtime["archive_digest"]
+                and installed["image_config_digest"] == runtime["image_config_digest"]
+                and installed["artifact_ref"] == record["image_id"]
+                and record["verified_operation"] == installed["operation_id"] == operation_id), (
+            "installed image or retained archive identity differs from its approved import")
+        mark("installed_identity", archive=installed["archive_digest"],
+             config=installed["image_config_digest"], engine_image=record["image_id"])
     if os.name == "nt" and from_source:
         check_windows_feature(api, verified["operation"]["app_id"], body, mark, feasibility)
     print(f"{body['strategy']} acquisition, runtime approval and functional verification passed", flush=True)

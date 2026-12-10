@@ -74,7 +74,9 @@ The OverlayFS job requires a successful pinned worker probe, uses a distinct
 verified ZIP and allows 15 minutes from build approval to the verified Windows
 HTTP response. The independent SQLite job uses the native-profile candidate
 and populated existing-engine route. Its read-only checkpoints are uploaded
-even when the route fails. Both jobs run on disposable Windows Server 2025
+even when the route fails. Add `[atl-wsl-overlayfs-only]` to iterate on the
+Railpack diagnostic while an independent SQLite job is still running. Both jobs
+run on disposable Windows Server 2025
 runners. Their artifacts are diagnostic evidence. Review these results before
 running the full qualification for a changed worker profile.
 

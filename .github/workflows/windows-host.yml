@@ -29,7 +29,7 @@ jobs:
   deterministic-package:
     if: >-
       (github.ref_name == 'devel' && !contains(github.event.head_commit.message, '[atl-quick-check]')) ||
-      (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]'))
+      (github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && !contains(github.event.head_commit.message, '[atl-wsl-overlayfs-only]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -263,7 +263,7 @@ jobs:
 
   wsl-sqlite-diagnostic:
     if: >-
-      github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && contains(github.event.head_commit.message, '[atl-wsl-feasibility]')
+      github.ref_name == 'devel' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') && contains(github.event.head_commit.message, '[atl-wsl-railpack]') && contains(github.event.head_commit.message, '[atl-wsl-feasibility]') && !contains(github.event.head_commit.message, '[atl-wsl-overlayfs-only]')
     needs: deterministic-package
     runs-on: windows-2025
     timeout-minutes: 135
