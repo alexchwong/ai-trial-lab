@@ -1,17 +1,14 @@
 package atl
 
-// Lifecycle of the fixed foundational infrastructure (spec v1.1 §3.5): Quit
-// stops the consumer before its provider (ordinary installer, then its
-// search relay, then the search service) and verifies the result; relaunch
-// resumes only components that already exist, from approved and verified
-// artifacts, without new downloads or approvals.
+// Legacy installer ownership records support containment and cleanup of
+// installations created before the installer was retired.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	"path/filepath"
 	"time"
 
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
@@ -59,6 +56,11 @@ func (l *Lab) observeInfra(ctx context.Context) (map[string]string, error) {
 
 // verifiedOfflineWorker bounds crash cleanup to ATL's pinned, isolated
 // worker with the exact installer volume and optional read-only plugin stage.
+func (l *Lab) pluginStage() string {
+	p := l.OC.Infra.SearchPlugin
+	return filepath.Join(l.Paths.Data, "artifacts", "openclaw-plugin-"+p.ID+"-"+p.Version)
+}
+
 func (l *Lab) verifiedOfflineWorker(c engine.Container) bool {
 	if c.NetworkMode != "none" || (len(c.Networks) != 0 && (len(c.Networks) != 1 || c.Networks[0] != "none")) {
 		return false
@@ -295,63 +297,3 @@ func (l *Lab) stopInfrastructure() error {
 }
 
 // resumeInfrastructure restarts stopped approved components after launch.
-// Missing components are not recreated here: setup review does that.
-func (l *Lab) resumeInfrastructure() {
-	l.recoverAttempt()
-	rec := l.bootRecord()
-	if rec == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(l.ctx, 5*time.Minute)
-	defer cancel()
-	inst := installer.InstanceFor(installer.Installer)
-	c, err := l.OC.Observe(ctx, inst)
-	if err != nil || c.Running {
-		return // missing, foreign or already running: nothing to resume
-	}
-	var steps []string
-	if l.OC.SearchImage != "" {
-		if sc, err := l.Eng.ContainerState(ctx, installer.SearchContainer()); err == nil && !sc.Running {
-			if err := l.OC.Search.Ensure(ctx, l.OC.SearchImage, "resume"); err != nil {
-				l.S.Audit("supervisor", "resume.search_failed", "", map[string]string{"error": err.Error()})
-			} else if err := l.recordServiceIdentity(ctx); err != nil {
-				l.S.Audit("supervisor", "resume.search_identity_failed", "", map[string]string{"error": err.Error()})
-			} else {
-				steps = append(steps, "search service")
-			}
-		}
-	}
-	unlock := l.Ops.LockInstaller()
-	err = l.OC.Ensure(ctx, inst, nil, "resume")
-	_ = l.S.SetSetting("instance.installer.route", "", -1)
-	unlock()
-	if err != nil {
-		l.S.Audit("supervisor", "resume.installer_failed", "", map[string]string{"error": err.Error()})
-		return
-	}
-	steps = append(steps, "installation assistant")
-	l.S.Audit("supervisor", "resume.infrastructure", strings.Join(steps, ", "), nil)
-}
-
-// recordServiceIdentity saves the observed identity of the approved search
-// service after resume recreated it from the approved image and config.
-func (l *Lab) recordServiceIdentity(ctx context.Context) error {
-	rec := l.bootRecord()
-	if rec == nil || rec.SearchService == nil {
-		return nil
-	}
-	if err := l.OC.SearchServiceRunning(ctx); err != nil {
-		return err
-	}
-	c, err := l.Eng.ContainerState(ctx, installer.SearchContainer())
-	if err != nil {
-		return err
-	}
-	netID, err := l.Eng.NetworkID(ctx, sandbox.AppNetwork(installer.SearchSubject))
-	if err != nil {
-		return err
-	}
-	rec.SearchService.ContainerID, rec.SearchService.NetworkID = c.ID, netID
-	b, _ := json.Marshal(rec)
-	return l.S.SetSetting("bootstrap", string(b), -1)
-}

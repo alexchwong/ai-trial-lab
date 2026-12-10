@@ -38,7 +38,7 @@ WHERE operation_id=? AND revision=? AND step_id='build' AND action='build_source
 	if p.Build.Strategy == "railpack" && p.Build.ProxyContainerID != "" {
 		owner = "prepare_" + op.ID
 	}
-	ctx, cancel := context.WithTimeout(ctx, cleanupBuildTimeout)
+	ctx, cancel := context.WithTimeout(ctx, sourceBuildCleanupTimeout(p.Build.Strategy))
 	defer cancel()
 	volume := "atl_" + owner + "_state"
 	if v, err := m.E.InspectVolume(ctx, volume); err == nil {

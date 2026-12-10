@@ -182,10 +182,8 @@ func TestReinstallPullsOnlyRecordedDigest(t *testing.T) {
 	if op.State != Succeeded || h.fe.CallsWith("pull") != n+1 {
 		t.Fatalf("reinstall after pull: %s %+v", op.State, op.Error)
 	}
-	for _, c := range h.fe.Calls {
-		if c[0] == "pull" && c[len(c)-1] != rec.ImageRef {
-			t.Fatalf("pulled %v instead of the recorded digest", c)
-		}
+	if pulls := h.fe.CallsWith("pull", "--quiet", rec.ImageRef); pulls != n+1 {
+		t.Fatalf("only %d of %d pulls used the recorded digest", pulls, n+1)
 	}
 }
 

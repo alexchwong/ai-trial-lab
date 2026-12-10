@@ -171,26 +171,11 @@ func (l *Lab) routes(mux *http.ServeMux) {
 		}
 		return map[string]string{"state": "declined"}, nil
 	})
-	h("POST "+p+"/bootstrap/plan", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PlanBootstrap(r.Context()) })
-	h("POST "+p+"/bootstrap/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		if l.deterministicPackage() {
-			return nil, &apiError{Code: "installer_retired", Reason: "Use the shared web service setup or prepare an app installation.", HTTP: 409}
-		}
-		var b struct {
-			Digest                 string `json:"digest"`
-			PlanDigest             string `json:"plan_digest"`
-			AcknowledgeUnqualified bool   `json:"acknowledge_unqualified"`
-		}
-		if err := decode(r, &b); err != nil {
-			return nil, err
-		}
-		// Admit first, then report the state the admission produced (never
-		// the pre-admission plan).
-		if err := l.ApproveBootstrap(b.Digest, b.PlanDigest, b.AcknowledgeUnqualified); err != nil {
-			return nil, err
-		}
-		return l.BootStatus(), nil
-	})
+	for _, path := range []string{"/bootstrap/plan", "/bootstrap/approve"} {
+		h("POST "+p+path, func(w http.ResponseWriter, r *http.Request) (any, error) {
+			return nil, &apiError{Code: "installer_retired", Reason: "Prepare an app installation or set up shared web services.", HTTP: 409}
+		})
+	}
 
 	// --- operations (spec §4 API) ---
 	h("POST "+p+"/operations", func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -637,7 +622,7 @@ func (l *Lab) routes(mux *http.ServeMux) {
 				if !c.Verified {
 					return nil, &apiError{Code: "uncapped", Reason: routes.ErrUncapped.Error(), HTTP: 403}
 				}
-				stage(ctx, "waiting for the installation assistant before replacing its key")
+				stage(ctx, "waiting to update the saved key")
 				unlock := l.Ops.LockInstaller()
 				defer unlock()
 				if err := ctx.Err(); err != nil {
@@ -662,32 +647,14 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	})
 	h("POST "+p+"/routes/{id}/check", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		id := r.PathValue("id")
-		return l.track(r, actSpec{Kind: "route_check", Subject: id, Label: "Check a provider connection", Stage: "checking the provider", Page: "settings", Key: "route:" + id, SafeReason: true},
+		return l.track(r, actSpec{Kind: "route_check", Subject: id, Label: "Check a provider spending cap", Stage: "checking the provider", Page: "settings", Key: "route:" + id, SafeReason: true},
 			func(ctx context.Context) (any, error) { return l.CheckRoute(ctx, id) })
 	})
-	// Sign-in stays pending until the login command ends; its owner
-	// instructions are offered meanwhile through sign-in/status (initiating
-	// session only), never through the activity feed.
-	h("POST "+p+"/routes/{id}/sign-in", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		id := r.PathValue("id")
-		sid, _ := l.sessionID(r)
-		return l.track(r, actSpec{Kind: "route_sign_in", Subject: id, Label: "Sign in to a provider", Stage: "waiting for the shared installation assistant", Page: "settings", Key: "route:" + id},
-			func(ctx context.Context) (any, error) {
-				out, err := l.signInLive(ctx, sid, id)
-				return map[string]any{"output": out}, err
-			})
-	})
-	h("GET "+p+"/routes/{id}/sign-in/status", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		return l.signInStatus(r, r.PathValue("id"))
-	})
-	h("POST "+p+"/routes/{id}/sign-out", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		id := r.PathValue("id")
-		return l.track(r, actSpec{Kind: "route_sign_out", Subject: id, Label: "Sign out of a provider", Stage: "waiting for the shared installation assistant", Page: "settings", Key: "route:" + id, SafeReason: true},
-			func(ctx context.Context) (any, error) {
-				out, err := l.SignIn(ctx, id, true)
-				return map[string]any{"output": out}, err
-			})
-	})
+	for _, endpoint := range []string{"POST " + p + "/routes/{id}/sign-in", "GET " + p + "/routes/{id}/sign-in/status", "POST " + p + "/routes/{id}/sign-out"} {
+		h(endpoint, func(w http.ResponseWriter, r *http.Request) (any, error) {
+			return nil, &apiError{Code: "installer_retired", Reason: "manage provider sign-in in the app that uses it", HTTP: 409}
+		})
+	}
 	h("POST "+p+"/routes/{id}/enable", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return l.Routes.Enable(r.PathValue("id"), true)
 	})

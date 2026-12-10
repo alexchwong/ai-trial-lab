@@ -137,7 +137,72 @@ func newHarness(t *testing.T) *harness {
 	}
 	h.fe.RunOnce = func(network string, argv []string) (string, int) { return h.httpRes(argv) }
 	h.fe.Images["ghcr.io/openclaw/openclaw@"+imgDigest] = "sha256:openclaw"
+	h.m.legacyInstallerFixture = h.prepareLegacyFixture
 	return h
+}
+
+// prepareLegacyFixture supplies a fake gateway for persisted v1 proposal tests.
+func (h *harness) prepareLegacyFixture(ctx context.Context, name string, route routes.Route, op string) error {
+	m := h.m
+	inst := installer.InstanceFor(name)
+	var rc *installer.RouteConfig
+	var err error
+	if name == installer.PrivateInstaller {
+		rc, err = m.PrivateRouteConfig(ctx, route)
+	} else {
+		rc, err = m.RouteConfig(route)
+	}
+	if err != nil {
+		return err
+	}
+	key := "instance." + name + ".route"
+	registration := route.ID + "@" + fmt.Sprint(route.Version)
+	if name == installer.Installer {
+		registration += fmt.Sprintf("|search=%t", m.OC.SearchActive())
+	}
+	if c, err := m.E.ContainerState(ctx, inst.Container); err == nil {
+		if current, _, _ := m.S.GetSetting(key); current == registration && c.Running {
+			return nil
+		}
+		if _, err := m.E.StopAndObserve(ctx, c.ID); err != nil {
+			return err
+		}
+		if err := m.E.RemoveStopped(ctx, c.ID); err != nil {
+			return err
+		}
+	}
+	labels := map[string]string{engine.LabelManaged: "true", engine.LabelApp: name, engine.LabelRole: "openclaw", engine.LabelOperation: op}
+	if err := m.E.EnsureVolume(ctx, inst.Volume, labels); err != nil {
+		return err
+	}
+	if err := m.SB.EnsureAppNetwork(ctx, name); err != nil {
+		return err
+	}
+	if err := m.SB.EnsureEgress(ctx, name, op, rc.Allow); err != nil {
+		return err
+	}
+	if rc.Link != nil {
+		if err := m.SB.EnsureLink(ctx, name, inst.UniqueAlias(), rc.Link.Provider, rc.Link.ProviderAlias, rc.Link.Target, rc.Link.Port, op); err != nil {
+			return err
+		}
+	}
+	env := map[string]string{"OPENCLAW_GATEWAY_TOKEN": "legacy-test-fixture"}
+	for key, value := range m.OC.Lock.Env {
+		env[key] = value
+	}
+	if rc.Credential != "" {
+		env[m.OC.Lock.CredentialEnv[rc.Kind]] = rc.Credential
+	}
+	id, err := m.E.Create(ctx, &engine.Spec{Name: inst.Container, Image: m.OC.Image, Network: inst.Network,
+		Labels: labels, Env: env, Volumes: []engine.VolumeMount{{Name: inst.Volume, Target: m.OC.Lock.StateTarget}}},
+		filepath.Join(m.Paths.Run, name+".env"))
+	if err != nil {
+		return err
+	}
+	if err := m.E.Start(ctx, id); err != nil {
+		return err
+	}
+	return m.S.SetSetting(key, registration, -1)
 }
 
 var srcRe = regexp.MustCompile(`source_id=(src_[0-9a-f]+)`)

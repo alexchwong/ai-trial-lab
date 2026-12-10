@@ -107,6 +107,8 @@ type Manager struct {
 	// installerMu serialises configuring and using the single shared
 	// installer instance, so a turn always runs on the route it was bound to.
 	installerMu sync.Mutex
+	// Only Go tests can supply the retired planner fixture.
+	legacyInstallerFixture func(context.Context, string, routes.Route, string) error
 	// resMu serialises reference checks and deletions of shared-capable
 	// engine objects with competing claims (pulls and container creation).
 	resMu sync.Mutex

@@ -17,7 +17,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +24,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,7 +32,6 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/fetch"
-	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/ops"
 	"github.com/alexchwong/ai-trial-lab/internal/ownership"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
@@ -95,52 +92,11 @@ func TestUIFixture(t *testing.T) {
 	l.Port = 4321
 	l.Startup(context.Background())
 	switch scenario {
-	case "setup", "down":
+	case "deterministic", "setup", "down":
 	case "shutdown":
 		seedShutdownAttention(t, l, fe)
-	case "planned":
-		// The approved pull is held until the browser check creates
-		// <urlfile>.release, so the real POST → running → ready transition
-		// is observable (progress spec A01/A03).
-		fe.Exec = func(_ *testutil.FakeContainer, argv []string, _ []byte) (string, int) {
-			if slices.Contains(argv, "--version") {
-				return *l.OC.Lock.Image.Version, 0
-			}
-			return "{}", 0
-		}
-		release := os.Getenv("ATL_UI_URLFILE") + ".release"
-		fe.Before = func(args []string) {
-			if args[0] == "pull" {
-				for {
-					if _, err := os.Stat(release); err == nil {
-						return
-					}
-					if _, err := os.Stat(os.Getenv("ATL_UI_STOPFILE")); err == nil {
-						return
-					}
-					time.Sleep(100 * time.Millisecond)
-				}
-			}
-		}
-		dl := int64(312_000_000)
-		l.boot = bootState{State: "planned", Plan: &BootPlan{Repository: "ghcr.io/openclaw/openclaw", Tag: "latest", Digest: fxDigest, DigestSource: "resolved_at_bootstrap",
-			Platform: "linux/amd64", DownloadBytes: &dl, LockQualified: false, LockNote: "Unqualified lock (fixture).", StateLocations: []string{"engine volume atl_installer_state", l.Paths.Config},
-			Instances: []string{"installer (research and proposals only); your personal OpenClaw is created later, only if you choose to"}}}
 	default:
 		seedLab(t, l, fe, base)
-		// A sign-in command that prints a device instruction, waits 3 s
-		// and succeeds (fixture only; not the real provider flow).
-		fe.OutputFn = func(args []string) (io.ReadCloser, io.ReadCloser, func() error, error) {
-			or, ow := io.Pipe()
-			er, ew := io.Pipe()
-			go func() {
-				fmt.Fprintln(ew, "Open https://auth.openai.com/codex/device and enter code FIX-1234")
-				time.Sleep(3 * time.Second)
-				ow.Close()
-				ew.Close()
-			}()
-			return or, er, func() error { return nil }, nil
-		}
 		// Container starts are held while <urlfile>.hold exists, so a
 		// lifecycle operation stays active while the browser navigates.
 		hold := os.Getenv("ATL_UI_URLFILE") + ".hold"
@@ -318,9 +274,6 @@ func seedLab(t *testing.T, l *Lab, fe *testutil.FakeEngine, base string) {
 			return string(b), 0
 		}
 		return "", 0
-	}
-	if err := l.OC.Ensure(context.Background(), installer.InstanceFor(installer.Installer), nil, "fixture"); err != nil {
-		t.Fatal(err)
 	}
 	rec, _ := json.Marshal(BootRecord{Image: img, Digest: fxDigest, Version: "fixture", At: "2026-12-07T00:00:00Z"})
 	if err := l.S.SetSetting("bootstrap", string(rec), -1); err != nil {

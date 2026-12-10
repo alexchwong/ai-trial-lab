@@ -103,11 +103,14 @@ def install(api, headers, body, run_id, quick=False, engine_env=None):
         assert proposal["build"]["strategy"] == body["strategy"], proposal
         if body["strategy"] == "railpack":
             assert proposal["build"]["original_plan_digest"] != proposal["build"]["definition_digest"], proposal
-        build_wait = build_budget + 70 if quick else 600
+        cleanup_wait = 4 * 60 + 15 if body["strategy"] == "railpack" else 70
+        build_wait = build_budget + cleanup_wait if quick else 600
+        if not quick and body["strategy"] == "railpack":
+            build_wait = 12 * 60
         if os.name == "nt" and body["strategy"] == "railpack" and not quick:
             # Windows Server WSL2 can take longer to write native BuildKit snapshots.
             # Observe the full approved worker deadline and its cleanup window.
-            build_wait = 30 * 60 + 75
+            build_wait = 30 * 60 + cleanup_wait
         second = wait_operation(api, path, {"applying", "verifying"}, build_wait)
         op, runtime = second["operation"], second["proposal"]
         assert op["state"] == "awaiting_approval" and op["revision"] > approval["revision"], op.get("error", op["state"])

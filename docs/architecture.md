@@ -15,14 +15,14 @@ Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt` as amended by
 | Contracts | `internal/contract`, `internal/contract/schema/*.json` | v1 Request, Proposal, Manifest, Verification report and step params; strict decoders, canonical encoder, SHA-256 digests. |
 | Operations | `internal/ops` | Intake with idempotency, research, revisions, atomic approval, journalled execution, verification, cancellation, reconcile/resume/cleanup/retry, lifecycle, registration. |
 | Managed lifecycle | `internal/ops/inventory.go`, `removal.go`, `reinstall.go`, `privatize.go` | Inventory from the recorded runtime, reinstall record and operations plus observed identity; single-use previews bound to the inventory digest; per-resource effect journal; Cleanup incomplete and Retry cleanup; exact reinstall through the existing-volume path; `make_private` reconfiguration of the first local endpoint. |
-| Installer | `internal/installer` | OpenClaw lock, fixed infrastructure lock (`infrastructure.lock.json`: official SearXNG plugin pins and the ordinary installer's search policy), instance setup (Cloud installer, local-only private installer `privinstaller`, optional personal), offline plugin installation and verification (`plugin.go`, `plugin_verify.js`), agent CLI adapter (`--json` envelope), structured replies. |
+| Shared services and compatibility | `internal/installer` | Pinned shared web services and readers for existing OpenClaw records. OpenClaw is a catalogue app. `internal/ops` owns deterministic acquisition and runtime approval. |
 | Sandbox | `internal/sandbox`, `cmd/ailab-helper` | Per-app internal networks, egress proxy, loopback forwarder, private link relays (`relay`), research gateway (`mcp-gateway`), typed in-network HTTP calls and probes. |
 | Engine | `internal/engine` | Docker CLI with fixed argv; typed hardened `Spec`; independent inspection and `Verify`. |
 | Resources | `internal/resources` | Registry (folders, models, devices, endpoints, credentials, egress, loopback) and grants (proposed → provisional → committed → revoked); privacy rules. |
 | Routes | `internal/routes` | Four route kinds, preflight, evidence, caps and quota states, charges. |
 | Fetch | `internal/fetch` | Public HTTPS research fetch with address revalidation and limits. |
 | Transfers | `internal/transfer`, Workspace in `web/static/app.js` | Source selection lists files. Any selection change clears the inline preview and discards late responses. Copy confirms the reviewed ID and digest; the service revalidates file contents and recipients. |
-| Progress and activity | `internal/atl/activity.go`, `signin.go`, header **Activity** in `web/static/app.js` | Read-only `GET /api/v1/activity`: every active durable operation (plus recent outcomes), bootstrap while running or recently settled, and bounded in-memory summaries of long request-bound actions (at most 32 active, 20 settled per session for 10 minutes, session-scoped, conflict key held until the worker exits). Summaries carry no payloads, instructions or secrets and confer no authority. One browser poller (1 s busy, 3 s idle, backoff to 10 s). Sign-in instructions are served only by `GET /routes/{id}/sign-in/status` to the initiating session, sanitised, links only for verified provider hosts, cleared when the attempt or session ends. |
+| Progress and activity | `internal/atl/activity.go`, header **Activity** in `web/static/app.js` | Read-only `GET /api/v1/activity`: every active durable operation (plus recent outcomes) and bounded in-memory summaries of long request-bound actions (at most 32 active, 20 settled per session for 10 minutes, session-scoped, conflict key held until the worker exits). Summaries carry no payloads, instructions or secrets and confer no authority. One browser poller (1 s busy, 3 s idle, backoff to 10 s). |
 | Registry resolution | `internal/registry` | Verify the selected OCI/Docker manifest and image configuration by digest. Confirm the requested platform for both multi-platform indexes and single manifests. |
 | Reused 1.x | `sqlite`, `secrets`, `redact`, `storage`, `models`, `host`, `hostact`, `config` | See `docs/STATUS.md` for provenance. |
 
@@ -158,14 +158,8 @@ saved entries are versioned settings with optimistic updates. A selected
 install snapshot is committed with the existing install request. Older app
 records can still be shown with an icon fallback or matched by official URL.
 
-Public discovery uses the ordinary installer lock, live gateway search,
-existing route and cap checks and the supervisor's bounded, non-redirecting
-public fetcher. The model ranks already observed search results through
-OpenClaw's one-shot agent command with tool access and tool search disabled,
-without gateway credentials, and with temporary state. A bounded supervisor wrapper signals and drains that command on Stop.
-Paid discovery isolates stored auth profiles and matches the injected key to the key whose cap is checked.
-Key replacement is serialized with installer work.
-Results are held in the owner session until selected. Discovery does not
-create an install operation. The activity tracks request cancellation.
+Public discovery uses shared webSpell and the supervisor's bounded public fetcher
+after approval of the exact query. Results stay in the owner session until selected.
+Discovery creates no install operation.
 Bundled logos are local raster assets with provenance. Candidate URLs are
 inert metadata and never image sources.

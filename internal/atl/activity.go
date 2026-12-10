@@ -414,45 +414,12 @@ ORDER BY o.created_at DESC`, since)
 	return out, nil
 }
 
-// bootActivity summarises bootstrap while it runs or with a recent outcome.
-func (l *Lab) bootActivity() *Activity {
-	l.mu.RLock()
-	b := l.boot
-	l.mu.RUnlock()
-	if b.StartedAt == "" {
-		return nil
-	}
-	a := &Activity{ID: "bootstrap", Kind: "bootstrap", Label: "Set up the installation assistant", Stage: b.Stage, StartedAt: b.StartedAt,
-		UpdatedAt: b.StartedAt, Page: "setup"}
-	switch b.State {
-	case "running":
-		a.State = "running"
-	case "ready":
-		a.State = "succeeded"
-	case "failed":
-		a.State, a.Reason = "failed", clip(b.Error, 200)
-	default:
-		return nil
-	}
-	if b.FinishedAt != "" {
-		f := b.FinishedAt
-		a.FinishedAt, a.UpdatedAt = &f, f
-		if t, err := time.Parse(time.RFC3339Nano, f); err == nil && time.Since(t) > doneTTL {
-			return nil
-		}
-	}
-	return a
-}
-
 // activityView is GET /api/v1/activity for the requesting session.
 func (l *Lab) activityView(r *http.Request) (any, error) {
 	sid, _ := l.sessionID(r)
 	items, err := l.opActivities()
 	if err != nil {
 		return nil, err
-	}
-	if b := l.bootActivity(); b != nil {
-		items = append(items, *b)
 	}
 	items = append(items, l.acts().view(sid)...)
 	pending, running := 0, 0

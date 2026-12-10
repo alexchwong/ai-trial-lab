@@ -672,97 +672,26 @@ async function checkQuit(label) {
     (await calls('c.u === "/api/v1/quit"')).length === initial && await evaluate(`!document.getElementById("dialog").open`));
 }
 
-async function runSetup() {
-  for (const w of [1280, 375]) {
-    await viewport(w);
+async function runDeterministicSetup() {
+  for (const width of [1280, 375]) {
+    await viewport(width);
     await signIn();
-    await waitFor(`document.body.textContent.includes("Set up AI Trial Lab")`);
-    await sleep(500);
-    const sfx = w === 1280 ? "desktop" : "375";
-    check("A01 opening setup sends no plan POST (" + scenario + " " + sfx + ")", (await calls(`/bootstrap\\/plan/.test(c.u)`)).length === 0);
-    await shot("setup-" + scenario + "-" + sfx);
-    await overflow("Setup " + scenario + " " + sfx);
-    await checkQuit(scenario + " " + sfx);
+    const opened = await waitFor('document.querySelector("#app-list") !== null');
+    check("Fresh lab opens My apps at " + width, opened, opened ? undefined : await evaluate(
+      'fetch("/api/v1/session").then(async r => ({status: r.status, error: r.ok ? null : await r.text(), page: document.querySelector("#main")?.innerText}))'));
+    if (!opened) throw new Error("Fresh lab did not open My apps");
+    check("Fresh lab offers no installer or personal assistant download at " + width,
+      await evaluate('![...document.querySelectorAll("main button")].some(b => /required download|personal assistant|start OpenClaw|connect AI/i.test(b.textContent))'));
+    await nav("Discover");
+    await waitFor('!!document.querySelector("#shop-results [data-shop-id=openclaw]")');
+    await click("Get", '#shop-results [data-shop-id="openclaw"]');
+    check("OpenClaw opens the standard recipe form at " + width,
+      await waitFor('[...document.querySelectorAll("form.card input[type=url]")].some(input => input.value === "https://openclaw.ai")'));
+    check("No install or retired bootstrap action was submitted at " + width,
+      (await calls('c.m === "POST" && (c.u.endsWith("/bootstrap/plan") || c.u.endsWith("/bootstrap/approve") || c.u.endsWith("/operations"))')).length === 0);
+    await overflow("Deterministic Discover " + width);
+    await shot("deterministic-discover-" + width);
   }
-  const btns = () => evaluate(`[...document.querySelectorAll("main button")].map(b => b.textContent)`);
-  if (scenario === "down") {
-    check("A01 unreachable engine: no preparation offered", !(await btns()).includes("Review required download") && (await evaluate(`document.querySelector("main").textContent`)).includes("not reachable"));
-    return;
-  }
-  if (scenario === "planned") {
-    const ap = `[...document.querySelectorAll("main button")].find(b => b.textContent.startsWith("Approve download"))`;
-    check("A01 stored plan opens for review; approval disabled until acknowledgement", await evaluate(`!!${ap} && ${ap}.disabled`) && (await evaluate(`document.querySelector("main").textContent`)).includes("not a tested (qualified) lock"));
-    await evaluate(`document.querySelector("main input[type=checkbox]").click()`);
-    check("A01 acknowledgement enables approval of the displayed digest", await evaluate(`!${ap}.disabled`));
-    // Progress spec A01: one click; the real handler admits the worker and
-    // the page follows it (the fixture holds the pull until released).
-    await evaluate(`window.__calls = []; ${ap}.click(); ${ap}.click()`);
-    await waitFor(`(window.__calls||[]).some(c => /bootstrap\\/approve/.test(c.u))`);
-    const b = JSON.parse((await calls(`/bootstrap\\/approve/.test(c.u)`))[0].b);
-    check("A01 approval binds the displayed digest with the acknowledgement", b.digest === "sha256:" + "1".repeat(64) && b.acknowledge_unqualified === true, b);
-    const mainText = () => evaluate(`document.querySelector("main").textContent`);
-    check("A01 status replaces the approval at once: acknowledgement and approval removed",
-      await waitFor(`document.querySelector("main").textContent.includes("Setting up the installation assistant") && !document.querySelector("main input[type=checkbox]") && !${ap}`, 4000), await mainText());
-    check("A01 exactly one approval POST for a double click", (await calls(`c.m === "POST" && /bootstrap\\/approve/.test(c.u)`)).length === 1);
-    check("A01 poll shows the backend's real stage while the pull runs", await waitFor(`document.querySelector("main").textContent.includes("downloading the approved OpenClaw image")`, 8000), await mainText());
-    check("A01 header activity reports the running setup", await waitFor(`/1 running/.test(document.getElementById("activity-btn").textContent)`, 6000), await evaluate(`document.getElementById("activity-btn").textContent`));
-    await click("Quit AI Trial Lab", "header");
-    await click("Quit AI Trial Lab", "#dialog");
-    check("Q3 busy bootstrap keeps the lab open and offers Activity", await waitFor(`document.getElementById("dialog").textContent.includes("still working")`));
-    await click("View activity", "#dialog");
-    check("Q3 Activity opens from busy Quit", await evaluate(`!document.getElementById("activity-panel").hidden`));
-    await evaluate(`toggleActivity(false)`);
-    await shot("progress-setup-running");
-    await viewport(375); await overflow("Setup running 375"); await shot("progress-setup-running-375"); await viewport(1280);
-    // A03: status reads fail, then recover; the approval is never restored.
-    await evaluate(`window.__fake = { m: "GET", u: "/bootstrap$", status: 503, body: "{}" }`);
-    check("A03 unavailable status is shown as stale, without the approval form", await waitFor(`document.querySelector("main").textContent.includes("Status unavailable")`, 8000) &&
-      await evaluate(`!${ap} && document.querySelector("main").textContent.includes("downloading the approved OpenClaw image")`));
-    await evaluate(`window.__fake = null`);
-    check("A03 polling resumes after the status read recovers", await waitFor(`!document.querySelector("main").textContent.includes("Status unavailable")`, 12000));
-    // A03: a browser reload during setup restores progress from GET only.
-    await send("Page.reload");
-    await waitFor("document.readyState === 'complete'");
-    await evaluate(installRecorder);
-    check("A03 reload during setup restores the running progress", await waitFor(`document.querySelector("main").textContent.includes("Setting up the installation assistant")`, 8000));
-    check("A03 reload sends no approval or plan", (await calls(`c.m === "POST"`)).length === 0);
-    writeFileSync(urlFile + ".release", "go");
-    check("A01 success moves to My apps without a manual refresh", await waitFor(`document.querySelector("main h2") && document.querySelector("main h2").textContent === "My apps"`, 15000), await mainText());
-    await nav("My apps");
-    await evaluate(`document.getElementById("activity-btn").click()`);
-    check("A01 the setup outcome is listed under recent outcomes", await waitFor(`document.getElementById("activity-panel").textContent.includes("Completed: Set up the installation assistant")`, 6000),
-      await evaluate(`document.getElementById("activity-panel").textContent`));
-    await viewport(375); await overflow("Activity panel 375"); await shot("progress-activity-panel-375"); await viewport(1280);
-    await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))`);
-    check("A10 Escape closes the activity panel", await evaluate(`document.getElementById("activity-panel").hidden`));
-    return;
-  }
-  // Fresh setup: one explicit plan request.
-  check("A01 fresh reachable local engine: Review required download offered", (await btns()).includes("Review required download"));
-  await evaluate(`window.__calls = []`);
-  await evaluate(`(() => { const b = [...document.querySelectorAll("main button")].find(b => b.textContent === "Review required download"); b.click(); b.click(); })()`);
-  await waitFor(`!!document.querySelector("main .result .status")`, 40000);
-  check("A01 explicit click sends exactly one plan POST", (await calls(`/bootstrap\\/plan/.test(c.u)`)).length === 1);
-  await sleep(500);
-  await shot("setup-after-click");
-  // Other server states rendered from controlled status responses.
-  const base = await evaluate(`(async () => (await fetch("/api/v1/bootstrap")).json())()`);
-  const plan = { repository: "ghcr.io/openclaw/openclaw", tag: "latest", digest: "sha256:" + "3".repeat(64), digest_source: "lock", platform: "linux/amd64", download_bytes: null, lock_qualified: false, lock_note: "Unqualified lock (fixture).", state_locations: ["engine volume atl_installer_state"], instances: ["installer"] };
-  const show = async st => { await evaluate(`window.__calls = []; showSetup(${JSON.stringify(Object.assign({}, base, st))})`); await sleep(400); };
-  await show({ bootstrap: { state: "running", steps: ["pulling"] } });
-  check("A01 running: progress shown, preparation and approval suppressed", !(await btns()).some(t => /Review|Approve|Try again/.test(t)) && (await evaluate(`document.querySelector("main").textContent`)).includes("Setting up"));
-  await evaluate(`stopPolling()`);
-  await show({ bootstrap: { state: "failed", error: "pull failed (fixture)", steps: ["pulling"], plan } });
-  check("A01 failed run with saved plan: error kept, retry with the same download", (await evaluate(`document.querySelector("main").textContent`)).includes("pull failed (fixture)") && (await btns()).includes("Try again with the same download"));
-  await click("Try again with the same download");
-  check("A01 retry requires approving the saved digest; size Unknown shown", (await evaluate(`document.querySelector("main").textContent`)).includes("Unknown") && await evaluate(`[...document.querySelectorAll("main button")].find(b => b.textContent.startsWith("Approve download")).disabled`));
-  await show({ bootstrap: { state: "failed", error: "metadata failed (fixture)", steps: [] } });
-  check("A01 failed run without a plan: Review required download", (await btns()).includes("Review required download"));
-  await show({ engine: Object.assign({}, base.engine, { local: false }), bootstrap: { state: "not_started", steps: [] } });
-  check("A01 remote engine: preparation hidden", !(await btns()).includes("Review required download"));
-  await show({ bootstrap: { state: "planned", steps: [], plan: Object.assign({}, plan, { lock_qualified: true, digest_source: "resolved_at_bootstrap" }) } });
-  check("A01 registry-resolved digest needs acknowledgement even with a qualified lock", await evaluate(`[...document.querySelectorAll("main button")].find(b => b.textContent.startsWith("Approve download")).disabled`));
-  check("A01 no plan POST from rendering states", (await calls(`/bootstrap\\/plan/.test(c.u)`)).length === 0);
 }
 
 async function runPhaseTwo() {
@@ -824,57 +753,6 @@ async function runPhaseTwo() {
     check("P2-05 Stop clears the request at " + width, await waitFor(`document.querySelector("#app-finder").textContent.includes("Discovery stopped.")`));
     check("P2-06 no external requests while browsing or saving at " + width, externalRequests.length === 0, externalRequests);
 
-  }
-}
-
-async function runPhaseOne() {
-  const text = "document.querySelector('main').textContent";
-  for (const width of [1280, 375]) {
-    await viewport(width);
-    await signIn();
-    // The second sign-in should restore the already saved plan.
-    if (width === 1280) await click("Review required download", "main");
-    check("P1-08 plan discloses both services and search destination at " + width,
-      await waitFor(`${text}.includes("Installation assistant (OpenClaw)") &&
-        ${text}.includes("ATL's own SearXNG search service") && ${text}.includes("www.bing.com")`, 40000));
-    await overflow("P1-08 plan " + width);
-    await shot("phase-one-plan-" + width);
-
-    const base = await evaluate(`(async () => (await fetch("/api/v1/bootstrap")).json())()`);
-    const plan = await evaluate(`(async () => (await api("GET", "/bootstrap")).bootstrap.plan)()`);
-    const update = async (bootstrap, record = null) => {
-      const state = { ...base, bootstrap, record };
-      await evaluate(`window.__fake = ${JSON.stringify({ m: "GET", u: "/bootstrap$", status: 200, body: JSON.stringify(state) })}; showSetup(${JSON.stringify(state)})`);
-    };
-    await update({ state: "running", stage: "starting the search service" });
-    check("P1-08 search setup stage at " + width, await waitFor(`${text}.includes("starting the search service")`));
-    await overflow("P1-08 running " + width);
-    await update({ state: "failed", stage: "starting the search service", error: "Search service unavailable", plan });
-    check("P1-08 setup failure is visible at " + width, await waitFor(`${text}.includes("Search service unavailable")`));
-    await click("Try again with the same download", "main");
-    check("P1-08 Retry requires reviewing the search download again at " + width,
-      await waitFor(`${text}.includes("ATL's own SearXNG search service") &&
-        [...document.querySelectorAll("main button")].some(button => button.textContent.startsWith("Approve download"))`));
-    await overflow("P1-08 retry " + width);
-
-    const record = {
-      version: "fixture",
-      search_plugin: { package: plan.search_plugin.package, version: plan.search_plugin.version },
-      search_service: { image: plan.search_service.image, check: { outcome: "passed", results: 3, at: "2026-12-08" } },
-    };
-    const card = `document.querySelector('details[data-k="infrastructure"]')`;
-    for (const [setupState, label] of [["ready", "Ready"], ["degraded", "Working, but finding apps by name is unavailable"]]) {
-      await update({ state: setupState }, record);
-      await nav("Settings");
-      await waitFor(`!!${card}`);
-      await evaluate(`${card}.open = true`);
-      check("P1-08 Settings shows both services and " + setupState + " at " + width,
-        await evaluate(`["Installation assistant", "Search service", "Passed, 3 results", ${JSON.stringify(label)}]
-          .every(value => ${card}.textContent.includes(value))`));
-      await overflow("P1-08 Settings " + setupState + " " + width);
-      if (setupState === "degraded") await shot("phase-one-degraded-" + width);
-    }
-    await evaluate("window.__fake = null");
   }
 }
 
@@ -998,11 +876,11 @@ try {
       await checkQuit("My apps " + width);
     }
   }
-  else if (scenario === "phase-one") await runPhaseOne();
+  else if (scenario === "deterministic") await runDeterministicSetup();
   else if (scenario === "phase-two") await runPhaseTwo();
   else if (scenario === "shutdown") await runShutdownAttention();
   else if (scenario === "followup") await runFollowup();
-  else await runSetup();
+  else throw new Error("Unknown browser scenario: " + scenario);
 } catch (e) {
   check("scenario completed", false, e.stack);
   try { await shot("error"); } catch (_) { /* ignore */ }

@@ -1,5 +1,11 @@
 # News
 
+## Deterministic Installation and Shared webSpell v1.1 development
+
+- ATL installs apps without an OpenClaw bootstrap or a model provider.
+- OpenClaw is an optional app in Discover.
+- Reviewed Dockerfile and Railpack builds require runtime approval before starting the app.
+
 ## Installation Lifecycle Safety v1.2 development
 
 - New Windows installs recommend a dedicated ATL environment in WSL2.

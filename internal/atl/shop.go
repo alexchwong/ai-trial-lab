@@ -188,15 +188,8 @@ func (l *Lab) discoverShop(r *http.Request, request ops.DiscoveryRequest) (any, 
 			}
 			l.sessions.mu.Unlock()
 		}()
-		var result ops.DiscoveryResult
-		var err error
-		if l.deterministicPackage() {
-			stage(ctx, "Searching the public web through webSpell")
-			result, err = l.discoverWebSpell(ctx, request)
-		} else {
-			stage(ctx, "Checking public search, the selected route and official sources")
-			result, err = l.Ops.Discover(ctx, request)
-		}
+		stage(ctx, "Searching the public web through webSpell")
+		result, err := l.discoverWebSpell(ctx, request)
 		if err != nil || ctx.Err() != nil {
 			return nil, errors.Join(err, ctx.Err())
 		}

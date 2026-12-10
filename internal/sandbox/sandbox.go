@@ -111,6 +111,15 @@ type Allow struct {
 // EnsureEgress (re)creates the subject's egress proxy with exactly allow.
 // With no entries the proxy is removed and the runtime has no egress.
 func (s *Sandbox) EnsureEgress(ctx context.Context, subject, op string, allow []Allow) error {
+	return s.ensureEgress(ctx, subject, op, allow, 64<<20)
+}
+
+// EnsureBuildEgress uses the same allowlist with room for concurrent image-layer transfers.
+func (s *Sandbox) EnsureBuildEgress(ctx context.Context, subject, op string, allow []Allow) error {
+	return s.ensureEgress(ctx, subject, op, allow, 192<<20)
+}
+
+func (s *Sandbox) ensureEgress(ctx context.Context, subject, op string, allow []Allow, memory int64) error {
 	s.helperMu.Lock()
 	defer s.helperMu.Unlock()
 	name := ContainerName(subject, "egress")
@@ -144,7 +153,7 @@ func (s *Sandbox) EnsureEgress(ctx context.Context, subject, op string, allow []
 	sort.Strings(nets)
 	spec := &engine.Spec{Name: name, Image: s.HelperImage, Argv: argv, Network: EgressNetwork, ExtraNetworks: nets,
 		ExtraAliases: map[string][]string{appNet: {EgressAlias}},
-		MemoryBytes:  64 << 20, PidsLimit: 64, TmpfsBytes: 1 << 20, Labels: labels(subject, "egress", op)}
+		MemoryBytes:  memory, PidsLimit: 64, TmpfsBytes: 1 << 20, Labels: labels(subject, "egress", op)}
 	id, err := s.createRecordedHelper(ctx, spec)
 	if err != nil {
 		return err

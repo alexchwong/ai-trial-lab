@@ -220,11 +220,11 @@ func TestAPIErrorsAndInventory(t *testing.T) {
 	if code := c.do("POST", "/api/v1/operations", map[string]any{"action": "install", "bogus": 1}, map[string]string{"Idempotency-Key": "a"}, &e); code != 400 {
 		t.Fatalf("unknown field: %d %+v", code, e)
 	}
-	// Unknown route → 403 policy denial (installer route blocked), never a fallback.
+	// An old installer route cannot authorize a new installation.
 	body := map[string]any{"action": "install", "name": "x", "official_url": "https://example.com", "goal": "g", "installer_route_id": "route_none",
 		"app_route_policy": map[string]any{"route_id": nil, "require_known_billing": true}, "resource_ids": []string{},
 		"checks": []map[string]any{{"id": "c1", "feature": "f", "mandatory": true, "kind": "http", "fixture": "GET /", "expected": "200", "http": nil, "cli": nil}}}
-	if code := c.do("POST", "/api/v1/operations", body, map[string]string{"Idempotency-Key": "b"}, &e); code != 403 || e.Code != "installer_route_blocked" {
+	if code := c.do("POST", "/api/v1/operations", body, map[string]string{"Idempotency-Key": "b"}, &e); code != 422 || e.Code != "strategy_required" {
 		t.Fatalf("%d %+v", code, e)
 	}
 	if code := c.do("GET", "/api/v1/operations/op_missing", nil, nil, &e); code != 404 {
@@ -371,18 +371,18 @@ func TestCandidateEvidenceIsBoundToItsSubject(t *testing.T) {
 	}
 }
 
-// v1.4 §3: bootstrap never creates the personal instance; creating it
-// needs explicit approval.
-func TestPersonalInstanceIsOptIn(t *testing.T) {
+func TestLegacyPersonalSetupCannotCreateAnInstance(t *testing.T) {
 	c := newClient(t)
 	var st map[string]any
 	c.do("GET", "/api/v1/personal", nil, nil, &st)
 	if st["created"] != false {
 		t.Fatalf("personal instance reported as created: %v", st)
 	}
-	var e apiError
-	if code := c.do("POST", "/api/v1/personal/configure", map[string]any{"route_id": "route_x", "approve_create": false}, nil, &e); code != 409 || e.Code != "approval_required" {
-		t.Fatalf("created without approval: %d %+v", code, e)
+	for _, approved := range []bool{false, true} {
+		var e apiError
+		if code := c.do("POST", "/api/v1/personal/configure", map[string]any{"route_id": "route_x", "approve_create": approved}, nil, &e); code != 409 || e.Code != "personal_setup_retired" {
+			t.Fatalf("legacy setup returned %d %+v with approval %t", code, e, approved)
+		}
 	}
 }
 

@@ -1,4 +1,4 @@
-//go:build browserpreflight || nativesearch
+//go:build browserpreflight
 
 package atl
 

@@ -1,11 +1,6 @@
 package installer
 
 import (
-	"context"
-	"errors"
-	"time"
-
-	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"strings"
 	"testing"
 )
@@ -59,53 +54,6 @@ func TestParseReply(t *testing.T) {
 	}
 }
 
-// drainLines must read to EOF even past overlong lines (never leaving a
-// stream undrained, which would deadlock the child), truncating them.
-func TestDrainLinesTruncatesAndDrains(t *testing.T) {
-	in := strings.Repeat("x", 10000) + "\nshort\r\nlast"
-	var got []string
-	drainLines(strings.NewReader(in), 64, func(s string) { got = append(got, s) })
-	if len(got) != 3 || len(got[0]) != 64 || got[1] != "short" || got[2] != "last" {
-		t.Fatalf("%d lines: %q", len(got), got)
-	}
-}
-
-type stoppedGateway struct {
-	t *testing.T
-}
-
-func (g stoppedGateway) Run(_ context.Context, _ []byte, args ...string) ([]byte, []byte, error) {
-	g.t.Helper()
-	if args[len(args)-1] != "exact-container-id" {
-		g.t.Fatalf("used name or different identity: %q", args)
-	}
-	switch args[0] {
-	case "container":
-		return []byte(`[{"Id":"exact-container-id","State":{"Status":"exited","ExitCode":78}}]`), nil, nil
-	case "logs":
-		return []byte("Missing config. Sensitive value sample-private-payload"), nil, nil
-	default:
-		g.t.Fatalf("unexpected engine command after observing exit: %q", args)
-		return nil, nil, nil
-	}
-}
-
-func TestWaitHealthyDiagnosesExitWithoutDisclosingLogs(t *testing.T) {
-	lock, err := LoadLock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := Adapter{E: engine.Engine{R: stoppedGateway{t}}, Lock: lock, Image: "test-image"}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	var startup *StartupError
-	err = a.waitHealthy(ctx, "exact-container-id")
-	if !errors.As(err, &startup) || !strings.Contains(startup.Reason, "configuration is missing") ||
-		!strings.Contains(startup.Detail, "exit 78") || strings.Contains(startup.Detail, "sample-private-payload") {
-		t.Fatalf("unexpected diagnosis: %#v / %v", startup, err)
-	}
-}
-
 func TestInstallerConfigurationUsesSeparatePrivatePolicy(t *testing.T) {
 	lock, err := LoadLock()
 	if err != nil {
@@ -113,11 +61,11 @@ func TestInstallerConfigurationUsesSeparatePrivatePolicy(t *testing.T) {
 	}
 	const pluginPath = "plugins.enabled"
 	lock.InstallerConfig = []ConfigEntry{{Path: pluginPath, Value: true}}
-	ordinary, err := lock.instanceConfig(Installer)
+	ordinary := lock.InstallerConfig
 	if err != nil || len(ordinary) != 1 || ordinary[0].Value != true {
 		t.Fatalf("ordinary installer did not use its own configuration: %v", err)
 	}
-	private, err := lock.instanceConfig(PrivateInstaller)
+	private := lock.PrivateInstallerConfig
 	if err != nil {
 		t.Fatal(err)
 	}

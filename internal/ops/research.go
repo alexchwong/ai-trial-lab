@@ -12,7 +12,6 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/catalogue"
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
-	"github.com/alexchwong/ai-trial-lab/internal/engine"
 	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/routes"
@@ -76,6 +75,10 @@ func (m *Manager) research(ctx context.Context, opID string) {
 	}
 	if req.SchemaVersion == contract.RequestV2 {
 		m.planDeterministic(ctx, op)
+		return
+	}
+	if m.legacyInstallerFixture == nil {
+		m.fail(opID, Blocked, "installer_retired", "Prepare a new operation with a deterministic recipe.")
 		return
 	}
 	m.step(opID, "checking_route")
@@ -551,7 +554,10 @@ func (m *Manager) WithInstaller(ctx context.Context, route routes.Route, opID st
 func (m *Manager) WithInstallerFor(ctx context.Context, inst string, route routes.Route, opID string, fn func() error) error {
 	m.installerMu.Lock()
 	defer m.installerMu.Unlock()
-	if err := m.ensureInstallerRoute(ctx, inst, route, opID); err != nil {
+	if m.legacyInstallerFixture == nil {
+		return errf(409, "installer_retired", false, "Use a deterministic recipe to prepare app installation.")
+	}
+	if err := m.legacyInstallerFixture(ctx, inst, route, opID); err != nil {
 		return err
 	}
 	return fn()
@@ -573,62 +579,6 @@ func installerFor(private bool) string {
 		return installer.PrivateInstaller
 	}
 	return installer.Installer
-}
-
-// ensureInstallerRoute (re)configures an installer instance for exactly
-// this route when it is not already configured for it. Callers hold
-// installerMu. The private installer is reconfigured on every route or
-// endpoint change and never receives search settings or credentials.
-func (m *Manager) ensureInstallerRoute(ctx context.Context, inst string, route routes.Route, opID string) error {
-	key := "instance." + inst + ".route"
-	want := route.ID + "@" + fmt.Sprint(route.Version)
-	var rc *installer.RouteConfig
-	var err error
-	if inst == installer.PrivateInstaller {
-		rc, err = m.PrivateRouteConfig(ctx, route)
-		if err != nil {
-			return err
-		}
-		want += "|" + rc.Link.Provider + "|" + rc.Link.Target + "|" + rc.Endpoint
-	}
-	if inst == installer.Installer {
-		// The applied identity includes the search policy, so turning search
-		// on or off reconfigures the installer on its next use.
-		want += fmt.Sprintf("|search=%t", m.OC.SearchActive())
-	}
-	if cur, _, _ := m.S.GetSetting(key); cur == want {
-		observed, err := m.OC.Observe(ctx, installer.InstanceFor(inst))
-		if err != nil && !errors.Is(err, engine.ErrNotFound) {
-			return err
-		}
-		if observed != nil && observed.Running {
-			if !m.OC.Ready(ctx, observed) {
-				return errors.New("the installation assistant is running but its health could not be verified")
-			}
-			// Reuse only an installer whose search plugin still matches its
-			// approved bytes and effective policy (spec v1.1 §3.2), and whose
-			// search relay matches the search state; otherwise reconfigure.
-			if inst != installer.Installer {
-				return nil
-			}
-			if _, err := m.OC.VerifySearchPlugin(ctx, observed.ID, true); err != nil {
-				return err
-			}
-			linked := m.OC.SearchLinkReady(ctx) == nil
-			if linked == (m.OC.SearchActive() && m.OC.SearchServiceRunning(ctx) == nil) {
-				return nil
-			}
-		}
-	}
-	if rc == nil {
-		if rc, err = m.RouteConfig(route); err != nil {
-			return err
-		}
-	}
-	if err := m.OC.Ensure(ctx, installer.InstanceFor(inst), rc, opID); err != nil {
-		return err
-	}
-	return m.S.SetSetting(key, want, -1)
 }
 
 // privateOperation reports whether an operation carries private context:

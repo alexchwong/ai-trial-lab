@@ -315,11 +315,7 @@ async function boot() {
   for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => go(b.dataset.page));
   // One activity poller for every page (also flags pending Web Research reviews).
   startActivity();
-  const bs = await api("GET", "/bootstrap").catch(() => null);
-  state.deterministicSetup = !!bs?.deterministic_setup;
-  // Degraded (for example search unavailable or turned off) still allows
-  // apps, known official URLs and maintenance; My apps shows why.
-  if (!bs || (bs.bootstrap.state !== "ready" && bs.bootstrap.state !== "degraded")) { showSetup(bs); return; }
+  state.deterministicSetup = true;
   go("apps");
 }
 
@@ -349,7 +345,7 @@ function confirmQuit() {
     }
   };
   dialog("Quit AI Trial Lab?", [
-    el("p", {}, "Quit closes AI Trial Lab and stops its installation assistant and search service. To keep these services running, choose Leave apps running and close ATL."),
+    el("p", {}, "Quit closes AI Trial Lab and stops managed apps and shared web services. Choose Leave apps running and close ATL to keep your apps running."),
     state.wsl ? el("p", {}, "Windows may stop running AI apps when its Linux environment becomes idle after quitting. Your settings and files are kept.") : null,
     el("p", { class: "muted" }, "Unfinished approvals may need review again."),
     feedback,
@@ -670,176 +666,12 @@ function renderActivityPanel(panel, items) {
 function opStepText(a) { return opStateText({ state: a.op_state, current_step: a.stage, action: a.op_action }); }
 function showActivityItem(a) {
   if (a.kind === "operation") { openOperation(a.operation_id); return; }
-  if (a.kind === "bootstrap") { api("GET", "/bootstrap").then(s => showSetup(s)).catch(() => showSetup(null)); return; }
   if (state.page !== a.page && ["apps", "discover", "workspace", "settings"].includes(a.page)) go(a.page);
 }
 // Opens a durable operation's existing detail panel from any page.
 function openOperation(id) {
   if (state.page !== "apps") { state.openOp = id; if (!state.opSeen.has(id)) state.opSeen.set(id, "new/"); go("apps"); return; }
   follow(id);
-}
-
-// ---------- first launch (spec §4.2) ----------
-// Opening or refreshing this page only reads status; preparation happens on
-// an explicit click and approval binds the displayed digest.
-function showSetup(bs) {
-  state.page = "setup";
-  state.gen++;
-  stopPolling();
-  for (const b of document.querySelectorAll("nav button")) b.setAttribute("aria-current", "false");
-  renderSetup(bs, state.gen);
-}
-// Re-reads setup status. A failed read keeps the last known state (marked
-// stale) and retries with backoff; it never restores the approval form and
-// never repeats a POST.
-function setupRefresh(g, delay) {
-  if (state.poll) clearTimeout(state.poll);
-  state.poll = setTimeout(async () => {
-    state.poll = null;
-    if (!alive(g)) return;
-    let s = null;
-    try { s = await api("GET", "/bootstrap"); } catch (_) { s = null; }
-    if (!alive(g)) return;
-    if (s) { state.setupFail = 0; state.setupLastOK = new Date(); renderSetup(s, g); return; }
-    state.setupFail = (state.setupFail || 0) + 1;
-    const card = main().querySelector("section.card");
-    let slot = main().querySelector(".setup-stale");
-    if (!slot && card) { slot = el("div", { class: "setup-stale" }); card.prepend(slot); }
-    if (slot) setKids(slot, status("Status unavailable — last checked " + (state.setupLastOK ? clockText(state.setupLastOK) : "never") + ". The last known state is shown; ATL keeps checking.", "warn"));
-    setupRefresh(g, Math.min(10000, 1000 * 2 ** (state.setupFail - 1)));
-  }, delay);
-}
-function renderSetup(bs, g) {
-  const m = main();
-  const box = el("section", { class: "card" });
-  if (!bs) {
-    setKids(m, el("h2", {}, "Set up AI Trial Lab"), box);
-    box.append(status("Could not read the setup status.", "bad"), button("Refresh", async () => { const s = await api("GET", "/bootstrap").catch(() => null); if (alive(g)) renderSetup(s, g); }));
-    return;
-  }
-  const st = bs.bootstrap || {};
-  // Leave Setup only while the owner is still on it; elsewhere the activity
-  // summary reports the outcome without moving them.
-  if (st.state === "ready" || (st.state === "degraded" && !state.reviewSetup)) { if (state.page === "setup" && alive(g)) go("apps"); return; }
-  const keepSteps = m.querySelector('details[data-k="setup-progress-steps"]')?.open;
-  setKids(m, el("h2", {}, "Set up AI Trial Lab"), box);
-  const eng = bs.engine;
-  const engineOK = !!(eng && eng.reachable && eng.local);
-  box.append(el("h3", {}, "Container engine"),
-    eng && eng.reachable ? status("Docker Engine " + eng.server_version + " is ready" + (eng.local ? "" : " — but it is remote, which this release does not support"), eng.local ? "ok" : "bad")
-      : status("Docker Engine is not reachable. Start Docker, then reload this page. " + ((eng && eng.problems) || []).join("; "), "bad"),
-    details("setup-locations", "Where ATL keeps its state", false, el("p", { class: "muted" }, "Settings and history: " + (bs.config_location || "Unknown") + " and engine volumes. Data folders: " + (bs.data_location || "Unknown") + ". Earlier lab versions' state is left untouched.")));
-  const planBox = el("div");
-  box.append(el("h3", {}, "Installation assistant (OpenClaw)"), planBox);
-  if (st.state === "running") {
-    planBox.append(progressRow({ label: "Setting up the installation assistant", stage: st.stage, state: "running", started: st.started_at }),
-      el("p", { class: "muted" }, "This page updates by itself. You can use other pages meanwhile; Activity shows the progress. Setup cannot be cancelled in ATL; it stops by itself after 30 minutes at most."),
-      details("setup-progress-steps", "Steps so far", !!keepSteps, el("pre", {}, (st.steps || []).join("\n") || "Starting…")));
-    setupRefresh(g, 1000);
-    return;
-  }
-  // A saved setup observed as failed (for example search plugin drift) has
-  // no attempt to show; the owner reviews a fresh plan to repair it.
-  const observedFailure = st.state === "failed" && bs.record && !st.plan;
-  if (st.state === "failed" && !observedFailure) {
-    planBox.append(progressRow({ label: "Setting up the installation assistant", stage: st.stage, state: "failed", started: st.started_at, finished: st.finished_at, reason: st.error }),
-      details("setup-steps", "Technical details", false, st.detail ? el("p", {}, st.detail) : null,
-        el("pre", {}, (st.steps || []).join("\n") || "No steps recorded.")));
-  }
-  if (st.state === "stopped" || st.state === "unknown") {
-    planBox.append(status(st.error, "warn"));
-  }
-  if (observedFailure) planBox.append(status(st.error, "bad"));
-  if (st.state === "degraded") planBox.append(status(st.error, "warn"));
-  if (st.state === "not_started" && !bs.record) {
-    planBox.append(el("p", { class: "muted" }, "Setup is not complete. If ATL was restarted during an earlier setup, anything it already downloaded or created is detected and reused when you approve again."));
-  }
-  if (!engineOK) {
-    planBox.append(el("p", { class: "muted" }, "Preparation is available once a local Docker Engine is reachable."));
-    return;
-  }
-  if (st.plan && st.state === "planned") { planBox.append(planReview(st.plan, g)); return; }
-  if (st.plan && st.state === "failed") {
-    const again = button("Try again with the same download", async () => { again.replaceWith(planReview(st.plan, g)); }, "primary");
-    planBox.append(el("p", {}, "Completed work is reused. You approve the same download again."), again);
-    return;
-  }
-  const prep = button("Review required download", async () => {
-    const p = await act(planBox, () => api("POST", "/bootstrap/plan"), "Review the download below.", { label: "Preparing the download details", stage: "reading the registry" });
-    if (!alive(g)) return;
-    if (!p) {
-      // A conflict means setup is already running: follow it.
-      const s = await api("GET", "/bootstrap").catch(() => null);
-      if (s && alive(g) && s.bootstrap.state !== "not_started" && s.bootstrap.state !== "failed") renderSetup(s, g);
-      return;
-    }
-    prep.remove();
-    planBox.append(planReview(p, g));
-  }, "primary", null, "bootstrap");
-  planBox.append(el("p", {}, "ATL needs to download its installation assistant once. Nothing is downloaded until you approve."), prep);
-}
-function planReview(p, g) {
-  const box = el("div", { class: "card" });
-  const unqualified = !p.lock_qualified || p.digest_source !== "lock";
-  box.append(el("dl", {},
-    el("dt", {}, "Assistant"), el("dd", {}, "OpenClaw installation assistant (research and proposals only)"),
-    el("dt", {}, "Download size"), el("dd", {}, bytes(p.download_bytes)),
-    el("dt", {}, "Personal assistant"), el("dd", {}, "Not created. You can create one later, only if you choose to."),
-    p.search_service ? el("dt", {}, "Search service") : null,
-    p.search_service ? el("dd", {}, "ATL's own SearXNG search service (download " + bytes(p.search_service.download_bytes) + "; disk use after unpacking: Unknown). The installation assistant's searches go to: " + (p.search_service.destinations || []).join(", ") + ". " + p.search_service.disclosure) : null,
-    p.search_plugin ? el("dt", {}, "Search plugin") : null,
-    p.search_plugin ? el("dd", {}, "Official OpenClaw SearXNG plugin " + p.search_plugin.version + " (" + bytes(p.search_plugin.archive_bytes) + "), installed with networking turned off. " + p.search_plugin.activation + ".") : null),
-    details("plan-tech", "Technical details", false, el("dl", {},
-      el("dt", {}, "Image"), el("dd", {}, p.repository + "@" + p.digest),
-      el("dt", {}, "Digest source"), el("dd", {}, p.digest_source === "lock" ? "Lock shipped with this release" : "Resolved now from the registry (not the shipped lock)"),
-      el("dt", {}, "Platform"), el("dd", {}, p.platform || "Unknown"),
-      el("dt", {}, "Instances"), el("dd", {}, (p.instances || []).join("; ")),
-      el("dt", {}, "State locations"), el("dd", {}, (p.state_locations || []).join("; ")),
-      p.search_plugin ? el("dt", {}, "Search plugin artifact") : null,
-      p.search_plugin ? el("dd", {}, p.search_plugin.package + "@" + p.search_plugin.version + " · " + p.search_plugin.integrity + " · capabilities accepted: " + (p.search_plugin.accepted_surface || []).join(", ")) : null,
-      p.search_service ? el("dt", {}, "Search service image") : null,
-      p.search_service ? el("dd", {}, p.search_service.image + " · engines: " + (p.search_service.engines || []).join(", ") + " · configuration " + p.search_service.config_hash) : null,
-      p.config_revision ? el("dt", {}, "Configuration revision") : null,
-      p.config_revision ? el("dd", {}, p.config_revision) : null)),
-    unqualified ? status((p.lock_qualified ? "" : "This OpenClaw version is not a tested (qualified) lock. ") + (p.digest_source !== "lock" ? "Its digest was resolved from the registry now. " : "") + (p.lock_note || ""), "warn") : null,
-    el("p", { class: "muted" }, "No AI provider is contacted during setup, and no paid provider is turned on."));
-  const ack = unqualified ? el("input", { type: "checkbox" }) : null;
-  const ap = button("Approve download and start OpenClaw", async () => {
-    // Named pending state immediately, before the response; the approval
-    // and its acknowledgement are locked from this moment.
-    if (ack) ack.disabled = true;
-    const slot = box.querySelector(":scope > .result") || box.appendChild(el("div", { class: "result" }));
-    setKids(slot, progressRow({ label: "Starting setup", stage: "sending your approval", state: "running", started: nowISO() }));
-    kickActivity();
-    try {
-      const r = await api("POST", "/bootstrap/approve", { digest: p.digest, plan_digest: p.plan_digest || "", acknowledge_unqualified: ack ? ack.checked : false });
-      consume(ap);
-      state.reviewSetup = false;
-      announce("Setup started.");
-      if (alive(g)) renderSetup(r, g);
-    } catch (e) {
-      if (e.code === "bootstrap_running" || e.uncertain) {
-        // Accepted earlier, or the response was lost: follow the current
-        // status instead of submitting again.
-        consume(ap);
-        setKids(slot, status(e.code === "bootstrap_running" ? "Setup is already running; following it." : "The response was lost; checking whether setup started…", "warn"));
-        const s = await api("GET", "/bootstrap").catch(() => null);
-        if (!alive(g)) return;
-        if (s && s.bootstrap.state !== "planned") renderSetup(s, g);
-        else if (s) { delete ap.dataset.consumed; ap._sync(); if (ack) ack.disabled = false; setKids(slot, status("Setup did not start. Review the download and approve it again if you still want it.", "warn")); }
-        else { setKids(slot, status("Setup status unknown: the approval may have been accepted. ATL keeps checking and does not send it again.", "warn")); setupRefresh(g, 1000); }
-        return;
-      }
-      // A definite refusal (for example a changed digest): nothing started.
-      setKids(slot, errorView(e));
-      if (ack) ack.disabled = false;
-    }
-  }, "primary", null, "bootstrap");
-  if (ack) box.append(el("label", { class: "check" }, ack, "I understand this OpenClaw version is not the tested lock and qualification cannot pass until it is"));
-  setSync(ap, () => !ack || ack.checked);
-  if (ack) ack.addEventListener("change", ap._sync);
-  box.append(ap);
-  return box;
 }
 
 // ---------- providers: shared eligibility ----------
@@ -870,7 +702,6 @@ function installerProblems(r, ctx) {
   if (ctx.private && !privateRoute(r)) p.push("not a local route to an ATL private endpoint");
   return p;
 }
-function installerReady(routes) { return routes.some(r => r.enabled && r.connection === "verified" && (r.consumers || []).includes("installer")); }
 
 // ---------- My apps ----------
 async function pageApps(options) {
@@ -886,17 +717,14 @@ async function pageApps(options) {
   if (!alive(g)) return;
   state.routes = routes; state.apps = apps;
   const list = el("div", { id: "app-list" });
-  const connect = installerReady(routes) ? null : el("section", { class: "card" }, el("h3", {}, "Connect an AI provider"),
-    el("p", {}, "The installation assistant needs an AI provider before it can research and plan installs."),
-    button("Connect AI", async () => { state.focusConnect = true; go("settings"); }, "primary"));
   const boot = await api("GET", "/bootstrap").catch(() => null);
   if (!alive(g)) return;
   const degraded = boot && boot.bootstrap.state === "degraded"
     ? el("section", { class: "card" }, status("Finding apps by name is unavailable. " + (boot.bootstrap.error || ""), "warn"),
-      button("Review setup", async () => { state.reviewSetup = true; showSetup(boot); }))
+      button("Review setup", async () => { showWebSpell(); }))
     : null;
-  const existingPersonal = !state.deterministicSetup || personal.created ? personalCard(routes, personal) : null;
-  setKids(m, el("h2", {}, "My apps"), degraded, connect, list, existingPersonal, el("div", { id: "op-panel" }));
+  const existingPersonal = personal.created ? personalCard(personal) : null;
+  setKids(m, el("h2", {}, "My apps"), degraded, list, existingPersonal, el("div", { id: "op-panel" }));
   renderAppList(list, apps);
   if (options?.highlight) {
     const card = [...list.querySelectorAll("[data-key]")].find(c => c.dataset.key === options.highlight);
@@ -1131,7 +959,7 @@ async function launchApp(a, card) {
   const r = await act(card, () => api("POST", "/apps/" + a.id + "/launch"), "Open requested.", { label: "Opening " + a.name, kind: "open", subject: a.id });
   const res = card.querySelector(":scope > .result");
   if (!r) {
-    if (a.private) res.append(el("p", {}, "Private web apps open only in the isolated display browser. Set it up under Settings → Private installer and display."),
+    if (a.private) res.append(el("p", {}, "Private web apps open only in the isolated display browser. Set it up under Settings → Isolated display browser."),
       button("Open Settings", async () => go("settings")));
     return;
   }
@@ -1534,103 +1362,14 @@ function probeView(c) {
   return el("p", { class: "muted" }, "No probe.");
 }
 
-function personalCard(routes, personal) {
-  const c = el("section", { class: personal.created ? "card" : "row" });
-  const enabled = routes.filter(r => r.enabled);
-  const description = "Your own OpenClaw, with separate state, credentials and network, and a web interface available on this computer only.";
-  const picker = () => el("select", {}, el("option", { value: "" }, "Choose an enabled AI provider"),
-    enabled.map(r => el("option", { value: r.id }, r.label + " — " + r.billing_basis)));
-  if (personal.created) {
-    const sel = picker();
-    sel.value = enabled.some(r => r.id === personal.route) ? personal.route : "";
-    const start = button("Start and open", async () => {
-      const routeID = sel.value;
-      if (!routeID) return;
-      sel.disabled = true;
-      try {
-        const r = await act(c, () => api("POST", "/personal/configure", { route_id: routeID, approve_create: false }), "Personal OpenClaw is started on this computer only.",
-          { label: "Starting the personal assistant", kind: "personal", stage: "checking the provider" });
-        const res = c.querySelector(":scope > .result");
-        if (r && c.isConnected) openOrLink(r.url, res, "Open the personal assistant");
-        // Re-read the instance on every outcome: created is not running or reachable.
-        const now = await api("GET", "/personal").catch(() => null);
-        if (res && c.isConnected) res.append(el("p", { class: "muted" }, "Personal assistant: " + (now ? (now.created ? "created" : "not created") : "unknown") + (r ? "; its web interface was published at " + new URL(r.url).origin + "." : ".")));
-      } finally { sel.disabled = false; }
-    }, "primary", null, "personal");
-    setSync(start, () => !!sel.value);
-    sel.addEventListener("change", start._sync);
-    c.append(el("h3", {}, "Personal assistant"), el("p", {}, description),
-      field("AI provider", sel, "Allow this provider for the personal assistant in Settings before using it."),
-      !sel.value && personal.route ? status("The recorded provider is unavailable. Enable it or explicitly choose another provider.", "warn") : null, start);
-    return c;
-  }
-  c.append(button("Add personal assistant", async () => {
-    if (!enabled.length) {
-      dialog("Add personal assistant", [el("p", {}, description), el("p", {}, "Enable an AI provider in Settings first.")],
-        [{ label: "Open Settings", run: () => go("settings") }]);
-      return;
-    }
-    const sel = picker(), review = el("div"), out = el("div");
-    const acknowledge = el("input", { type: "checkbox" });
-    const selected = () => enabled.find(r => r.id === sel.value);
-    const ready = r => !!r && (!isPaid(r) || acknowledge.checked);
-    const dlg = dialog("Add personal assistant", [el("p", {}, description),
-      el("ul", {}, (personal.creates || []).map(x => el("li", {}, x))), field("AI provider", sel), review, out],
-    [{ label: "Allow selected provider and create", kind: "primary", lockPending: true, sync: () => !sel.disabled && ready(selected()), run: async () => {
-      const r = selected();
-      if (!ready(r)) return true;
-      sel.disabled = acknowledge.disabled = true;
-      let stage = "Checking the selected provider";
-      const result = await act(out, async setStage => {
-        const current = (await api("GET", "/routes")).find(x => x.id === r.id);
-        if (!current?.enabled || current.billing_basis !== r.billing_basis || current.model !== r.model || current.kind !== r.kind ||
-            (isPaid(r) && capText(current) !== capText(r))) {
-          throw new Error("The selected provider changed or is unavailable. Close this dialog and refresh My apps before reviewing it again.");
-        }
-        if (!(current.consumers || []).includes("personal")) {
-          stage = "Allowing the personal assistant to use " + r.label;
-          setStage("granting access: " + r.label);
-          await api("POST", "/routes/" + encodeURIComponent(r.id) + "/consumers", { consumer: "personal", approve: true });
-        }
-        stage = "Creating and opening the personal assistant";
-        setStage("preparing and starting your OpenClaw");
-        return api("POST", "/personal/configure", { route_id: r.id, approve_create: true });
-      }, "Personal assistant is created and started.", { label: "Creating the personal assistant", kind: "personal", stage: "checking the selected provider" });
-      if (result) {
-        if (c.isConnected) {
-          const res = out.querySelector(".result");
-          openOrLink(result.url, res, "Open the personal assistant");
-          res.append(button("Done", async () => { document.getElementById("dialog").close(); go("apps"); }, "primary"));
-        }
-        return true;
-      }
-      const [current, instance] = await Promise.all([
-        api("GET", "/routes").then(rs => rs.find(x => x.id === r.id)).catch(() => null),
-        api("GET", "/personal").catch(() => null),
-      ]);
-      out.append(el("p", {}, stage + " did not complete. Provider access for the personal assistant: " +
-        (current ? ((current.consumers || []).includes("personal") ? "allowed" : "not allowed") : "unknown") +
-        ". Personal assistant: " + (instance ? (instance.created ? "created" : "not created") : "unknown") + "."));
-      if (instance?.created || !instance) {
-        out.append(button("Refresh My apps", async () => { document.getElementById("dialog").close(); go("apps"); }));
-      } else {
-        sel.disabled = acknowledge.disabled = false;
-        acknowledge.checked = false;
-      }
-      return true;
-    }}]);
-    sel.addEventListener("change", () => {
-      const r = selected();
-      acknowledge.checked = false;
-      setKids(out);
-      setKids(review, r ? el("p", {}, "Billing: " + r.billing_basis + " · Model: " + r.model) : null,
-        isPaid(r) ? el("p", {}, capText(r) + ". The provider cap applies to the key across uses.") : null,
-        isPaid(r) ? el("label", { class: "check" }, acknowledge, "I agree to usage charges on this OpenRouter key.") : null);
-      dlg.resync();
-    });
-    acknowledge.addEventListener("change", dlg.resync);
-  }));
-  return c;
+function personalCard(personal) {
+  const card = el("section", { class: "card" }, el("h3", {}, "Existing OpenClaw"),
+    el("p", {}, "Open the existing app with its saved settings."));
+  card.append(button("Open", async () => {
+    const result = await act(card, () => api("POST", "/personal/configure", { route_id: personal.route, approve_create: false }), "");
+    if (result && card.isConnected) openOrLink(result.url, card.querySelector(".result"), "Open existing OpenClaw");
+  }, "primary", { disabled: !personal.route }));
+  return card;
 }
 
 // ---------- request form: install, configure, repair, update (spec §4.4, §4.6) ----------
@@ -1892,7 +1631,7 @@ async function requestForm(container, opts) {
     else if (initial && !install && priorInst && eligible.some(o => o.r.id === priorInst)) pick = priorInst;
     instSel.value = pick;
     setKids(instNote, 
-      !routes.length || !eligible.length ? status(ctx.private ? "No eligible provider for private planning. Private planning needs an enabled local provider connected to an ATL private endpoint (Settings → Private installer and display)." : "No eligible provider. Connect one in Settings.", "warn") : null,
+      !routes.length || !eligible.length ? status(ctx.private ? "No eligible provider for private planning. Private planning needs an enabled local provider connected to an ATL private endpoint (Settings → Isolated display browser)." : "No eligible provider. Connect one in Settings.", "warn") : null,
       pick && initial && install ? el("span", {}, "Preselected: your only eligible provider that is not pay-per-use.") : null,
       pick && initial && !install ? el("span", {}, "The provider used last time.") : null,
       !install && priorInst && !eligible.some(o => o.r.id === priorInst) ? status("The provider used last time (" + routeName(priorInst) + ") is not available now. Choose one explicitly.", "warn") : null);
@@ -2734,11 +2473,11 @@ async function pageSettings() {
   eps = state.resources.filter(r => r.kind === "endpoint");
   const resume = state.resumeRoute; state.resumeRoute = null;
   const connect = connectProvider(routes, eps, s, resume);
-  const rest = [button("About webSpell", showWebSpell), state.deterministicSetup ? null : await privateSetupCard(), state.deterministicSetup ? null : await infrastructureCard(), state.lifecycleSafety ? labMaintenanceCard() : null,
-    policyCard(s), diagnosticsCard(), await evidenceCard(routes)];
+  const rest = [button("About webSpell", showWebSpell), await isolatedDisplayCard(), state.lifecycleSafety ? labMaintenanceCard() : null,
+    diagnosticsCard(), await evidenceCard(routes)];
   if (!alive(g)) return;
   setKids(m, el("h2", {}, "Settings"), el("h3", {}, "AI providers"),
-    el("p", { class: "muted" }, "The installation assistant and each app use providers you connect here. Nothing falls back to another provider. Turning a provider off blocks its AI work at once; Start, Stop and Uninstall keep working."),
+    el("p", { class: "muted" }, "Manage provider records and OpenRouter spending caps here. Apps handle their own provider sign-in."),
     ...routes.map(r => routeCard(r, s)), connect, ...rest);
   if (state.focusConnect || resume) { state.focusConnect = false; connect.scrollIntoView && connect.scrollIntoView({ block: "start" }); const f = connect.querySelector("button, input, select"); if (f) f.focus(); }
 }
@@ -2921,27 +2660,7 @@ function capText(r) {
     " · reading " + r.quota_state + (r.cap.checked_at ? " (" + r.cap.checked_at + ")" : "");
 }
 
-// A connection test sends one harmless message to exactly this provider;
-// the owner consents to it and its billing basis first. Cancel sends nothing.
-function consentToTest(r, title) {
-  return new Promise(resolve => {
-    const paid = isPaid(r);
-    const ok = el("input", { type: "checkbox" });
-    let done = false;
-    const d = document.getElementById("dialog");
-    d.addEventListener("close", () => { if (!done) resolve(false); }, { once: true });
-    const dlg = dialog(title || "Test the connection to " + r.label + "?", [
-      el("dl", {}, el("dt", {}, "Provider"), el("dd", {}, r.label + " (" + (KIND_NAMES[r.kind] || r.kind) + "), model " + r.model),
-        el("dt", {}, "Billing"), el("dd", {}, r.billing_basis), paid ? el("dt", {}, "Cap") : null, paid ? el("dd", {}, capText(r)) : null),
-      el("p", {}, "ATL sends one short, harmless test message to this provider through the installation assistant. It may use quota or money."),
-      r.experimental ? status("Experimental: this provider's billing basis is unknown and a reply does not establish it.", "warn") : null,
-      paid ? el("label", { class: "check" }, ok, "I agree to a paid test message being charged to this key") : null],
-      [{ label: paid ? "Send paid test" : "Send test", kind: "primary", sync: () => !paid || ok.checked, run: () => { done = true; resolve(true); } }]);
-    if (paid) ok.addEventListener("change", dlg.resync);
-  });
-}
-
-const ROUTE_ACTS = { "/key": ["Storing the OpenRouter key", "route_key"], "/check": ["Checking the connection", "route_check"], "/sign-out": ["Signing out", "route_sign_out"],
+const ROUTE_ACTS = { "/key": ["Storing the OpenRouter key", "route_key"], "/check": ["Checking the spending cap", "route_check"],
   "/disable": ["Turning off the provider", "route_disable"], "/enable": ["Turning on the provider", ""], "/consumers": ["Allowing use", ""] };
 // Re-reads routes after any provider action and replaces just this card,
 // keeping focus on the same control; it never navigates.
@@ -2973,7 +2692,6 @@ function routeCard(r, s) {
     el("div", {}, "Model " + r.model + (r.endpoint ? " · endpoint " + r.endpoint : "")), el("div", { class: "muted" }, "Billing: " + r.billing_basis),
     el("div", { class: "muted" }, "Allowed for: " + ((r.consumers || []).length ? r.consumers.map(x => x === "installer" ? "installation assistant" : x === "personal" ? "personal assistant" : x).join(", ") : "nobody yet")));
   if (r.kind === "openrouter") c.append(el("div", { class: "strong" }, capText(r)));
-  if (r.kind === "claude_subscription" && s && s["policy.subscription_only"] === "true") c.append(status("Your known-billing policy blocks this provider for the installation assistant (its billing is unknown).", "warn"));
   const row = el("div", { class: "row" });
   if (!r.enabled) row.append(button("Continue setup", async () => { state.resumeRoute = r.id; go("settings"); }, "primary"));
   c.append(row);
@@ -2982,13 +2700,7 @@ function routeCard(r, s) {
     const k = el("input", { type: "password", "aria-label": "OpenRouter key", autocomplete: "off" });
     more.append(k, button("Store new key and read cap", async () => { const v = k.value; k.value = ""; await call("/key", "Key stored; cap read from OpenRouter.", { key: v }); }));
   }
-  if (r.kind === "chatgpt_subscription" || r.kind === "claude_subscription") {
-    more.append(button("Sign in with provider", async () => { await signInFlow(r, c); await rereadRouteCard(c, r.id, s); }, "", null, "route:" + r.id),
-      button("Sign out", async () => call("/sign-out", "Signed out in ATL. Revocation at the provider is not confirmed; check your account there."), "", null, "route:" + r.id));
-  }
-  const cons = el("select", { "aria-label": "Allow for" }, el("option", { value: "installer" }, "installation assistant"), el("option", { value: "personal" }, "personal assistant"));
-  more.append(cons, button("Allow", async () => call("/consumers", "Allowed.", { consumer: cons.value, approve: true })));
-  more.append(button("Check connection", async () => { if (await consentToTest(r)) await call("/check", "Connection checked; see the status above."); }));
+  if (r.kind === "openrouter") more.append(button("Refresh spending cap", async () => call("/check", "Spending cap checked.")));
   if (r.enabled) more.append(button("Turn off", async () => call("/disable", "Turned off."), "danger"));
   else if (r.connection === "verified") more.append(button("Turn on", async () => call("/enable", "Turned on.")));
   c.append(details("route-more-" + r.id, "More actions", false, more));
@@ -2996,56 +2708,6 @@ function routeCard(r, s) {
   return c;
 }
 
-// Sign-in (progress spec v1.0 §4.5): the request stays pending while the
-// provider's own login runs; its sanitised instructions are read from the
-// session-only status view and shown as soon as they appear. Links are
-// offered only for verified provider sign-in destinations. Nothing is
-// retried automatically; success is not a verified connection.
-async function signInFlow(r, target) {
-  const slot = target.querySelector(":scope > .result") || target.appendChild(el("div", { class: "result" }));
-  const started = nowISO();
-  const head = { label: "Signing in to " + r.label, stage: "waiting for the shared installation assistant", state: "running", started };
-  const row = progressRow(head);
-  const instr = el("div", { class: "signin", "aria-live": "polite" });
-  setKids(slot, row, instr);
-  let shown = "", done = false, timer = null;
-  const render = st => {
-    if (!st) return;
-    head.stage = st.stage; head.state = st.state === "waiting" ? "waiting" : "running";
-    updateRow(row, head);
-    const lines = st.instructions || [];
-    const key = JSON.stringify(lines);
-    if (key === shown || !lines.length) return;
-    shown = key;
-    setKids(instr, el("p", { class: "strong" }, "Do this to sign in:"), el("ul", { class: "checks" }, lines.map(l => el("li", {},
-      l.url && /^https:\/\//.test(l.url) ? [l.text.split(l.url)[0], el("a", { href: l.url, target: "_blank", rel: "noopener noreferrer" }, l.url), l.text.split(l.url).slice(1).join(l.url)] : l.text))),
-      el("p", { class: "muted" }, "Keep this page open until the provider confirms. ATL waits up to 10 minutes and never retries by itself."));
-  };
-  const poll = async () => {
-    if (done) return;
-    const st = await api("GET", "/routes/" + r.id + "/sign-in/status").catch(() => null);
-    if (done) return;
-    render(st);
-    timer = setTimeout(poll, 1000);
-  };
-  kickActivity();
-  timer = setTimeout(poll, 300);
-  let err = null;
-  try { await api("POST", "/routes/" + r.id + "/sign-in"); } catch (e) { err = e; }
-  done = true; clearTimeout(timer);
-  const fin = await api("GET", "/routes/" + r.id + "/sign-in/status").catch(() => null);
-  const st = fin ? fin.state : "unknown";
-  row.replaceWith(progressRow({ label: "Signing in to " + r.label, stage: fin ? fin.stage : "", state: st === "succeeded" ? "succeeded" : st === "unsupported" ? "blocked" : st === "unknown" ? "unknown" : "failed",
-    started, finished: (fin && fin.finished_at) || nowISO(), reason: fin && fin.reason }));
-  setKids(instr, st === "succeeded" ? status("Sign-in finished. Check the connection to verify that this provider works; sign-in alone does not verify it.", "ok")
-    : err && !fin ? errorView(err) : null);
-  kickActivity();
-  return st === "succeeded";
-}
-
-// Guided provider connection (spec §4.3): the existing create, sign-in/key,
-// consumer approval, check and enable endpoints, in order, each on an
-// explicit action. The created route's identity is kept throughout.
 function connectProvider(routes, eps, s, resumeID) {
   const c = el("section", { class: "card", id: "connect" }, el("h3", {}, resumeID ? "Continue connecting a provider" : "Connect an AI provider"));
   const body = el("div");
@@ -3065,11 +2727,11 @@ function connectProvider(routes, eps, s, resumeID) {
     const hint = el("div", { class: "muted" });
     const ep = el("select", {}, el("option", { value: "" }, "(choose an ATL-managed endpoint)"), eps.map(r => el("option", { value: "http://" + r.location + "/v1" }, r.label + (r.sensitivity === "private" ? " · private" : "") + " · http://" + r.location + "/v1")));
     const epBox = el("div", {}, anyManaged ? field("Local endpoint (a verified API of an app ATL installed)", ep)
-      : status("No local model server is installed yet. Your first app, including a local model server, needs a cloud installation assistant: connect ChatGPT, Claude or OpenRouter first (it must pass the usual billing and provider checks), then use Discover to install a local model server.", "warn"));
+      : status("Install a local model server from Discover to add its endpoint here.", "warn"));
     const choice = el("div", { class: "row", role: "group", "aria-label": "Provider" });
     const hints = {
-      chatgpt_subscription: "Enter the exact model identifier your ChatGPT plan offers, as shown in ChatGPT's model picker or your provider account. Sign-in comes next.",
-      claude_subscription: "Enter the exact Claude model identifier from your Claude account. Experimental: billing basis unknown; a known-billing policy blocks it for the installation assistant.",
+      chatgpt_subscription: "Enter the exact model identifier your ChatGPT plan offers, as shown in ChatGPT's model picker or your provider account. Sign in through the app that uses the provider.",
+      claude_subscription: "Enter the exact Claude model identifier from your Claude account. Sign in through the app that uses the provider.",
       openrouter: "Enter the exact model identifier shown on the model's page at openrouter.ai (for example vendor/model-name). You will add a key with a provider-enforced spending cap next.",
       local: "Enter the model name configured on your local model server, exactly as the server reports it.",
     };
@@ -3095,7 +2757,6 @@ function connectProvider(routes, eps, s, resumeID) {
       }
     }, "primary");
     setKids(body, 
-      routes.length ? null : el("p", {}, "Start with a cloud provider: the first app, including any local model server, is installed with a cloud installation assistant."),
       choice, field("Name shown in ATL", label), field("Model", model), hint, epBox, create, el("div", { class: "result" }));
     render();
   }
@@ -3125,26 +2786,13 @@ function connectProvider(routes, eps, s, resumeID) {
     const res = el("div", { class: "result" });
     const head = el("p", {}, el("strong", {}, r.label), " · " + (KIND_NAMES[r.kind] || r.kind) + " · model " + r.model + " · " + (CHECK_TEXT[r.connection] || r.connection) + (r.enabled ? " · on" : " · off"));
     const parts = [head, el("p", { class: "muted" }, "Billing: " + r.billing_basis)];
-    const allowed = (r.consumers || []).includes("installer");
-    if (r.enabled && r.connection === "verified" && allowed) {
-      setKids(body, ...parts, status("This provider is on and the installation assistant can use it.", "ok"), button("Find an app in Discover", async () => go("discover"), "primary"));
-      return;
+    if (!r.enabled && r.connection === "verified") {
+      parts.push(button("Turn on " + r.label, async () => {
+        const x = await act(body, () => api("POST", "/routes/" + r.id + "/enable"), "Turned on.");
+        if (x) nextStep(await reread());
+      }, "primary", null, "route:" + r.id));
     }
-    if (r.connection === "verified" && allowed && !r.enabled) {
-      // Verified but not active: activation needs no further model turn.
-      parts.push(r.kind === "claude_subscription" && s["policy.subscription_only"] === "true" ? status("Your known-billing policy blocks Claude for the installation assistant even when it is on.", "warn") : null,
-        r.experimental ? status("Experimental: the billing basis is unknown; a test reply does not establish it.", "warn") : null,
-        el("p", {}, "The connection is verified. Turning it on lets the installation assistant use it."),
-        button("Turn on " + r.label, async () => { const x = await act(body, () => api("POST", "/routes/" + r.id + "/enable"), "Turned on.", { label: "Turning on " + r.label }); if (x) nextStep(await reread()); }, "primary", null, "route:" + r.id), res);
-      setKids(body, ...parts);
-      return;
-    }
-    if (r.kind === "chatgpt_subscription" || r.kind === "claude_subscription") {
-      const out = el("pre", { hidden: true });
-      const signSlot = el("div");
-      parts.push(el("h4", {}, "1. Sign in"), el("p", {}, "Sign in with your " + KIND_NAMES[r.kind] + " account. ATL shows the provider's own instructions as soon as they appear; complete them in your browser, then continue."),
-        button("Sign in with " + KIND_NAMES[r.kind], async () => { await signInFlow(r, signSlot); }, "", null, "route:" + r.id), signSlot, out);
-    }
+    if (r.kind !== "openrouter") parts.push(el("p", {}, "Manage provider access in the app that uses this model."));
     if (r.kind === "openrouter") {
       const k = el("input", { type: "password", "aria-label": "OpenRouter key", autocomplete: "off" });
       parts.push(el("h4", {}, "1. Key with a spending cap"), el("p", {}, "Create a key with a credit limit at openrouter.ai and paste it here. ATL stores it locally and reads the provider-enforced cap; you will not need to enter it again."),
@@ -3155,84 +2803,14 @@ function connectProvider(routes, eps, s, resumeID) {
           if (x) nextStep(await reread());
         }, "", null, "route:" + r.id)), el("p", { class: "muted" }, "The cap is enforced by OpenRouter for the whole key; it is not a per-operation budget."));
     }
-    const step2 = r.kind === "local" ? "1" : "2";
-    if (r.kind === "chatgpt_subscription" || r.kind === "local") {
-      parts.push(el("h4", {}, step2 + ". Allow, test and turn on"),
-        el("p", {}, "This allows the installation assistant to use " + r.label + ", sends one short harmless test message to it (which may use quota), and turns the provider on only if the test passes."),
-        button("Allow the installation assistant to use this provider and test the connection", async () => combined(r, true, res), "primary", null, "route:" + r.id));
-    } else if (r.kind === "claude_subscription") {
-      parts.push(el("h4", {}, "2. Allow and test"), status("Experimental: billing basis unknown. A test reply does not establish billing. Turning it on is a separate step.", "warn"),
-        el("p", {}, "This allows the installation assistant to use " + r.label + " and sends one short harmless test message to it, which may use quota."),
-        button("Allow the installation assistant to use this provider and test the connection", async () => combined(r, false, res), "primary", null, "route:" + r.id));
-    } else if (r.kind === "openrouter") {
-      const ok = el("input", { type: "checkbox" });
-      const go2 = button("Allow and send paid test", async () => combined(r, false, res), "primary", null, "route:" + r.id);
-      setSync(go2, () => ok.checked && !!(r.cap && r.cap.verified));
-      ok.addEventListener("change", go2._sync);
-      parts.push(el("h4", {}, "2. Allow and test (paid)"), el("p", {}, "This allows the installation assistant to use " + r.label + " and sends one short test message, charged to this key. Turning it on is a separate step."),
-        el("label", { class: "check" }, ok, "I agree to a paid test message being charged to this key (" + capText(r) + ")"), go2);
-    }
     parts.push(res);
     setKids(body, ...parts);
   }
-
-  // Each existing call is awaited in order; the route is turned on only
-  // after the read-back shows a verified connection, never on HTTP 200 alone.
-  async function combined(r, activate, res) {
-    const started = nowISO();
-    const prog = { label: "Connecting " + r.label, stage: "", state: "running", started };
-    const row = progressRow(prog);
-    setKids(res, row);
-    const say = m => { prog.stage = m; updateRow(row, prog); };
-    // The check's own server stages (waiting for the installer, sending the
-    // test, reading the result) replace the generic text while it runs.
-    const stop = watchActivity("route_check", r.id, started, a => { if (LIVE.includes(a.state)) say(a.stage); });
-    kickActivity();
-    try {
-      if (!(r.consumers || []).includes("installer")) { say("allowing the installation assistant"); await api("POST", "/routes/" + r.id + "/consumers", { consumer: "installer", approve: true }); }
-      say("testing the connection");
-      await api("POST", "/routes/" + r.id + "/check");
-      const after = await reread();
-      if (after.connection !== "verified") {
-        const last = after.evidence.length ? after.evidence[after.evidence.length - 1] : null;
-        nextStep(after);
-        body.querySelector(":scope > .result, .result").replaceChildren(status("The connection test did not pass (" + (CHECK_TEXT[after.connection] || after.connection) + ")" + (last ? ": " + last.detail : "") + ". The provider stays off. Fix the cause (for example, sign in) and continue.", "bad"));
-        return;
-      }
-      if (!activate) { nextStep(after); return; }
-      say("turning on");
-      await api("POST", "/routes/" + r.id + "/enable");
-      nextStep(await reread());
-    } catch (e) {
-      let cur = null;
-      try { cur = await reread(); } catch (_) { /* keep message */ }
-      if (cur) nextStep(cur);
-      body.querySelector(".result").replaceChildren(status("Setup stopped: " + e.message + ". Nothing was retried automatically; continue when ready.", "bad"));
-    } finally { stop(); kickActivity(); }
-  }
 }
 
-// Private installer and display setup (amendment §3–§4).
-async function privateSetupCard() {
-  const c = el("section", { class: "card" }, el("h3", {}, "Private installer and display"),
-    el("p", {}, PRIVACY), el("p", { class: "muted" }, "Private planning runs only on the local private installer against an ATL-managed local model endpoint. Install a local model service through the ordinary install (public inputs only), then make it the private endpoint here; then add a Local route to it and use that route for private requests."));
-  const apps = (await api("GET", "/apps").catch(() => [])).filter(a => a.management_kind === "managed" && a.interface_kind === "api" && ["ready", "stopped"].includes(a.state));
-  const sel = el("select", {}, el("option", { value: "" }, apps.length ? "(choose an installed API service)" : "(no installed API service)"), apps.map(a => el("option", { value: a.id }, a.name + (a.private ? " · private" : ""))));
-  const mk = button("Make private endpoint…", async () => {
-    if (!sel.value) { announce("Choose an installed API service first."); return; }
-    const p = await act(c, () => api("POST", "/apps/" + sel.value + "/lifecycle/preview", { action: "make_private" }), "Review the reconfiguration.");
-    if (!p) return;
-    const z = p.privatize;
-    dialog("Make " + z.name + " the private endpoint?", [el("p", {}, p.note),
-      el("dl", {}, el("dt", {}, "Endpoint"), el("dd", {}, z.endpoint || "none"),
-        el("dt", {}, "Revoked grants"), el("dd", {}, z.revoke_grants.map(g => g.resource_id + (g.destination ? " " + g.destination : "")).join("; ") || "none"),
-        el("dt", {}, "Consumers losing access"), el("dd", {}, z.revoke_consumers.join(", ") || "none"),
-        el("dt", {}, "State"), el("dd", {}, z.fresh_state ? "Fresh private state (earlier state was cloud-capable; it is kept untouched: " + z.retained_old_state.join(", ") + ")" : "Existing state reused")),
-      z.blocked.length ? status("Blocked: " + z.blocked.join("; "), "bad") : null],
-      z.blocked.length ? [] : [{ label: "Approve and reconfigure", kind: "primary", run: async () => { const r = await act(c, () => idemCall("preview:" + p.id, "POST", "/lifecycle/previews/" + p.id + "/confirm", { digest: p.digest }), "Reconfiguring. Then add a Local provider to this endpoint, allow the installation assistant and check it."); if (r) { state.openOp = r.operation_id; c.querySelector(":scope > .result").append(button("Show progress in My apps", async () => go("apps"))); } } }]);
-  });
+async function isolatedDisplayCard() {
   const disp = await api("GET", "/display").catch(() => null);
-  const dbox = el("div");
+  const dbox = el("section", { class: "card" });
   const st = disp && disp.status;
   const installedLabel = el("div");
   const showInstalled = s => setKids(installedLabel, !s ? status("Display browser status unknown.", "warn") : s.installed ? status("Installed: " + s.image, "ok") : status("Not installed: private web apps cannot be opened until it is set up.", "warn"));
@@ -3269,40 +2847,7 @@ async function privateSetupCard() {
       approveBtn);
   }, "", null, "display");
   dbox.append(el("p", { class: "muted" }, "Nothing is downloaded when you open this page; prepare and approve the download explicitly. A started download cannot be cancelled in ATL."), plan, planOut);
-  c.append(field("Local model service", sel), mk, dbox);
-  return c;
-}
-
-// Mandatory infrastructure: shown in Settings, never as an app card.
-async function infrastructureCard() {
-  const bs = await api("GET", "/bootstrap").catch(() => null);
-  const c = details("infrastructure", "Installation assistant and search service", false);
-  c.className = "card";
-  if (!bs || !bs.record) { c.append(el("p", { class: "muted" }, "Not set up yet. Setup installs these.")); return c; }
-  const r = bs.record, st = bs.bootstrap || {}, sp = r.search_plugin, svc = r.search_service, chk = svc && svc.check;
-  const stateText = { ready: "Ready", degraded: "Working, but finding apps by name is unavailable", stopped: "Stopped", failed: "Blocked", unknown: "Unknown" };
-  c.append(status((stateText[st.state] || st.state) + (st.error ? ". " + st.error : ""), st.state === "ready" ? "ok" : "warn"),
-    el("dl", {},
-      el("dt", {}, "Installation assistant"), el("dd", {}, (r.version || "Unknown") + " · " + bytes(r.size_bytes) + " image"),
-      el("dt", {}, "Search plugin"), el("dd", {}, sp ? sp.package + " " + sp.version + " · " + ((bs.search_plugin || {}).activation || (bs.search_plugin || {}).state || "") : "Not set up"),
-      el("dt", {}, "Search service"), el("dd", {}, svc ? svc.image.split("@")[0] + " · " + bytes(svc.size_bytes) + " image" : "Not set up"),
-      el("dt", {}, "Last search check"), el("dd", {}, chk ? (chk.outcome === "passed" ? "Passed, " + chk.results + " results" : "Not run (search was off)") + " · " + chk.at : "None"),
-      el("dt", {}, "Disk use"), el("dd", {}, "Unknown beyond the image sizes above; their data stays in engine volumes and " + (bs.data_location || "the data folder") + ".")),
-    button("Review setup", async () => { state.reviewSetup = true; showSetup(bs); }));
-  return c;
-}
-
-function policyCard(s) {
-  const c = details("policy-research", "Policy and research", false, el("p", { class: "muted" },
-    "Optional technical settings for the installation assistant's app lookup. Private Web Research has its own review in Workspace."));
-  c.className = "card";
-  const sub = el("input", { type: "checkbox", checked: s["policy.subscription_only"] === "true" });
-  const search = el("input", { type: "checkbox", checked: s["search.enabled"] === "true" });
-  c.append(el("label", { class: "check" }, sub, "Require known billing for the installer (blocks indeterminate subscription billing)"),
-    el("label", { class: "check" }, search, "Let the installation assistant search the web to find apps by name"),
-    el("p", { class: "muted" }, "Searches use ATL's own search service, which sends queries to the public search engine listed in setup (no search key or extra account). Private operations never search. Turning this off disconnects the assistant from search at once."),
-    button("Save", () => act(c, () => api("POST", "/settings", { "policy.subscription_only": String(sub.checked), "search.enabled": String(search.checked) }), "Saved.")));
-  return c;
+  return dbox;
 }
 
 function diagnosticsCard() {

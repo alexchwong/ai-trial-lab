@@ -104,7 +104,6 @@ type Lab struct {
 	// healthID/healthAt cache the last successful search health check.
 	healthID            string
 	healthAt            time.Time
-	boot                bootState
 	bootGen             uint64 // incremented when a bootstrap approval is admitted
 	sharedBusy          bool
 	sharedError         string
@@ -113,8 +112,6 @@ type Lab struct {
 	sharedRetryAfter    time.Time
 	actStore            *activityStore
 	actInit             sync.Once
-	siStore             *signIns
-	siInit              sync.Once
 	sessions            sessionStore
 	shutdown            shutdownState
 	safetyStore         bool
@@ -286,7 +283,7 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	envID := "env_" + runtime.GOOS + "_" + arch
 	l.Ops = &ops.Manager{S: s, Paths: p, Reg: l.Reg, Routes: l.Routes, Secrets: l.Secrets, E: l.Eng, SB: l.SB, OC: l.OC, Fetch: f,
 		Registry: registry.Client{HTTP: opt.HTTP}, Cat: l.Cat, EnvironmentID: envID, Arch: arch}
-	l.Ops.Deterministic = l.deterministicPackage()
+	l.Ops.Deterministic = true
 	l.Ops.PackageDigest = build.ManifestDigest
 	l.Transfers = &transfer.Manager{S: s, Reg: l.Reg, Staging: p.Staging, CloudCapable: l.cloudCapable, PrivateApp: l.privateApp}
 	l.Models = &models.Inventory{S: s, ManagedDir: p.Models}
@@ -511,11 +508,7 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		}
 	}
 	if pr.Reachable && !l.safetyStore {
-		l.shutdown.workers.Add(1)
-		go func() {
-			defer l.shutdown.workers.Done()
-			l.resumeInfrastructure()
-		}()
+		l.recoverAttempt()
 	}
 	return notes
 }

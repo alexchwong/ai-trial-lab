@@ -4,10 +4,7 @@ Development packages marked safety_test_only in MANIFEST.json are for isolated t
 If an update could have changed shared data, the prior runtime stays excluded from Start
 pending recovery review.
 
-This guide walks through one complete trial: set up, connect an AI provider, install an app you
-name, use it, share a file and remove it. Each step shows what the screen looks like. Screenshots in
-`docs/screenshots/` were captured from a fixture with controlled data: they are illustrations, not
-evidence of live behaviour.
+This guide walks through installing an app, using it, sharing a file and removing it.
 
 ## 1. Download and open
 
@@ -28,37 +25,7 @@ On Linux the file manager may first ask you to trust the launcher (GNOME Files: 
 **Allow Launching**); ATL does not bypass that prompt. The launcher works from any folder name. To
 add ATL to the applications menu, run `./ailab install-desktop-entry` once in the extracted folder.
 
-    +--------------------------------------------------------------+
-    | AI Trial Lab   [My apps] [Discover] [Workspace] [Settings]   |
-    |--------------------------------------------------------------|
-    | Set up AI Trial Lab                                          |
-    |  Container engine:  Docker Engine 29.x is ready              |
-    |  Installation assistant (OpenClaw)                           |
-    |  [Review required download]                                  |
-    +--------------------------------------------------------------+
-
-Opening this page downloads nothing. Press **Review required download**: ATL shows the assistant,
-the download size (or Unknown), that no personal assistant is created, and the image and digest
-under *Technical details*. The plan also lists the official OpenClaw SearXNG search plugin, its
-version and size; *Technical details* shows its exact package, integrity hash and the one
-capability it is allowed (providing web search). It is installed with networking turned off into the
-installation assistant only. The plan also shows ATL's own search service and the public search
-engine its searches reach (no search key or extra account). Search is on for a new setup unless you
-turned it off earlier in **Settings**, and setup finishes only after a real test search succeeds. If
-search is off or unavailable later, **My apps** says so and offers **Review setup**; installing from a
-known official URL still works. If the shipped lock is not qualified, or the digest was resolved from the
-registry now, a notice says so and you must tick the acknowledgement. Press
-**Approve download and start OpenClaw**; it is bound to the whole plan shown, so a changed or
-stale plan is refused and must be reviewed again. No AI provider is
-contacted during setup. The approval is replaced at once by a status row (*Setting up the
-installation assistant · downloading the approved OpenClaw image · 0:42*) that updates by itself
-through checking the image, downloading or reusing it, starting the assistant, checking its version
-and saving the result. You can switch pages meanwhile; reloading the page shows the same progress.
-Setup cannot be cancelled in ATL and stops by itself after 30 minutes at most. If setup fails, the
-error and steps stay on screen and **Try again with the same download** asks you to approve the same
-digest again. When setup is ready, ATL opens **My apps** if you are still on the setup page;
-reopening the lab later does not repeat setup. If the search plugin's files are later changed,
-setup shows that the assistant is blocked; review and approve setup again to repair it.
+**My apps** opens once the lab is ready. You can install an app without setting up a provider or OpenClaw.
 
 **Activity** in the header shows what is running and what needs you on every page
 (*2 running · 1 needs you*, or *Idle*). Open it to see current stages, elapsed time and recent
@@ -70,11 +37,11 @@ keeps checking.
 
 ## Quit and reopen
 
-Choose **Quit AI Trial Lab** in the header. **Keep open** returns you to the current page. If a task is running, use **View activity** to see its progress or available cancellation control. Apps may keep running after ATL closes. Use **Stop** in My apps first if needed. Windows may stop them when ATL's WSL environment becomes idle. Unfinished approvals may need review again.
+Choose **Quit AI Trial Lab** in the header. **Keep open** returns you to the current page. If a task is running, use **View activity** to see its progress or available cancellation control. The default Quit action stops managed apps and shared services. Windows may stop them when ATL's WSL environment becomes idle. Unfinished approvals may need review again.
 
 Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to reopen it with your saved settings.
 
-**Leave apps running and close ATL** also keeps the current installation assistant and search service running. ATL closes its management sessions. Windows can stop the workloads when the WSL environment becomes idle.
+**Leave apps running and close ATL** keeps running apps and any shared web services they still use. ATL closes its management sessions. Windows can stop the workloads when the WSL environment becomes idle.
 
 ### Lifecycle controls in the disposable Linux qualification archive
 
@@ -84,107 +51,17 @@ Open **Settings → Lab maintenance** to review unused cache, reconnect the reco
 
 For a failed first installation, review **Clean up failed installation** to retain its recorded data. **Discard failed installation and data** requires a separate review. The recovery copy of ATL metadata contains settings and journal entries. Back up application data separately before any rollout.
 
-## 2. Connect an AI provider
+## 2. Install one app
 
-**My apps** shows **Connect AI** until the installation assistant has a usable provider. It opens
-**Settings → Connect an AI provider**:
+Open **Discover** and press **Get** on an app. Qdrant includes a recipe. A listing such as
+OpenClaw can require a reviewed recipe and app-specific configuration. For another project,
+enter its official URL and provide the installation information requested by ATL.
 
-    +--------------------------------------------------------------+
-    | Connect an AI provider                                       |
-    |  [ChatGPT] [Claude (experimental)] [OpenRouter] [Local model]|
-    |  Name shown in ATL: ChatGPT                                  |
-    |  Model: [ exact model identifier ]                           |
-    |  [Add this provider (it stays off)]                          |
-    +--------------------------------------------------------------+
+Review the image or source, permissions and observed checks before approving. For a source
+build, review and approve the resulting image before ATL starts the app. Follow the operation in
+**Activity**. A check must pass before ATL marks the app ready.
 
-1. Choose the provider and type the exact model identifier (the hint says where the provider shows
-   it). ATL suggests no model names. Your first app, including a local model server, needs a cloud
-   provider; **Local model** lists only model servers ATL has installed and verified.
-2. **Sign in with ChatGPT/Claude** shows the provider's own instructions as soon as the sign-in
-   command prints them, while it waits for you (up to 10 minutes). Only verified provider sign-in
-   addresses are links; anything else is shown as text. If this OpenClaw build offers no instructions
-   ATL can show, sign-in is reported as not supported here (unqualified) rather than as working. A
-   finished sign-in is not a verified connection: test it next. For OpenRouter, paste a key
-   that has a credit limit; ATL stores it locally, clears the field and shows the provider-enforced
-   cap and remaining amount. The cap applies to the whole key, not to one operation.
-3. ChatGPT and Local: **Allow the installation assistant to use this provider and test the connection**
-   approves the installation assistant, sends one harmless test message (it may use quota) and turns
-   the provider on only if the read-back shows a verified connection. Claude and OpenRouter test
-   separately (OpenRouter needs a ticked paid-test consent) and are turned on with a separate
-   **Turn on**.
-4. If a step fails, the real state is shown and nothing is retried. **Continue setup** on the
-   provider's card resumes the same provider, including turning on one that already passed its test.
-   If ATL could not tell whether the provider was added, it lists matching providers to resume
-   instead of creating another.
-
-Every **Check connection** asks first and names the provider, billing and (for OpenRouter) the cap;
-**Cancel** sends nothing. Nothing ever falls back to another provider.
-
-## 3. Install one app
-
-Open **Discover**, press **Get** on a suggestion or **Assess any app** and enter a name (the
-official address is optional; ATL asks for it if it cannot identify an official source). Suggestions
-are not a promise that an app can be installed.
-
-    +--------------------------------------------------------------+
-    | Install PdfChat                                              |
-    |  What would you like to do with it?                          |
-    |   [ I want to ask questions about my PDF files. ]            |
-    |  Check that it works                                         |
-    |   What should we try?  [ Use a public sample PDF containing  |
-    |                          the words 'blue bicycle' ]          |
-    |   What should happen?  [ The app answers that the bicycle    |
-    |                          is blue ]                           |
-    |   [I just want to open the app]                              |
-    |  [ ] Keep this app's processing on this computer             |
-    |  Files and models it may use   [ ] Inbox (folder)            |
-    |  Installation assistant: [ChatGPT · gpt-5 v]                 |
-    |  AI used by this app:    [None v]                            |
-    |  > Advanced limits and technical check settings              |
-    |  [Start assessment]                                          |
-    +--------------------------------------------------------------+
-
-Describe the result in everyday words and one concrete test with a public or sample input; you do
-not need commands, ports or web addresses. Never type passwords or private file contents here. The
-installation assistant turns your test into an automatic check. If you have exactly one eligible
-provider that is not pay-per-use, it is preselected; otherwise choose one. A pay-per-use provider
-shows the spend allowance, which must cover the provider's remaining cap. Advanced holds limits and
-the technical check settings.
-
-The plan appears under **Show progress** on the app's card:
-
-    +--------------------------------------------------------------+
-    | Install PdfChat · plan revision 1 — awaiting your approval   |
-    |  Purpose: I want to ask questions about my PDF files.        |
-    |  Spend you authorised: 0.00 USD · Estimated charges: Unknown |
-    |  Download / installed / free space: Unknown / 2.4 GB / 64 GB |
-    |  App access: Inbox (folder) read only · Internet access to   |
-    |              huggingface.co:443 · Opens on 127.0.0.1         |
-    |  Check that it works: Try … → Should happen …                |
-    |   > How ATL checks it: POST /api/ask · status 200            |
-    |     ! No body assertion: only the status is checked          |
-    |  [ ] I accept these disclosed unknowns for revision 1        |
-    |  [Approve revision 1]                                        |
-    |  Request changes [                       ] [Request changes] |
-    +--------------------------------------------------------------+
-
-Open **How ATL checks it** to see the exact probe; a plan that checks only a status code, not the
-answer you expect, says so. A required check that needs you to try the app before it is ready cannot
-be approved; use **Request changes**.
-
-**ATL 0.1.0 is not fully private.** A request that involves a private folder or a private app is
-never sent to a cloud installer. Choose a Local provider connected to your private endpoint (see *Private setup*
-below); with a cloud provider the request stops at once and tells you how to set one up.
-
-Approve only if every access makes sense. To change something, write what should change and press
-**Request changes**; you will get a new revision, and acknowledgements start again. If a plan would
-make an app private, it says **This app will switch to private mode** and needs its own
-acknowledgement. **Cancel operation** stops everything at once.
-
-ATL then downloads, creates the container, checks the running container against what you approved
-and runs your check. The app is marked **ready** only if that check passes.
-
-## 4. Use it
+## 3. Use it
 
 When the check passes, the card shows **Open** (or **Run** for a command-line app) and the progress
 panel offers **Open application**. Press **Open**. Web apps open on `127.0.0.1` only. API apps show their endpoint; command-line apps
@@ -195,19 +72,6 @@ inside the app's private network. Only the picture and your keyboard and mouse c
 clipboard, downloads and file transfer are not connected. If the isolated browser is not set up,
 Open says so and does not publish the app instead. Closing the window, stopping the app or ending
 your session closes the display.
-
-## Private setup
-
-1. Install a local model service (for example an OpenAI-compatible server) the ordinary way.
-2. **Settings → Private installer and display → Make private endpoint…** shows exactly what changes:
-   external destinations, credentials and host publication are revoked, cloud-capable consumers
-   lose access, and the service restarts on its private network (with fresh state if it was
-   cloud-capable before). Approve it; the service becomes eligible only if the private check passes.
-3. Add a **Local** route to that endpoint, approve the `installer` consumer and **Check connection**.
-4. Use that route for private requests. Private plans are made by a separate private installer that
-   has no internet access and keeps its own state.
-5. Optionally **Prepare display browser download** to open private web apps; its digest, size, source
-   and permissions are shown before you approve the download.
 
 ## Web Research
 
@@ -226,7 +90,7 @@ until you approve the exact text or URL shown, to the recipients shown. Reject a
 or doubtful; an approval cannot be recalled. A redirect to another address waits for your review.
 Results are plain text; **Import into the app** writes one into a private folder only that app reads.
 
-## 5. Share a file
+## 4. Share a file
 
 In **Workspace → Copy files between folders**, choose **From** and ATL lists files in that folder.
 Use **Refresh list** to read the folder again. Tick the files, choose a different **To** folder
@@ -257,12 +121,8 @@ unknown label means requirements need assessment. **Details** shows sources
 and describes alternative access options and combinations. OpenRouter calls
 use their own allowance, and OpenAI and Anthropic API keys have separate billing.
 
-**Find an app for me** sends a public request only after you select an approved
-installer route and confirm the disclosure. Use **Stop** to cancel the request.
-Use **Save** to retain a result locally or **Get** to take the project into the
-existing install assessment. **Assess any app** accepts a known official URL
-even when search is unavailable.
-
+**Find an app for me** searches public sources after you approve disclosure of the search text.
+Use **Stop** to cancel. **Save** retains a result locally and **Get** opens its installation form.
 
 Use **Category**, **Use case** and the search field together to narrow suggestions. Each card
 shows its official address and whether that link has been verified. A suggestion still needs assessment.
@@ -270,27 +130,18 @@ Use **Add website shortcut** for an HTTPS page or **Register existing app** for 
 or endpoint. Review the suggested label and edit it if needed. **Unregister…** only removes the
 entry from My apps. ATL does not manage the external app's runtime, credentials or privacy.
 
-## Personal assistant
+## OpenClaw
 
-In **My apps → Add personal assistant**, choose an enabled AI provider. Review its billing and the
-separate OpenClaw state, network and loopback-only web interface. OpenRouter requires an extra billing
-acknowledgement. When you proceed, ATL allows the chosen provider for this assistant if needed and
-attempts creation. A failed attempt reports whether provider access was granted or creation was
-observed. After creation, the separate **Personal assistant** card shows its recorded provider when
-available and offers **Start and open**.
+Find **OpenClaw** in Discover and review its app requirements. An existing legacy personal assistant
+can still appear in My apps with its recorded Open action.
 
 ## Configure, repair and update
 
-**More actions → Configure…, Repair… or Update…** on a card reuses the app's last committed request:
-the provider used last time (if still eligible), the app's AI provider, current file and model
-access, limits and saved checks. Repair and Update need no re-entry; Configure asks what to change and
-whether it adds or changes what the app does (Yes needs one more check). A saved spend allowance above
-zero must be reconfirmed. Anything ATL cannot verify (a removed folder, a provider that is now off, a
-check that differs from the installed app) is shown for you to resolve; nothing is substituted
-silently. Offering a private folder to an app that is not private warns that approving such a plan
-makes the app private.
+Open **More actions** on an app card to see its available lifecycle actions. Review the current
+source, permissions and checks when preparing a change. ATL preserves recorded data and approvals
+for an exact reinstall.
 
-## 6. Stop, uninstall, reinstall
+## 5. Stop, uninstall, reinstall
 
 **Stop**, **Uninstall (keep data)**, **Uninstall**, **Reinstall** and **Delete retained data** work even
 if every AI provider is turned off. Secondary actions are under **More actions**; the progress panel
@@ -322,5 +173,4 @@ incomplete** with the remaining items; press **Retry cleanup**.
 - The failing step and its redacted error appear in the operation panel (**Execution steps**).
 - After a restart, interrupted work shows **Resume**, **Clean up** or **Retry** only when safe.
 - **Settings → Diagnostics → Export redacted diagnostics** produces a report without credentials, prompts or private data.
-- Open **Settings → Qualification** to run qualification and record observations. **Policy and research**
-  holds the optional technical app-lookup settings. Private Web Research review is in Workspace.
+- Open **Settings → Qualification** to run qualification and record observations. Private Web Research review is in Workspace.

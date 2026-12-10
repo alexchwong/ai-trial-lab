@@ -106,7 +106,7 @@ func (m *Manager) railpackPlan(ctx context.Context, op *Op, archivePath string, 
 	for _, d := range plan.Source.Destinations {
 		allow = append(allow, sandbox.Allow{Dest: d})
 	}
-	if err := m.SB.EnsureEgress(ctx, owner, op.ID, allow); err != nil {
+	if err := m.SB.EnsureBuildEgress(ctx, owner, op.ID, allow); err != nil {
 		return nil, err
 	}
 	subdir := plan.Source.Subdirectory

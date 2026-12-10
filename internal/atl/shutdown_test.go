@@ -9,15 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/alexchwong/ai-trial-lab/internal/installer"
+	"github.com/alexchwong/ai-trial-lab/internal/testutil"
 )
 
 func TestQuitAdmissionAcrossSessions(t *testing.T) {
-	c, fe := plannedLab(t, Options{})
+	c := newClient(t)
 	other := c.second()
 	const quitPath = "/api/v1/quit"
 	body := struct{}{}
@@ -37,32 +36,15 @@ func TestQuitAdmissionAcrossSessions(t *testing.T) {
 		t.Fatalf("unauthenticated Quit returned %d", code)
 	}
 
-	pulling := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	finishPull := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(finishPull)
-	fe.Before = func(args []string) {
-		if args[0] == "pull" {
-			close(pulling)
-			<-release
-		}
+	finish, err := c.l.beginEffect()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if code := c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, nil); code != 200 {
-		t.Fatalf("approval returned %d", code)
-	}
-	<-pulling
 	var e apiError
 	if code := other.do("POST", quitPath, body, nil, &e); code != 409 || e.Code != "quit_busy" {
-		t.Fatalf("Quit during another session's setup returned %d %+v", code, e)
+		t.Fatalf("Quit during another session's mutation returned %d %+v", code, e)
 	}
-	finishPull()
-	c.waitBoot(func(v bootView) bool { return usable(v.Bootstrap.State) })
-
-	// A saved plan is not an executing operation.
-	c.l.mu.Lock()
-	c.l.boot.State = "planned"
-	c.l.mu.Unlock()
+	finish()
 	accepted := make(chan int, 2)
 	go func() { accepted <- c.do("POST", quitPath, body, nil, nil) }()
 	go func() { accepted <- other.do("POST", quitPath, body, nil, nil) }()
@@ -72,7 +54,7 @@ func TestQuitAdmissionAcrossSessions(t *testing.T) {
 		}
 	}
 	<-c.l.shutdown.quit
-	if code := other.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, &e); code != 409 || e.Code != "shutting_down" {
+	if code := other.do("POST", "/api/v1/settings", map[string]string{"search.enabled": "false"}, nil, &e); code != 409 || e.Code != "shutting_down" {
 		t.Fatalf("mutation after Quit returned %d %+v", code, e)
 	}
 	w := httptest.NewRecorder()
@@ -97,16 +79,15 @@ func TestQuitRefusesInFlightMutationAdmission(t *testing.T) {
 	}
 }
 
-func TestLeaveRunningQuitPreservesInstallerAndRecordsOutcome(t *testing.T) {
-	c, fe := plannedLab(t, Options{})
-	if code := c.do("POST", "/api/v1/bootstrap/approve", approveBody(bootDigest), nil, nil); code != 200 {
-		t.Fatalf("bootstrap approval returned %d", code)
-	}
-	c.waitBoot(func(v bootView) bool { return usable(v.Bootstrap.State) })
-	name := installer.InstanceFor(installer.Installer).Container
+func TestLeaveRunningQuitPreservesAppAndRecordsOutcome(t *testing.T) {
+	fe := testutil.NewFakeEngine()
+	c := newClientWith(t, Options{Engine: fe})
+	const name = "atl_retained_fixture"
+	id := strings.Repeat("a", 64)
+	fe.Containers[id] = &testutil.FakeContainer{ID: id, Name: name, Running: true, Networks: []string{"none"}}
 	before, err := c.l.Eng.ContainerState(t.Context(), name)
 	if err != nil || !before.Running {
-		t.Fatalf("installer did not start: %v", err)
+		t.Fatalf("app fixture is not running: %v", err)
 	}
 	if code := c.do("POST", "/api/v1/quit", map[string]string{"mode": "leave_running"}, nil, nil); code != 202 {
 		t.Fatalf("leave-running Quit returned %d", code)
@@ -118,7 +99,7 @@ func TestLeaveRunningQuitPreservesInstallerAndRecordsOutcome(t *testing.T) {
 	c.l.drainWork()
 	after, err := c.l.Eng.ContainerState(t.Context(), before.ID)
 	if err != nil || !after.Running || fe.CallsWith("kill", "--signal", "SIGKILL") != 0 {
-		t.Fatalf("leave-running changed the installer: %v", err)
+		t.Fatalf("leave-running changed the app: %v", err)
 	}
 	receipt, _, err := c.l.S.GetSetting("shutdown.receipt")
 	if err != nil || receipt != `{"mode":"leave_running","state":"closed","stopped_all":false}` {

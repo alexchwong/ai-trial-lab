@@ -38,6 +38,14 @@ type buildReceipt struct {
 }
 
 const cleanupBuildTimeout = 60 * time.Second
+const cleanupRailpackBuildTimeout = 4 * time.Minute
+
+func sourceBuildCleanupTimeout(strategy string) time.Duration {
+	if strategy == "railpack" {
+		return cleanupRailpackBuildTimeout
+	}
+	return cleanupBuildTimeout
+}
 
 func buildPolicy(plan *contract.BuildPlan) ([]byte, error) {
 	type selector struct {
@@ -127,7 +135,8 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 		if !cleanupRequired {
 			return
 		}
-		cleanup, cancel := context.WithTimeout(context.Background(), cleanupBuildTimeout)
+		m.step(st.op.ID, "cleaning_build_resources")
+		cleanup, cancel := context.WithTimeout(context.Background(), sourceBuildCleanupTimeout(plan.Strategy))
 		defer cancel()
 		if err := m.cleanBuild(cleanup, owner, worker, volume); err != nil {
 			result = errors.Join(result, fmt.Errorf("%w: cleanup build resources: %v", errJournalUnavailable, err))
@@ -235,13 +244,13 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 		allow = append(allow, sandbox.Allow{Dest: dest})
 	}
 	if plan.Strategy != "railpack" {
-		if err := m.SB.EnsureEgress(ctx, owner, st.op.ID, allow); err != nil {
+		if err := m.SB.EnsureBuildEgress(ctx, owner, st.op.ID, allow); err != nil {
 			return nil, err
 		}
 	}
-	var buildProxy string
+	var buildProxy, proxyID string
 	if len(allow) != 0 {
-		ip, _, err := m.buildEgress(ctx, owner, st.op.ID, plan.ProxyContainerID, plan.Strategy == "railpack")
+		ip, id, err := m.buildEgress(ctx, owner, st.op.ID, plan.ProxyContainerID, plan.Strategy == "railpack")
 		if plan.Strategy == "railpack" && (plan.ProxyContainerID == "" || ip != plan.ProxyIP) {
 			return nil, errors.Join(err, errors.New("the approved Railpack proxy address or container changed; prepare a new build plan"))
 		}
@@ -249,6 +258,7 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 			return nil, err
 		}
 		buildProxy = buildProxyURL(ip)
+		proxyID = id
 	}
 	if err := m.E.EnsureVolume(ctx, volume, scope); err != nil {
 		return nil, err
@@ -264,9 +274,16 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	if limit := st.p.Limits.CPUMaxMillis; limit != nil && *limit < cpu {
 		cpu = *limit
 	}
+	var workerEnv map[string]string
+	if buildProxy != "" {
+		workerEnv = sandbox.ProxyEnv()
+		for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+			workerEnv[name] = buildProxy
+		}
+	}
 	spec := &engine.Spec{Name: name, Image: plan.Worker, Network: sandbox.AppNetwork(owner), User: "1000:1000", WritableRoot: true,
 		BuildWorker: true, WorkerAppArmor: strings.Contains(string(caps), "apparmor"), Argv: []string{"--oci-worker-snapshotter=native"},
-		MemoryBytes: memory, CPUMillis: cpu, PidsLimit: 256, TmpfsBytes: 64 << 20, Env: sandbox.ProxyEnv(),
+		MemoryBytes: memory, CPUMillis: cpu, PidsLimit: 256, TmpfsBytes: 64 << 20, Env: workerEnv,
 		Volumes: []engine.VolumeMount{{Name: volume, Target: engine.BuildWorkerState}}, Labels: scope}
 	m.step(st.op.ID, "creating_build_worker")
 	worker, err = m.E.Create(ctx, spec, filepath.Join(root, "worker.env"))
@@ -318,7 +335,18 @@ func (m *Manager) solveSource(ctx context.Context, st *execState) (receipt *buil
 	diagnostics := &boundedBuildLog{}
 	cmd.Stderr, cmd.Stdout = diagnostics, diagnostics
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("BuildKit solve failed: %w: %s", errors.Join(err, ctx.Err()), redact.String(string(diagnostics.body)))
+		solveErr := fmt.Errorf("BuildKit solve failed: %w: %s", errors.Join(err, ctx.Err()), redact.String(string(diagnostics.body)))
+		if proxyID != "" {
+			observation, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			proxy, inspectErr := m.E.ContainerState(observation, proxyID)
+			cancel()
+			if inspectErr != nil {
+				solveErr = errors.Join(solveErr, fmt.Errorf("build proxy observation: %w", inspectErr))
+			} else {
+				solveErr = errors.Join(solveErr, fmt.Errorf("build proxy state=%s exit=%d oom_killed=%t", proxy.State, proxy.ExitCode, proxy.OOMKilled))
+			}
+		}
+		return nil, solveErr
 	}
 	m.step(st.op.ID, "validating_build_archive")
 	f, err := os.Open(export)

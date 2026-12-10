@@ -162,7 +162,6 @@ func (l *Lab) endSession(id string) {
 	}
 	l.closeSessionDisplays(id)
 	l.acts().endSession(id)
-	l.endSignIns(id)
 	if l.Research != nil {
 		l.Research.EndSession(id)
 	}

@@ -1,6 +1,6 @@
 # AI Trial Lab
 
-AI Trial Lab (ATL) lets you try AI applications on your own computer without a terminal. Name an app or paste its official URL; ATL's installer (an OpenClaw instance) researches it from public sources and proposes a plan. You see exactly what it will download, which folders, network destinations and devices it may use, how models are billed and how it will be tested, and nothing happens until you approve that exact plan. You can then use the app, share selected files with it, uninstall it while keeping its data, reinstall exactly that version later, or delete it completely.
+AI Trial Lab (ATL) lets you try AI applications on your own computer. Choose an app in Discover, or provide its official URL and a reviewed installation recipe. ATL shows the exact source, permissions and checks before you approve an installation. You can share selected files, keep data when uninstalling and reinstall the exact recorded build later.
 
 Version 0.1.0 is a clean redo of the 1.x lab. It keeps its state in a new location and leaves any 1.x state untouched.
 
@@ -30,11 +30,8 @@ Prerequisites:
 
 1. Download the archive for your computer and extract it into a folder you will keep.
 2. Double-click **Start AI Lab**. Your browser opens the lab at `lab.localhost`. Opening it again reconnects to the running lab. On Linux, trust the launcher first if your file manager asks (GNOME Files: **Allow Launching**); `./ailab install-desktop-entry` also adds it to the applications menu.
-3. On first launch ATL shows engine readiness. **Review required download** shows the OpenClaw download (size, image, digest) and where state is kept; nothing is downloaded until you approve it, which starts the OpenClaw **installer**. A separate **personal** OpenClaw assistant is optional; create it later from My apps if you want one.
-4. **Connect AI** (or **Settings → Connect an AI provider**) guides you through choosing a provider and its exact model identifier, signing in or storing a capped key, allowing the installation assistant, a consented test message and turning it on. Paid and experimental providers are turned on separately.
-Long actions show a status row (activity · current stage · elapsed) where they start, and **Activity** in the header lists running work, what needs you and recent outcomes on every page. Counts and sizes are shown only where ATL observes them; nothing is cancelled by navigating away.
-
-5. In **Discover**, describe what you want the app to do and one everyday test (what to try, what should happen); the installation assistant turns it into an automatic check. Configure, Repair and Update reuse the app's saved settings.
+3. Open **Discover** and choose an app. Qdrant has a bundled recipe. Other apps may require an operator-supplied recipe and app-specific configuration. OpenClaw is an optional catalogue entry.
+4. Review the sources, permissions and checks, then approve. Source builds show a separate runtime review after the build. **Activity** shows what is running and what needs you.
 
 The illustrated walkthrough is in [docs/Owner_Guide.md.txt](docs/Owner_Guide.md.txt).
 
@@ -44,18 +41,18 @@ supervisor. Run `ailab preflight` to inspect the package identity and resolved p
 
 ## Quit and reopen
 
-Choose **Quit AI Trial Lab** in the header. ATL closes its management sessions and keeps your settings and files. Apps may continue to run. To stop one first, choose **Stop** in My apps. If ATL is working, open Activity and wait or use the task's existing cancel control.
+Choose **Quit AI Trial Lab** in the header. ATL closes its management sessions and keeps your settings and files. This stops managed apps and shared web services. If ATL is working, open Activity and wait or use the task's existing cancel control.
 
-Choose **Leave apps running and close ATL** to retain the running installation assistant and search service when closing the controller.
+Choose **Leave apps running and close ATL** to keep managed apps running when closing the controller. ATL stops unused shared web services.
 
 Closing the browser tab leaves ATL running. Double-click **Start AI Lab** to open a fresh browser session. On Windows, running AI apps may stop when the ATL WSL environment becomes idle.
 
 ## Pages
 
-- **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair and update apps; **Uninstall (keep data)**, **Uninstall** (also deletes the app's data), **Reinstall** and **Delete retained data**; open the installer conversation, review and approve plans, follow progress and cancel. These lifecycle actions work even when every model route is disabled. Private apps open in their own interface (see Private mode).
-- **Discover:** search the local app shop by name, description, category or use case. Filter by model access or documented compatibility. **Get** opens the ordinary assessment form. With a working public installer route and search enabled, **Find an app for me** checks public project sources after you approve the route and disclosure. **Save** keeps a selected result locally. Use **Add website shortcut** or **Register existing app** for an app you already have.
+- **My apps:** state, management level (managed, external, shortcut), actual model route, drift and required actions. Start, stop, configure, repair and update apps; **Uninstall (keep data)**, **Uninstall** (also deletes the app's data), **Reinstall** and **Delete retained data**; review and approve plans, follow progress and cancel. These lifecycle actions work even when every model route is disabled. Private apps open in their own interface (see Private mode).
+- **Discover:** search the local app shop by name, description, category or use case. Filter by model access or documented compatibility. **Get** opens the app’s installation review. **Find an app for me** searches public project sources after you approve disclosure of the query. **Save** keeps a selected result locally. Use **Add website shortcut** or **Register existing app** for an app you already have.
 - **Workspace:** review **Web Research**, see storage measurements, add folders or register an existing model file. **Change access** opens Configure for a ready managed app. For file copies, choose the folders and files, then **Preview** and **Copy**.
-- **Settings:** model routes, the **private installer** and isolated display setup. Open **Policy and research** for optional name lookup, **Diagnostics** to export a redacted report, or **Qualification** to collect evidence for a named app.
+- **Settings:** provider records and shared webSpell status. Open **Diagnostics** to export a redacted report, or **Qualification** to collect evidence for a named app.
 
 ## Uninstall, reinstall and delete
 
@@ -74,10 +71,8 @@ changed shared data.
 **ATL 0.1.0 is not fully private.** Private mode restricts where an app can send data and run inference:
 
 1. Its documents, prompts, history and outputs stay inside the private boundary: no internet, no cloud credentials, no copies to Cloud apps or non-private folders.
-2. Inference and AI-assisted private setup use only an ATL-managed local model endpoint. Private plans are made by a separate, local-only **private installer**; private context is never sent to a cloud installer.
+2. Inference for a private app uses a permitted local model endpoint. Private apps run without direct internet access.
 3. Public web retrieval happens only through **Web Research**, after you approve the exact text or URL. Approved text leaves this computer and may reveal confidential information even with names removed; it cannot be recalled.
-
-First setup: install a local model service through the ordinary install (public inputs only), then in **Settings → Private installer and display** make it the private endpoint, add a Local route to it and use that route for private requests.
 
 A private web app opens in an isolated browser inside its private network; ATL shows it through its own display, so the app's pages never load in your browser and only the picture and your input cross over. Command-line and API apps keep their verified command and endpoint.
 
@@ -85,12 +80,12 @@ A private web app opens in an isolated browser inside its private network; ATL s
 
 | Route | Notes |
 | --- | --- |
-| ChatGPT subscription | Sign in on the provider's page from inside OpenClaw. A successful reply does not by itself prove subscription billing. |
+| ChatGPT subscription | Sign in through the app that uses the provider. |
 | Claude subscription | Experimental: billing basis unknown. Blocked when the policy requires known billing (the default). |
 | Local model | Must point at an endpoint served by an ATL-managed app (for example llama.cpp). |
 | OpenRouter | Needs a key with a provider-enforced spending cap, read back with the key itself, and a request spend allowance at least as large as the key's remaining cap (a shared key balance is never treated as a per-operation limit). |
 
-No paid route starts enabled. A route is fixed for an operation and never falls back to another. Installer charges are shown separately from the app's billing; when the provider does not attribute a charge it is shown as unknown.
+No paid route starts enabled. A route is fixed for an operation and never falls back to another. The app controls its own provider sign-in.
 
 ## Safety model
 
@@ -103,17 +98,16 @@ No paid route starts enabled. A route is fixed for an operation and never falls 
 
 **ATL 0.1.0 is not fully private.** Approved Web Research queries and URLs leave the machine; search providers and sites can infer a subject from rare details, URL parameters, IP address or timing, and an approval cannot be recalled. Isolation relies on this computer, Docker, the browser image, the broker and the approved local services; a host administrator, a compromised helper or a software defect can expose data. Nothing about a passing qualification implies anonymity, guaranteed de-identification or suitability for confidential clinical material.
 
-- Installs one prebuilt, digest-pinned container per app. Multi-service apps, source builds and native desktop installs get an assessment explaining the limitation.
+- Supports single-container recipes and reviewed Dockerfile or Railpack source builds. Multi-service and native desktop installs are outside this flow.
 - Accelerator use is only claimed where it has been qualified; a GPU device can be granted, but acceleration is reported as unverified unless evidence exists.
 - External apps and shortcuts are registered at their real management level: no isolation, uninstall or provider-revocation claims.
-- The OpenClaw CLI contract and digest lock in this build are **unqualified**; bootstrap discloses this and asks you to acknowledge it (see `docs/STATUS.md`).
 - Local model routes must use an ATL-managed endpoint; servers running directly on the host are not reachable from the sandbox.
 - A hard writable-storage ceiling cannot be enforced on engine volumes and is refused rather than treated as an estimate.
 - Private apps cannot use external sign-in, cloud inference or mandatory direct internet access; ATL names the dependency. Native MCP research depends on the app's MCP client; other apps use the Web Research panel.
 - The isolated display browser, Web Research search (SearXNG) and local-model compatibility depend on the host and app. The display browser lock is **unqualified** and search is disabled until an ATL-managed SearXNG profile is pinned; page retrieval works without it.
 - Exact reinstall needs the recorded digest to be available and the retained data intact.
 - Only the platforms recorded in `docs/STATUS.md` are qualified; others are unverified.
-- Image downloads show stage and elapsed time, not bytes transferred. Live subscription sign-in instructions depend on the unqualified OpenClaw login flow; if it offers none, sign-in is reported as unsupported.
+- Image downloads show stage and elapsed time.
 - In-progress summaries of request-bound actions (display download, provider checks, copies, qualification, sign-in) live in memory and are lost if ATL restarts; re-read the affected page.
 
 ## License

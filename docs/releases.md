@@ -10,10 +10,9 @@ Owner-controlled. An agent never merges to `main`, tags or publishes.
    checks authenticated Quit, relaunch and SIGTERM on each extracted Linux and macOS package, rebuilds byte-identically
    and uploads the candidate ZIPs as
    workflow artifacts named by PR number and commit.
-3. **Candidate qualification (Gate E, spec v1.4 §9).** The approved OpenClaw amendment
-   also requires A1 (real installation) and A2 (real agent transport against a controlled local
-   endpoint) on the required Linux matrix and A3 on genuine provider routes. Check `docs/STATUS.md`
-   for pending evidence. Record a separate result for OpenClaw.
+3. **Candidate qualification.** On the exact candidate commit, require the pinned BuildKit
+   worker, deterministic Dockerfile and Railpack acquisition, Qdrant verification, exact reinstall
+   and shared webSpell readiness on Linux amd64 and arm64. OpenClaw is an optional catalogue app.
    For the Windows x64 installation and lifecycle claim, require the passing hosted
    `windows-qualification` receipt for the exact deliverable ZIP and manifest, plus
    final-SHA shared checks and independent audit. See [Windows Part B v1.2](ATL_Installation_Lifecycle_Safety_Windows_Spec_v1.2.md.txt).

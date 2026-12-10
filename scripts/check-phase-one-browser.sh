@@ -3,9 +3,9 @@
 set -euo pipefail
 out=${1:?Supply an output directory for screenshots and JSON results}
 tmp=$(mktemp -d)
-scenario=${2:-phase-one}
+scenario=${2:-deterministic}
 case "$scenario" in
-  phase-one) fixture_scenario=setup ;;
+  deterministic) fixture_scenario=deterministic ;;
   phase-two) fixture_scenario=phase-two ;;
   shutdown) fixture_scenario=shutdown ;;
   *) echo "Unknown scenario: $scenario" >&2; exit 2 ;;
