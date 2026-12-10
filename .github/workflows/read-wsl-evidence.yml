@@ -1,0 +1,41 @@
+name: Read WSL launcher evidence
+
+on:
+  push:
+    branches: [devel]
+
+permissions:
+  actions: read
+
+jobs:
+  read-fresh-reopen:
+    if: >-
+      contains(github.event.head_commit.message, '[atl-quick-check]') &&
+      contains(github.event.head_commit.message, '[atl-wsl-evidence]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48530843835
+          artifact-ids: 16399566862
+          merge-multiple: true
+          path: evidence
+      - name: Read the existing redacted launcher failure
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          for path in sorted(Path("evidence").glob("launcher.log*")):
+              if path.suffix == ".raw":
+                  continue
+              body = path.read_text(errors="replace")
+              lines = [line for line in body.splitlines()
+                       if re.search(r"\b(error|fail(?:ed|ure)?|unavailable|refus(?:e|ed)|malformed|reopen|denied)\b", line, re.I)]
+              for line in lines[-24:]:
+                  if re.search(r"authorization|password|passwd|api[_ -]?key|secret|bearer|csrf|cookie|token|challenge|private key|://", line, re.I):
+                      print("[redacted sensitive line]")
+                      continue
+                  print(line[:480])
+          PY
