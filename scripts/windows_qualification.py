@@ -68,7 +68,10 @@ def identity(candidate, fixtures, deterministic=False):
            any(v[key] != result[key] for key in ("commit", "target", "version"))
            for v in variants):
         raise ValueError("fixture provenance differs from the expected source and kind")
-    return {"candidate": result, "fixtures": variants, "build": run_identity()}
+    build = {"candidate": result, "fixtures": variants, "build": run_identity()}
+    if deterministic:
+        build["qualification"] = "deterministic"
+    return build
 
 
 def expected_build():
@@ -107,9 +110,11 @@ def route_receipt(route, evidence, build, candidate, fixtures):
         compare_downloads(build, candidate, fixtures)
     scenarios = ROUTES[route]
     if build.get("qualification") == "deterministic":
-        require(route == "fresh", "this deterministic receipt is for a fresh package")
-        scenarios = {"W04": "rollout_candidate", "W05": "rollout_candidate", "W10": "rollout_candidate",
-                     "D01": "rollout_candidate", "D02": "rollout_candidate"}
+        if route == "fresh":
+            scenarios = {"W04": "rollout_candidate", "W05": "rollout_candidate", "W10": "rollout_candidate",
+                         "D01": "rollout_candidate", "D02": "rollout_candidate"}
+        else:
+            scenarios = {**scenarios, "D01": "rollout_candidate"}
     log = evidence / "lifecycle.txt"
     observed_checks = re.findall(r"ATL_WINDOWS_CHECK ([WD]\d\d)\s*$", log.read_text(encoding="utf-8-sig"), re.M) if log.exists() else []
     if status == "pass" and sorted(observed_checks) != sorted(scenarios):

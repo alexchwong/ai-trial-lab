@@ -46,10 +46,14 @@ jobs:
           scripts/download-buildctl.sh linux-amd64 "$ATL_BUILDCTL_PAYLOADS/linux-amd64"
           AILAB_KIND=candidate AILAB_SAFETY_ROLLOUT_CANDIDATE=1 scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
           unset ATL_WEBSPELL_PAYLOADS ATL_RAILPACK_PAYLOADS ATL_BUILDCTL_PAYLOADS
+          for variant in 1 2 3; do
+            AILAB_KIND=dev AILAB_SAFETY_CANDIDATE_TEST=1 AILAB_TEST_HELPER_VARIANT="$variant" scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
+          done
+          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-candidate-test dist/lifecycle-candidate/variant-*/*.zip
           AILAB_KIND=dev scripts/build-release.sh "$(scripts/version.sh)" windows-amd64
       - id: identity
         run: |
-          identity=$(python3 scripts/windows_qualification.py build dist/lifecycle-candidate/rollout/*.zip --deterministic)
+          identity=$(python3 scripts/windows_qualification.py build dist/lifecycle-candidate/rollout/*.zip --deterministic --fixtures dist/lifecycle-candidate)
           echo "json=$identity" >> "$GITHUB_OUTPUT"
       - id: upload
         uses: actions/upload-artifact@v4
@@ -64,6 +68,58 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
           retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atl-v11-windows-current-schema-fixtures-${{ github.run_attempt }}
+          path: dist/lifecycle-candidate/variant-*/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  deterministic-wsl-current:
+    if: github.ref_name == 'atl-v1.1-qualification'
+    needs: [pinned-buildkit-worker, deterministic-package]
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [dedicated, existing]
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      ATL_QUALIFICATION_BUILD: ${{ needs.deterministic-package.outputs.identity }}
+      ATL_QUALIFICATION_ARTIFACT: ${{ needs.deterministic-package.outputs.candidate-id }}
+      ATL_WINDOWS_TEST_DETERMINISTIC: 1
+      ATL_WINDOWS_TEST_ROUTE: ${{ matrix.route }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: atl-v11-windows-candidate-${{ github.run_attempt }}
+          path: ci-artifacts/candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: atl-v11-windows-current-schema-fixtures-${{ github.run_attempt }}
+          path: ci-artifacts/cache
+      - name: Verify lifecycle and acquisition on the current WSL route
+        shell: powershell
+        run: ./scripts/run-wsl-qualification-route.ps1 -Route $env:ATL_WINDOWS_TEST_ROUTE -Commit $env:GITHUB_SHA -Artifacts ci-artifacts -Evidence evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: atl-v11-windows-diagnostics-${{ matrix.route }}-${{ github.run_attempt }}
+          path: |
+            evidence/*.txt
+            evidence/*.json
+            evidence/launcher.log*
+            !evidence/*.raw
 
   deterministic-wsl-fresh:
     if: github.ref_name == 'atl-v1.1-qualification'

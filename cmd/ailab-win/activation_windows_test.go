@@ -173,6 +173,22 @@ if ($s.Manufacturer -ne 'Microsoft Corporation' -or $s.Model -ne 'Virtual Machin
 		t.Fatalf("packaged WSL session recovery: %v", err)
 	}
 	t.Log("The packaged WSL supervisor expired its private display ticket, drained SIGTERM, and preserved ordinary and stopped app identities.")
+	if os.Getenv("ATL_WINDOWS_TEST_DETERMINISTIC") == "1" {
+		exe := os.Getenv("ATL_WINDOWS_ROLLOUT_CANDIDATE")
+		candidate, err := release.VerifyWindows(exe, release.Identity{
+			Version: os.Getenv("ATL_WINDOWS_TEST_VERSION"), Commit: os.Getenv("GITHUB_SHA"),
+			Target: "windows-amd64", Kind: "candidate", Disposition: "safety_rollout_candidate",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		packageBuild = candidate
+		launcherExecutable = func() (string, error) { return exe, nil }
+		checkPackagedWindowsLauncher(t, exe, func(ctx context.Context) {
+			checkWSLDeterministic(t, ctx, candidate.Commit, false)
+			passWSLCheck(t, "D01")
+		})
+	}
 	// Query the Windows list without making a command inside either distro.
 	// WSL controls idle lifetime independently of a successful ATL Quit.
 	time.Sleep(10 * time.Second)
@@ -496,7 +512,7 @@ func qualifyWindowsCurrent(t *testing.T, st *state, fixture string) {
 	runWSLCycle(t, st, 0, nil)
 	verifier := strings.TrimSuffix(fixture, "/check-wsl-current-fixture.py") + "/atl_test_engine.py"
 	verifyFreshInventory(t, verifier, os.Getenv("ATL_TEST_ENGINE_ID"))
-	checkPackagedWindowsLauncher(t, exe)
+	checkPackagedWindowsLauncher(t, exe, nil)
 	*st, err = loadState()
 	if err != nil {
 		t.Fatalf("could not reload the packaged launcher's readiness checkpoint: %v", err)
@@ -587,9 +603,13 @@ func checkWSLCacheCycles(t *testing.T, st *state, fixture string) {
 	}
 }
 
-func checkPackagedWindowsLauncher(t *testing.T, exe string) {
+func checkPackagedWindowsLauncher(t *testing.T, exe string, during func(context.Context)) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	timeout := 2 * time.Minute
+	if during != nil {
+		timeout = 16 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	command := func(result string) *exec.Cmd {
 		args := []string{"--unattended", "--result-file", result}
@@ -653,6 +673,10 @@ func checkPackagedWindowsLauncher(t *testing.T, exe string) {
 		t.Fatalf("the second launch displaced the original Windows launcher: %v", err)
 	default:
 	}
+	if during != nil {
+		during(ctx)
+	}
+
 	bootstrap, err := wslOut(labDistro, "", generationExecutable(), "url")
 	if err != nil {
 		t.Fatal("the original generation is unavailable after the second launch")
