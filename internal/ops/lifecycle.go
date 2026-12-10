@@ -478,6 +478,9 @@ func (m *Manager) PrivateEligible(ctx context.Context, appID string) (*Runtime, 
 		return nil, errf(503, "unknown_boundary", true, "grants could not be read")
 	}
 	for _, g := range gs {
+		if g.ResourceID == resources.SharedSearch {
+			return nil, errf(403, "cloud_capable", false, "the app holds a shared search grant and is cloud-capable")
+		}
 		if res, err := m.Reg.Get(g.ResourceID); err == nil && (res.Kind == "destination" || res.Kind == "credential") {
 			return nil, errf(403, "cloud_capable", false, "the app holds a %s grant and is cloud-capable", res.Kind)
 		}

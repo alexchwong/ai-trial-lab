@@ -114,7 +114,7 @@ func sortItems(l []Item) {
 }
 
 // helperRoles are supervisor-created auxiliary containers of an app.
-var helperRoles = map[string]bool{"egress": true, "publish": true, "link": true, "display": true, "research": true, "call": true}
+var helperRoles = map[string]bool{"egress": true, "publish": true, "link": true, "display": true, "research": true, "call": true, sandbox.SearchLinkRole: true}
 
 // appOperations lists every operation ID this app ran (recorded inventory
 // of operation-labelled containers).

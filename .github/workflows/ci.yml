@@ -31,6 +31,47 @@ jobs:
           persist-credentials: false
       - run: scripts/with-ci-test-engine.sh scripts/check-pinned-buildkit-worker.sh
 
+  deterministic-installation:
+    if: github.ref_name == 'atl-v1.1-qualification'
+    needs: pinned-buildkit-worker
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zip
+      - name: Build exact native ATL v1.1 package
+        env:
+          AILAB_KIND: candidate
+          AILAB_SAFETY_ROLLOUT_CANDIDATE: 1
+        run: |
+          arch=$(go env GOARCH)
+          export ATL_WEBSPELL_PAYLOADS="$RUNNER_TEMP/webspell"
+          export ATL_RAILPACK_PAYLOADS="$RUNNER_TEMP/railpack"
+          export ATL_BUILDCTL_PAYLOADS="$RUNNER_TEMP/buildctl"
+          scripts/build-webspell-package.sh "$arch" "$ATL_WEBSPELL_PAYLOADS/linux-$arch"
+          scripts/build-railpack-package.sh "$arch" "$ATL_RAILPACK_PAYLOADS/linux-$arch"
+          scripts/download-buildctl.sh "linux-$arch" "$ATL_BUILDCTL_PAYLOADS/linux-$arch"
+          scripts/build-release.sh "$(scripts/version.sh)" "linux-$arch"
+          sha256sum dist/lifecycle-candidate/rollout/*.zip
+      - name: Exercise exact package against Docker and public sources
+        run: |
+          scripts/with-ci-test-engine.sh python3 -u scripts/check-deterministic-installation.py \
+            --source-commit "$GITHUB_SHA" dist/lifecycle-candidate/rollout/*.zip
+      - name: Verify package archive and credential checks
+        if: always()
+        run: |
+          python3 scripts/check_artifact.py --expect-commit "$GITHUB_SHA" --lifecycle-rollout-candidate \
+            dist/lifecycle-candidate/rollout/*.zip
+
   test:
     if: github.ref_name != 'atl-v1.1-qualification'
     strategy:

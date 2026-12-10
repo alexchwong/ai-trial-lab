@@ -65,7 +65,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?)`, src.ID, opID, src.RequestedURL, src.CanonicalURL, 
 // assessment, a clarification for the owner, cancellation or failure.
 func (m *Manager) research(ctx context.Context, opID string) {
 	op, err := m.Get(opID)
-	if err != nil || op.State != Researching {
+	if err != nil || op.State != Researching || op.Request == nil {
 		return
 	}
 	req := op.Request
@@ -73,6 +73,10 @@ func (m *Manager) research(ctx context.Context, opID string) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(*d)*time.Second)
 		defer cancel()
+	}
+	if req.SchemaVersion == contract.RequestV2 {
+		m.planDeterministic(ctx, op)
+		return
 	}
 	m.step(opID, "checking_route")
 	pf := m.Routes.Check(req.InstallerRouteID, "installer", m.subscriptionOnly(), false)
@@ -291,9 +295,16 @@ func (m *Manager) setAssessment(appID, j string) {
 // storeProposal validates a proposal, assigns the next revision and stores
 // the exact supervisor-serialised bytes and digest.
 func (m *Manager) storeProposal(op *Op, raw json.RawMessage) error {
+	return m.saveProposal(op, raw, nil)
+}
+
+func (m *Manager) saveProposal(op *Op, raw json.RawMessage, receipt *buildReceipt) error {
 	p, err := contract.DecodeProposal(raw)
 	if err != nil {
 		return err
+	}
+	if (p.SchemaVersion == contract.ProposalV2) != (op.Request.SchemaVersion == contract.RequestV2) {
+		return errors.New("proposal version does not match the request")
 	}
 	srcs, _ := m.Sources(op.ID)
 	ids := map[string]bool{}
@@ -308,8 +319,13 @@ func (m *Manager) storeProposal(op *Op, raw json.RawMessage) error {
 	base := int(r.Int("current_revision"))
 	p.Revision = base + 1
 	vctx := contract.Context{Request: op.Request, AppID: op.AppID, Resource: m.Reg.Info, Sources: ids}
-	if err := contract.ValidateProposal(p, vctx); err != nil {
-		return err
+	if p.Phase != "build" {
+		if err := contract.ValidateProposal(p, vctx); err != nil {
+			return err
+		}
+	}
+	if receipt != nil && (p.Phase != "runtime" || receipt.App != op.AppID || receipt.Operation != op.ID || receipt.Proposal != op.Digest || p.ArchiveDigest != receipt.Archive || p.ImageConfigDigest != receipt.Image) {
+		return errors.New("runtime proposal does not bind the completed build")
 	}
 	for _, g := range p.Grants {
 		if !strings.HasPrefix(g.ResourceID, contract.NewVolumePrefix) && !in(g.ResourceID, op.Request.ResourceIDs) && !builtinGrantable(g.ResourceID) {
@@ -325,12 +341,29 @@ func (m *Manager) storeProposal(op *Op, raw json.RawMessage) error {
 	}
 	d := contract.Digest(b)
 	return m.S.DB.Tx(func(tx *sqlite.Tx) error {
-		r, err := tx.QueryRow("SELECT state, current_revision FROM operation WHERE id=?", op.ID)
+		r, err := tx.QueryRow("SELECT state, current_revision, approved_digest FROM operation WHERE id=?", op.ID)
 		if err != nil {
 			return err
 		}
-		if r.Str("state") != Researching || int(r.Int("current_revision")) != base {
+		expected := Researching
+		if receipt != nil {
+			expected = Applying
+		}
+		if r.Str("state") != expected || int(r.Int("current_revision")) != base || receipt != nil && r.Str("approved_digest") != receipt.Proposal {
 			return errf(409, "state_conflict", false, "operation changed while the proposal was validated")
+		}
+		if receipt != nil {
+			record, err := contract.Encode(receipt)
+			if err != nil {
+				return err
+			}
+			n, _, err := tx.Exec("UPDATE operation_step SET state='done',observation_json=?,finished_at=? WHERE operation_id=? AND revision=? AND step_id='build' AND state='intent'", string(record), store.Now(), op.ID, base)
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return errors.New("build intent changed before the runtime proposal was recorded")
+			}
 		}
 		if _, _, err := tx.Exec("UPDATE proposal SET status='superseded' WHERE operation_id=? AND status='current'", op.ID); err != nil {
 			return err

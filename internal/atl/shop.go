@@ -21,10 +21,12 @@ const savedCatalogue = "catalogue.saved.v2"
 
 type shopEntry struct {
 	catalogue.Entry
-	Compatibility  catalogue.Compatibility `json:"compatibility"`
-	InstalledID    string                  `json:"installed_id,omitempty"`
-	InstalledState string                  `json:"installed_state,omitempty"`
-	InstalledOpen  bool                    `json:"installed_open,omitempty"`
+	Compatibility      catalogue.Compatibility `json:"compatibility"`
+	InstalledID        string                  `json:"installed_id,omitempty"`
+	InstalledState     string                  `json:"installed_state,omitempty"`
+	InstalledOpen      bool                    `json:"installed_open,omitempty"`
+	InstallDisposition string                  `json:"install_disposition,omitempty"`
+	InstallRequirement string                  `json:"install_requirement,omitempty"`
 }
 
 func (l *Lab) shopEntries() ([]catalogue.Entry, error) {
@@ -154,7 +156,7 @@ func (l *Lab) shopView(q string) (any, error) {
 	access, host := l.shopAccess(), l.shopHost()
 	for _, e := range (&catalogue.Catalogue{Entries: entries}).Search(q) {
 		app := apps[catalogue.ProjectURL(e.OfficialURL)]
-		result = append(result, shopEntry{e, e.Assess(host, access), app.id, app.state, app.open})
+		result = append(result, classifyShopEntry(e, e.Assess(host, access), app.id, app.state, app.open))
 	}
 	return map[string]any{"schema": "atl.catalogue/2", "note": l.Cat.Note, "entries": result}, nil
 }
@@ -186,8 +188,15 @@ func (l *Lab) discoverShop(r *http.Request, request ops.DiscoveryRequest) (any, 
 			}
 			l.sessions.mu.Unlock()
 		}()
-		stage(ctx, "Checking public search, the selected route and official sources")
-		result, err := l.Ops.Discover(ctx, request)
+		var result ops.DiscoveryResult
+		var err error
+		if l.deterministicPackage() {
+			stage(ctx, "Searching the public web through webSpell")
+			result, err = l.discoverWebSpell(ctx, request)
+		} else {
+			stage(ctx, "Checking public search, the selected route and official sources")
+			result, err = l.Ops.Discover(ctx, request)
+		}
 		if err != nil || ctx.Err() != nil {
 			return nil, errors.Join(err, ctx.Err())
 		}
@@ -196,7 +205,7 @@ func (l *Lab) discoverShop(r *http.Request, request ops.DiscoveryRequest) (any, 
 		access, host := l.shopAccess(), l.shopHost()
 		for _, entry := range result.Candidates {
 			app := apps[catalogue.ProjectURL(entry.OfficialURL)]
-			entries = append(entries, shopEntry{entry, entry.Assess(host, access), app.id, app.state, app.open})
+			entries = append(entries, classifyShopEntry(entry, entry.Assess(host, access), app.id, app.state, app.open))
 		}
 		l.sessions.mu.Lock()
 		current, exists := l.sessions.sessions[sessionID]
@@ -216,6 +225,15 @@ func (l *Lab) discoverShop(r *http.Request, request ops.DiscoveryRequest) (any, 
 
 		return map[string]any{"candidates": entries, "observed_search_results": result.SearchCount, "partial": result.Partial}, nil
 	})
+}
+
+func classifyShopEntry(e catalogue.Entry, compat catalogue.Compatibility, id, state string, open bool) shopEntry {
+	entry := shopEntry{Entry: e, Compatibility: compat, InstalledID: id, InstalledState: state, InstalledOpen: open,
+		InstallDisposition: "needs_configuration", InstallRequirement: "Select an official image or pinned source, declare the runtime and storage, and provide a functional check."}
+	if _, err := ops.InstallRecipe(e.ID); err == nil {
+		entry.InstallDisposition, entry.InstallRequirement = "recipe_available", ""
+	}
+	return entry
 }
 
 func (l *Lab) selectedShopEntry(r *http.Request, id string) (*catalogue.Entry, error) {

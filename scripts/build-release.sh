@@ -90,6 +90,29 @@ supervisor_linux() { # arch outfile target
 
 owner_guide() { cp "$ROOT/docs/Owner_Guide.md.txt" "$1/"; }
 
+webspell_payload() {
+  if [ -n "${ATL_WEBSPELL_PAYLOADS:-}" ]; then
+    local source="$ATL_WEBSPELL_PAYLOADS/linux-$2"
+    mkdir -p "$1/dependencies"
+    cp "$source/webspell.tar" "$source/webspell.json" "$1/dependencies/"
+  fi
+}
+
+buildctl_payload() {
+  [ -n "${ATL_BUILDCTL_PAYLOADS:-}" ] || return 0
+  local source="$ATL_BUILDCTL_PAYLOADS/$2"
+  mkdir -p "$1/dependencies"
+  install -m 0755 "$source/buildctl" "$1/dependencies/buildctl"
+  cp "$source/BUILDKit-LICENSE" "$1/dependencies/"
+}
+
+railpack_payload() {
+  [ -n "${ATL_RAILPACK_PAYLOADS:-}" ] || return 0
+  local source="$ATL_RAILPACK_PAYLOADS/linux-$2"
+  mkdir -p "$1/dependencies"
+  cp "$source/railpack.tar" "$source/railpack.json" "$1/dependencies/"
+}
+
 manifest() { # dir target
   local dir="$1"
   python3 - "$dir" "$2" <<PY
@@ -137,6 +160,9 @@ for t in "${TARGETS[@]}"; do
     cp "$ROOT/packaging/linux/Start AI Lab.desktop" "$out/"
     chmod +x "$out/Start AI Lab.desktop"
     owner_guide "$out"
+    webspell_payload "$out" "$arch"
+    buildctl_payload "$out" "$t"
+    railpack_payload "$out" "$arch"
     if [ "$SAFETY_DISPOSITION" = safety_rollout_candidate ]; then
       cp "$ROOT/scripts/atl_test_engine.py" "$out/atl_test_engine.py"
     fi
@@ -155,6 +181,9 @@ for t in "${TARGETS[@]}"; do
       echo "$t: UNSIGNED Start AI Lab.exe (SmartScreen will warn). Set WINDOWS_SIGN_CMD." >> "$SIGNLOG"
     fi
     owner_guide "$out"
+    webspell_payload "$out/linux" "$arch"
+    buildctl_payload "$out/linux" "linux-$arch"
+    railpack_payload "$out/linux" "$arch"
     if [ "$SAFETY_DISPOSITION" = safety_rollout_candidate ]; then
       cp "$ROOT/scripts/atl_test_engine.py" "$out/atl_test_engine.py"
     fi
@@ -167,6 +196,9 @@ for t in "${TARGETS[@]}"; do
     CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags "-s -w $LDV -X github.com/alexchwong/ai-trial-lab/internal/atl.PackageTarget=$t" -o "$app/MacOS/ailab" "$ROOT/cmd/ailab"
     # Docker Desktop's VM matches the Mac's architecture.
     helper "$arch" "$app/MacOS/ailab-helper-linux-$arch"
+    webspell_payload "$app/MacOS" "$arch"
+    buildctl_payload "$app/MacOS" "$t"
+    railpack_payload "$app/MacOS" "$arch"
     if [ -n "${MACOS_SIGN_ID:-}" ]; then
       codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_ID" "$app/MacOS/ailab-helper-linux-$arch" "$app/MacOS/ailab" "$out/Start AI Lab.app"
       if [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then

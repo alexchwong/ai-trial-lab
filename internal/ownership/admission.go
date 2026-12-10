@@ -35,8 +35,26 @@ func OpenNormal(ctx context.Context, e engine.Engine, path string, allowFresh bo
 		if !info.Mode().IsRegular() {
 			return nil, errors.New("metadata_unsupported: preserve the existing non-regular database path")
 		}
-		if err := inspectCurrentMetadata(path); err != nil {
+		version, err := store.MetadataSchema(path)
+		if err != nil || version != store.SchemaVersion && version != store.PriorSafetySchema {
+			return nil, errors.New("metadata_unsupported: preserve the existing database with an unsupported schema")
+		}
+		if err := inspectCurrentMetadata(path, version); err != nil {
 			return nil, fmt.Errorf("metadata_unsupported: preserve the existing database: %w", err)
+		}
+		if version == store.PriorSafetySchema {
+			db, err := sqlite.OpenReadOnly(path)
+			if err != nil {
+				return nil, err
+			}
+			_, verifyErr := VerifyEstablished(ctx, e, &store.Store{DB: db})
+			closeErr := db.Close()
+			if err := errors.Join(verifyErr, closeErr); err != nil {
+				return nil, fmt.Errorf("metadata_unsupported: verify established engine ownership before transition: %w", err)
+			}
+			if err := store.AdvanceSafetyMetadata(path); err != nil {
+				return nil, fmt.Errorf("metadata_unsupported: %w", err)
+			}
 		}
 		s, err := store.OpenExistingSafety(path)
 		if err != nil {
@@ -146,14 +164,14 @@ func readInitialization(s *store.Store) (initialization, error) {
 // Reject orphaned local identity before a writable SQLite handle or ordinary
 // recovery workers can touch its evidence. A matched local envelope alone
 // confers no engine authority; Startup verifies or observes the live claim.
-func inspectCurrentMetadata(path string) error {
+func inspectCurrentMetadata(path string, expected int) error {
 	db, err := sqlite.OpenReadOnly(path)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	version, err := db.QueryRow("PRAGMA user_version")
-	if err != nil || version.Int("user_version") != store.SchemaVersion {
+	if err != nil || version.Int("user_version") != int64(expected) {
 		return errors.New("the database does not use the current schema")
 	}
 	s := &store.Store{DB: db}

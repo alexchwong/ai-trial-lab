@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+umask 077
+mkdir -p /tmp/railpack/mise /tmp/result
+ln -s /usr/local/bin/mise-proxy.py /tmp/railpack/mise/mise-2026.12.3
+# The input is a previously checked archive, supplied by the supervisor.
+mkdir /tmp/source
+tar -xzf - --no-same-owner --no-same-permissions -C /tmp/source
+/usr/local/bin/railpack prepare --plan-out /tmp/result/railpack-plan.json --info-out /tmp/result/railpack-info.json --hide-pretty-plan -- "/tmp/source/$1" >&2
+exec python -c 'import json; print(json.dumps({"plan":json.load(open("/tmp/result/railpack-plan.json")), "info":json.load(open("/tmp/result/railpack-info.json"))}))'

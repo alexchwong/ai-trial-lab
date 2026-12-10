@@ -1,0 +1,29 @@
+{
+  "schema_version": "atl.recipe/1",
+  "id": "qdrant",
+  "version": "v1.16.2",
+  "name": "Qdrant",
+  "official_url": "https://qdrant.tech",
+  "image": "docker.io/qdrant/qdrant:v1.16.2",
+  "source": "https://github.com/qdrant/qdrant/tree/v1.16.2",
+  "storage_path": "/qdrant/storage",
+  "port": 6333,
+  "check": {
+    "id": "collections",
+    "feature": "List collections",
+    "mandatory": true,
+    "kind": "http",
+    "fixture": "GET /collections on the local Qdrant API",
+    "expected": "HTTP 200 with a collections result",
+    "http": {
+      "method": "GET",
+      "port_name": "http",
+      "path": "/collections",
+      "content_type": null,
+      "body": null,
+      "expect_status": 200,
+      "expect_body_contains": "\"collections\""
+    },
+    "cli": null
+  }
+}

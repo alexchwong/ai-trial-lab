@@ -351,10 +351,18 @@ func (m *Manager) manifest(st *execState, rep *contract.Report) *contract.Manife
 	if v := m.imageVersion(st.rt.ImageRef); v != "" {
 		ver = v
 	}
-	return &contract.Manifest{SchemaVersion: contract.ManifestV1, AppID: st.op.AppID, OperationID: &opID, Revision: st.rev, Name: name,
+	manifest := &contract.Manifest{SchemaVersion: contract.ManifestV1, AppID: st.op.AppID, OperationID: &opID, Revision: st.rev, Name: name,
 		ObservedVersion: &ver, ManagementKind: "managed", InterfaceKind: iface, RuntimeIDs: []string{st.rt.ContainerID}, Launch: launch,
 		Resources: gs, ProviderRoute: contract.ProviderRoute{RouteID: routeID, Observed: observed},
 		LifecycleActions: []string{"start", "stop", "remove_keep_data"}, HealthChecks: st.p.Checks, PersistentData: st.p.Retention.PersistentData}
+	if st.p.SchemaVersion == contract.ProposalV2 {
+		manifest.SchemaVersion = contract.ManifestV2
+		manifest.Recipe = st.op.Request.Recipe
+		manifest.ArtifactRef = st.rt.ImageRef
+		manifest.ImageConfigDigest = st.p.ImageConfigDigest
+		manifest.ArchiveDigest = st.p.ArchiveDigest
+	}
+	return manifest
 }
 
 func (m *Manager) imageVersion(ref string) string {
@@ -455,7 +463,9 @@ func (m *Manager) versionSnapshot(op *Op, p *contract.Proposal) map[string]int64
 			snap[table+"/"+id] = -1
 		}
 	}
-	add("route", op.InstallerRouteID)
+	if op.InstallerRouteID != "" {
+		add("route", op.InstallerRouteID)
+	}
 	if rid := op.Request.AppRoutePolicy.RouteID; rid != nil {
 		add("route", *rid)
 	}

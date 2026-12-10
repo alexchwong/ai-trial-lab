@@ -173,7 +173,7 @@ func (l *Lab) quitBusy() bool {
 	active := len(a.active)
 	a.mu.Unlock()
 	l.mu.RLock()
-	booting := l.boot.State == "running"
+	booting := l.boot.State == "running" || l.sharedBusy
 	l.mu.RUnlock()
 	return l.shutdown.effects != 0 || active != 0 || booting || l.Ops.Busy()
 }

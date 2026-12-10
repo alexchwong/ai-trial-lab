@@ -149,6 +149,12 @@ type containerOwnershipSpec struct {
 	Entrypoint              []string `json:",omitempty"`
 	EntrypointBound         bool     `json:",omitempty"`
 	WritableRoot            bool
+	Worker                  *workerOwnership `json:",omitempty"`
+}
+
+type workerOwnership struct {
+	AppArmor                         bool
+	MemoryBytes, NanoCPUs, PidsLimit int64
 }
 
 func objectConfigDigest(expected any) (string, error) {
@@ -191,6 +197,9 @@ func (e Engine) expectedContainerOwnership(ctx context.Context, s *Spec) (contai
 		EntrypointBound: true, Entrypoint: append([]string(nil), defaults.Entrypoint...),
 		Image: s.Image, ImageID: id, Network: s.Network, WritableRoot: s.WritableRoot,
 		Binds: append([]Bind(nil), s.Binds...), Volumes: append([]VolumeMount(nil), s.Volumes...), ExtraNetworks: append([]string(nil), s.ExtraNetworks...)}
+	if s.BuildWorker {
+		shape.Worker = &workerOwnership{s.WorkerAppArmor, s.MemoryBytes, s.CPUMillis * 1000000, s.PidsLimit}
+	}
 	for _, d := range s.Devices {
 		shape.Devices = append(shape.Devices, d.Path)
 	}
@@ -230,7 +239,13 @@ func observedContainerOwnership(c Container, bindCommand, bindEntrypoint bool) (
 		}
 	}
 	expect := Expect{Binds: shape.Binds, Volumes: shape.Volumes, Devices: shape.Devices, Ports: shape.Ports, WritableRoot: shape.WritableRoot}
-	if !c.HasBoundedLogs() || len(Verify(c, expect)) != 0 {
+	if c.Labels[LabelRole] == BuildWorkerRole {
+		appArmor, err := verifyWorkerShape(c)
+		if err != nil {
+			return "", err
+		}
+		shape.Worker = &workerOwnership{appArmor, c.MemoryBytes, c.NanoCPUs, c.PidsLimit}
+	} else if !c.HasBoundedLogs() || len(Verify(c, expect)) != 0 {
 		return "", errors.New("container create policy could not be verified")
 	}
 	shape.normalise()

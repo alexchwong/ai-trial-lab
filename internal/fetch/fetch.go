@@ -142,6 +142,52 @@ func (f *Fetcher) dial(ctx context.Context, network, addr string) (net.Conn, err
 	return d.DialContext(ctx, network, net.JoinHostPort(ips[0].Unmap().String(), port))
 }
 
+// PublicClient restricts the original request and all redirects to the
+// supplied HTTPS origins and dials an independently checked public address.
+func (f *Fetcher) PublicClient(origins ...string) *http.Client {
+	check := func(req *http.Request) error {
+		u, err := CheckURL(req.URL.String())
+		if err != nil {
+			return err
+		}
+		for _, origin := range origins {
+			if u.Scheme+"://"+u.Host == origin {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: origin %s://%s was not approved", ErrDestination, u.Scheme, u.Host)
+	}
+	var tlsConfig *tls.Config
+	if f.TLS != nil {
+		tlsConfig = f.TLS.Clone()
+	}
+	transport := &http.Transport{
+		DialContext: f.dial, TLSClientConfig: tlsConfig, ForceAttemptHTTP2: true,
+		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: Timeout, DisableKeepAlives: true,
+	}
+	return &http.Client{Transport: publicRoundTripper{transport: transport, check: check}, Timeout: Timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			req.Header.Del("Authorization")
+			return check(req)
+		},
+	}
+}
+
+type publicRoundTripper struct {
+	transport *http.Transport
+	check     func(*http.Request) error
+}
+
+func (p publicRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := p.check(req); err != nil {
+		return nil, err
+	}
+	return p.transport.RoundTrip(req)
+}
+
 // Fetch retrieves one official page.
 func (f *Fetcher) Fetch(ctx context.Context, raw string) (*Result, error) {
 	u, err := CheckURL(raw)

@@ -116,8 +116,54 @@ func (l *Lab) routes(mux *http.ServeMux) {
 	// --- first launch and OpenClaw bootstrap ---
 	h("GET "+p+"/activity", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.activityView(r) })
 	h("GET "+p+"/bootstrap", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.BootStatus(), nil })
+	h("GET "+p+"/webspell", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.sharedWebStatus(r.Context()), nil })
+	h("GET "+release.WindowsSharedWebPath, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		session, _ := l.sessionFor(r)
+		if !session.probe || !strings.HasPrefix(l.buildIdentity.Target, "windows-") {
+			return nil, &apiError{Code: "probe_required", HTTP: 403, Reason: "Use the Windows launcher."}
+		}
+		return l.sharedWebEndpoints(r.Context())
+	})
+	h("POST "+release.WindowsSharedWebPath, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		session, _ := l.sessionFor(r)
+		if !session.probe || !strings.HasPrefix(l.buildIdentity.Target, "windows-") {
+			return nil, &apiError{Code: "probe_required", HTTP: 403, Reason: "Use the Windows launcher."}
+		}
+		var body struct {
+			Digest string `json:"digest"`
+		}
+		if err := decode(r, &body); err != nil {
+			return nil, err
+		}
+		pair, err := l.sharedWebEndpoints(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		if body.Digest != pair.Digest {
+			return nil, &apiError{Code: "stale_endpoints", HTTP: 409, Reason: "The shared endpoints changed."}
+		}
+		l.mu.Lock()
+		l.sharedWindowsDigest = pair.Digest
+		l.mu.Unlock()
+		return map[string]bool{"verified": true}, nil
+	})
+	h("POST "+p+"/webspell/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var b struct {
+			Digest string `json:"digest"`
+		}
+		if err := decode(r, &b); err != nil {
+			return nil, err
+		}
+		if err := l.admitSharedWeb(r.Context(), b.Digest, true); err != nil {
+			return nil, err
+		}
+		return map[string]string{"state": "starting"}, nil
+	})
 	h("POST "+p+"/bootstrap/plan", func(w http.ResponseWriter, r *http.Request) (any, error) { return l.PlanBootstrap(r.Context()) })
 	h("POST "+p+"/bootstrap/approve", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		if l.deterministicPackage() {
+			return nil, &apiError{Code: "installer_retired", Reason: "Use the shared web service setup or prepare an app installation.", HTTP: 409}
+		}
 		var b struct {
 			Digest                 string `json:"digest"`
 			PlanDigest             string `json:"plan_digest"`
@@ -460,6 +506,11 @@ func (l *Lab) routes(mux *http.ServeMux) {
 			return nil, err
 		}
 		result := map[string]any{"revoked": g.ID}
+		if g.ResourceID == resources.SharedSearch && g.State == "committed" {
+			if err := l.SB.RevokeAuxiliaryRole(r.Context(), g.Subject, sandbox.SearchLinkRole); err != nil {
+				result["relay_state"] = "unverified"
+			}
+		}
 		// Policy change: stop affected workloads and reconcile actual access.
 		if g.State == "committed" {
 			stopping, err := l.Ops.Lifecycle(g.Subject, "stop", "grant-revoke-"+g.ID+"-"+fmt.Sprint(time.Now().UnixNano()))

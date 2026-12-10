@@ -1,0 +1,657 @@
+{
+ "$id": "https://github.com/alexchwong/ai-trial-lab/schema/v2/manifest.json",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "additionalProperties": false,
+ "properties": {
+  "app_id": {
+   "maxLength": 128,
+   "minLength": 1,
+   "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+   "type": "string"
+  },
+  "health_checks": {
+   "items": {
+    "additionalProperties": false,
+    "properties": {
+     "cli": {
+      "oneOf": [
+       {
+        "type": "null"
+       },
+       {
+        "additionalProperties": false,
+        "properties": {
+         "argv": {
+          "items": {
+           "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+         },
+         "expect_exit": {
+          "type": "integer"
+         },
+         "expect_output_contains": {
+          "type": [
+           "string",
+           "null"
+          ]
+         },
+         "timeout_seconds": {
+          "maximum": 3600,
+          "minimum": 1,
+          "type": "integer"
+         }
+        },
+        "required": [
+         "argv",
+         "expect_exit",
+         "expect_output_contains",
+         "timeout_seconds"
+        ],
+        "type": "object"
+       }
+      ]
+     },
+     "expected": {
+      "minLength": 1,
+      "type": "string"
+     },
+     "feature": {
+      "minLength": 1,
+      "type": "string"
+     },
+     "fixture": {
+      "minLength": 1,
+      "type": "string"
+     },
+     "http": {
+      "oneOf": [
+       {
+        "type": "null"
+       },
+       {
+        "additionalProperties": false,
+        "properties": {
+         "body": {
+          "type": [
+           "string",
+           "null"
+          ]
+         },
+         "content_type": {
+          "type": [
+           "string",
+           "null"
+          ]
+         },
+         "expect_body_contains": {
+          "type": [
+           "string",
+           "null"
+          ]
+         },
+         "expect_status": {
+          "maximum": 599,
+          "minimum": 100,
+          "type": "integer"
+         },
+         "method": {
+          "enum": [
+           "GET",
+           "POST"
+          ]
+         },
+         "path": {
+          "pattern": "^/",
+          "type": "string"
+         },
+         "port_name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "type": "string"
+         }
+        },
+        "required": [
+         "body",
+         "content_type",
+         "expect_body_contains",
+         "expect_status",
+         "method",
+         "path",
+         "port_name"
+        ],
+        "type": "object"
+       }
+      ]
+     },
+     "id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+      "type": "string"
+     },
+     "kind": {
+      "enum": [
+       "http",
+       "cli",
+       "interactive"
+      ]
+     },
+     "mandatory": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "cli",
+     "expected",
+     "feature",
+     "fixture",
+     "http",
+     "id",
+     "kind",
+     "mandatory"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "interface_kind": {
+   "enum": [
+    "web",
+    "cli",
+    "api",
+    "desktop"
+   ]
+  },
+  "launch": {
+   "additionalProperties": false,
+   "properties": {
+    "argv": {
+     "items": {
+      "type": "string"
+     },
+     "type": [
+      "array",
+      "null"
+     ]
+    },
+    "kind": {
+     "enum": [
+      "service",
+      "argv",
+      "launcher",
+      "url"
+     ]
+    },
+    "port_name": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "service_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "target": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "argv",
+    "kind",
+    "port_name",
+    "service_id",
+    "target"
+   ],
+   "type": "object"
+  },
+  "lifecycle_actions": {
+   "items": {
+    "enum": [
+     "start",
+     "stop",
+     "remove_keep_data"
+    ]
+   },
+   "type": "array"
+  },
+  "management_kind": {
+   "enum": [
+    "managed",
+    "external",
+    "shortcut"
+   ]
+  },
+  "name": {
+   "minLength": 1,
+   "type": "string"
+  },
+  "observed_version": {
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "operation_id": {
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "persistent_data": {
+   "items": {
+    "additionalProperties": false,
+    "properties": {
+     "purpose": {
+      "type": "string"
+     },
+     "target": {
+      "pattern": "^/",
+      "type": "string"
+     },
+     "volume": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "purpose",
+     "target",
+     "volume"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "provider_route": {
+   "additionalProperties": false,
+   "properties": {
+    "observed": {
+     "type": "string"
+    },
+    "route_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "observed",
+    "route_id"
+   ],
+   "type": "object"
+  },
+  "resources": {
+   "items": {
+    "additionalProperties": false,
+    "properties": {
+     "destination": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+      "type": "string"
+     },
+     "mode": {
+      "enum": [
+       "read",
+       "read_write",
+       "use",
+       "connect",
+       "publish",
+       "inject"
+      ]
+     },
+     "resource_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+      "type": "string"
+     },
+     "scope": {
+      "enum": [
+       "operation",
+       "runtime"
+      ]
+     },
+     "subject": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "destination",
+     "id",
+     "mode",
+     "resource_id",
+     "scope",
+     "subject"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "revision": {
+   "minimum": 0,
+   "type": "integer"
+  },
+  "runtime_ids": {
+   "items": {
+    "type": "string"
+   },
+   "type": "array"
+  },
+  "schema_version": {
+   "const": "atl.manifest/2"
+  },
+  "recipe": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "schema_version": {
+     "const": "atl.recipe/1"
+    },
+    "id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "version": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "name": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "official_url": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "image": {
+     "type": "string",
+     "minLength": 0,
+     "maxLength": 2048
+    },
+    "source": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "storage_path": {
+     "type": "string"
+    },
+    "port": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    },
+    "check": {
+     "additionalProperties": false,
+     "properties": {
+      "cli": {
+       "oneOf": [
+        {
+         "type": "null"
+        },
+        {
+         "additionalProperties": false,
+         "properties": {
+          "argv": {
+           "items": {
+            "type": "string"
+           },
+           "minItems": 1,
+           "type": "array"
+          },
+          "expect_exit": {
+           "type": "integer"
+          },
+          "expect_output_contains": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "timeout_seconds": {
+           "maximum": 3600,
+           "minimum": 1,
+           "type": "integer"
+          }
+         },
+         "required": [
+          "argv",
+          "expect_exit",
+          "expect_output_contains",
+          "timeout_seconds"
+         ],
+         "type": "object"
+        }
+       ]
+      },
+      "expected": {
+       "minLength": 1,
+       "type": "string"
+      },
+      "feature": {
+       "minLength": 1,
+       "type": "string"
+      },
+      "fixture": {
+       "minLength": 1,
+       "type": "string"
+      },
+      "http": {
+       "oneOf": [
+        {
+         "type": "null"
+        },
+        {
+         "additionalProperties": false,
+         "properties": {
+          "body": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "content_type": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "expect_body_contains": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "expect_status": {
+           "maximum": 599,
+           "minimum": 100,
+           "type": "integer"
+          },
+          "method": {
+           "enum": [
+            "GET",
+            "POST"
+           ]
+          },
+          "path": {
+           "pattern": "^/",
+           "type": "string"
+          },
+          "port_name": {
+           "maxLength": 128,
+           "minLength": 1,
+           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+           "type": "string"
+          }
+         },
+         "required": [
+          "body",
+          "content_type",
+          "expect_body_contains",
+          "expect_status",
+          "method",
+          "path",
+          "port_name"
+         ],
+         "type": "object"
+        }
+       ]
+      },
+      "id": {
+       "maxLength": 128,
+       "minLength": 1,
+       "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+       "type": "string"
+      },
+      "kind": {
+       "enum": [
+        "http",
+        "cli",
+        "interactive"
+       ]
+      },
+      "mandatory": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "cli",
+      "expected",
+      "feature",
+      "fixture",
+      "http",
+      "id",
+      "kind",
+      "mandatory"
+     ],
+     "type": "object"
+    },
+    "build": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "url": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 2048
+      },
+      "archive_digest": {
+       "type": "string",
+       "pattern": "^sha256:[0-9a-f]{64}$"
+      },
+      "subdirectory": {
+       "type": "string"
+      },
+      "dockerfile": {
+       "type": "string"
+      },
+      "target": {
+       "type": "string"
+      },
+      "bases": {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+       }
+      },
+      "destinations": {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+       }
+      }
+     },
+     "required": [
+      "url",
+      "archive_digest",
+      "subdirectory",
+      "dockerfile",
+      "target",
+      "bases",
+      "destinations"
+     ]
+    },
+    "shared_search_env": {
+     "type": "string",
+     "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    }
+   },
+   "required": [
+    "schema_version",
+    "id",
+    "version",
+    "name",
+    "official_url",
+    "image",
+    "source",
+    "storage_path",
+    "port",
+    "check"
+   ]
+  },
+  "artifact_ref": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 2048
+  },
+  "image_config_digest": {
+   "type": "string",
+   "pattern": "^sha256:[0-9a-f]{64}$"
+  },
+  "archive_digest": {
+   "type": "string",
+   "pattern": "^sha256:[0-9a-f]{64}$"
+  }
+ },
+ "required": [
+  "app_id",
+  "health_checks",
+  "interface_kind",
+  "launch",
+  "lifecycle_actions",
+  "management_kind",
+  "name",
+  "observed_version",
+  "operation_id",
+  "persistent_data",
+  "provider_route",
+  "resources",
+  "revision",
+  "runtime_ids",
+  "schema_version",
+  "recipe",
+  "artifact_ref",
+  "image_config_digest"
+ ],
+ "type": "object"
+}

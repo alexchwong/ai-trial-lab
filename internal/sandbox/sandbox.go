@@ -283,7 +283,7 @@ func (s *Sandbox) RemoveAuxiliaryRole(ctx context.Context, subject, role string)
 
 // RemoveAuxiliary removes the subject's egress proxy, forwarders and links.
 func (s *Sandbox) RemoveAuxiliary(ctx context.Context, subject string) error {
-	for _, role := range []string{"egress", "publish", "link"} {
+	for _, role := range []string{"egress", "publish", "link", SearchLinkRole} {
 		if err := s.RemoveAuxiliaryRole(ctx, subject, role); err != nil {
 			return err
 		}

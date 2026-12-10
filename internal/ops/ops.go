@@ -73,17 +73,20 @@ func errf(httpCode int, code string, retry bool, format string, a ...any) *Error
 
 // Manager runs operations.
 type Manager struct {
-	S        *store.Store
-	Paths    config.Paths
-	Reg      *resources.Registry
-	Routes   *routes.Manager
-	Secrets  *secrets.Store
-	E        engine.Engine
-	SB       *sandbox.Sandbox
-	OC       *installer.Adapter
-	Fetch    *fetch.Fetcher
-	Registry registry.Client
-	Cat      *catalogue.Catalogue
+	SharedSearchReady func(context.Context) error
+	Deterministic     bool
+	PackageDigest     string
+	S                 *store.Store
+	Paths             config.Paths
+	Reg               *resources.Registry
+	Routes            *routes.Manager
+	Secrets           *secrets.Store
+	E                 engine.Engine
+	SB                *sandbox.Sandbox
+	OC                *installer.Adapter
+	Fetch             *fetch.Fetcher
+	Registry          registry.Client
+	Cat               *catalogue.Catalogue
 	// EnvironmentID identifies this host/engine combination in requests.
 	EnvironmentID string
 	// Arch is the engine architecture (amd64, arm64) for image resolution.
@@ -238,6 +241,9 @@ type CreateBody struct {
 	Limits           *contract.Limits     `json:"limits"`
 	Checks           []contract.Check     `json:"checks"`
 	Private          bool                 `json:"private"`
+	Strategy         string               `json:"strategy,omitempty"`
+	Recipe           *contract.Recipe     `json:"recipe,omitempty"`
+	UseSharedSearch  bool                 `json:"use_shared_search,omitempty"`
 }
 
 // Op is the durable operation view.
@@ -345,6 +351,12 @@ func (m *Manager) CreateWithCatalogue(idemKey string, raw []byte, entry *catalog
 	if err := strictJSON(raw, &b); err != nil {
 		return nil, false, errf(400, "malformed", false, "%v", err)
 	}
+	if b.Strategy == "" && b.Recipe != nil {
+		return nil, false, errf(400, "strategy_required", false, "select an acquisition strategy")
+	}
+	if m.Deterministic && b.Strategy == "" {
+		return nil, false, errf(422, "strategy_required", false, "prepare a deterministic installation plan")
+	}
 	var metadata []byte
 	if b.CatalogueID != "" {
 		if entry == nil || b.Action != "install" || b.CatalogueID != entry.ID || entry.Validate() != nil ||
@@ -366,6 +378,48 @@ func (m *Manager) CreateWithCatalogue(idemKey string, raw []byte, entry *catalog
 	req := contract.Request{SchemaVersion: contract.RequestV1, RequestID: reqID, Action: b.Action, Goal: b.Goal,
 		EnvironmentID: m.EnvironmentID, InstallerRouteID: b.InstallerRouteID, AppRoutePolicy: b.AppRoutePolicy,
 		ResourceIDs: b.ResourceIDs, Checks: b.Checks}
+	if b.Strategy != "" {
+		if b.InstallerRouteID != "" || len(b.ResourceIDs) != 0 || b.AppRoutePolicy.RouteID != nil {
+			return nil, false, errf(422, "needs_configuration", false, "this recipe cannot grant extra resources, credentials or a model route")
+		}
+		recipe := b.Recipe
+		if entry != nil {
+			if recipe != nil {
+				return nil, false, errf(400, "recipe_conflict", false, "select either a shipped recipe or a custom recipe")
+			}
+			var err error
+			recipe, err = InstallRecipe(entry.ID)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		if recipe == nil {
+			if b.Action == "configure" || b.Action == "repair" || b.Action == "update" {
+				if manifest := m.manifestOf(b.AppID); manifest != nil {
+					recipe = manifest.Recipe
+				}
+			}
+		}
+		if recipe == nil {
+			return nil, false, errf(422, "needs_configuration", false, "provide a complete image recipe")
+		}
+		if b.Action == "configure" || b.Action == "repair" {
+			manifest := m.manifestOf(b.AppID)
+			if manifest == nil || manifest.Recipe == nil {
+				return nil, false, errf(422, "needs_configuration", false, "the app has no deterministic runtime record")
+			}
+			recipe = manifest.Recipe
+		}
+		b.Name, b.OfficialURL = recipe.Name, recipe.OfficialURL
+		req.SchemaVersion, req.Strategy, req.Recipe = contract.RequestV2, b.Strategy, recipe
+		if b.UseSharedSearch {
+			if b.Private || recipe.SharedSearchEnv == "" {
+				return nil, false, errf(422, "shared_search_refused", false, "the recipe must declare a public shared-search setting")
+			}
+			req.ResourceIDs = []string{resources.SharedSearch}
+		}
+		req.Checks = []contract.Check{recipe.Check}
+	}
 	if b.Limits != nil {
 		req.Limits = *b.Limits
 	} else {
@@ -398,11 +452,13 @@ func (m *Manager) CreateWithCatalogue(idemKey string, raw []byte, entry *catalog
 	if parsed.Limits.WritableMaxBytes != nil {
 		return nil, false, errf(422, "ceiling_unenforceable", false, "a hard writable-storage ceiling cannot be enforced for named volumes on this engine; remove the ceiling to proceed with disclosed estimates")
 	}
-	if p := m.Routes.Check(parsed.InstallerRouteID, "installer", m.subscriptionOnly(), false); !p.OK {
-		return nil, false, errf(403, "installer_route_blocked", false, "installer route cannot be used: %s", strings.Join(p.Reasons, "; "))
-	}
-	if err := m.spendBound(context.Background(), parsed, false); err != nil {
-		return nil, false, err
+	if parsed.SchemaVersion == contract.RequestV1 {
+		if p := m.Routes.Check(parsed.InstallerRouteID, "installer", m.subscriptionOnly(), false); !p.OK {
+			return nil, false, errf(403, "installer_route_blocked", false, "installer route cannot be used: %s", strings.Join(p.Reasons, "; "))
+		}
+		if err := m.spendBound(context.Background(), parsed, false); err != nil {
+			return nil, false, err
+		}
 	}
 	now := store.Now()
 	err = m.S.DB.Tx(func(tx *sqlite.Tx) error {
@@ -450,15 +506,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?)`, opID, appID, b.Action, Researching, idemKey, hash,
 }
 
 func strictJSON(b []byte, v any) error {
-	dec := json.NewDecoder(strings.NewReader(string(b)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		return err
-	}
-	if dec.More() {
-		return errors.New("unexpected data after the JSON body")
-	}
-	return nil
+	return contract.DecodeJSON(b, v)
 }
 
 func (m *Manager) subscriptionOnly() bool {

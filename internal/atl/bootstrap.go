@@ -160,6 +160,10 @@ func (l *Lab) bootRecord() *BootRecord {
 
 // BootStatus reports engine readiness and bootstrap progress.
 func (l *Lab) BootStatus() map[string]any {
+	if l.deterministicPackage() {
+		return map[string]any{"engine": l.Probe(), "bootstrap": map[string]string{"state": "ready"}, "deterministic_setup": true,
+			"data_location": l.Paths.Data, "config_location": l.Paths.Config}
+	}
 	l.mu.RLock()
 	st := l.boot
 	st.Steps = append([]string{}, l.boot.Steps...)

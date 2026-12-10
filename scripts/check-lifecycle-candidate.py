@@ -290,7 +290,7 @@ VALUES(?,'Stopped current-schema fixture','{}','managed','stopped',?,datetime('n
         sql.execute("""INSERT INTO operation(id,app_id,action,state,request_sha256,request_json,created_at,updated_at)
 VALUES(?,?,'install','succeeded','current-schema-fixture','{}',datetime('now'),datetime('now'))""", (operation, app))
         lab = installed.docker(env, "volume", "inspect", "--format", '{{index .Labels "atl.lab"}}', "atl_lab_owner")
-        assert schema(db) == 3 and lab
+        assert schema(db) == 4 and lab
         for kind, locator, observed, provenance, token in (
             ("container", name, writer, "created", operation),
             ("volume", volume, recorded["volumes"][0]["identity"], "created", operation),
@@ -640,7 +640,7 @@ def main():
             assert digest_file(old_db) == initial and claim_absent(env)
             assert not db.exists()
             verify_supervisor(candidate, env, lambda: not claim_absent(env))
-            assert schema(db) == 3
+            assert schema(db) == 4
             sidecar = db.with_name("lab-identity.json")
             assert sidecar.stat().st_mode & 0o777 == 0o600
             assert not list(db.parent.glob("*.snapshot"))
@@ -648,7 +648,7 @@ def main():
             claim = volume_identity(env, "atl_lab_owner")
             require(command(old, env, "supervise"), False)
             verify_supervisor(candidate, env, lambda: not claim_absent(env))
-            assert schema(db) == 3 and volume_identity(env, "atl_lab_owner") == claim
+            assert schema(db) == 4 and volume_identity(env, "atl_lab_owner") == claim
             preflight(env, "checkpoint")
             print(f"PASS A01/A31 {new['target']} {new['source']['commit']}: fresh and current claim admitted; old state preserved")
             app = seed_current_app(root, env, candidate, new, db) if args.variant else None

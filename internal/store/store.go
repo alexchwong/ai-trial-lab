@@ -18,7 +18,10 @@ import (
 )
 
 // SchemaVersion is the current schema version stored in PRAGMA user_version.
-const SchemaVersion = 3
+const SchemaVersion = 4
+
+// PriorSafetySchema is the sole schema supported by normal forward admission.
+const PriorSafetySchema = 3
 
 const legacySchemaVersion = 2
 
@@ -130,7 +133,52 @@ CREATE TABLE reinstall_record (
 
 // post holds data migrations that run in the same transaction as the
 // schema step with the same number.
-var post = map[int]func(tx *sqlite.Tx) error{2: migrateV2, 3: migrateV3}
+var post = map[int]func(tx *sqlite.Tx) error{2: migrateV2, 3: migrateV3, 4: revokeLegacyApprovals}
+
+func revokeLegacyApprovals(tx *sqlite.Tx) error {
+	const pending = `SELECT id FROM operation WHERE action IN ('install','configure','update','repair')
+AND state IN ('researching','awaiting_approval') AND installer_route_id IS NOT NULL AND installer_route_id <> ''`
+	for _, query := range []string{
+		`UPDATE proposal SET status='rejected' WHERE status='current' AND operation_id IN (` + pending + `)`,
+		`UPDATE grant_ SET state='revoked', version=version+1 WHERE state='proposed' AND operation_id IN (` + pending + `)`,
+		`UPDATE operation SET state='cancelled', approved_revision=NULL, approved_digest=NULL, approval_consumed=0,
+		current_step=NULL, error_json='{"code":"prepare_again","reason":"Prepare a new deterministic installation plan.","retryable":false}', version=version+1
+		WHERE id IN (` + pending + `)`,
+	} {
+		if _, _, err := tx.Exec(query); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AdvanceSafetyMetadata commits the forward-only format change. Its caller
+// holds the lifetime locks and has verified the existing lab's engine claim.
+func AdvanceSafetyMetadata(path string) error {
+	db, err := sqlite.OpenExisting(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return db.Tx(func(tx *sqlite.Tx) error {
+		v, err := tx.QueryRow("PRAGMA user_version")
+		if err != nil || v.Int("user_version") != PriorSafetySchema {
+			return errors.New("metadata changed before the schema transition")
+		}
+		pending, err := tx.QueryRow(`SELECT
+		(SELECT COUNT(*) FROM operation WHERE state IN ('applying','verifying','interrupted'))
+		+ (SELECT COUNT(*) FROM maintenance WHERE state IN ('running','attention_required','interrupted'))
+		+ (SELECT COUNT(*) FROM grant_ WHERE state='provisional') AS unresolved`)
+		if err != nil || pending.Int("unresolved") != 0 {
+			return errors.New("resolve interrupted lab effects with the previous package before advancing metadata")
+		}
+		if err := revokeLegacyApprovals(tx); err != nil {
+			return err
+		}
+		_, _, err = tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", SchemaVersion))
+		return err
+	})
+}
 
 // migrateV2 maps legacy records without inventing authority:
 //   - a managed app recorded as "removed" keeps its resources but is marked

@@ -1,0 +1,578 @@
+{
+ "$id": "https://github.com/alexchwong/ai-trial-lab/schema/v2/request.json",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "additionalProperties": false,
+ "properties": {
+  "action": {
+   "enum": [
+    "install",
+    "configure",
+    "repair",
+    "update"
+   ]
+  },
+  "app_route_policy": {
+   "additionalProperties": false,
+   "properties": {
+    "require_known_billing": {
+     "type": "boolean"
+    },
+    "route_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "require_known_billing",
+    "route_id"
+   ],
+   "type": "object"
+  },
+  "checks": {
+   "items": {
+    "additionalProperties": false,
+    "properties": {
+     "cli": {
+      "oneOf": [
+       {
+        "type": "null"
+       },
+       {
+        "additionalProperties": false,
+        "properties": {
+         "argv": {
+          "items": {
+           "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+         },
+         "expect_exit": {
+          "type": "integer"
+         },
+         "expect_output_contains": {
+          "type": [
+           "string",
+           "null"
+          ]
+         },
+         "timeout_seconds": {
+          "maximum": 3600,
+          "minimum": 1,
+          "type": "integer"
+         }
+        },
+        "required": [
+         "argv",
+         "expect_exit",
+         "expect_output_contains",
+         "timeout_seconds"
+        ],
+        "type": "object"
+       }
+      ]
+     },
+     "expected": {
+      "minLength": 1,
+      "type": "string"
+     },
+     "feature": {
+      "minLength": 1,
+      "type": "string"
+     },
+     "fixture": {
+      "minLength": 1,
+      "type": "string"
+     },
+     "http": {
+      "oneOf": [
+       {
+        "type": "null"
+       },
+       {
+        "additionalProperties": false,
+        "properties": {
+         "body": {
+          "type": [
+           "string",
+           "null"
+          ]
+         },
+         "content_type": {
+          "type": [
+           "string",
+           "null"
+          ]
+         },
+         "expect_body_contains": {
+          "type": [
+           "string",
+           "null"
+          ]
+         },
+         "expect_status": {
+          "maximum": 599,
+          "minimum": 100,
+          "type": "integer"
+         },
+         "method": {
+          "enum": [
+           "GET",
+           "POST"
+          ]
+         },
+         "path": {
+          "pattern": "^/",
+          "type": "string"
+         },
+         "port_name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "type": "string"
+         }
+        },
+        "required": [
+         "body",
+         "content_type",
+         "expect_body_contains",
+         "expect_status",
+         "method",
+         "path",
+         "port_name"
+        ],
+        "type": "object"
+       }
+      ]
+     },
+     "id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+      "type": "string"
+     },
+     "kind": {
+      "enum": [
+       "http",
+       "cli",
+       "interactive"
+      ]
+     },
+     "mandatory": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "cli",
+     "expected",
+     "feature",
+     "fixture",
+     "http",
+     "id",
+     "kind",
+     "mandatory"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "environment_id": {
+   "maxLength": 128,
+   "minLength": 1,
+   "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+   "type": "string"
+  },
+  "goal": {
+   "maxLength": 4000,
+   "minLength": 1,
+   "type": "string"
+  },
+  "limits": {
+   "additionalProperties": false,
+   "properties": {
+    "cpu_max_millis": {
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "currency": {
+     "pattern": "^[A-Z]{3}$",
+     "type": "string"
+    },
+    "download_max_bytes": {
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "duration_max_seconds": {
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "memory_max_bytes": {
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "spend_max_micros": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "writable_max_bytes": {
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "cpu_max_millis",
+    "currency",
+    "download_max_bytes",
+    "duration_max_seconds",
+    "memory_max_bytes",
+    "spend_max_micros",
+    "writable_max_bytes"
+   ],
+   "type": "object"
+  },
+  "request_id": {
+   "maxLength": 128,
+   "minLength": 1,
+   "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+   "type": "string"
+  },
+  "resource_ids": {
+   "items": {
+    "maxLength": 128,
+    "minLength": 1,
+    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+    "type": "string"
+   },
+   "type": "array"
+  },
+  "schema_version": {
+   "const": "atl.request/2"
+  },
+  "target": {
+   "additionalProperties": false,
+   "properties": {
+    "app_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "name": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "official_url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "app_id",
+    "name",
+    "official_url"
+   ],
+   "type": "object"
+  },
+  "strategy": {
+   "enum": [
+    "auto",
+    "image",
+    "dockerfile",
+    "railpack"
+   ]
+  },
+  "recipe": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "schema_version": {
+     "const": "atl.recipe/1"
+    },
+    "id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "version": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "name": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "official_url": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "image": {
+     "type": "string",
+     "minLength": 0,
+     "maxLength": 2048
+    },
+    "source": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "storage_path": {
+     "type": "string"
+    },
+    "port": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    },
+    "check": {
+     "additionalProperties": false,
+     "properties": {
+      "cli": {
+       "oneOf": [
+        {
+         "type": "null"
+        },
+        {
+         "additionalProperties": false,
+         "properties": {
+          "argv": {
+           "items": {
+            "type": "string"
+           },
+           "minItems": 1,
+           "type": "array"
+          },
+          "expect_exit": {
+           "type": "integer"
+          },
+          "expect_output_contains": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "timeout_seconds": {
+           "maximum": 3600,
+           "minimum": 1,
+           "type": "integer"
+          }
+         },
+         "required": [
+          "argv",
+          "expect_exit",
+          "expect_output_contains",
+          "timeout_seconds"
+         ],
+         "type": "object"
+        }
+       ]
+      },
+      "expected": {
+       "minLength": 1,
+       "type": "string"
+      },
+      "feature": {
+       "minLength": 1,
+       "type": "string"
+      },
+      "fixture": {
+       "minLength": 1,
+       "type": "string"
+      },
+      "http": {
+       "oneOf": [
+        {
+         "type": "null"
+        },
+        {
+         "additionalProperties": false,
+         "properties": {
+          "body": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "content_type": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "expect_body_contains": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "expect_status": {
+           "maximum": 599,
+           "minimum": 100,
+           "type": "integer"
+          },
+          "method": {
+           "enum": [
+            "GET",
+            "POST"
+           ]
+          },
+          "path": {
+           "pattern": "^/",
+           "type": "string"
+          },
+          "port_name": {
+           "maxLength": 128,
+           "minLength": 1,
+           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+           "type": "string"
+          }
+         },
+         "required": [
+          "body",
+          "content_type",
+          "expect_body_contains",
+          "expect_status",
+          "method",
+          "path",
+          "port_name"
+         ],
+         "type": "object"
+        }
+       ]
+      },
+      "id": {
+       "maxLength": 128,
+       "minLength": 1,
+       "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+       "type": "string"
+      },
+      "kind": {
+       "enum": [
+        "http",
+        "cli",
+        "interactive"
+       ]
+      },
+      "mandatory": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "cli",
+      "expected",
+      "feature",
+      "fixture",
+      "http",
+      "id",
+      "kind",
+      "mandatory"
+     ],
+     "type": "object"
+    },
+    "build": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "url": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 2048
+      },
+      "archive_digest": {
+       "type": "string",
+       "pattern": "^sha256:[0-9a-f]{64}$"
+      },
+      "subdirectory": {
+       "type": "string"
+      },
+      "dockerfile": {
+       "type": "string"
+      },
+      "target": {
+       "type": "string"
+      },
+      "bases": {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+       }
+      },
+      "destinations": {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+       }
+      }
+     },
+     "required": [
+      "url",
+      "archive_digest",
+      "subdirectory",
+      "dockerfile",
+      "target",
+      "bases",
+      "destinations"
+     ]
+    },
+    "shared_search_env": {
+     "type": "string",
+     "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    }
+   },
+   "required": [
+    "schema_version",
+    "id",
+    "version",
+    "name",
+    "official_url",
+    "image",
+    "source",
+    "storage_path",
+    "port",
+    "check"
+   ]
+  }
+ },
+ "required": [
+  "action",
+  "app_route_policy",
+  "checks",
+  "environment_id",
+  "goal",
+  "limits",
+  "request_id",
+  "resource_ids",
+  "schema_version",
+  "target",
+  "strategy",
+  "recipe"
+ ],
+ "type": "object"
+}

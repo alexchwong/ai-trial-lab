@@ -181,6 +181,7 @@ func reopenRunning() {
 			msg(err.Error(), mbIconError)
 			return
 		}
+		_ = verifySharedWeb(launch, packageIdentity())
 		openURL(u)
 		return
 	}
@@ -326,6 +327,7 @@ func observedLaunch() (release.WindowsLaunch, string, error) {
 }
 
 func completeLaunch(st *state, g generation, launch release.WindowsLaunch, u, disposition string, report *setupReport, openBrowser func(string)) error {
+	_ = verifySharedWeb(launch, packageIdentity())
 	if report == nil && packageBuild.Disposition == "safety_rollout_candidate" && launch.Admission != "established" {
 		// Existing management recovery remains reachable. No installation
 		// readiness is recorded for restricted management.
@@ -378,7 +380,7 @@ func launchAndObserve(st *state, g generation, report *setupReport, openBrowser 
 				return finishReadyLaunch(finished)
 			}
 			if report != nil && finished != nil {
-				return <-finished
+				return waitWithSharedWeb(finished)
 			}
 			return finishReadyLaunch(finished)
 		}
@@ -408,11 +410,26 @@ func launchAndObserve(st *state, g generation, report *setupReport, openBrowser 
 // diagnostics. Once we connected, the child exit does not decide startup.
 func finishReadyLaunch(finished <-chan error) error {
 	if finished != nil {
-		if err := <-finished; err != nil {
+		if err := waitWithSharedWeb(finished); err != nil {
 			logf("WSL supervisor child exited after readiness observation: %v", err)
 		}
 	}
 	return nil
+}
+
+func waitWithSharedWeb(finished <-chan error) error {
+	poll := time.NewTicker(5 * time.Second)
+	defer poll.Stop()
+	for {
+		select {
+		case err := <-finished:
+			return err
+		case <-poll.C:
+			if launch, err := readWindowsLaunch(); err == nil {
+				_ = verifySharedWeb(launch, packageIdentity())
+			}
+		}
+	}
 }
 
 func preflight(st *state, unattended bool) error {

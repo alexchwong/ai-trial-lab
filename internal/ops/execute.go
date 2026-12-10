@@ -12,6 +12,7 @@ import (
 
 	"github.com/alexchwong/ai-trial-lab/internal/contract"
 	"github.com/alexchwong/ai-trial-lab/internal/engine"
+	"github.com/alexchwong/ai-trial-lab/internal/installer"
 	"github.com/alexchwong/ai-trial-lab/internal/redact"
 	"github.com/alexchwong/ai-trial-lab/internal/resources"
 	"github.com/alexchwong/ai-trial-lab/internal/sandbox"
@@ -114,10 +115,21 @@ func (m *Manager) execute(ctx context.Context, opID string) {
 	}
 	st := &execState{op: op, p: p, rev: op.ApprovedRevision, digest: digest, images: map[string]string{}, imageIDs: map[string]string{},
 		grants: map[string]contract.Grant{}, checks: map[string]contract.CheckResult{}}
+	if p.Phase == "build" {
+		m.executeBuild(ctx, st)
+		return
+	}
 	for _, g := range p.Grants {
 		st.grants[g.ID] = g
 	}
 	st.prior = m.runtimeOf(op.AppID)
+	if op.Request.SchemaVersion == contract.RequestV2 && (op.Action == "repair" || op.Action == "configure") {
+		st.reinstall = m.reinstallRecord(op.AppID)
+		if st.reinstall == nil {
+			m.fail(opID, Blocked, "missing_runtime_record", "The installed runtime record changed after planning.")
+			return
+		}
+	}
 	if err := m.S.DB.Tx(func(tx *sqlite.Tx) error { return m.Reg.Activate(tx, opID, op.AppID) }); err != nil {
 		m.fail(opID, Failed, "grant_activation", err.Error())
 		return
@@ -278,6 +290,32 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 		if !ok || a.Digest == nil {
 			return nil, nil, nil, errors.New("artifact not declared")
 		}
+		if st.p.SchemaVersion == contract.ProposalV2 && a.Kind == "local_image" {
+			digest, id := st.p.ArchiveDigest, st.p.ImageConfigDigest
+			if st.reinstall != nil && st.reinstall.ArchiveDigest == digest && st.reinstall.ImageID == id {
+				if err := m.importBuilt(ctx, st.op.AppID, st.op.ID, digest, id, "linux/"+m.Arch); err != nil {
+					return nil, nil, nil, err
+				}
+				st.images[x.ArtifactID], st.imageIDs[x.ArtifactID] = id, id
+				return map[string]any{"ref": id, "image_id": id}, nil, nil, nil
+			}
+			row, err := m.S.DB.QueryRow("SELECT observation_json FROM operation_step WHERE operation_id=? AND revision=? AND step_id='build' AND state='done'", st.op.ID, st.rev-1)
+			if err != nil {
+				return nil, nil, nil, errors.New("local image has no completed build receipt")
+			}
+			var receipt buildReceipt
+			selected, err := m.E.ID(ctx)
+			if err != nil || contract.DecodeJSON([]byte(row.Str("observation_json")), &receipt) != nil ||
+				receipt.Schema != "atl.build/1" || receipt.App != st.op.AppID || receipt.Operation != st.op.ID ||
+				receipt.Engine != selected || receipt.Image != id || receipt.Archive != digest || receipt.Platform != "linux/"+m.Arch {
+				return nil, nil, nil, errors.New("local image does not match the approved build receipt")
+			}
+			if err := m.importBuilt(ctx, st.op.AppID, st.op.ID, digest, id, receipt.Platform); err != nil {
+				return nil, nil, nil, err
+			}
+			st.images[x.ArtifactID], st.imageIDs[x.ArtifactID] = id, id
+			return map[string]any{"ref": id, "image_id": id, "size_bytes": receipt.Size}, nil, nil, nil
+		}
 		if lim := st.p.Limits.DownloadMaxBytes; lim != nil {
 			// Re-resolve independently right before the pull.
 			total, err := m.resolvedDownload(ctx, st.p)
@@ -292,6 +330,9 @@ func (m *Manager) perform(ctx context.Context, st *execState, s contract.Step) (
 		id, size, err := m.acquireOperationImage(engine.WithAcquisitionOwner(ctx, st.op.AppID, st.op.ID, s.ID), st.op.ID, ref)
 		if err != nil {
 			return nil, nil, nil, err
+		}
+		if st.p.SchemaVersion == contract.ProposalV2 && id != st.p.ImageConfigDigest {
+			return nil, nil, nil, errors.New("observed image ID does not match the approved image configuration")
 		}
 		st.images[x.ArtifactID], st.imageIDs[x.ArtifactID] = ref, id
 		return map[string]any{"ref": ref, "image_id": id, "size_bytes": size}, nil, nil, nil
@@ -529,6 +570,13 @@ func (m *Manager) createService(ctx context.Context, st *execState, x *contract.
 		case "destination":
 			rt.Allow = append(rt.Allow, sandbox.Allow{Dest: *g.Destination})
 		case "endpoint":
+			if res.ID == resources.SharedSearch {
+				if rt.Private {
+					return nil, errors.New("private applications cannot access shared public search")
+				}
+				rt.Links = append(rt.Links, Link{ResourceID: res.ID, Provider: installer.SearchSubject, ProviderAlias: "atl-search", Port: 8080})
+				continue
+			}
 			owner, _ := res.Detail["app_id"].(string)
 			if rt.Private {
 				// A private consumer reaches only an eligible private
@@ -681,7 +729,23 @@ func (m *Manager) startRuntime(ctx context.Context, rt *Runtime, op *Op) error {
 	if err := m.SB.RemoveAuxiliaryRole(ctx, app, "link"); err != nil {
 		return err
 	}
+	if err := m.SB.RemoveAuxiliaryRole(ctx, app, sandbox.SearchLinkRole); err != nil {
+		return err
+	}
 	for _, l := range rt.Links {
+		if l.ResourceID == resources.SharedSearch {
+			if rt.Private || m.SharedSearchReady == nil {
+				return errors.New("shared search is unavailable for this runtime")
+			}
+			if err := m.SharedSearchReady(ctx); err != nil {
+				return err
+			}
+			if err := m.SB.EnsureLinkRole(ctx, sandbox.SearchLinkRole, app, resources.UniqueAlias(app, rt.ServiceID),
+				installer.SearchSubject, l.ProviderAlias, installer.SearchContainer(), l.Port, op.ID); err != nil {
+				return err
+			}
+			continue
+		}
 		// The provider's eligibility and declared endpoint are rechecked at
 		// every start.
 		if err := m.linkEligible(ctx, l); err != nil {

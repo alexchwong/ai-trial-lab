@@ -7,6 +7,49 @@ import (
 	"testing"
 )
 
+func TestAdvanceSafetyMetadataRevokesLegacyApprovalAtomically(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "atl.db")
+	db, err := openAtSchema(path, PriorSafetySchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := Now()
+	if _, _, err := db.DB.Exec(`INSERT INTO app(id,name,target_json,management_kind,state,created_at,updated_at)
+VALUES('app','test','{}','pending','new',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.DB.Exec(`INSERT INTO operation(id,app_id,action,state,request_sha256,request_json,installer_route_id,created_at,updated_at)
+VALUES('op','app','install','applying','x','{}','old',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := AdvanceSafetyMetadata(path); err == nil {
+		t.Fatal("advanced with an unresolved effect")
+	}
+	if version, err := MetadataSchema(path); err != nil || version != PriorSafetySchema {
+		t.Fatalf("refusal changed schema: %d, %v", version, err)
+	}
+	if _, _, err := db.DB.Exec(`UPDATE operation SET state='awaiting_approval' WHERE id='op'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := AdvanceSafetyMetadata(path); err != nil {
+		t.Fatal(err)
+	}
+	if old, err := openAtSchema(path, PriorSafetySchema); err == nil {
+		old.Close()
+		t.Fatal("prior schema path opened schema 4")
+	}
+	reopened, err := OpenExistingSafety(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	row, err := reopened.DB.QueryRow(`SELECT state FROM operation WHERE id='op'`)
+	if err != nil || row.Str("state") != "cancelled" {
+		t.Fatalf("legacy approval survived transition: %v, %v", row, err)
+	}
+}
+
 func TestSchema3PreservesPriorJournalAndMigratesBootstrapEvidence(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "atl.db")
 	old, err := OpenLegacy(p)
@@ -39,7 +82,7 @@ func TestSchema3PreservesPriorJournalAndMigratesBootstrapEvidence(t *testing.T) 
 		t.Fatal(err)
 	}
 	row, err := current.DB.QueryRow("PRAGMA user_version")
-	if err != nil || row.Int("user_version") != 3 {
+	if err != nil || row.Int("user_version") != int64(SchemaVersion) {
 		t.Fatalf("schema = %v, %v", row, err)
 	}
 	row, err = current.DB.QueryRow("SELECT * FROM lifecycle_effect WHERE operation_id='op' AND seq=1")

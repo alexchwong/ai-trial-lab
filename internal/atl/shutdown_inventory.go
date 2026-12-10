@@ -84,7 +84,9 @@ func (l *Lab) planShutdown(ctx context.Context, quit bool) (store.ShutdownPlan, 
 			switch consumer.role {
 			case "display", "research", "publish":
 				uses = consumer.app == provider.app && provider.role == "app"
-			case "openclaw", "app", "searxng":
+			case "shared-publish":
+				uses = consumer.app == provider.app && (provider.role == "webspell" || provider.role == "searxng")
+			case "openclaw", "app", "searxng", "webspell":
 				uses = consumer.app == provider.app && (provider.role == "egress" || provider.role == "link" || provider.role == sandbox.SearchLinkRole)
 			case sandbox.SearchLinkRole:
 				uses = provider.app == installer.SearchSubject && provider.role == "searxng"

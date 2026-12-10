@@ -74,23 +74,25 @@ var userRe = regexp.MustCompile(`^[1-9][0-9]{0,9}:[1-9][0-9]{0,9}$`)
 // can express privileged mode, host namespaces, engine sockets, added
 // capabilities, arbitrary host mounts or host command strings.
 type Spec struct {
-	Name          string              `json:"name"`
-	Image         string              `json:"image"` // repo@sha256:… or a local ATL image
-	Argv          []string            `json:"argv"`  // replaces CMD; entrypoint unchanged
-	Env           map[string]string   `json:"-"`     // written to an owner-only env file
-	EnvNames      []string            `json:"env_names"`
-	Network       string              `json:"network"`
-	Aliases       []string            `json:"aliases"`
-	ExtraNetworks []string            `json:"extra_networks"`
-	ExtraAliases  map[string][]string `json:"extra_aliases,omitempty"`
-	Binds         []Bind              `json:"binds"`
-	Volumes       []VolumeMount       `json:"volumes"`
-	Devices       []Device            `json:"devices"`
-	Publish       []Publish           `json:"publish"`
-	MemoryBytes   int64               `json:"memory_bytes"`
-	CPUMillis     int64               `json:"cpu_millis"`
-	PidsLimit     int64               `json:"pids_limit"`
-	TmpfsBytes    int64               `json:"tmpfs_bytes"`
+	Name           string              `json:"name"`
+	Image          string              `json:"image"` // repo@sha256:… or a local ATL image
+	Argv           []string            `json:"argv"`  // replaces CMD; entrypoint unchanged
+	Env            map[string]string   `json:"-"`     // written to an owner-only env file
+	EnvNames       []string            `json:"env_names"`
+	Network        string              `json:"network"`
+	Aliases        []string            `json:"aliases"`
+	ExtraNetworks  []string            `json:"extra_networks"`
+	ExtraAliases   map[string][]string `json:"extra_aliases,omitempty"`
+	Binds          []Bind              `json:"binds"`
+	Volumes        []VolumeMount       `json:"volumes"`
+	Devices        []Device            `json:"devices"`
+	Publish        []Publish           `json:"publish"`
+	BuildWorker    bool                `json:"build_worker,omitempty"`
+	WorkerAppArmor bool                `json:"worker_apparmor,omitempty"`
+	MemoryBytes    int64               `json:"memory_bytes"`
+	CPUMillis      int64               `json:"cpu_millis"`
+	PidsLimit      int64               `json:"pids_limit"`
+	TmpfsBytes     int64               `json:"tmpfs_bytes"`
 	// User runs the container as a fixed numeric uid:gid (never root).
 	User        string `json:"user,omitempty"`
 	Interactive bool   `json:"interactive,omitempty"`
@@ -102,6 +104,13 @@ type Spec struct {
 
 // Validate rejects malformed specs before any engine call.
 func (s *Spec) Validate() error {
+	if s.BuildWorker {
+		if err := validateWorkerSpec(s); err != nil {
+			return err
+		}
+	} else if s.WorkerAppArmor || s.Labels[LabelRole] == BuildWorkerRole {
+		return errors.New("worker permissions require the fixed worker profile")
+	}
 	if !nameRe.MatchString(s.Name) {
 		return fmt.Errorf("invalid container name %q", s.Name)
 	}
@@ -166,7 +175,8 @@ func (s *Spec) Validate() error {
 		}
 	}
 	for _, p := range s.Publish {
-		if p.HostPort <= 0 || p.HostPort > 65535 || p.ContainerPort <= 0 || p.ContainerPort > 65535 {
+		if p.HostPort < 0 || p.HostPort > 65535 || p.ContainerPort <= 0 || p.ContainerPort > 65535 ||
+			p.HostPort == 0 && s.Labels[LabelRole] != "shared-publish" {
 			return errors.New("invalid published port")
 		}
 	}
@@ -202,10 +212,21 @@ func CreateArgs(s *Spec, envFile string) ([]string, error) {
 		return nil, err
 	}
 	a := []string{"create", "--name", s.Name,
-		"--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
 		"--network", s.Network, "--restart", "no", "--init",
 		"--log-driver", containerLogDriver, "--log-opt", "max-size=" + containerLogMaxSize,
 		"--log-opt", "max-file=" + containerLogMaxFiles}
+	a = append(a, "--cap-drop", "ALL")
+	if s.BuildWorker {
+		for _, capability := range workerCapabilities {
+			a = append(a, "--cap-add", capability)
+		}
+		a = append(a, "--security-opt", "seccomp=unconfined", "--security-opt", "systempaths=unconfined")
+		if s.WorkerAppArmor {
+			a = append(a, "--security-opt", "apparmor=unconfined")
+		}
+	} else {
+		a = append(a, "--security-opt", "no-new-privileges:true")
+	}
 	if !s.WritableRoot {
 		a = append(a, "--read-only")
 	}
@@ -800,6 +821,12 @@ type Container struct {
 	CapAdd         []string          `json:"cap_add"`
 	CapDrop        []string          `json:"cap_drop"`
 	SecurityOpt    []string          `json:"security_opt"`
+	MaskedPaths    []string          `json:"-"`
+	ReadonlyPaths  []string          `json:"-"`
+	User           string            `json:"user,omitempty"`
+	MemoryBytes    int64             `json:"memory_bytes,omitempty"`
+	NanoCPUs       int64             `json:"nano_cpus,omitempty"`
+	PidsLimit      int64             `json:"pids_limit,omitempty"`
 	ReadonlyRootfs bool              `json:"readonly_rootfs"`
 	NetworkMode    string            `json:"network_mode"`
 	PidMode        string            `json:"pid_mode"`
@@ -809,6 +836,7 @@ type Container struct {
 	Mounts         []Mount           `json:"mounts"`
 	Devices        []string          `json:"devices"`
 	Ports          []string          `json:"ports"` // hostIP:hostPort->containerPort
+	AssignedPorts  []string          `json:"assigned_ports,omitempty"`
 	Entrypoint     []string          `json:"-"`
 	Command        []string          `json:"-"`
 	Args           []string          `json:"args"`      // command arguments after the entrypoint
@@ -841,6 +869,7 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 		Image  string   `json:"Image"`
 		Args   []string `json:"Args"`
 		Config struct {
+			User       string            `json:"User"`
 			Entrypoint []string          `json:"Entrypoint"`
 			Cmd        []string          `json:"Cmd"`
 			Image      string            `json:"Image"`
@@ -863,6 +892,11 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 			CapAdd         []string `json:"CapAdd"`
 			CapDrop        []string `json:"CapDrop"`
 			SecurityOpt    []string `json:"SecurityOpt"`
+			MaskedPaths    []string `json:"MaskedPaths"`
+			ReadonlyPaths  []string `json:"ReadonlyPaths"`
+			Memory         int64    `json:"Memory"`
+			NanoCPUs       int64    `json:"NanoCpus"`
+			PidsLimit      int64    `json:"PidsLimit"`
 			NetworkMode    string   `json:"NetworkMode"`
 			ReadonlyRootfs bool     `json:"ReadonlyRootfs"`
 			PidMode        string   `json:"PidMode"`
@@ -871,10 +905,7 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 			Devices        []struct {
 				PathOnHost string `json:"PathOnHost"`
 			} `json:"Devices"`
-			PortBindings map[string][]struct {
-				HostIP   string `json:"HostIp"`
-				HostPort string `json:"HostPort"`
-			} `json:"PortBindings"`
+			PortBindings map[string][]observedPort `json:"PortBindings"`
 		} `json:"HostConfig"`
 		Mounts []struct {
 			Type        string `json:"Type"`
@@ -884,7 +915,8 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 			Name        string `json:"Name"`
 		} `json:"Mounts"`
 		NetworkSettings struct {
-			Networks map[string]any `json:"Networks"`
+			Networks map[string]any            `json:"Networks"`
+			Ports    map[string][]observedPort `json:"Ports"`
 		} `json:"NetworkSettings"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
@@ -896,6 +928,8 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 			State: r.State.Status, Running: r.State.Running, StopSignal: r.Config.StopSignal, ExitCode: r.State.ExitCode, OOMKilled: r.State.OOMKilled, Labels: r.Config.Labels,
 			Privileged: r.HostConfig.Privileged, CapAdd: r.HostConfig.CapAdd, CapDrop: r.HostConfig.CapDrop,
 			SecurityOpt: r.HostConfig.SecurityOpt, ReadonlyRootfs: r.HostConfig.ReadonlyRootfs,
+			MaskedPaths: r.HostConfig.MaskedPaths, ReadonlyPaths: r.HostConfig.ReadonlyPaths, User: r.Config.User,
+			MemoryBytes: r.HostConfig.Memory, NanoCPUs: r.HostConfig.NanoCPUs, PidsLimit: r.HostConfig.PidsLimit,
 			NetworkMode: r.HostConfig.NetworkMode, PidMode: r.HostConfig.PidMode, IpcMode: r.HostConfig.IpcMode,
 			UsernsMode: r.HostConfig.UsernsMode}
 		logs := r.HostConfig.LogConfig
@@ -922,13 +956,27 @@ func (e Engine) Inspect(ctx context.Context, ids ...string) ([]Container, error)
 		}
 		for cp, bs := range r.HostConfig.PortBindings {
 			for _, b := range bs {
+				if b.HostPort == "" && c.Labels[LabelRole] == "shared-publish" {
+					b.HostPort = "0"
+				}
 				c.Ports = append(c.Ports, b.HostIP+":"+b.HostPort+"->"+cp)
 			}
 		}
+		for cp, bindings := range r.NetworkSettings.Ports {
+			for _, b := range bindings {
+				c.AssignedPorts = append(c.AssignedPorts, b.HostIP+":"+b.HostPort+"->"+cp)
+			}
+		}
 		sort.Strings(c.Ports)
+		sort.Strings(c.AssignedPorts)
 		res = append(res, c)
 	}
 	return res, nil
+}
+
+type observedPort struct {
+	HostIP   string `json:"HostIp"`
+	HostPort string `json:"HostPort"`
 }
 
 // Expect describes what the supervisor approved for a container.

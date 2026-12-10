@@ -25,8 +25,11 @@ var schemaFS embed.FS
 // Schema version strings.
 const (
 	RequestV1      = "atl.request/1"
+	RequestV2      = "atl.request/2"
 	ProposalV1     = "atl.proposal/1"
+	ProposalV2     = "atl.proposal/2"
 	ManifestV1     = "atl.manifest/1"
+	ManifestV2     = "atl.manifest/2"
 	VerificationV1 = "atl.verification/1"
 )
 
@@ -49,11 +52,15 @@ func loadSchema(name string) map[string]any {
 }
 
 var (
-	requestSchema  = loadSchema("request")
-	proposalSchema = loadSchema("proposal")
-	manifestSchema = loadSchema("manifest")
-	reportSchema   = loadSchema("verification_report")
-	stepSchemas    = loadSchema("step_params")["$defs"].(map[string]any)
+	requestSchema    = loadSchema("request")
+	requestV2Schema  = loadSchema("request_v2")
+	proposalSchema   = loadSchema("proposal")
+	proposalV2Schema = loadSchema("proposal_v2")
+	manifestSchema   = loadSchema("manifest")
+	manifestV2Schema = loadSchema("manifest_v2")
+	recipeSchema     = loadSchema("recipe")
+	reportSchema     = loadSchema("verification_report")
+	stepSchemas      = loadSchema("step_params")["$defs"].(map[string]any)
 )
 
 // Limits are the enforceable limits of a request or proposal. Null means no
@@ -123,11 +130,86 @@ type Request struct {
 	Target           Target      `json:"target"`
 	Goal             string      `json:"goal"`
 	EnvironmentID    string      `json:"environment_id"`
-	InstallerRouteID string      `json:"installer_route_id"`
+	InstallerRouteID string      `json:"installer_route_id,omitempty"`
 	AppRoutePolicy   RoutePolicy `json:"app_route_policy"`
 	ResourceIDs      []string    `json:"resource_ids"`
 	Limits           Limits      `json:"limits"`
 	Checks           []Check     `json:"checks"`
+	Strategy         string      `json:"strategy,omitempty"`
+	Recipe           *Recipe     `json:"recipe,omitempty"`
+}
+
+// Recipe describes a single service and its observable acceptance check.
+type Recipe struct {
+	SchemaVersion   string       `json:"schema_version"`
+	ID              string       `json:"id"`
+	Version         string       `json:"version"`
+	Name            string       `json:"name"`
+	OfficialURL     string       `json:"official_url"`
+	Image           string       `json:"image"`
+	Source          string       `json:"source"`
+	StoragePath     string       `json:"storage_path"`
+	Port            int          `json:"port"`
+	Check           Check        `json:"check"`
+	Build           *BuildSource `json:"build,omitempty"`
+	SharedSearchEnv string       `json:"shared_search_env,omitempty"`
+}
+
+type BuildSource struct {
+	URL           string   `json:"url"`
+	ArchiveDigest string   `json:"archive_digest"`
+	Subdirectory  string   `json:"subdirectory"`
+	Dockerfile    string   `json:"dockerfile"`
+	Target        string   `json:"target"`
+	Bases         []string `json:"bases"`
+	Destinations  []string `json:"destinations"`
+}
+
+type BuildImage struct {
+	Selector string `json:"selector"`
+	Ref      string `json:"ref"`
+}
+
+type BuildPlan struct {
+	Strategy          string       `json:"strategy"`
+	PlannerID         string       `json:"planner_id,omitempty"`
+	OriginalDigest    string       `json:"original_plan_digest,omitempty"`
+	InformationDigest string       `json:"information_digest,omitempty"`
+	Source            BuildSource  `json:"source"`
+	Worker            string       `json:"worker"`
+	Frontend          string       `json:"frontend"`
+	Platform          string       `json:"platform"`
+	ContextDigest     string       `json:"context_digest"`
+	DefinitionDigest  string       `json:"definition_digest"`
+	Images            []BuildImage `json:"images"`
+}
+
+func DecodeRecipe(b []byte) (*Recipe, error) {
+	var r Recipe
+	if err := decodeStrict(b, recipeSchema, &r); err != nil {
+		return nil, err
+	}
+	if !r.Check.Mandatory || r.Check.Kind != "http" || r.Check.HTTP == nil || r.Check.HTTP.PortName != "http" || r.Check.HTTP.ExpectBodyContains == nil || *r.Check.HTTP.ExpectBodyContains == "" {
+		return nil, fmt.Errorf("recipe requires a mandatory HTTP assertion for the http service with expected response content")
+	}
+	if err := CheckHTTPSURL(r.OfficialURL); err != nil {
+		return nil, err
+	}
+	if err := CheckHTTPSURL(r.Source); err != nil {
+		return nil, err
+	}
+	if r.StoragePath != "" && badTarget(r.StoragePath) {
+		return nil, fmt.Errorf("recipe storage path is reserved")
+	}
+	if r.Image == "" && r.Build == nil {
+		return nil, fmt.Errorf("recipe requires an image or a pinned source archive")
+	}
+	if r.Build != nil {
+		if err := CheckHTTPSURL(r.Build.URL); err != nil {
+			return nil, err
+		}
+	}
+	return &r, nil
 }
 
 // Evidence ties a claim to a retrieved source.
@@ -222,6 +304,10 @@ type Proposal struct {
 	Retention         Retention      `json:"retention"`
 	Recovery          Recovery       `json:"recovery"`
 	Launch            ProposalLaunch `json:"launch"`
+	Phase             string         `json:"phase,omitempty"`
+	ImageConfigDigest string         `json:"image_config_digest,omitempty"`
+	Build             *BuildPlan     `json:"build,omitempty"`
+	ArchiveDigest     string         `json:"archive_digest,omitempty"`
 }
 
 // Launch says how the owner opens the app.
@@ -241,21 +327,25 @@ type ProviderRoute struct {
 
 // Manifest describes an installed or registered app.
 type Manifest struct {
-	SchemaVersion    string           `json:"schema_version"`
-	AppID            string           `json:"app_id"`
-	OperationID      *string          `json:"operation_id"`
-	Revision         int              `json:"revision"`
-	Name             string           `json:"name"`
-	ObservedVersion  *string          `json:"observed_version"`
-	ManagementKind   string           `json:"management_kind"`
-	InterfaceKind    string           `json:"interface_kind"`
-	RuntimeIDs       []string         `json:"runtime_ids"`
-	Launch           Launch           `json:"launch"`
-	Resources        []Grant          `json:"resources"`
-	ProviderRoute    ProviderRoute    `json:"provider_route"`
-	LifecycleActions []string         `json:"lifecycle_actions"`
-	HealthChecks     []Check          `json:"health_checks"`
-	PersistentData   []PersistentData `json:"persistent_data"`
+	SchemaVersion     string           `json:"schema_version"`
+	AppID             string           `json:"app_id"`
+	OperationID       *string          `json:"operation_id"`
+	Revision          int              `json:"revision"`
+	Name              string           `json:"name"`
+	ObservedVersion   *string          `json:"observed_version"`
+	ManagementKind    string           `json:"management_kind"`
+	InterfaceKind     string           `json:"interface_kind"`
+	RuntimeIDs        []string         `json:"runtime_ids"`
+	Launch            Launch           `json:"launch"`
+	Resources         []Grant          `json:"resources"`
+	ProviderRoute     ProviderRoute    `json:"provider_route"`
+	LifecycleActions  []string         `json:"lifecycle_actions"`
+	HealthChecks      []Check          `json:"health_checks"`
+	PersistentData    []PersistentData `json:"persistent_data"`
+	Recipe            *Recipe          `json:"recipe,omitempty"`
+	ArtifactRef       string           `json:"artifact_ref,omitempty"`
+	ImageConfigDigest string           `json:"image_config_digest,omitempty"`
+	ArchiveDigest     string           `json:"archive_digest,omitempty"`
 }
 
 // Observation is one independently observed runtime property.
@@ -342,8 +432,14 @@ func decodeStrict(b []byte, schema map[string]any, out any) error {
 // DecodeRequest strictly decodes and validates a request.
 func DecodeRequest(b []byte) (*Request, error) {
 	var r Request
-	if err := decodeStrict(b, requestSchema, &r); err != nil {
+	if err := decodeStrict(b, versionSchema(b, RequestV2, requestSchema, requestV2Schema), &r); err != nil {
 		return nil, err
+	}
+	if r.Recipe != nil {
+		raw, _ := json.Marshal(r.Recipe)
+		if _, err := DecodeRecipe(raw); err != nil {
+			return nil, err
+		}
 	}
 	if err := r.Validate(); err != nil {
 		return nil, err
@@ -355,8 +451,14 @@ func DecodeRequest(b []byte) (*Request, error) {
 // ValidateProposal for references and policy).
 func DecodeProposal(b []byte) (*Proposal, error) {
 	var p Proposal
-	if err := decodeStrict(b, proposalSchema, &p); err != nil {
+	if err := decodeStrict(b, versionSchema(b, ProposalV2, proposalSchema, proposalV2Schema), &p); err != nil {
 		return nil, err
+	}
+	if p.SchemaVersion == ProposalV2 {
+		if p.Phase == "build" && (p.Build == nil || p.ImageConfigDigest != "" || p.ArchiveDigest != "" || len(p.Steps)+len(p.Grants)+len(p.ResolvedArtifacts) != 0) ||
+			p.Phase == "runtime" && (p.Build != nil || !digestRe.MatchString(p.ImageConfigDigest)) {
+			return nil, fmt.Errorf("proposal contains invalid build or runtime authority")
+		}
 	}
 	return &p, nil
 }
@@ -364,10 +466,20 @@ func DecodeProposal(b []byte) (*Proposal, error) {
 // DecodeManifest strictly decodes a manifest.
 func DecodeManifest(b []byte) (*Manifest, error) {
 	var m Manifest
-	if err := decodeStrict(b, manifestSchema, &m); err != nil {
+	if err := decodeStrict(b, versionSchema(b, ManifestV2, manifestSchema, manifestV2Schema), &m); err != nil {
 		return nil, err
 	}
 	return &m, nil
+}
+
+func versionSchema(b []byte, version string, v1, v2 map[string]any) map[string]any {
+	var header struct {
+		Version string `json:"schema_version"`
+	}
+	if json.Unmarshal(b, &header) == nil && header.Version == version {
+		return v2
+	}
+	return v1
 }
 
 // DecodeReport strictly decodes a verification report.

@@ -23,7 +23,8 @@ Spec: `ATL_Redo_Technical_Specification_v1.4.md.txt` as amended by
 | Fetch | `internal/fetch` | Public HTTPS research fetch with address revalidation and limits. |
 | Transfers | `internal/transfer`, Workspace in `web/static/app.js` | Source selection lists files. Any selection change clears the inline preview and discards late responses. Copy confirms the reviewed ID and digest; the service revalidates file contents and recipients. |
 | Progress and activity | `internal/atl/activity.go`, `signin.go`, header **Activity** in `web/static/app.js` | Read-only `GET /api/v1/activity`: every active durable operation (plus recent outcomes), bootstrap while running or recently settled, and bounded in-memory summaries of long request-bound actions (at most 32 active, 20 settled per session for 10 minutes, session-scoped, conflict key held until the worker exits). Summaries carry no payloads, instructions or secrets and confer no authority. One browser poller (1 s busy, 3 s idle, backoff to 10 s). Sign-in instructions are served only by `GET /routes/{id}/sign-in/status` to the initiating session, sanitised, links only for verified provider hosts, cleared when the attempt or session ends. |
-| Reused 1.x | `sqlite`, `secrets`, `redact`, `registry`, `storage`, `models`, `host`, `hostact`, `config` | See `docs/STATUS.md` for provenance. |
+| Registry resolution | `internal/registry` | Verify the selected OCI/Docker manifest and image configuration by digest. Confirm the requested platform for both multi-platform indexes and single manifests. |
+| Reused 1.x | `sqlite`, `secrets`, `redact`, `storage`, `models`, `host`, `hostact`, `config` | See `docs/STATUS.md` for provenance. |
 
 ## Storage and logging during lifecycle safety development
 

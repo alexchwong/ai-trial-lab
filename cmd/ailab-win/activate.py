@@ -535,18 +535,24 @@ def activate(source, digest, installation, uid, paths, receipt):
         persist(journal)
         verify_tree(stage, digest, source=source)
         verify_tree(stage, digest)
+        candidate_manifest = decode((stage / "MANIFEST.json").read_bytes())
         if active and repair_identity is None:
             prior_manifest = decode((GENERATIONS / active["digest"] / "MANIFEST.json").read_bytes())
-            candidate_manifest = decode((stage / "MANIFEST.json").read_bytes())
             if prior_manifest["safety_disposition"] == "safety_rollout_candidate" and (
                 candidate_manifest["safety_disposition"] != "safety_rollout_candidate"
             ):
                 raise ValueError("update_recovery_required: candidate cannot open the current lifecycle schema")
-        observed = decode(subprocess.check_output([str(stage / "linux/ailab"), "preflight"], **normal))
+        preflight = [str(stage / "linux/ailab"), "preflight"]
+        checks_metadata = "linux/dependencies/webspell.json" in candidate_manifest["files"]
+        if checks_metadata:
+            preflight.append("--check-metadata")
+        observed = decode(subprocess.check_output(preflight, **normal))
         if observed["schema"] != "ailab.preflight/1" or observed["build"]["manifest_sha256"] != digest or any(
             observed[k] != v for k, v in binding.items()
         ):
             raise ValueError("verified candidate disagrees with the existing WSL lab paths")
+        if checks_metadata and observed.get("metadata_schema") not in (0, 3, 4):
+            raise ValueError("update_recovery_required: candidate did not verify current metadata compatibility")
         candidate["phase"] = "verified"
         persist(journal)
         if repair_identity is not None:

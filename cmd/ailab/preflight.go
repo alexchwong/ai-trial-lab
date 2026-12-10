@@ -9,21 +9,41 @@ import (
 	"github.com/alexchwong/ai-trial-lab/internal/atl"
 	"github.com/alexchwong/ai-trial-lab/internal/config"
 	"github.com/alexchwong/ai-trial-lab/internal/release"
+	"github.com/alexchwong/ai-trial-lab/internal/store"
 )
 
 type preflightReport struct {
-	Schema       string           `json:"schema"`
-	Build        release.Identity `json:"build"`
-	MetadataRoot string           `json:"metadata_root"`
-	DataRoot     string           `json:"data_root"`
-	Database     string           `json:"database"`
-	InstanceLock string           `json:"instance_lock"`
+	Schema         string           `json:"schema"`
+	Build          release.Identity `json:"build"`
+	MetadataRoot   string           `json:"metadata_root"`
+	DataRoot       string           `json:"data_root"`
+	Database       string           `json:"database"`
+	InstanceLock   string           `json:"instance_lock"`
+	MetadataSchema *int             `json:"metadata_schema,omitempty"`
 }
 
 func preflight() error {
 	report, err := inspectPreflight()
 	if err != nil {
 		return err
+	}
+	if len(os.Args) > 2 {
+		if len(os.Args) != 3 || os.Args[2] != "--check-metadata" {
+			return errors.New("invalid preflight option")
+		}
+		version, err := store.MetadataSchema(report.Database)
+		if err != nil {
+			return err
+		}
+		if version != 0 && version != store.PriorSafetySchema && version != store.SchemaVersion {
+			return errors.New("the candidate cannot open the existing lab metadata")
+		}
+		if version == 0 {
+			if _, err := os.Lstat(report.Database); !errors.Is(err, os.ErrNotExist) {
+				return errors.New("the existing lab metadata has no supported schema")
+			}
+		}
+		report.MetadataSchema = &version
 	}
 	return json.NewEncoder(os.Stdout).Encode(report)
 }

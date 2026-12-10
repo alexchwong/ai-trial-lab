@@ -316,6 +316,7 @@ async function boot() {
   // One activity poller for every page (also flags pending Web Research reviews).
   startActivity();
   const bs = await api("GET", "/bootstrap").catch(() => null);
+  state.deterministicSetup = !!bs?.deterministic_setup;
   // Degraded (for example search unavailable or turned off) still allows
   // apps, known official URLs and maintenance; My apps shows why.
   if (!bs || (bs.bootstrap.state !== "ready" && bs.bootstrap.state !== "degraded")) { showSetup(bs); return; }
@@ -1385,7 +1386,12 @@ function approvalView(op, v) {
   const appRouteID = req.app_route_policy && req.app_route_policy.route_id;
   const appRoute = appRouteID ? routeByID(appRouteID) : null;
   const L = p.limits || {}, E = p.estimates || {};
-  box.append(el("h4", {}, "AI providers and money"), el("dl", {},
+  if (req.schema_version === "atl.request/2") {
+    box.append(el("h4", {}, "Installation source"), el("dl", {},
+      el("dt", {}, "Image"), el("dd", {}, req.recipe.image),
+      el("dt", {}, "Publisher source"), el("dd", {}, req.recipe.source),
+      el("dt", {}, "Persistent storage"), el("dd", {}, req.recipe.storage_path || "None")));
+  } else box.append(el("h4", {}, "AI providers and money"), el("dl", {},
     el("dt", {}, "Installation assistant"), el("dd", {}, inst ? inst.label + " — " + inst.billing_basis : "Unknown (" + op.installer_route_id + ")"),
     el("dt", {}, "AI used by this app"), el("dd", {}, appRouteID ? (appRoute ? appRoute.label + " — " + appRoute.billing_basis : "Unknown (" + appRouteID + ")") : "None (no provider credentials)"),
     el("dt", {}, "Spend you authorised for this request"), el("dd", {}, req.limits ? micros(req.limits.spend_max_micros, req.limits.currency) : "Unknown"),
@@ -1637,6 +1643,25 @@ function mergeChecks(reqChecks, manChecks) {
 
 async function requestForm(container, opts) {
   opts = opts || {};
+  if (state.deterministicSetup && opts.catalogueID !== "qdrant") {
+    renderRecipeForm(container, opts);
+    return;
+  }
+  if (opts.catalogueID === "qdrant") {
+    const privacy = el("input", { type: "checkbox" });
+    const feedback = el("div");
+    const prepare = button("Prepare installation", async () => {
+      const gen = state.gen;
+      const result = await act(feedback, () => idemCall("op:qdrant:install", "POST", "/operations", {
+        action: "install", catalogue_id: opts.catalogueID, strategy: "auto", official_url: opts.url,
+        goal: "Run Qdrant with persistent collection storage", private: privacy.checked
+      }), "Request accepted.");
+      if (result && alive(gen)) { state.openOp = result.operation_id; go("apps"); }
+    }, "primary");
+    setKids(container, el("div", { class: "card" }, el("h3", {}, "Install Qdrant"),
+      el("label", { class: "check" }, privacy, "Private app"), prepare, feedback));
+    return;
+  }
   const token = {};
   container._token = token;
   const live = () => container._token === token && document.body.contains(container);
@@ -1963,6 +1988,66 @@ async function requestForm(container, opts) {
   (install ? (name.value ? goal : name) : goal).focus();
 }
 
+function renderRecipeForm(container, opts) {
+  const action = opts.action || "install", app = opts.app;
+  const saved = app?.manifest?.recipe;
+  const name = el("input", { value: saved?.name || opts.name || "", required: true });
+  const project = el("input", { type: "url", value: saved?.official_url || opts.url || "", required: true });
+  const strategy = el("select", {}, ...["auto", "image", "dockerfile", "railpack"].map(value =>
+    el("option", { value }, { auto: "Choose from supplied sources", image: "Use an image", dockerfile: "Build Dockerfile", railpack: "Build with Railpack" }[value])));
+  const image = el("input", { value: saved?.image || "" });
+  const source = el("input", { type: "url" }), fingerprint = el("input"), subDir = el("input"), dockerfile = el("input"), target = el("input");
+  const bases = el("input"), destinations = el("input");
+  const port = el("input", { type: "number", min: "1", max: "65535", value: saved?.port || "8080", required: true });
+  const storage = el("input", { value: saved?.storage_path || "" });
+  const path = el("input", { value: saved?.check?.http?.path || "/", required: true });
+  const contains = el("input", { value: saved?.check?.http?.expect_body_contains || "", required: true });
+  const version = el("input", { value: saved?.version || "", required: true });
+  const searchEnv = el("input", { value: saved?.shared_search_env || "" });
+  const share = el("input", { type: "checkbox" });
+  const privacy = el("input", { type: "checkbox", checked: !!app?.private, disabled: !!app });
+  const feedback = el("div");
+  const fixed = action === "configure" || action === "repair";
+  const submit = button("Prepare " + (OP_LABELS[action] || action).toLowerCase(), async () => {
+    if (!fixed && !form.reportValidity()) return;
+    const r = { action, strategy: strategy.value, goal: (OP_LABELS[action] || action) + " " + name.value,
+      private: privacy.checked, use_shared_search: share.checked };
+    if (app) r.app_id = app.id;
+    if (!fixed) {
+      r.recipe = { schema_version: "atl.recipe/1", id: saved?.id || "owner-recipe", version: version.value,
+        name: name.value, official_url: project.value, source: project.value, image: image.value,
+        storage_path: storage.value, port: Number(port.value),
+        check: { id: "feature", feature: "Declared HTTP interface", mandatory: true, kind: "http",
+          fixture: "GET " + path.value, expected: "HTTP 200 containing " + contains.value,
+          http: { method: "GET", path: path.value, port_name: "http", content_type: null, body: null,
+            expect_status: 200, expect_body_contains: contains.value }, cli: null } };
+      if (searchEnv.value) r.recipe.shared_search_env = searchEnv.value;
+      const list = input => input.value.split(",").map(s => s.trim()).filter(Boolean);
+      if (source.value) r.recipe.build = { url: source.value, archive_digest: fingerprint.value,
+        subdirectory: subDir.value, dockerfile: dockerfile.value, target: target.value,
+        bases: list(bases), destinations: list(destinations) };
+    }
+    const gen = state.gen;
+    const response = await act(feedback, () => idemCall("recipe:" + (app?.id || name.value) + ":" + action, "POST", "/operations", r), "Request accepted.");
+    if (response && alive(gen)) { state.openOp = response.operation_id; go("apps"); }
+  }, "primary");
+  const form = el("form", { class: "card" }, el("h3", {}, (OP_LABELS[action] || action) + (app ? " " + app.name : "")),
+    fixed ? el("p", {}, "Uses the verified saved image and data volumes.") :
+      el("fieldset", {}, el("legend", {}, "Application recipe"), field("Name", name), field("Official project URL", project),
+        field("Version", version), field("Acquisition strategy", strategy), field("Container image and tag", image),
+        details("recipe-build", "Source build", false, field("Public source archive URL", source),
+          field("Archive SHA-256", fingerprint, "Use sha256: followed by the approved digest."),
+          field("Application subdirectory", subDir), field("Dockerfile basename", dockerfile), field("Build target", target),
+          field("Base image selectors", bases, "Comma-separated registry image names."), field("Build destinations", destinations, "Comma-separated host:port destinations.")),
+        field("HTTP port", port), field("Storage directory", storage, "Leave blank after confirming the app needs no persistent volume."),
+        field("Check path", path), field("Expected response text", contains),
+        field("Shared SearXNG URL setting", searchEnv, "Specify the environment variable documented by this app."),
+        el("label", { class: "check" }, privacy, "Private app")),
+    action === "repair" ? null : el("label", { class: "check" }, share, "Use ATL’s shared SearXNG (queries go to Bing)"), submit, feedback);
+  if (fixed && !saved) submit.disabled = true;
+  setKids(container, form);
+}
+
 // ---------- Discover ----------
 const accessLabels = {
   chatgpt_subscription: "ChatGPT", claude_subscription: "Claude",
@@ -2066,20 +2151,28 @@ async function pageDiscover(options) {
     const c = el("article", { class: "card shop-card", "data-shop-id": entry.id });
     const compatibility = entry.compatibility?.status || "unknown";
     const blocked = compatibility === "incompatible";
+    const disposition = state.deterministicSetup && ({
+      recipe_available: "Installation recipe available",
+      needs_configuration: "Needs configuration",
+      external: "External",
+      unsupported: "Unsupported",
+    }[entry.install_disposition]);
     const actions = el("div", { class: "row" }, button("Details", () => shopDetails(entry, entry.installed_id ? null : () => get(entry))));
     if (entry.installed_id) {
       actions.append(button("Manage", () => go("apps", { highlight: entry.installed_id }), entry.installed_open ? "" : "primary"));
       if (entry.installed_open) actions.prepend(button("Open", () => launchApp({ id: entry.installed_id, name: entry.name }, c), "primary"));
-    } else actions.prepend(button(entry.official_url ? "Get" : "Assess", () => get(entry), "primary", { disabled: blocked, title: blocked ? entry.compatibility.reason : null }));
+    } else actions.prepend(button(entry.official_url ? "Get" : "Assess", () => get(entry), "primary", { disabled: blocked && !state.deterministicSetup, title: blocked ? entry.compatibility.reason : null }));
     if (save && entry.link_verified) actions.append(button("Save", async () => {
       const saved = await act(c, () => api("POST", "/catalogue/save/" + encodeURIComponent(entry.id)), "Saved to Discover.");
       if (saved && !entries.some(e => e.id === saved.id)) { entries.push(saved); render(); }
     }));
     c.append(el("div", { class: "shop-heading" }, shopMark(entry), el("div", {}, el("h3", {}, entry.name),
       el("p", { class: "muted" }, entry.category))), el("p", { class: "shop-description" }, entry.model_suggestion ? "Suggested fit: " : "", entry.description),
-      shopAccessBadges(entry), badge(entry.installed_id ? (entry.installed_state || "Installed") : compatibilityLabels[compatibility],
+      shopAccessBadges(entry), badge(entry.installed_id ? (entry.installed_state || "Installed") : (disposition || compatibilityLabels[compatibility]),
         entry.installed_id || compatibility === "compatible" ? "ok" : compatibility === "incompatible" ? "warn" : ""),
-      blocked ? el("p", { class: "muted" }, entry.compatibility.reason) : null, actions);
+      state.deterministicSetup && entry.install_requirement
+        ? el("p", { class: "muted" }, entry.install_requirement)
+        : blocked ? el("p", { class: "muted" }, entry.compatibility.reason) : null, actions);
     return c;
   }
   for (const name of [...new Set(entries.map(e => e.category))].sort()) category.append(el("option", { value: name }, name));
@@ -2124,12 +2217,13 @@ async function pageDiscover(options) {
   const submit = button("Find", find, "primary");
   const cancel = button("Stop", () => state.discoveryAbort?.abort(), "", { disabled: true });
   const spend = field("Maximum allowance (USD)", allowance, "OpenRouter requires an allowance that covers the provider’s remaining cap.");
-  function routeChanged() { spend.hidden = routes.find(x => x.id === route.value)?.kind !== "openrouter"; }
+  function routeChanged() { spend.hidden = state.deterministicSetup || routes.find(x => x.id === route.value)?.kind !== "openrouter"; }
   routeChanged();
   route.addEventListener("change", routeChanged);
   async function find() {
-    if (state.discoveryAbort || !query.value.trim() || !route.value || !approved.checked) {
-      setKids(finding, status("Enter a public query, choose a provider and approve the disclosure.", "warn"));
+    if (state.discoveryAbort || !query.value.trim() || (!state.deterministicSetup && !route.value) || !approved.checked) {
+      const prompt = state.deterministicSetup ? "Review the public search text and approve its disclosure." : "Enter a public query, choose a provider and approve the disclosure.";
+      setKids(finding, status(prompt, "warn"));
       return;
     }
     const cap = spend.hidden ? 0 : Math.round(Number(allowance.value) * 1000000);
@@ -2141,13 +2235,15 @@ async function pageDiscover(options) {
     state.discoveryAbort = controller;
     cancel.disabled = false;
     setKids(found);
-    setKids(finding, loadingRow("Searching public sources and checking official project links"));
+    setKids(finding, loadingRow(state.deterministicSetup ? "Searching public sources" : "Searching public sources and checking official project links"));
     try {
       const reply = await api("POST", "/catalogue/discover", {
         query: query.value.trim(), route_id: route.value, spend_max_micros: cap, approved_public_research: true,
       }, null, undefined, controller.signal);
       if (!alive(g) || controller.signal.aborted) return;
-      setKids(finding, status(reply.candidates.length
+      setKids(finding, status(state.deterministicSetup
+        ? (reply.candidates.length ? "Verify the publisher before choosing an installation source." : "No public search results were returned.")
+        : reply.candidates.length
         ? (reply.partial ? "Some projects could not be confirmed. Showing candidates with retrieved sources." : "Official project sources retrieved. Review access and requirements before assessment.")
         : "No official project could be confirmed. Try a more specific query or supply a known official URL.", reply.partial ? "warn" : ""));
       setKids(found, ...reply.candidates.map(entry => appShopCard(entry, true)));
@@ -2159,8 +2255,11 @@ async function pageDiscover(options) {
     }
   }
   setKids(finderSlot, el("section", { class: "card", id: "app-finder" }, el("h3", {}, "Find an app for me"),
-    field("What should the app do?", query), field("Research provider", route), spend,
-    el("label", { class: "check" }, approved, "Send up to the first 200 characters to ATL’s public search engines and the full query to the selected model provider. Leave out confidential information."),
+    field(state.deterministicSetup ? "Public search text" : "What should the app do?", query),
+    state.deterministicSetup ? null : field("Research provider", route), spend,
+    el("label", { class: "check" }, approved, state.deterministicSetup
+      ? "Send the text above to Bing through the shared webSpell service. Leave out confidential information."
+      : "Send up to the first 200 characters to ATL’s public search engines and the full query to the selected model provider. Leave out confidential information."),
     el("div", { class: "row" }, submit, cancel), finding), found);
 }
 
@@ -2564,13 +2663,54 @@ async function pageSettings() {
   eps = state.resources.filter(r => r.kind === "endpoint");
   const resume = state.resumeRoute; state.resumeRoute = null;
   const connect = connectProvider(routes, eps, s, resume);
-  const rest = [await privateSetupCard(), await infrastructureCard(), state.lifecycleSafety ? labMaintenanceCard() : null,
+  const rest = [button("About webSpell", showWebSpell), state.deterministicSetup ? null : await privateSetupCard(), state.deterministicSetup ? null : await infrastructureCard(), state.lifecycleSafety ? labMaintenanceCard() : null,
     policyCard(s), diagnosticsCard(), await evidenceCard(routes)];
   if (!alive(g)) return;
   setKids(m, el("h2", {}, "Settings"), el("h3", {}, "AI providers"),
     el("p", { class: "muted" }, "The installation assistant and each app use providers you connect here. Nothing falls back to another provider. Turning a provider off blocks its AI work at once; Start, Stop and Uninstall keep working."),
     ...routes.map(r => routeCard(r, s)), connect, ...rest);
   if (state.focusConnect || resume) { state.focusConnect = false; connect.scrollIntoView && connect.scrollIntoView({ block: "start" }); const f = connect.querySelector("button, input, select"); if (f) f.focus(); }
+}
+
+async function showWebSpell() {
+  const detail = el("div", {}, loadingRow("Checking shared web services"));
+  const dlg = el("dialog", { "aria-label": "About webSpell" }, el("h2", {}, "About webSpell"), detail,
+    button("Close", () => dlg.close()));
+  document.body.append(dlg);
+  dlg.addEventListener("close", () => dlg.remove(), { once: true });
+  const copy = (label, text) => button(label, async () => {
+    try { await navigator.clipboard.writeText(text); } catch (e) { detail.append(status(e.message, "bad")); }
+  });
+  const refresh = async () => {
+    let v;
+    try { v = await api("GET", "/webspell"); }
+    catch (e) { setKids(detail, status(e.message, "bad")); return; }
+    if (!dlg.isConnected) return;
+    setKids(detail, el("p", {}, v.reason || v.state.replaceAll("_", " ")),
+      el("p", {}, "The endpoints serve trusted local clients without client authentication. Searches go to Bing. Document requests contact public sites."));
+    if (v.plan) {
+      detail.append(el("p", {}, "webSpell " + v.plan.webspell.version + " · " + bytes(v.plan.archive_bytes)),
+        el("p", {}, "SearXNG · Bing / general"), el("code", {}, v.plan.searxng_image));
+    }
+    if (v.state === "awaiting_approval") {
+      detail.append(button("Approve shared service setup", async () => {
+        const result = await act(detail, () => api("POST", "/webspell/approve", { digest: v.digest }), "Starting shared web services.");
+        if (result) await refresh();
+      }, "primary"));
+    }
+    if (v.state === "ready") {
+      const mcp = v.mcp_url, search = v.searxng_url;
+      const studio = JSON.stringify({ mcpServers: { webspell: { url: mcp } } }, null, 2);
+      const vscode = JSON.stringify({ servers: { webspell: { type: "http", url: mcp } } }, null, 2);
+      detail.append(el("p", {}, "Streamable HTTP"), el("code", {}, mcp), copy("Copy MCP URL", mcp),
+        copy("Copy LM Studio or Cursor configuration", studio), copy("Copy VS Code configuration", vscode),
+        el("p", {}, "SearXNG JSON search"), el("code", {}, search + "/search?q=…&format=json"),
+        copy("Copy SearXNG URL", search));
+    }
+    detail.append(button("Refresh status", refresh));
+  };
+  dlg.showModal();
+  await refresh();
 }
 
 function labMaintenanceCard() {

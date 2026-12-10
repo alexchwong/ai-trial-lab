@@ -1,0 +1,18 @@
+#!/usr/local/bin/python3
+import os
+import sys
+
+args = sys.argv[1:]
+env = os.environ.copy()
+env["HTTP_PROXY"] = "http://atl-egress:3128"
+env["HTTPS_PROXY"] = "http://atl-egress:3128"
+env["http_proxy"] = env["HTTP_PROXY"]
+env["https_proxy"] = env["HTTPS_PROXY"]
+env["MISE_SAFE"] = "1"
+env["MISE_PARANOID"] = "1"
+env.pop("GITHUB_TOKEN", None)
+if args[:1] == ["ls-remote"]:
+    env["MISE_NO_CONFIG"] = "1"
+elif len(args) != 5 or args[0] != "--cd" or args[2:] != ["list", "--current", "--json"]:
+    raise SystemExit("Only Railpack's pinned Mise inspection commands are admitted")
+os.execve("/usr/local/bin/mise", ["/usr/local/bin/mise", *args], env)

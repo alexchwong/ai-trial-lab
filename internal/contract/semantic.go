@@ -210,7 +210,7 @@ func ValidateProposal(p *Proposal, c Context) error {
 	if c.Request != nil && p.RequestID != c.Request.RequestID {
 		e.add("/request_id", "does not match the operation's request")
 	}
-	if len(p.Evidence) == 0 {
+	if len(p.Evidence) == 0 && p.SchemaVersion != ProposalV2 {
 		e.add("/evidence", "cite at least one successfully retrieved official source")
 	}
 	cited := false
@@ -249,6 +249,11 @@ func ValidateProposal(p *Proposal, c Context) error {
 		}
 		arts[a.ID] = a
 		switch a.Kind {
+		case "local_image":
+			if p.SchemaVersion != ProposalV2 || p.Phase != "runtime" || a.Digest == nil ||
+				*a.Digest != p.ImageConfigDigest || a.Source != p.ImageConfigDigest || !digestRe.MatchString(p.ArchiveDigest) {
+				e.add(path, "local image requires an exact image and retained archive identity")
+			}
 		case "image":
 			if a.Digest == nil || !digestRe.MatchString(*a.Digest) {
 				e.add(path+"/digest", "images must be pinned by sha256 digest")
@@ -271,7 +276,7 @@ func ValidateProposal(p *Proposal, c Context) error {
 				e.add(path+"/source", "%v", err)
 			}
 		}
-		if a.Kind != "image" {
+		if a.Kind != "image" && a.Kind != "local_image" {
 			e.add(path+"/kind", "%s", sourceBuildUnsupported)
 		}
 	}
@@ -370,7 +375,7 @@ func ValidateProposal(p *Proposal, c Context) error {
 	services := map[string]*CreateService{}
 	images := map[string]bool{}
 	for id, a := range arts {
-		if a.Kind == "image" {
+		if a.Kind == "image" || a.Kind == "local_image" {
 			images[id] = true
 		}
 	}
@@ -397,7 +402,7 @@ func ValidateProposal(p *Proposal, c Context) error {
 		}
 		switch x := v.(type) {
 		case *PullImage:
-			if a, ok := arts[x.ArtifactID]; !ok || a.Kind != "image" {
+			if a, ok := arts[x.ArtifactID]; !ok || a.Kind != "image" && a.Kind != "local_image" {
 				e.add(path+"/params/artifact_id", "must reference an image artifact")
 			}
 		case *FetchSource:

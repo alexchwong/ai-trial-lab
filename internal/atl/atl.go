@@ -102,24 +102,29 @@ type Lab struct {
 	mu    sync.RWMutex
 	probe engine.Probe
 	// healthID/healthAt cache the last successful search health check.
-	healthID         string
-	healthAt         time.Time
-	boot             bootState
-	bootGen          uint64 // incremented when a bootstrap approval is admitted
-	actStore         *activityStore
-	actInit          sync.Once
-	siStore          *signIns
-	siInit           sync.Once
-	sessions         sessionStore
-	shutdown         shutdownState
-	safetyStore      bool
-	startupAdmission string
-	startupDevices   []resources.Device
-	engineAuthority  engine.Engine
-	disp             *displays
-	dispInit         sync.Once
-	gws              *gateways
-	gwInit           sync.Once
+	healthID            string
+	healthAt            time.Time
+	boot                bootState
+	bootGen             uint64 // incremented when a bootstrap approval is admitted
+	sharedBusy          bool
+	sharedError         string
+	sharedWindowsDigest string
+	sharedRetries       int
+	sharedRetryAfter    time.Time
+	actStore            *activityStore
+	actInit             sync.Once
+	siStore             *signIns
+	siInit              sync.Once
+	sessions            sessionStore
+	shutdown            shutdownState
+	safetyStore         bool
+	startupAdmission    string
+	startupDevices      []resources.Device
+	engineAuthority     engine.Engine
+	disp                *displays
+	dispInit            sync.Once
+	gws                 *gateways
+	gwInit              sync.Once
 	// Research is the Web Research broker (amendment §5).
 	Research       *research.Broker
 	lock           *os.File
@@ -281,6 +286,8 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	envID := "env_" + runtime.GOOS + "_" + arch
 	l.Ops = &ops.Manager{S: s, Paths: p, Reg: l.Reg, Routes: l.Routes, Secrets: l.Secrets, E: l.Eng, SB: l.SB, OC: l.OC, Fetch: f,
 		Registry: registry.Client{HTTP: opt.HTTP}, Cat: l.Cat, EnvironmentID: envID, Arch: arch}
+	l.Ops.Deterministic = l.deterministicPackage()
+	l.Ops.PackageDigest = build.ManifestDigest
 	l.Transfers = &transfer.Manager{S: s, Reg: l.Reg, Staging: p.Staging, CloudCapable: l.cloudCapable, PrivateApp: l.privateApp}
 	l.Models = &models.Inventory{S: s, ManagedDir: p.Models}
 	if v, _, _ := s.GetSetting("port"); v != "" && opt.Port == 0 {
@@ -299,6 +306,12 @@ func newLab(opt Options, openStore func(string) (*store.Store, error)) (*Lab, er
 	l.Ops.OnRevoke = func(appID string) {
 		l.CloseDisplays(appID)
 		l.revokeResearch(appID)
+	}
+	l.Ops.SharedSearchReady = func(ctx context.Context) error {
+		if _, err := l.sharedWebEndpoints(ctx); err != nil {
+			return err
+		}
+		return nil
 	}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 	l.shutdown.quit = make(chan struct{})
@@ -490,6 +503,13 @@ func (l *Lab) Startup(ctx context.Context) []string {
 		}
 	}
 	notes = append(notes, l.Ops.Reconcile(ctx)...)
+	if pr.Reachable && l.Eng.Ownership != nil {
+		if approved, _, _ := l.S.GetSetting("shared.webspell.approved"); approved != "" {
+			if err := l.admitSharedWeb(ctx, approved, false); err != nil {
+				notes = append(notes, "shared web services: "+err.Error())
+			}
+		}
+	}
 	if pr.Reachable && !l.safetyStore {
 		l.shutdown.workers.Add(1)
 		go func() {
@@ -504,6 +524,9 @@ func (l *Lab) background(ctx context.Context) {
 	if l.Probe().Reachable {
 		l.Ops.CheckDrift(ctx)
 		l.sweepDisplays(ctx)
+		if l.Ops.Deterministic {
+			l.superviseSharedWeb(ctx)
+		}
 	}
 	rs, _ := l.Routes.List()
 	for _, r := range rs {
@@ -634,6 +657,9 @@ func (l *Lab) cloudCapable(appID string) bool {
 	}
 	gs, _ := l.Reg.Grants(appID, "", "committed")
 	for _, g := range gs {
+		if g.ResourceID == resources.SharedSearch {
+			return true
+		}
 		if res, err := l.Reg.Get(g.ResourceID); err == nil && (res.Kind == "credential" || res.Kind == "destination") {
 			return true
 		}

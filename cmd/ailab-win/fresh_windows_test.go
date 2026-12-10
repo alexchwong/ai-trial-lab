@@ -215,7 +215,7 @@ import json, os, pathlib, sqlite3
 from atl_test_engine import describe_engine, preflight
 root = pathlib.Path(os.environ["AILAB_HOME"]) / "config"
 with sqlite3.connect((root / "atl.db").as_uri() + "?mode=ro", uri=True) as db:
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 4
     claim = json.loads(db.execute("SELECT value FROM settings WHERE key='lifecycle.lab_binding'").fetchone()[0])
     assert claim["state"] == "established"
 assert not list(root.glob("*.snapshot")) and not list(root.glob("lifecycle-migration*"))

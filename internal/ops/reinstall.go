@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ type ReinstallRecord struct {
 	Name              string                 `json:"name"`
 	ImageRef          string                 `json:"image_ref"` // repo@sha256:…
 	ImageID           string                 `json:"image_id"`
+	ArchiveDigest     string                 `json:"archive_digest,omitempty"`
 	ObservedVersion   *string                `json:"observed_version"`
 	Service           contract.CreateService `json:"service"`
 	Grants            []contract.Grant       `json:"grants"`
@@ -64,6 +66,7 @@ ON CONFLICT(app_id) DO UPDATE SET body=excluded.body, sha256=excluded.sha256, ve
 func recordFromExecution(st *execState, man *contract.Manifest, name string) *ReinstallRecord {
 	rec := &ReinstallRecord{AppID: st.op.AppID, Name: name, ImageRef: st.rt.ImageRef, ImageID: st.rt.ImageID, ObservedVersion: man.ObservedVersion,
 		Limits: st.p.Limits, Volumes: st.rt.Volumes, Private: st.rt.Private, VerifiedOperation: st.op.ID}
+	rec.ArchiveDigest = man.ArchiveDigest
 	for _, s := range st.p.Steps {
 		if s.Action == "create_service" {
 			var cs contract.CreateService
@@ -148,6 +151,9 @@ type ReinstallPlan struct {
 	ImageRef         string           `json:"image_ref"`
 	ImageID          string           `json:"image_id"`
 	DownloadRequired bool             `json:"download_required"`
+	RestoreArchive   bool             `json:"restore_archive"`
+	ArchiveBytes     int64            `json:"archive_bytes,omitempty"`
+	ArchiveDigest    string           `json:"archive_digest,omitempty"`
 	Volumes          []map[string]any `json:"volumes"`
 	Grants           []map[string]any `json:"grants"`
 	Private          bool             `json:"private"`
@@ -177,7 +183,26 @@ func (m *Manager) planReinstall(ctx context.Context, appID string) (*ReinstallPl
 	}
 	p := &ReinstallPlan{AppID: appID, Name: a.Str("name"), Version: rec.ObservedVersion, ImageRef: rec.ImageRef, ImageID: rec.ImageID, Private: rec.Private,
 		Volumes: []map[string]any{}, Grants: []map[string]any{}, Blocked: []string{}}
-	if !strings.Contains(rec.ImageRef, "@sha256:") || rec.ImageID == "" {
+	if rec.ArchiveDigest != "" && rec.ImageRef == rec.ImageID {
+		f, err := os.Open(m.builtImagePath(rec.ArchiveDigest))
+		if err != nil {
+			p.Blocked = append(p.Blocked, "the retained source-built image archive is unavailable")
+		} else {
+			fi, statErr := f.Stat()
+			hash, id, inspectErr := engine.ImageArchive(f, "linux/"+m.Arch)
+			closeErr := f.Close()
+			if errors.Join(statErr, inspectErr, closeErr) != nil || "sha256:"+hash != rec.ArchiveDigest || id != rec.ImageID {
+				p.Blocked = append(p.Blocked, "the retained source-built image archive no longer matches its receipt")
+			} else {
+				p.ArchiveDigest, p.ArchiveBytes = rec.ArchiveDigest, fi.Size()
+			}
+		}
+		if id, _, err := m.E.ImageInfo(ctx, rec.ImageID); errors.Is(err, engine.ErrNotFound) {
+			p.RestoreArchive = true
+		} else if err != nil || id != rec.ImageID {
+			p.Blocked = append(p.Blocked, "the source-built image could not be verified on the selected engine")
+		}
+	} else if !strings.Contains(rec.ImageRef, "@sha256:") || rec.ImageID == "" {
 		p.Blocked = append(p.Blocked, "the recorded image has no pinned digest; install the app again through a reviewed plan")
 	} else if id, _, err := m.E.ImageInfo(ctx, rec.ImageRef); err != nil {
 		if !errors.Is(err, engine.ErrNotFound) {
@@ -285,7 +310,21 @@ func (m *Manager) runReinstall(ctx context.Context, op *Op) {
 		return
 	}
 	imageItem := Item{Kind: "image", Name: rec.ImageRef, Identity: rec.ImageID}
-	if plan.DownloadRequired {
+	if plan.RestoreArchive {
+		m.step(op.ID, "restore_image")
+		if err := m.journalEffect(op.ID, 0, imageItem, "restore_image", effIntent, ""); err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
+		if err := m.importBuilt(ctx, op.AppID, op.ID, rec.ArchiveDigest, rec.ImageID, "linux/"+m.Arch); err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
+		if err := m.journalEffect(op.ID, 0, imageItem, "restore_image", effDone, "observed exact local image"); err != nil {
+			m.recordJournalFailure(op.ID, err)
+			return
+		}
+	} else if plan.DownloadRequired {
 		m.step(op.ID, "pull")
 		if err := m.journalEffect(op.ID, 0, imageItem, "pull", effIntent, ""); err != nil {
 			m.recordJournalFailure(op.ID, err)

@@ -23,8 +23,9 @@ import (
 
 // Built-in resource IDs.
 const (
-	Egress   = "res_egress"   // the supervisor-controlled egress path (destination grants)
-	Loopback = "res_loopback" // loopback publication of a service port
+	Egress       = "res_egress" // the supervisor-controlled egress path (destination grants)
+	SharedSearch = "res_shared_search"
+	Loopback     = "res_loopback" // loopback publication of a service port
 )
 
 // Resource is one registry entry.
@@ -74,6 +75,9 @@ func (r *Registry) EnsureBuiltins(devices []Device) error {
 		return err
 	}
 	if err := r.put(Resource{ID: Loopback, Owner: "atl", Kind: "port", Label: "Publish on this computer only (127.0.0.1)", Location: "127.0.0.1", Sensitivity: "normal"}); err != nil {
+		return err
+	}
+	if err := r.put(Resource{ID: SharedSearch, Owner: "atl", Kind: "endpoint", Label: "Shared SearXNG (public Bing search)", Location: "atl-search:8080", Sensitivity: "public"}); err != nil {
 		return err
 	}
 	for _, d := range devices {
@@ -466,6 +470,9 @@ func rowGrant(row sqlite.Row) Grant {
 // cloud-capable: any external egress or cloud credential.
 func CloudCapable(gs []contract.Grant, kindOf func(string) string) bool {
 	for _, g := range gs {
+		if g.ResourceID == SharedSearch {
+			return true
+		}
 		switch kindOf(g.ResourceID) {
 		case "destination", "credential":
 			return true

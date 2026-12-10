@@ -59,6 +59,50 @@ type manifest struct {
 var hash = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var commitSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
+// VerifyDependency binds a dependency beside the running supervisor to the
+// package manifest verified on admission.
+func VerifyDependency(name, manifestDigest string) (string, error) {
+	if filepath.Base(name) != name || !validPath(name) || !hash.MatchString(manifestDigest) {
+		return "", errors.New("invalid verified dependency identity")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	executable, err = filepath.EvalSymlinks(executable)
+	if err != nil {
+		return "", err
+	}
+	directory := filepath.Dir(executable)
+	entry := "dependencies/" + name
+	if filepath.Base(directory) == "linux" {
+		directory = filepath.Dir(directory)
+		entry = "linux/" + entry
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	body, err := readMetadata(root, manifestName)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(body)
+	var m manifest
+	if hex.EncodeToString(sum[:]) != manifestDigest || contract.DecodeJSON(body, &m) != nil {
+		return "", errors.New("the admitted package manifest changed")
+	}
+	want := m.Files[entry]
+	if !hash.MatchString(want) {
+		return "", fmt.Errorf("the verified package does not include %s", name)
+	}
+	if err := verifyPayload(root, entry, want, 0, 0); err != nil {
+		return "", err
+	}
+	return filepath.Join(directory, filepath.FromSlash(entry)), nil
+}
+
 // VerifyNativeLinux checks the package containing the caller's resolved
 // executable. The result identifies package contents, not publisher trust.
 func VerifyNativeLinux(executable string, expected Identity) (Identity, error) {

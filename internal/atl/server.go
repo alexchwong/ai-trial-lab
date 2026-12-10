@@ -180,7 +180,8 @@ func (l *Lab) sessionFor(r *http.Request) (session, bool) {
 		delete(l.sessions.sessions, c.Value)
 		return session{}, false
 	}
-	if s.probe && (r.Method != http.MethodGet || r.URL.Path != release.ManagementSessionPath) {
+	webProof := r.URL.Path == release.WindowsSharedWebPath && (r.Method == http.MethodGet || r.Method == http.MethodPost)
+	if s.probe && !webProof && (r.Method != http.MethodGet || r.URL.Path != release.ManagementSessionPath) {
 		return session{}, false
 	}
 	return s, ok

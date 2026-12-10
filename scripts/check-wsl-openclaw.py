@@ -35,7 +35,7 @@ def identity(env, target):
     data = Path(env["AILAB_HOME"]) / "config"
     assert not list(data.glob("*.snapshot"))
     with sqlite3.connect((data / "atl.db").as_uri() + "?mode=ro", uri=True) as sql:
-        assert sql.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert sql.execute("PRAGMA user_version").fetchone()[0] == 4
         binding = json.loads(sql.execute("SELECT value FROM settings WHERE key='lifecycle.lab_binding'").fetchone()[0])
         assert binding["state"] == "established"
     names = docker(env, "volume", "ls", "--format", "{{.Name}}").splitlines()

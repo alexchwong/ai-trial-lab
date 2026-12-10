@@ -61,7 +61,7 @@ func AcquireFresh(ctx context.Context, e engine.Engine, s *store.Store) (Claim, 
 func acquireFresh(ctx context.Context, e engine.Engine, s *store.Store, expectedEngine string) (Claim, error) {
 	row, err := s.DB.QueryRow("PRAGMA user_version")
 	if err != nil || row.Int("user_version") != int64(store.SchemaVersion) {
-		return Claim{}, errors.New("lab ownership requires the admitted schema-3 store")
+		return Claim{}, errors.New("lab ownership requires the admitted safety store")
 	}
 	root, err := canonicalRoot(s.DB.Path())
 	if err != nil {
