@@ -506,3 +506,48 @@ jobs:
           name: windows-qualification-${{ github.run_attempt }}
           path: combined/qualification.json
           if-no-files-found: error
+
+  inventory-timing:
+    if: >-
+      github.event_name == 'push' && contains(github.event.head_commit.message, '[atl-quick-check]') &&
+      contains(github.event.head_commit.message, '[atl-wsl-inventory]')
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [existing, dedicated]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare route engine and measure inventory
+        shell: pwsh
+        env:
+          ROUTE: ${{ matrix.route }}
+          WSL_UTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/check-wsl2-host.ps1
+          $PSNativeCommandUseErrorActionPreference = $true
+          $distro = "ATL-CI-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $repo = (wsl -d $distro -u root --exec wslpath -a $env:GITHUB_WORKSPACE).Trim()
+          if ($env:ROUTE -eq 'dedicated') {
+            $user = 'ailab'
+            $id = [guid]::NewGuid().ToString('N')
+            $bootstrap = "$repo/cmd/ailab-win/bootstrap.sh"
+            wsl -d $distro -u root --exec bash $bootstrap record-installation $id
+            wsl -d $distro -u root --exec bash $bootstrap user $id
+            wsl --terminate $distro
+            wsl -d $distro -u root --exec bash $bootstrap engine $id
+          } else {
+            $user = 'atl-ci'
+            wsl -d $distro -u root --exec apt-get update -qq
+            wsl -d $distro -u root --exec env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io docker-compose-v2
+            wsl -d $distro -u root --exec useradd --create-home --shell /bin/bash --groups docker $user
+            wsl --manage $distro --set-default-user $user
+            wsl --terminate $distro
+          }
+          wsl -d $distro -u root --exec systemctl enable --now docker
+          wsl -d $distro -u $user --cd /tmp --exec python3 -I "$repo/scripts/wsl_inventory_timing.py"

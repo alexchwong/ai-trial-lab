@@ -91,6 +91,10 @@ its cycle number and elapsed milliseconds. The job also appends these records to
 `wsl-phases.jsonl` while the route runs, so any uploaded partial artifact includes
 the last observed phase.
 
+A `[atl-quick-check] [atl-wsl-inventory]` push compares checkout and guest-local
+inventory script timings and Docker CLI and socket timings on both hosted engines.
+Search the two inventory-timing job logs for `ATL_WSL_PROBE`.
+
 To retry a failed WSL route on the original candidate, find its numeric job ID
 with `gh run view RUN_ID --json jobs`, then use `gh run rerun RUN_ID --job JOB_ID`.
 A same-run retry retrieves the original candidate and fixtures by immutable
